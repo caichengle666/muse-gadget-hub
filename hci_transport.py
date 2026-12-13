@@ -1,0 +1,646 @@
+"""HCI-direct BLE transport over WinUSB (adapted from the verified probe).
+
+The Bluetooth chip is a dumb radio: HCI commands go over EP0 control
+transfers, events on interrupt IN 0x81, ACL on bulk 0x02/0x82. Advertising
+rotates the Link setup and musegadgets service UUIDs every 2 s with
+manufacturer flags 0x02 until a connection arrives (verified necessary for
+the iOS Muse app to list the device, 2026-12-13, Intel 8087:0032).
+"""
+
+from __future__ import annotations
+
+import struct
+import threading
+import time
+import uuid
+from typing import Callable
+
+from gatt import MG_SERVICE_UUID, SETUP_SERVICE_UUID, AttServer, GattDatabase
+
+HCI_RESET = 0x0C03
+HCI_SET_EVENT_MASK = 0x0C01
+HCI_READ_LOCAL_VERSION = 0x1001
+HCI_READ_BD_ADDR = 0x1009
+HCI_LE_SET_EVENT_MASK = 0x2001
+HCI_LE_READ_BUFFER_SIZE = 0x2002
+HCI_LE_SET_RANDOM_ADDR = 0x2005
+HCI_LE_SET_ADV_PARAMS = 0x2006
+HCI_LE_SET_ADV_DATA = 0x2008
+HCI_LE_SET_SCAN_RSP_DATA = 0x2009
+HCI_LE_SET_ADV_ENABLE = 0x200A
+HCI_LE_SET_EXT_ADV_PARAMS = 0x2036
+HCI_LE_SET_EXT_ADV_DATA = 0x2037
+HCI_LE_SET_EXT_SCAN_RSP_DATA = 0x2038
+HCI_LE_SET_EXT_ADV_ENABLE = 0x2039
+HCI_LE_REMOVE_ADV_SET = 0x203A
+HCI_DISCONNECT = 0x0406
+
+EP_EVENT_IN = 0x81
+EP_ACL_OUT = 0x02
+EP_ACL_IN = 0x82
+
+
+def uuid_le(text: str) -> bytes:
+    # Fully little-endian (reversed canonical), per mgcommands.h
+    # MG_SERVICE_UUID_LE_BYTES. bytes_le (GUID mixed-endian) is wrong on air.
+    return uuid.UUID(text).bytes[::-1]
+
+
+def _ad(ad_type: int, payload: bytes) -> bytes:
+    return bytes([len(payload) + 1, ad_type]) + payload
+
+
+def build_adv_data(service_uuid: str, flags: int = 0x02,
+                   include_mfg: bool | None = None,
+                   include_flags: bool = True) -> bytes:
+    """Primary packet: flags + service UUID (+ manufacturer FFFF <flags>).
+
+    ESP32 reference (ble_server.c start_advertising): manufacturer data
+    only on the Link setup turn; the musegadgets turn carries flags +
+    UUID only. Default follows that.
+
+    Linux profile passes include_flags=False: btmon capture of official
+    Linux musegadget (BlueZ) shows 23-byte adv data = setup UUID AD +
+    manufacturer FFFF 00 AD, no flags AD field.
+    """
+    if include_mfg is None:
+        include_mfg = service_uuid.lower() != MG_SERVICE_UUID
+    data = (_ad(0x01, b"\x06") if include_flags else b"") \
+        + _ad(0x07, uuid_le(service_uuid))
+    if include_mfg:
+        data += _ad(0xFF, struct.pack("<HB", 0xFFFF, flags))
+    assert len(data) <= 31, len(data)
+    return data
+
+
+def build_scan_rsp_data(name: str) -> bytes:
+    """Scan response: complete local name only."""
+    data = _ad(0x09, name.encode())
+    assert len(data) <= 31, len(data)
+    return data
+
+
+def build_ext_adv_params(own_type: int = 0x00, interval: int = 0x00A0) -> bytes:
+    """LE Set Extended Advertising Parameters (handle 0).
+
+    Event properties 0x0013 = connectable | scannable | legacy PDU,
+    matching BlueZ's extended advertising instance for the official
+    Linux musegadget. Interval is 3-byte LE in 0.625 ms units
+    (0xA0 = 100 ms).
+    """
+    return (
+        bytes([0x00])                                   # advertising handle
+        + struct.pack("<H", 0x0013)                     # event properties
+        + interval.to_bytes(3, "little")                # primary interval min
+        + interval.to_bytes(3, "little")                # primary interval max
+        + bytes([0x07, own_type, 0x00])                 # channel map, own/peer addr type
+        + b"\x00" * 6                                   # peer address
+        + bytes([0x00, 0x7F, 0x01, 0x00, 0x01, 0x00, 0x00])
+        # filter policy, TX power (no preference), primary PHY 1M,
+        # secondary max skip, secondary PHY 1M, SID, scan req notify off
+    )
+
+
+def build_ext_adv_data_cmd(data: bytes) -> bytes:
+    """LE Set Extended Advertising/Scan Response Data params (handle 0)."""
+    assert len(data) <= 251, len(data)
+    return bytes([0x00, 0x03, 0x00, len(data)]) + data
+    # handle, operation complete, fragment preference, length
+
+
+def build_ext_adv_enable(enable: bool) -> bytes:
+    """LE Set Extended Advertising Enable params (one set, handle 0)."""
+    return bytes([0x01 if enable else 0x00, 0x01, 0x00]) \
+        + struct.pack("<HB", 0, 0)                      # duration, max events
+
+
+KNOWN_ADAPTERS = [
+    (0x8087, 0x0032, "Intel Wireless Bluetooth (built-in)"),
+    (0x0A12, 0x0001, "CSR8510 dongle"),
+    (0x2357, 0x0604, "TP-Link UB500 (RTL8761B)"),
+    (0x0BDA, 0x8771, "Realtek RTL8761B dongle"),
+]
+
+
+def open_device_auto(log: Callable[[str], None]):
+    """Try known Bluetooth adapters in order; return (dev, vid, pid)."""
+    for vid, pid, name in KNOWN_ADAPTERS:
+        try:
+            dev = open_device(vid, pid, log)
+            log(f"auto-detected Bluetooth adapter {vid:04x}:{pid:04x} ({name})")
+            return dev, vid, pid
+        except SystemExit:
+            continue
+    raise SystemExit(
+        "no known Bluetooth adapter found via WinUSB. Tried: "
+        + ", ".join(f"{v:04x}:{p:04x}" for v, p, _ in KNOWN_ADAPTERS)
+        + ". Check Zadig WinUSB driver, or pass --vid/--pid explicitly "
+          "(Device Manager > Bluetooth > Properties > Details > Hardware Ids).")
+
+
+def open_device(vid: int, pid: int, log: Callable[[str], None]):
+    import usb.core
+    import usb.util
+
+    backend = None
+    try:
+        import libusb_package
+        backend = libusb_package.get_libusb1_backend()
+    except Exception as exc:
+        log(f"libusb-package backend unavailable ({exc}); trying default backend")
+    dev = usb.core.find(idVendor=vid, idProduct=pid, backend=backend)
+    if dev is None:
+        raise SystemExit(
+            f"adapter {vid:04x}:{pid:04x} not found. Check: plugged in? "
+            "Zadig WinUSB driver installed for it? (Windows' own Bluetooth "
+            "driver hides it from libusb.)")
+    try:
+        if dev.is_kernel_driver_active(0):
+            dev.detach_kernel_driver(0)
+    except Exception:
+        pass  # not applicable on Windows
+    try:
+        dev.set_configuration()
+    except Exception as exc:
+        log(f"set_configuration skipped ({exc}); device already configured")
+    try:
+        usb.util.claim_interface(dev, 0)
+    except Exception as exc:
+        log(f"claim_interface skipped ({exc}); trying endpoints directly")
+    return dev
+
+
+class HciTransport:
+    """SetupController Transport + ATT server host over one HCI controller."""
+
+    def __init__(self, dev, log: Callable[[str], None]):
+        self.dev = dev
+        self.log = log
+        self.acl_mtu = 27
+        self.bd_addr = ""
+        self.conn_handle: int | None = None
+        self.att: AttServer | None = None
+        self.on_disconnect: Callable[[], None] = lambda: None
+        self._cmd_waiters: dict[int, threading.Event] = {}
+        self._cmd_results: dict[int, bytes] = {}
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self.running = True
+        self.closing = False
+        self._rx_buf = bytearray()
+        self._rx_need = 0
+
+    # -- HCI commands ------------------------------------------------------
+    def cmd(self, opcode: int, params: bytes = b"", timeout: float = 5.0) -> bytes:
+        ev = threading.Event()
+        with self._lock:
+            self._cmd_waiters[opcode] = ev
+        packet = struct.pack("<HB", opcode, len(params)) + params
+        self.dev.ctrl_transfer(0x20, 0x00, 0, 0, packet)
+        if not ev.wait(timeout):
+            raise TimeoutError(f"HCI opcode 0x{opcode:04X} timed out")
+        return self._cmd_results.pop(opcode, b"")
+
+    def cmd_checked(self, opcode: int, params: bytes = b"", what: str = "") -> bytes:
+        ret = self.cmd(opcode, params)
+        status = ret[0] if ret else 0xFF
+        self.log(f"{what or hex(opcode)}: status=0x{status:02X} ret={ret.hex()}")
+        if status != 0:
+            raise RuntimeError(f"{what} failed, HCI status 0x{status:02X}")
+        return ret
+
+    # BT4.0 LE event mask, bits 0-4 only: connection complete,
+    # advertising report, connection update, read remote features,
+    # LTK request. Bits 9/12/13 (enhanced connection complete, data
+    # length, PHY) are BT4.2+/5 and CSR8510 rejects them with 0x12.
+    LE_EVENT_MASK_BT40 = bytes([0x1F, 0, 0, 0, 0, 0, 0, 0])
+
+    def start(self, *, no_reset: bool) -> str:
+        """Init controller, return BD address string 'aa:bb:..' lowercase."""
+        try:
+            return self._start(no_reset=no_reset)
+        except BaseException:
+            # Reader threads must not spam read errors after a failed
+            # start (CSR8510 LE Set Event Mask 0x12, 2026-12-13).
+            self.closing = True
+            self.running = False
+            raise
+
+    def _start(self, *, no_reset: bool) -> str:
+        threading.Thread(target=self._event_loop, daemon=True).start()
+        threading.Thread(target=self._acl_loop, daemon=True).start()
+        if no_reset:
+            self.log("skipping HCI Reset (--no-reset)")
+        else:
+            self.cmd_checked(HCI_RESET, what="HCI Reset")
+            time.sleep(0.2)
+        ret = self.cmd_checked(HCI_READ_LOCAL_VERSION, what="Read Local Version")
+        self.log(f"  HCI version={ret[1]} revision={struct.unpack_from('<H', ret, 2)[0]} "
+                 f"LMP version={ret[4]} manufacturer={struct.unpack_from('<H', ret, 5)[0]}")
+        ret = self.cmd_checked(HCI_READ_BD_ADDR, what="Read BD_ADDR")
+        self.bd_addr = ":".join(f"{b:02x}" for b in reversed(ret[1:7]))
+        self.log(f"  BD_ADDR {self.bd_addr.upper()}")
+        # Event masks are best-effort, never fatal: old BT4.0 chips
+        # (CSR8510 0a12:0001) reject unsupported/reserved bits with
+        # 0x12, and the controller default mask already enables LE
+        # connection complete, which is all pairing strictly needs.
+        try:
+            self.cmd_checked(HCI_SET_EVENT_MASK,
+                             b"\xff\xff\xff\xff\xff\xff\xff\x3f",
+                             what="Set Event Mask")
+        except RuntimeError as exc:
+            self.log(f"warning: {exc}; continuing with default mask")
+        for mask, what in ((b"\xff" * 8, "LE Set Event Mask"),
+                           (self.LE_EVENT_MASK_BT40,
+                            "LE Set Event Mask (BT4.0)")):
+            try:
+                self.cmd_checked(HCI_LE_SET_EVENT_MASK, mask, what=what)
+                break
+            except RuntimeError as exc:
+                self.log(f"warning: {exc}; "
+                         + ("retrying BT4.0 mask" if mask == b"\xff" * 8
+                            else "continuing with default mask"))
+        ret = self.cmd_checked(HCI_LE_READ_BUFFER_SIZE, what="LE Read Buffer Size")
+        self.acl_mtu = struct.unpack_from("<H", ret, 1)[0] or 27
+        self.log(f"  LE ACL packet length={self.acl_mtu}, buffers={ret[3]}")
+        return self.bd_addr
+
+    # -- advertising ---------------------------------------------------------
+    def _disable_all_advertising(self) -> None:
+        """Best-effort quiesce before (re)configuring advertising.
+
+        A previous run may have left legacy advertising enabled, or ext
+        adv set 0 created/enabled; LE Set Ext Adv Params then fails with
+        0x0C Command Disallowed (Intel 8087:0032, 2026-12-13). Disable
+        legacy, disable ext set 0, remove ext set 0; ignore errors,
+        log each result.
+        """
+        for what, opcode, params in (
+                ("LE Set Adv Enable (disable legacy)",
+                 HCI_LE_SET_ADV_ENABLE, b"\x00"),
+                ("LE Set Ext Adv Enable (disable set 0)",
+                 HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(False)),
+                ("LE Remove Advertising Set (set 0)",
+                 HCI_LE_REMOVE_ADV_SET, b"\x00")):
+            try:
+                ret = self.cmd(opcode, params, timeout=2)
+                status = ret[0] if ret else 0xFF
+                self.log(f"{what}: status=0x{status:02X}")
+            except Exception as exc:
+                self.log(f"{what}: ignored error ({exc})")
+
+    def advertise(self, name: str, mode: str = "rotate", flags: int = 0x02,
+                  random_addr: str = "", ext_adv: bool = False) -> None:
+        self._adv_mode, self._adv_flags, self._ext_adv = mode, flags, ext_adv
+        self._disable_all_advertising()
+        self.log("advertising disabled before reconfiguring")
+        own_type = 0x00
+        if random_addr:
+            raw = bytes(int(x, 16) for x in reversed(random_addr.split(":")))
+            assert len(raw) == 6
+            self.cmd_checked(HCI_LE_SET_RANDOM_ADDR, raw, what="LE Set Random Address")
+            own_type = 0x01
+            self.bd_addr = random_addr.lower()
+            self.log(f"*** advertising from random static address {random_addr.upper()} "
+                     "(bypasses iOS GATT cache for the public BD address)")
+        adv = build_adv_data(MG_SERVICE_UUID if mode == "mg" else SETUP_SERVICE_UUID, flags,
+                             include_flags=not (mode == "setup" and flags == 0x00))
+        rsp = build_scan_rsp_data(name)
+        if ext_adv:
+            try:
+                self.cmd_checked(HCI_LE_SET_EXT_ADV_PARAMS,
+                                 build_ext_adv_params(own_type),
+                                 what="LE Set Ext Adv Params")
+            except RuntimeError as exc:
+                if "0x0C" not in str(exc):
+                    raise
+                self.log("ext adv params 0x0C; disabling/removing and retrying once")
+                self._disable_all_advertising()
+                self.cmd_checked(HCI_LE_SET_EXT_ADV_PARAMS,
+                                 build_ext_adv_params(own_type),
+                                 what="LE Set Ext Adv Params (retry)")
+            self.cmd_checked(HCI_LE_SET_EXT_ADV_DATA, build_ext_adv_data_cmd(adv),
+                             what=f"LE Set Ext Adv Data ({adv.hex()})")
+            self.cmd_checked(HCI_LE_SET_EXT_SCAN_RSP_DATA, build_ext_adv_data_cmd(rsp),
+                             what=f"LE Set Ext Scan Rsp Data ({rsp.hex()})")
+            self.cmd_checked(HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(True),
+                             what="LE Set Ext Adv Enable")
+        else:
+            params = struct.pack("<HHB", 0x00A0, 0x00A0, 0x00) + bytes([own_type, 0x00]) + b"\x00" * 6 + b"\x07\x00"
+            self.cmd_checked(HCI_LE_SET_ADV_PARAMS, params, what="LE Set Adv Params")
+            self.cmd_checked(HCI_LE_SET_ADV_DATA,
+                             bytes([len(adv)]) + adv.ljust(31, b"\x00"),
+                             what=f"LE Set Adv Data ({adv.hex()})")
+            self.cmd_checked(HCI_LE_SET_SCAN_RSP_DATA,
+                             bytes([len(rsp)]) + rsp.ljust(31, b"\x00"),
+                             what=f"LE Set Scan Rsp Data ({rsp.hex()})")
+            self.cmd_checked(HCI_LE_SET_ADV_ENABLE, b"\x01", what="LE Set Adv Enable")
+        self.log(f"*** ADVERTISING as {name} (mode={mode} flags=0x{flags:02X}"
+                 f"{' ext-adv' if ext_adv else ''})")
+
+    def rotate_once(self, beat: int) -> None:
+        if self.conn_handle is not None or getattr(self, "_adv_mode", "rotate") != "rotate":
+            return
+        svc = MG_SERVICE_UUID if beat % 2 else SETUP_SERVICE_UUID
+        adv = build_adv_data(svc, getattr(self, "_adv_flags", 0x02))
+        if getattr(self, "_ext_adv", False):
+            self.cmd(HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(False), timeout=2)
+            self.cmd(HCI_LE_SET_EXT_ADV_DATA, build_ext_adv_data_cmd(adv), timeout=2)
+            self.cmd(HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(True), timeout=2)
+        else:
+            self.cmd(HCI_LE_SET_ADV_ENABLE, b"\x00", timeout=2)
+            self.cmd(HCI_LE_SET_ADV_DATA, bytes([len(adv)]) + adv.ljust(31, b"\x00"), timeout=2)
+            self.cmd(HCI_LE_SET_ADV_ENABLE, b"\x01", timeout=2)
+        self.log(f"rotated advertisement to {svc}")
+
+    def stop_advertising(self) -> None:
+        self._disable_all_advertising()
+
+    # -- reader threads --------------------------------------------------------
+    def _event_loop(self) -> None:
+        while self.running:
+            try:
+                data = bytes(self.dev.read(EP_EVENT_IN, 256, timeout=1000))
+            except Exception as exc:
+                if "tim" in str(exc).lower() or getattr(exc, "errno", None) in (110, 10060):
+                    continue
+                if self.running and not self.closing:
+                    self.log(f"event read error: {exc}")
+                continue
+            if len(data) >= 2:
+                try:
+                    self._handle_event(data[0], data[2:2 + data[1]])
+                except Exception as exc:  # never kill the event reader thread
+                    try:
+                        self.log(f"event handler error: {exc!r}")
+                    except Exception:
+                        pass
+
+    def _handle_event(self, code: int, params: bytes) -> None:
+        if code == 0x0E and len(params) >= 3:            # Command Complete
+            opcode = struct.unpack_from("<H", params, 1)[0]
+            with self._lock:
+                self._cmd_results[opcode] = params[3:]
+                ev = self._cmd_waiters.pop(opcode, None)
+            if ev:
+                ev.set()
+        elif code == 0x3E and params:                    # LE Meta
+            sub = params[0]
+            if sub in (0x01, 0x0A) and len(params) >= 12:  # (Enhanced) Conn Complete
+                status = params[1]
+                self.conn_handle = struct.unpack_from("<H", params, 2)[0] & 0x0FFF
+                peer_off = 6  # both legacy and enhanced: addr follows role+type
+                peer = ":".join(f"{b:02X}" for b in reversed(params[peer_off:peer_off + 6]))
+                self.log(f"*** LE CONNECTED status={status} handle=0x{self.conn_handle:03X} peer={peer}")
+                if self.att is not None:
+                    self.att.mtu = 23
+                    self.att._prepare.clear()
+            elif sub == 0x07:                            # Data Length Change
+                self.log(f"LE data length change {params.hex()}")
+            else:
+                self.log(f"LE meta event sub=0x{sub:02X} {params.hex()}")
+        elif code == 0x05 and len(params) >= 4:          # Disconnection Complete
+            handle = struct.unpack_from("<H", params, 1)[0] & 0x0FFF
+            self.log(f"*** DISCONNECTED handle=0x{handle:03X} reason=0x{params[3]:02X}")
+            if handle == self.conn_handle:
+                self.conn_handle = None
+                self.on_disconnect()
+        elif code == 0x13:                               # Num Completed Packets
+            pass
+        else:
+            self.log(f"HCI event 0x{code:02X} {params.hex()}")
+
+    def _acl_loop(self) -> None:
+        while self.running:
+            try:
+                data = bytes(self.dev.read(EP_ACL_IN, 1024, timeout=1000))
+            except Exception as exc:
+                if "tim" in str(exc).lower() or getattr(exc, "errno", None) in (110, 10060):
+                    continue
+                if self.running and not self.closing:
+                    self.log(f"ACL read error: {exc}")
+                continue
+            try:
+                self._feed_acl(data)
+            except Exception as exc:  # never kill the ACL reader thread
+                try:
+                    self.log(f"ACL handler error: {exc!r}")
+                except Exception:
+                    pass
+
+    def _feed_acl(self, data: bytes) -> None:
+        if len(data) < 4:
+            return
+        handle_flags, dlen = struct.unpack_from("<HH", data, 0)
+        handle = handle_flags & 0x0FFF
+        pb = (handle_flags >> 12) & 0x3
+        payload = data[4:4 + dlen]
+        if pb == 0x01 and self._rx_buf:
+            self._rx_buf += payload
+        else:
+            self._rx_buf = bytearray(payload)
+            self._rx_need = 0
+        if len(self._rx_buf) >= 4 and self._rx_need == 0:
+            l2len, cid = struct.unpack_from("<HH", self._rx_buf, 0)
+            self._rx_need = 4 + l2len
+            if cid != 0x0004:
+                payload = bytes(self._rx_buf[4:4 + l2len])
+                names = {0x0006: "SMP", 0x0005: "LE signaling", 0x0007: "BR/EDR SMP"}
+                self.log(f"*** L2CAP {names.get(cid, 'non-ATT')} cid=0x{cid:04X} "
+                         f"len={l2len} data={payload.hex()}")
+                if cid == 0x0006 and payload[:1] == b"\x01":
+                    self.log("*** SMP Pairing Request received; replying Pairing Failed "
+                             "(0x05 Pairing Not Supported) -- setup protocol needs no bonding")
+                    self.send_l2cap(0x0006, bytes([0x05, 0x05]))
+                self._rx_buf.clear()
+                self._rx_need = 0
+                return
+        if self._rx_need and len(self._rx_buf) >= self._rx_need:
+            att = bytes(self._rx_buf[4:self._rx_need])
+            self._rx_buf.clear()
+            self._rx_need = 0
+            if self.conn_handle is None:
+                self.conn_handle = handle
+            if self.att is not None:
+                self.att.handle(att)
+
+    # -- sending -----------------------------------------------------------------
+    def send_l2cap(self, cid: int, payload: bytes) -> None:
+        handle = self.conn_handle
+        if handle is None:
+            return
+        l2cap = struct.pack("<HH", len(payload), cid) + payload
+        with self._write_lock:
+            first = True
+            while l2cap:
+                chunk, l2cap = l2cap[:self.acl_mtu], l2cap[self.acl_mtu:]
+                pb = 0x00 if first else 0x01
+                first = False
+                pkt = struct.pack("<HH", handle | (pb << 12), len(chunk)) + chunk
+                self.dev.write(EP_ACL_OUT, pkt, timeout=2000)
+
+    def send_att(self, att: bytes) -> None:
+        handle = self.conn_handle
+        if handle is None:
+            self.log("send_att dropped: no connection")
+            return
+        l2cap = struct.pack("<HH", len(att), 0x0004) + att
+        with self._write_lock:
+            first = True
+            while l2cap:
+                chunk, l2cap = l2cap[:self.acl_mtu], l2cap[self.acl_mtu:]
+                pb = 0x00 if first else 0x01
+                first = False
+                pkt = struct.pack("<HH", handle | (pb << 12), len(chunk)) + chunk
+                self.dev.write(EP_ACL_OUT, pkt, timeout=2000)
+
+    # -- SetupController Transport protocol ---------------------------------------
+    _setup_tx_handle = 0
+
+    def bind_gatt(self, db: GattDatabase, max_mtu: int = 247) -> AttServer:
+        self.att = AttServer(db, self.send_att, self.log, max_mtu=max_mtu)
+        from gatt import SETUP_TX_UUID
+        self._setup_tx_handle = db.characteristic(SETUP_TX_UUID).value_handle
+        return self.att
+
+    def send_packets(self, packets: list[bytes]) -> None:
+        for packet in packets:
+            self.att.notify(self._setup_tx_handle, packet)
+            time.sleep(0.05)    # CHUNK_STAGGER_S, as ble_framing expects pacing
+
+    def mtu(self) -> int:
+        return self.att.mtu if self.att else 23
+
+    def disconnect(self, delay: float) -> None:
+        def _later() -> None:
+            time.sleep(delay)
+            handle = self.conn_handle
+            if handle is not None:
+                try:
+                    self.cmd(HCI_DISCONNECT,
+                             struct.pack("<HB", handle, 0x13), timeout=2)
+                except Exception as exc:
+                    self.log(f"disconnect command failed: {exc}")
+        threading.Thread(target=_later, daemon=True).start()
+
+    def close(self) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        try:
+            self.stop_advertising()
+        except Exception:
+            pass
+        self.running = False
+        try:
+            import usb.util
+            usb.util.dispose_resources(self.dev)
+        except Exception:
+            pass
+        try:
+            self.dev.close()    # TcpHciDevice; pyusb devices have no close
+        except Exception:
+            pass
+
+
+# -- TCP HCI relay (VPS pairing via a local radio) ---------------------------
+# Frame: type byte + 2-byte LE length + payload.
+#   0x00 auth (client->bridge, payload = shared token, must be first frame)
+#   0x01 HCI command (client->bridge, payload = opcode+len+params)
+#   0x02 ACL (client->bridge)   0x04 HCI event (bridge->client)
+#   0x05 ACL (bridge->client)   0x06 auth ok / 0x07 auth fail (bridge->client)
+FRAME_AUTH, FRAME_CMD, FRAME_ACL_OUT = 0x00, 0x01, 0x02
+FRAME_EVENT, FRAME_ACL_IN, FRAME_AUTH_OK, FRAME_AUTH_FAIL = 0x04, 0x05, 0x06, 0x07
+
+
+def encode_frame(ftype: int, payload: bytes) -> bytes:
+    return bytes([ftype]) + struct.pack("<H", len(payload)) + payload
+
+
+def read_frame(sock) -> tuple[int, bytes] | None:
+    """Read one frame; None on clean EOF."""
+    header = _recv_exact(sock, 3)
+    if header is None:
+        return None
+    length = struct.unpack_from("<H", header, 1)[0]
+    payload = _recv_exact(sock, length) if length else b""
+    if payload is None:
+        return None
+    return header[0], payload
+
+
+def _recv_exact(sock, n: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return bytes(buf)
+
+
+class TcpHciDevice:
+    """pyusb-device lookalike backed by hcibridge.py over TCP.
+
+    HciTransport only uses ctrl_transfer (HCI commands), read(EP_EVENT_IN /
+    EP_ACL_IN) and write(EP_ACL_OUT); those map to relay frames. Identity
+    and pairing state stay on this machine (the VPS); only raw HCI packets
+    cross the wire.
+    """
+
+    def __init__(self, host: str, port: int, token: str,
+                 log: Callable[[str], None]):
+        import queue
+        import socket
+        self.log = log
+        self._queues = {EP_EVENT_IN: queue.Queue(), EP_ACL_IN: queue.Queue()}
+        self._send_lock = threading.Lock()
+        self.sock = socket.create_connection((host, port), timeout=10)
+        self.sock.settimeout(None)
+        self._send_frame(FRAME_AUTH, token.encode())
+        reply = read_frame(self.sock)
+        if not reply or reply[0] != FRAME_AUTH_OK:
+            self.sock.close()
+            raise SystemExit("bridge auth failed (wrong --bridge-token?)")
+        log(f"connected to HCI bridge {host}:{port}")
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _send_frame(self, ftype: int, payload: bytes) -> None:
+        with self._send_lock:
+            self.sock.sendall(encode_frame(ftype, payload))
+
+    def _reader(self) -> None:
+        try:
+            while True:
+                frame = read_frame(self.sock)
+                if frame is None:
+                    break
+                ftype, payload = frame
+                if ftype == FRAME_EVENT:
+                    self._queues[EP_EVENT_IN].put(payload)
+                elif ftype == FRAME_ACL_IN:
+                    self._queues[EP_ACL_IN].put(payload)
+        except Exception as exc:
+            self.log(f"bridge connection lost: {exc}")
+
+    # pyusb-shaped surface used by HciTransport
+    def ctrl_transfer(self, bm_request_type, b_request, w_value, w_index, packet):
+        self._send_frame(FRAME_CMD, bytes(packet))
+        return len(packet)
+
+    def read(self, endpoint: int, size: int, timeout: int = 1000):
+        import queue
+        try:
+            return self._queues[endpoint].get(timeout=timeout / 1000)
+        except queue.Empty:
+            raise TimeoutError("timed out") from None
+
+    def write(self, endpoint: int, packet, timeout: int = 2000):
+        self._send_frame(FRAME_ACL_OUT, bytes(packet))
+        return len(packet)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass

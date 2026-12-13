@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.log
+sdk_token
+pairing.json
+identity.json
+.venv/
+dist/
+*.zip
+.pytest_cache/

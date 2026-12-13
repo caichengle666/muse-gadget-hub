@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-gadget-windows"
+version = "0.1.0"
+description = "Pair a Windows PC as a Muse gadget over HCI-direct Bluetooth; PowerShell executor daemon"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = ["pyusb", "libusb-package", "cryptography", "websockets>=15", "comtypes", "mss", "Pillow"]
+
+[tool.setuptools]
+py-modules = ["winpair", "windaemon", "hcibridge", "gatt", "hci_transport", "token_wizard"]
+packages = ["musegadget", "musegadget.noise"]

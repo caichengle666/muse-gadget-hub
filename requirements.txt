@@ -1,0 +1,7 @@
+pyusb
+libusb-package
+cryptography
+websockets>=15
+comtypes
+mss
+Pillow
