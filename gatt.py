@@ -11,8 +11,9 @@ Services, in handle order:
 
 ATT opcodes handled: Exchange MTU, Find Information, Find By Type Value,
 Read By Type, Read, Read Blob, Read Multiple, Read By Group Type,
-Write Request, Write Command, Signed Write Command, Prepare Write,
-Execute Write. Every request is logged.
+Write Request, Write Command, Prepare Write, Execute Write (Signed Write
+Command is logged and dropped: there is no bonding key). Every request
+is logged.
 """
 
 from __future__ import annotations
@@ -54,8 +55,13 @@ ERR_WRITE_NOT_PERMITTED = 0x03
 ERR_INVALID_PDU = 0x04
 ERR_REQUEST_NOT_SUPPORTED = 0x06
 ERR_INVALID_OFFSET = 0x07
+ERR_PREPARE_QUEUE_FULL = 0x09
 ERR_ATTRIBUTE_NOT_FOUND = 0x0A
 ERR_INVALID_ATTRIBUTE_VALUE_LENGTH = 0x0D
+# Prepared writes held until Execute Write; the setup protocol's longest
+# write is far below this.
+MAX_PREPARE_QUEUE = 64
+MAX_PREPARE_BYTES = 4096
 
 
 def uuid_bytes(text: str) -> bytes:
@@ -302,8 +308,10 @@ class AttServer:
             self._read(att, blob=True)
         elif op == 0x0E:    # Read Multiple
             self._read_multiple(att)
-        elif op in (0x12, 0x52, 0xD2):   # Write Req / Command / Signed Command
+        elif op in (0x12, 0x52):         # Write Request / Write Command
             self._write(att, respond=(op == 0x12))
+        elif op == 0xD2:    # Signed Write Command: no bonding, no key; drop it
+            self.log("signed write ignored (no bonding)")
         elif op == 0x16:    # Prepare Write
             self._prepare_write(att)
         elif op == 0x18:    # Execute Write
@@ -342,10 +350,13 @@ class AttServer:
         start, end = struct.unpack_from("<HH", att, 1)
         type_uuid = att[5:]
         entries = []
+        # An entry's length fits one byte and the response: a long value
+        # (e.g. the device name) is truncated, as the spec allows.
+        max_value = min(self.mtu - 4, 253)
         for h in sorted(self.db.attributes):
             attr = self.db.attributes[h]
             if start <= h <= end and attr.type_uuid == type_uuid:
-                entries.append(struct.pack("<H", h) + attr.value)
+                entries.append(struct.pack("<H", h) + attr.value[:max_value])
         if not entries:
             self._error(0x08, start, ERR_ATTRIBUTE_NOT_FOUND)
             return
@@ -465,6 +476,10 @@ class AttServer:
             return
         if not attr.writable:
             self._error(0x16, handle, ERR_WRITE_NOT_PERMITTED)
+            return
+        if (len(self._prepare) >= MAX_PREPARE_QUEUE
+                or sum(len(v) for _, _, v in self._prepare) + len(value) > MAX_PREPARE_BYTES):
+            self._error(0x16, handle, ERR_PREPARE_QUEUE_FULL)
             return
         self._prepare.append((handle, offset, value))
         self._send(b"\x17" + att[1:])   # echo handle/offset/value

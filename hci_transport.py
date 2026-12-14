@@ -188,18 +188,26 @@ class HciTransport:
         self.running = True
         self.closing = False
         self._rx_buf = bytearray()
-        self._rx_need = 0
 
     # -- HCI commands ------------------------------------------------------
     def cmd(self, opcode: int, params: bytes = b"", timeout: float = 5.0) -> bytes:
+        """Send an HCI command; return its Command Complete return parameters,
+        or the one status byte of a Command Status (e.g. HCI Disconnect)."""
         ev = threading.Event()
         with self._lock:
+            self._cmd_results.pop(opcode, None)  # a late reply to an earlier try
             self._cmd_waiters[opcode] = ev
         packet = struct.pack("<HB", opcode, len(params)) + params
-        self.dev.ctrl_transfer(0x20, 0x00, 0, 0, packet)
-        if not ev.wait(timeout):
-            raise TimeoutError(f"HCI opcode 0x{opcode:04X} timed out")
-        return self._cmd_results.pop(opcode, b"")
+        try:
+            self.dev.ctrl_transfer(0x20, 0x00, 0, 0, packet)
+            if not ev.wait(timeout):
+                raise TimeoutError(f"HCI opcode 0x{opcode:04X} timed out")
+        finally:
+            with self._lock:
+                if self._cmd_waiters.get(opcode) is ev:
+                    del self._cmd_waiters[opcode]
+        with self._lock:
+            return self._cmd_results.pop(opcode, b"")
 
     def cmd_checked(self, opcode: int, params: bytes = b"", what: str = "") -> bytes:
         ret = self.cmd(opcode, params)
@@ -221,9 +229,11 @@ class HciTransport:
             return self._start(no_reset=no_reset)
         except BaseException:
             # Reader threads must not spam read errors after a failed
-            # start (CSR8510 LE Set Event Mask 0x12, 2026-12-13).
+            # start (CSR8510 LE Set Event Mask 0x12, 2026-12-13); the
+            # USB interface / bridge socket is released for the next try.
             self.closing = True
             self.running = False
+            self._release()
             raise
 
     def _start(self, *, no_reset: bool) -> str:
@@ -364,8 +374,7 @@ class HciTransport:
             except Exception as exc:
                 if "tim" in str(exc).lower() or getattr(exc, "errno", None) in (110, 10060):
                     continue
-                if self.running and not self.closing:
-                    self.log(f"event read error: {exc}")
+                self._read_error("event", exc)
                 continue
             if len(data) >= 2:
                 try:
@@ -378,12 +387,9 @@ class HciTransport:
 
     def _handle_event(self, code: int, params: bytes) -> None:
         if code == 0x0E and len(params) >= 3:            # Command Complete
-            opcode = struct.unpack_from("<H", params, 1)[0]
-            with self._lock:
-                self._cmd_results[opcode] = params[3:]
-                ev = self._cmd_waiters.pop(opcode, None)
-            if ev:
-                ev.set()
+            self._complete(struct.unpack_from("<H", params, 1)[0], params[3:])
+        elif code == 0x0F and len(params) >= 4:          # Command Status
+            self._complete(struct.unpack_from("<H", params, 2)[0], params[:1])
         elif code == 0x3E and params:                    # LE Meta
             sub = params[0]
             if sub in (0x01, 0x0A) and len(params) >= 12:  # (Enhanced) Conn Complete
@@ -410,6 +416,21 @@ class HciTransport:
         else:
             self.log(f"HCI event 0x{code:02X} {params.hex()}")
 
+    def _complete(self, opcode: int, result: bytes) -> None:
+        with self._lock:
+            ev = self._cmd_waiters.pop(opcode, None)
+            if ev:
+                self._cmd_results[opcode] = result
+        if ev:
+            ev.set()
+
+    def _read_error(self, what: str, exc: Exception) -> None:
+        """Log a non-timeout USB read error and pause, so an unplugged
+        adapter does not spin the reader thread at full CPU."""
+        if self.running and not self.closing:
+            self.log(f"{what} read error: {exc}")
+        time.sleep(0.5)
+
     def _acl_loop(self) -> None:
         while self.running:
             try:
@@ -417,8 +438,7 @@ class HciTransport:
             except Exception as exc:
                 if "tim" in str(exc).lower() or getattr(exc, "errno", None) in (110, 10060):
                     continue
-                if self.running and not self.closing:
-                    self.log(f"ACL read error: {exc}")
+                self._read_error("ACL", exc)
                 continue
             try:
                 self._feed_acl(data)
@@ -429,45 +449,45 @@ class HciTransport:
                     pass
 
     def _feed_acl(self, data: bytes) -> None:
+        """Reassemble L2CAP frames from ACL fragments, then dispatch by CID."""
         if len(data) < 4:
             return
         handle_flags, dlen = struct.unpack_from("<HH", data, 0)
         handle = handle_flags & 0x0FFF
         pb = (handle_flags >> 12) & 0x3
         payload = data[4:4 + dlen]
-        if pb == 0x01 and self._rx_buf:
+        if pb == 0x01:                       # continuation fragment
+            if not self._rx_buf:
+                return                       # its start was lost; drop it
             self._rx_buf += payload
-        else:
+        else:                                # start of a new L2CAP frame
             self._rx_buf = bytearray(payload)
-            self._rx_need = 0
-        if len(self._rx_buf) >= 4 and self._rx_need == 0:
-            l2len, cid = struct.unpack_from("<HH", self._rx_buf, 0)
-            self._rx_need = 4 + l2len
-            if cid != 0x0004:
-                payload = bytes(self._rx_buf[4:4 + l2len])
-                names = {0x0006: "SMP", 0x0005: "LE signaling", 0x0007: "BR/EDR SMP"}
-                self.log(f"*** L2CAP {names.get(cid, 'non-ATT')} cid=0x{cid:04X} "
-                         f"len={l2len} data={payload.hex()}")
-                if cid == 0x0006 and payload[:1] == b"\x01":
-                    self.log("*** SMP Pairing Request received; replying Pairing Failed "
-                             "(0x05 Pairing Not Supported) -- setup protocol needs no bonding")
-                    self.send_l2cap(0x0006, bytes([0x05, 0x05]))
-                self._rx_buf.clear()
-                self._rx_need = 0
-                return
-        if self._rx_need and len(self._rx_buf) >= self._rx_need:
-            att = bytes(self._rx_buf[4:self._rx_need])
-            self._rx_buf.clear()
-            self._rx_need = 0
+        if len(self._rx_buf) < 4:
+            return
+        l2len, cid = struct.unpack_from("<HH", self._rx_buf, 0)
+        if len(self._rx_buf) < 4 + l2len:
+            return                           # wait for more fragments
+        frame = bytes(self._rx_buf[4:4 + l2len])
+        self._rx_buf = bytearray()
+        if cid == 0x0004:
             if self.conn_handle is None:
                 self.conn_handle = handle
             if self.att is not None:
-                self.att.handle(att)
+                self.att.handle(frame)
+            return
+        names = {0x0006: "SMP", 0x0005: "LE signaling", 0x0007: "BR/EDR SMP"}
+        self.log(f"*** L2CAP {names.get(cid, 'non-ATT')} cid=0x{cid:04X} "
+                 f"len={l2len} data={frame.hex()}")
+        if cid == 0x0006 and frame[:1] == b"\x01":
+            self.log("*** SMP Pairing Request received; replying Pairing Failed "
+                     "(0x05 Pairing Not Supported) -- setup protocol needs no bonding")
+            self.send_l2cap(0x0006, bytes([0x05, 0x05]))
 
     # -- sending -----------------------------------------------------------------
     def send_l2cap(self, cid: int, payload: bytes) -> None:
         handle = self.conn_handle
         if handle is None:
+            self.log(f"L2CAP send on cid 0x{cid:04X} dropped: no connection")
             return
         l2cap = struct.pack("<HH", len(payload), cid) + payload
         with self._write_lock:
@@ -480,19 +500,7 @@ class HciTransport:
                 self.dev.write(EP_ACL_OUT, pkt, timeout=2000)
 
     def send_att(self, att: bytes) -> None:
-        handle = self.conn_handle
-        if handle is None:
-            self.log("send_att dropped: no connection")
-            return
-        l2cap = struct.pack("<HH", len(att), 0x0004) + att
-        with self._write_lock:
-            first = True
-            while l2cap:
-                chunk, l2cap = l2cap[:self.acl_mtu], l2cap[self.acl_mtu:]
-                pb = 0x00 if first else 0x01
-                first = False
-                pkt = struct.pack("<HH", handle | (pb << 12), len(chunk)) + chunk
-                self.dev.write(EP_ACL_OUT, pkt, timeout=2000)
+        self.send_l2cap(0x0004, att)
 
     # -- SetupController Transport protocol ---------------------------------------
     _setup_tx_handle = 0
@@ -532,6 +540,9 @@ class HciTransport:
         except Exception:
             pass
         self.running = False
+        self._release()
+
+    def _release(self) -> None:
         try:
             import usb.util
             usb.util.dispose_resources(self.dev)
@@ -595,13 +606,18 @@ class TcpHciDevice:
         self.log = log
         self._queues = {EP_EVENT_IN: queue.Queue(), EP_ACL_IN: queue.Queue()}
         self._send_lock = threading.Lock()
+        # The 10 s timeout also covers the auth reply, so a busy or silent
+        # bridge fails fast instead of hanging winpair.
         self.sock = socket.create_connection((host, port), timeout=10)
-        self.sock.settimeout(None)
-        self._send_frame(FRAME_AUTH, token.encode())
-        reply = read_frame(self.sock)
+        try:
+            self._send_frame(FRAME_AUTH, token.encode())
+            reply = read_frame(self.sock)
+        except OSError:
+            reply = None
         if not reply or reply[0] != FRAME_AUTH_OK:
             self.sock.close()
-            raise SystemExit("bridge auth failed (wrong --bridge-token?)")
+            raise SystemExit("bridge auth failed (wrong --bridge-token, or bridge busy?)")
+        self.sock.settimeout(None)
         log(f"connected to HCI bridge {host}:{port}")
         threading.Thread(target=self._reader, daemon=True).start()
 
@@ -640,6 +656,13 @@ class TcpHciDevice:
         return len(packet)
 
     def close(self) -> None:
+        # shutdown first: close() alone does not wake the reader blocked in
+        # recv, so the bridge never saw EOF and stayed busy forever.
+        import socket
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.sock.close()
         except Exception:

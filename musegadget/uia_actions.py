@@ -1,0 +1,573 @@
+"""``ui.act``, ``ui.wait`` and ``ui.element_at``: doing things with elements.
+
+``ui.act`` drives a control through its own UI Automation pattern (the
+``actions`` ui.tree/ui.find report for it), so nothing depends on screen
+coordinates; ``click`` and ``type`` fall back to real input.
+``ui.wait`` polls until an element (or a window) appears or goes away.
+``ui.element_at`` names the element under a point, e.g. one read off a
+``screen.capture``.
+"""
+
+from __future__ import annotations
+
+import time
+
+from musegadget import raw_input, uia, winmgr
+from musegadget.uia import UiaError
+
+ACTIONS = ("click", "invoke", "type", "get_text", "set_value", "toggle", "select",
+           "expand", "collapse", "scroll_into_view", "focus", "hover")
+HOVER_MS, MAX_HOVER_MS = 800, 5000
+DEFAULT_WAIT_MS = 10_000
+MAX_WAIT_MS = 60_000
+POLL_S = 0.3
+MAX_ANCESTORS = 6
+
+_CRITERIA = {
+    "ref": {"type": "integer", "description": "The element's ref from ui.find/ui.tree/ui.element_at/screen.ocr."},
+    **uia._ELEMENT,
+    "index": {"type": "integer", "description": "Which match, 0-based. Default 0."},
+}
+
+SPECS = {
+    "ui.act": {
+        "description": (
+            "Do something with an element, by ref (add name to have it checked) or "
+            "found like ui.find: click, invoke, type, get_text, set_value, toggle, "
+            "select, expand, collapse, scroll_into_view, focus, hover. type and set_value "
+            "report verified (read back, by OCR when the control has no readable text; null "
+            "when neither works); get_text on a control with no text reads it by OCR. hover "
+            "leaves the pointer on the element and returns what appeared (menus, popups), with refs."
+        ),
+        "required": {
+            "action": {"type": "string", "description": "One of: " + "/".join(ACTIONS) + "."},
+        },
+        "optional": {
+            **_CRITERIA,
+            "value": {"type": "string", "description": "set_value: the new value."},
+            "text": {"type": "string", "description": "type: the text to type."},
+            "state": {"type": "string", "description": "toggle: on or off (default: flip)."},
+            "button": {"type": "string", "description": "click: mouse button when it falls back to the mouse. Default left."},
+            "double": {"type": "boolean", "description": "click: double-click with the mouse. Default false."},
+            "hover_ms": {"type": "integer", "description": f"hover: how long to rest before looking. Default {HOVER_MS}, max {MAX_HOVER_MS}."},
+        },
+    },
+    "ui.wait": {
+        "description": (
+            "Wait until an element matching name/automation_id/control_type "
+            "exists (or is gone, with gone=true). With only window, waits for "
+            "that window."
+        ),
+        "required": {},
+        "optional": {
+            **{k: v for k, v in _CRITERIA.items() if k not in ("index", "ref")},
+            "gone": {"type": "boolean", "description": "Wait for it to disappear instead. Default false."},
+            "timeout_ms": {"type": "integer", "description": "Default 10000, max 60000."},
+        },
+        "timeout_ms": MAX_WAIT_MS + 5000,
+    },
+    "ui.element_at": {
+        "description": (
+            "The UI element at a screen point and its ancestors (window first). "
+            "x/y are virtual-desktop pixels, or screen.capture image pixels with "
+            "that capture's scale/origin_x/origin_y."
+        ),
+        "required": {
+            "x": {"type": "number", "description": "X coordinate."},
+            "y": {"type": "number", "description": "Y coordinate."},
+        },
+        "optional": {
+            "scale": {"type": "number", "description": "screen.capture scale, if x/y are image pixels."},
+            "origin_x": {"type": "integer", "description": "screen.capture origin.x."},
+            "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
+        },
+    },
+}
+
+
+def wait_seconds(value) -> float:
+    if value in (None, ""):
+        return DEFAULT_WAIT_MS / 1000
+    return max(0.0, min(float(value), MAX_WAIT_MS)) / 1000
+
+
+def toggle_target(state) -> int | None:
+    """Wanted ToggleState for a state param; None means flip once."""
+    if state in (None, ""):
+        return None
+    if isinstance(state, bool):
+        return int(state)
+    key = str(state).strip().lower()
+    if key in ("true", "1", "checked"):
+        key = "on"
+    if key in ("false", "0", "unchecked"):
+        key = "off"
+    if key not in ("on", "off"):
+        raise UiaError("state must be on or off")
+    return 1 if key == "on" else 0
+
+
+def poll_until(check, timeout_s: float, sleep=time.sleep, clock=time.monotonic):
+    """Call check() until it returns something truthy or time runs out."""
+    deadline = clock() + timeout_s
+    while True:
+        result = check()
+        if result:
+            return result
+        if clock() >= deadline:
+            return None
+        sleep(POLL_S)
+
+
+def _need(element, pattern_id, interface, action):
+    pattern = uia._pattern(element, pattern_id, interface)
+    if pattern is None:
+        raise UiaError(f"element does not support {action}")
+    return pattern
+
+
+def ui_act(params: dict) -> dict:
+    action = (params.get("action") or "").lower()
+    if action not in ACTIONS:
+        raise UiaError(f"action must be one of {', '.join(ACTIONS)}")
+    ref = uia.ref_of(params)
+    note = None
+    if ref is not None:
+        if uia.ref_entry(ref)["kind"] == "text":
+            return _act_on_text(ref, action, params)
+        element, props, note = uia.resolve(ref)
+    else:
+        element, props = uia._find_one(params)
+    entry = uia.serialize_element(props)
+    result = {"action": action, "element": entry}
+    if ref is not None:
+        result["ref"] = ref
+        warning = uia.name_warning(params.get("name"), props)
+        if warning:
+            result["warning"] = warning
+    if note:
+        result["note"] = note
+    if action in ("click", "type", "set_value"):
+        _unstick(result)
+    if action == "click":
+        result["method"] = _click(element, props, params)
+    elif action == "invoke":
+        result["method"] = _invoke(element, props)
+    elif action == "type":
+        result.update(_type_into(element, props, _text_param(params)))
+    elif action == "get_text":
+        result["text"], result["source"] = _text(element, props)
+        if result["source"] == "name" and not result["text"].strip():
+            result.update(_ocr_text(props))     # canvas, custom-drawn control
+    elif action == "hover":
+        result.update(_hover(props, params))
+    elif action == "set_value":
+        value = params.get("value")
+        if not isinstance(value, str):
+            raise UiaError("value is required for set_value")
+        result.update(_set_value(element, props, value))
+    elif action == "toggle":
+        pattern = _need(element, uia.PATTERN_TOGGLE, "IUIAutomationTogglePattern", action)
+        wanted = toggle_target(params.get("state"))
+        if wanted is None:
+            pattern.Toggle()
+        else:
+            for _ in range(3):      # off -> on may pass through indeterminate
+                if pattern.CurrentToggleState == wanted:
+                    break
+                pattern.Toggle()
+        result["state"] = uia.TOGGLE_NAMES.get(pattern.CurrentToggleState, "unknown")
+    elif action == "select":
+        _need(element, uia.PATTERN_SELECTION_ITEM,
+              "IUIAutomationSelectionItemPattern", action).Select()
+    elif action in ("expand", "collapse"):
+        pattern = _need(element, uia.PATTERN_EXPAND_COLLAPSE,
+                        "IUIAutomationExpandCollapsePattern", action)
+        pattern.Expand() if action == "expand" else pattern.Collapse()
+    elif action == "scroll_into_view":
+        _need(element, uia.PATTERN_SCROLL_ITEM, "IUIAutomationScrollItemPattern",
+              action).ScrollIntoView()
+    else:
+        _focus(element)
+    return result
+
+
+def _text_param(params: dict) -> str:
+    text = params.get("text")
+    if not isinstance(text, str) or not text:
+        raise UiaError("text is required for type")
+    if len(text) > uia.MAX_TEXT_CHARS:
+        raise UiaError(f"text too long (max {uia.MAX_TEXT_CHARS} chars)")
+    return text
+
+
+TEXT_REF_ACTIONS = ("click", "get_text", "type")
+
+
+def _act_on_text(ref: int, action: str, params: dict) -> dict:
+    """A ref screen.ocr gave to text that is no control: act where it was read."""
+    entry = uia.ref_entry(ref)
+    result = {"action": action, "ref": ref, "text": entry["text"]}
+    if action not in TEXT_REF_ACTIONS:
+        raise UiaError(f"ref {ref} is text read by OCR, not a control: only "
+                       f"{', '.join(TEXT_REF_ACTIONS)} work on it")
+    if action == "get_text":
+        result["source"] = "ocr"
+        return result
+    point = uia.ref_point(ref)
+    text = _text_param(params) if action == "type" else None
+    _unstick(result)
+    uia._mouse_click(*point, double=bool(params.get("double")),
+                     button=(params.get("button") or "left").lower())
+    result.update(method="mouse", point={"x": point[0], "y": point[1]},
+                  note="clicked where OCR read the text; capture again if the screen has moved")
+    if text:
+        time.sleep(0.1)
+        uia._type_text(text)
+        result["typed"] = len(text)
+    return result
+
+
+READ_BACK_S = 0.5
+
+
+def same_text(a, b) -> bool:
+    return uia.unix_lines(a or "") == uia.unix_lines(b or "")
+
+
+def _read_value(element, props: dict):
+    """The field's text for checking a write; None when it cannot be read."""
+    if props.get("password"):
+        return None
+    pattern = uia._pattern(element, uia.PATTERN_VALUE, "IUIAutomationValuePattern")
+    if pattern is None:
+        return None             # Text-pattern documents can be huge: not checked
+    try:
+        return pattern.CurrentValue or ""
+    except Exception:
+        return None
+
+
+def _settle(read, done, sleep=time.sleep, clock=time.monotonic):
+    """Read until done(value) or READ_BACK_S passes (apps apply input async)."""
+    deadline = clock() + READ_BACK_S
+    while True:
+        value = read()
+        if value is None or done(value) or clock() >= deadline:
+            return value
+        sleep(0.05)
+
+
+def _set_range(element, props: dict, value: str):
+    """A slider or spinner (RangeValue, no Value pattern): set the number,
+    read it back. None when the element has no RangeValue pattern."""
+    pattern = uia._pattern(element, uia.PATTERN_RANGE_VALUE, "IUIAutomationRangeValuePattern")
+    if pattern is None:
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        raise UiaError(f"this is a slider/spinner: value must be a number, not {value!r}") from None
+    low, high = pattern.CurrentMinimum, pattern.CurrentMaximum
+    if not low <= number <= high:
+        raise UiaError(f"value must be {low:g}..{high:g}")
+    if pattern.CurrentIsReadOnly:
+        raise UiaError("element is read-only")
+    pattern.SetValue(number)
+    got = _settle(lambda: pattern.CurrentValue, lambda v: abs(v - number) < 1e-6)
+    out = {"method": "range", "value": got, "range": {"min": low, "max": high},
+           "verified": abs(got - number) <= max(1e-6, (high - low) / 1000)}
+    if not out["verified"]:
+        out["note"] = "the control settled on another value (it may move in steps)"
+    return out
+
+
+def _set_value(element, props: dict, value: str) -> dict:
+    """Value pattern, read back. If the field ignored it (unchanged) or has
+    no Value pattern: focus it, select all and type the value instead. A
+    field that changed to something else reformatted it: reported, not retyped."""
+    pattern = uia._pattern(element, uia.PATTERN_VALUE, "IUIAutomationValuePattern")
+    if pattern is None:
+        ranged = _set_range(element, props, value)
+        if ranged is not None:
+            return ranged
+    if pattern is not None:
+        if pattern.CurrentIsReadOnly:
+            raise UiaError("element is read-only")
+        before = _read_value(element, props)
+        pattern.SetValue(value)
+        got = _settle(lambda: _read_value(element, props), lambda v: same_text(v, value))
+        if got is None or same_text(got, value) or not same_text(got, before):
+            return _written("value", got, value)
+    _focus(element)
+    time.sleep(0.1)
+    uia._press_keys(uia.parse_key_combo("ctrl+a"))
+    if value:
+        uia._type_text(value)
+    else:
+        uia._press_keys(uia.parse_key_combo("delete"))
+    got = _settle(lambda: _read_value(element, props), lambda v: same_text(v, value))
+    return _written("keyboard", got, value)
+
+
+def _written(method: str, got, value: str) -> dict:
+    out = {"method": method, "verified": None if got is None else same_text(got, value)}
+    if got is not None:
+        out["value"] = uia.unix_lines(got)[:uia.MAX_TEXT_CHARS]
+    if out["verified"] is False:
+        out["note"] = "the field shows something else after writing (it may reformat input)"
+    return out
+
+
+def typed_ok(before, after, text: str) -> bool:
+    before, after, text = (uia.unix_lines(t or "") for t in (before, after, text))
+    return text in after and (after != before or text not in before)
+
+
+def _type_into(element, props: dict, text: str) -> dict:
+    """Focus the element, type, then read it back to see the text landed."""
+    before = _read_value(element, props)
+    _focus(element)
+    time.sleep(0.1)
+    uia._type_text(text)
+    out = {"typed": len(text)}
+    if before is None:
+        out.update(_ocr_verify(props, text))
+        return out
+    after = _settle(lambda: _read_value(element, props), lambda v: typed_ok(before, v, text))
+    out["verified"] = after is not None and typed_ok(before, after, text)
+    if not out["verified"]:
+        out["note"] = ("the text is not in the field afterwards; the keys may have gone to "
+                       "another control - check with get_text or screen.capture before retrying")
+    return out
+
+
+OCR_SETTLE_S = 0.3      # let the app paint what was typed before reading the screen
+
+
+def _ocr_area(props: dict):
+    """(lines, language) OCR read off the element's on-screen box; None if it cannot."""
+    entry = uia.serialize_element(props)
+    box = entry["rect"]
+    if entry["offscreen"] or box["width"] < 4 or box["height"] < 4:
+        return None
+    try:
+        from musegadget import ocr
+        lines, _rect, used = ocr.read_area({"x": box["left"], "y": box["top"],
+                                            "width": box["width"], "height": box["height"]})
+    except Exception:
+        return None             # no OCR on this PC, or the area is off screen
+    return lines, used
+
+
+def _ocr_text(props: dict) -> dict:
+    got = _ocr_area(props)
+    if got is None:
+        return {}
+    lines, used = got
+    return {"text": "\n".join(line["text"] for line in lines)[:uia.MAX_TEXT_CHARS],
+            "source": "ocr", "language": used}
+
+
+def squash(text: str) -> str:
+    return "".join((text or "").split()).lower()
+
+
+def _ocr_verify(props: dict, text: str) -> dict:
+    """Typed into something with no readable text (canvas, custom control):
+    read the screen there instead. Short text only: OCR misreads add up."""
+    if props.get("password") or not squash(text) or len(text) > 200:
+        return {"verified": None}
+    time.sleep(OCR_SETTLE_S)
+    got = _ocr_area(props)
+    if got is None:
+        return {"verified": None}
+    seen = "\n".join(line["text"] for line in got[0])
+    out = {"verified": squash(text) in squash(seen), "verified_by": "ocr"}
+    if not out["verified"]:
+        out["note"] = "OCR does not see the text there (it may have gone elsewhere, or been misread)"
+        out["ocr_text"] = seen[:500]
+    return out
+
+
+def _hover(props: dict, params: dict) -> dict:
+    """Rest the pointer on the element, then report what came up."""
+    try:
+        wait_ms = int(params.get("hover_ms") or HOVER_MS)
+    except (TypeError, ValueError):
+        raise UiaError("hover_ms must be a whole number") from None
+    if not 0 < wait_ms <= MAX_HOVER_MS:
+        raise UiaError(f"hover_ms must be 1..{MAX_HOVER_MS}")
+    entry = uia.serialize_element(props)
+    if entry["offscreen"]:
+        raise UiaError("element is offscreen; scroll_into_view it first")
+    import ctypes
+    window = (winmgr.root_window(props["hwnd"]) if props.get("hwnd")
+              else ctypes.windll.user32.GetForegroundWindow() or 0)
+    before = uia.census(window)
+    x, y = entry["center"]["x"], entry["center"]["y"]
+    # Two real moves: hover menus open on mouse movement over them, not on a jump alone.
+    raw_input.send_mouse("move", x - 2, y - 2)
+    time.sleep(0.03)
+    raw_input.send_mouse("move", x, y)
+    time.sleep(wait_ms / 1000)
+    shown, total = uia.appeared(before, window)
+    out = {"method": "mouse", "point": {"x": x, "y": y}, "hover_ms": wait_ms,
+           "appeared": shown, "appeared_count": total}
+    if total > len(shown):
+        out["more"] = True
+    return out
+
+
+def _focus(element) -> None:
+    try:
+        element.SetFocus()
+    except Exception as exc:
+        raise UiaError(f"could not focus element: {exc}")
+
+
+def _unstick(result: dict) -> None:
+    released = uia.release_modifiers()
+    if released:
+        result["released_modifiers"] = released
+
+
+BM_CLICK = 0x00F5
+
+
+def _invoke(element, props: dict, post=None) -> str:
+    """Invoke without hanging. A classic Win32 button is clicked through
+    UI Automation with a call that waits until the click is handled, and a
+    button that opens a modal dialog (Save As, a message box) is not handled
+    until that dialog closes. Post the click to such a button instead."""
+    if props.get("hwnd") and props.get("class_name") == "Button":
+        post = post or _post_message
+        if post(props["hwnd"], BM_CLICK):
+            return "invoke (posted)"
+    _need(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke").Invoke()
+    return "invoke"
+
+
+def _post_message(hwnd: int, message: int) -> bool:
+    import ctypes
+    return bool(ctypes.windll.user32.PostMessageW(hwnd, message, 0, 0))
+
+
+def _click(element, props: dict, params: dict) -> str:
+    """The element's own invoke/select/toggle, else a real mouse click."""
+    if not params.get("double") and (params.get("button") or "left") == "left":
+        if uia._pattern(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern") is not None:
+            return _invoke(element, props)
+        for pattern_id, interface, method, name in (
+                (uia.PATTERN_SELECTION_ITEM, "IUIAutomationSelectionItemPattern", "Select", "select"),
+                (uia.PATTERN_TOGGLE, "IUIAutomationTogglePattern", "Toggle", "toggle")):
+            pattern = uia._pattern(element, pattern_id, interface)
+            if pattern is not None:
+                getattr(pattern, method)()
+                return name
+    entry = uia.serialize_element(props)
+    if entry["offscreen"]:
+        raise UiaError("element is offscreen; scroll_into_view it first")
+    center = entry["center"]
+    uia._mouse_click(center["x"], center["y"], double=bool(params.get("double")),
+                     button=(params.get("button") or "left").lower())
+    return "mouse"
+
+
+def _text(element, props: dict) -> tuple[str, str]:
+    """(text, source): Value pattern, else Text pattern, else the name."""
+    value = uia._pattern(element, uia.PATTERN_VALUE, "IUIAutomationValuePattern")
+    text, source = None, None
+    if value is not None:
+        text, source = value.CurrentValue or "", "value"
+    if not text:
+        pattern = uia._pattern(element, uia.PATTERN_TEXT, "IUIAutomationTextPattern")
+        if pattern is not None:
+            try:
+                text, source = pattern.DocumentRange.GetText(-1) or "", "text"
+            except Exception:
+                pass
+    if source is None:              # a label: its name is its text
+        text, source = props["name"], "name"
+    return uia.unix_lines(text)[:uia.MAX_TEXT_CHARS], source
+
+
+def ui_wait(params: dict) -> dict:
+    gone = bool(params.get("gone"))
+    timeout_s = wait_seconds(params.get("timeout_ms"))
+    started = time.monotonic()
+    keys = ("name", "automation_id", "control_type", "window")
+    criteria = {k: params[k] for k in keys if params.get(k)}
+    by_element = any(k in criteria for k in keys[:3])
+    if not criteria:
+        raise UiaError("give name/automation_id/control_type, or window")
+
+    def present():
+        if not by_element:
+            return winmgr.find_windows(params["window"])
+        try:
+            return [uia.serialize_element(p) for _e, p in uia._find_elements(params, 1)]
+        except UiaError as exc:
+            if "no visible window" in str(exc):
+                return []           # its window is not open yet (or any more)
+            raise
+
+    def absent():
+        return None if present() else ["gone"]
+
+    was_present = bool(present()) if gone else None
+    hit = poll_until(absent if gone else present, timeout_s)
+    waited_ms = int((time.monotonic() - started) * 1000)
+    if hit is None:
+        raise UiaError(f"timed out after {waited_ms} ms waiting for "
+                       f"{'element' if by_element else 'window'} {criteria} to "
+                       f"{'disappear' if gone else 'appear'}")
+    result = {"waited_ms": waited_ms, "gone": gone}
+    if gone:
+        result["was_present"] = was_present
+    if not gone:
+        result["element" if by_element else "window"] = hit[0]
+    return result
+
+
+def ui_element_at(params: dict) -> dict:
+    try:
+        x, y = raw_input.to_screen_point(params.get("x"), params.get("y"), params.get("scale"),
+                                         params.get("origin_x") or 0, params.get("origin_y") or 0)
+    except raw_input.InputError as exc:
+        raise UiaError(str(exc))
+    automation, module = uia._load_uia()
+    point = module.tagPOINT(x, y)
+    try:
+        element = automation.ElementFromPoint(point)
+    except Exception as exc:
+        raise UiaError(f"no element at ({x}, {y}): {exc}")
+    walker = automation.ControlViewWalker
+    root = automation.GetRootElement()
+    ancestors = []
+    parent = walker.GetParentElement(element)
+    while parent and len(ancestors) < MAX_ANCESTORS:
+        try:
+            if automation.CompareElements(parent, root):
+                break
+            ancestors.append(uia.read(*uia._cached(parent)))
+        except Exception:
+            break
+        parent = walker.GetParentElement(parent)
+    ancestors.reverse()
+    props = uia.read(*uia._cached(element))
+    window = top_window(props, ancestors)
+    return {"point": {"x": x, "y": y},
+            "element": uia.describe(props, ref=uia.remember(props, window)),
+            "ancestors": [uia.serialize_element(a) for a in ancestors]}
+
+
+def top_window(props: dict, ancestors: list[dict]) -> int:
+    """The top-level window an element sits in: its outermost ancestor with an hwnd."""
+    for item in ancestors + [props]:
+        if item.get("hwnd"):
+            return winmgr.root_window(item["hwnd"])
+    return 0
+
+
+OPERATIONS = {"ui.act": ui_act, "ui.wait": ui_wait, "ui.element_at": ui_element_at}

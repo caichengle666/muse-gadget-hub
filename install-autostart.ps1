@@ -13,12 +13,13 @@
   Ctrl+C first: two daemons with the same node id would fight over the
   Noise session.
 
+  A proxy in proxy.txt next to windaemon.py is picked up by the daemon
+  itself; -Proxy overrides it.
+
 .EXAMPLE
-  # zmt mini (default proxy)
   powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1 -StartNow
 
 .EXAMPLE
-  # Huangjiang PC
   powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1 -Proxy http://PROXY_HOST:PORT -StartNow
 
   Remove it again with uninstall-autostart.ps1.
@@ -43,8 +44,9 @@ $Python = (Get-Command python.exe -ErrorAction Stop).Source
 $Pythonw = Join-Path (Split-Path -Parent $Python) "pythonw.exe"
 if (-not (Test-Path $Pythonw)) { $Pythonw = $Python }
 
-$DaemonArgs = "`"$Daemon`""
-if ($Proxy) { $DaemonArgs += " --proxy $Proxy" }
+# The task has no console: never prompt for a token, log to windaemon.log.
+$DaemonArgs = "`"$Daemon`" --no-token-prompt"
+if ($Proxy) { $DaemonArgs += " --proxy `"$Proxy`"" }
 $Action = New-ScheduledTaskAction -Execute $Pythonw `
     -Argument $DaemonArgs -WorkingDirectory $Here
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
@@ -63,11 +65,11 @@ Register-ScheduledTask -TaskName $TaskName -Action $Action `
 
 Write-Host "Autostart installed: task '$TaskName' runs at logon of $env:USERNAME"
 Write-Host "  $Pythonw $DaemonArgs"
+Write-Host "Logs: $env:LOCALAPPDATA\MuseGadgetWin\windaemon.log"
 Write-Host "Remove with: powershell -ExecutionPolicy Bypass -File .\uninstall-autostart.ps1"
 
 if ($StartNow) {
     Start-ScheduledTask -TaskName $TaskName
     Write-Host "Started now. Check the Muse app: the device should show online."
-    Write-Host "If it does not, stop the task and run windaemon.py by hand to see the log:"
-    Write-Host "  python .\windaemon.py"
+    Write-Host "If it does not, read windaemon.log (path above)."
 }

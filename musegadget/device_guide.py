@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import functools
 import re
-from importlib import resources
 
 COMMAND = "device.guide"
 MAX_BYTES = 4096
@@ -32,39 +31,36 @@ _LEADING_COMMENT = re.compile(r"\A<!--.*?-->\n*", re.S)
 
 WINDOWS_GUIDE = """# Windows PC gadget
 
-This device is a Windows computer running the Muse Gadget SDK Windows
-port. Commands run as the signed-in Windows user, in that user's session.
+A Windows computer, driven as the signed-in user in that user's
+session. How to get a task done is up to you.
 
-- `system.run` runs a PowerShell command line
-  (`powershell -NoProfile -Command ...`) and returns stdout, stderr and
-  the exit code. The default working directory is the user's home
-  (`C:\\Users\\<user>`); pass `cwd` for another folder. Use Windows
-  paths (`C:\\...`) and PowerShell syntax, not bash.
-- `file.read` / `file.write` read and write files by absolute Windows
-  path, in 64 KiB base64 chunks. `file.list` lists a directory.
-- `device.health` reports hostname, Windows version, uptime, memory
-  and disk space.
-- `screen.capture` returns a base64 JPEG screenshot (monitor 0 =
-  whole virtual desktop) with `scale` and `origin`; `input.mouse`
-  (move/click/double/right/middle/down/up/drag/scroll), `input.keyboard`
-  (Unicode text), `input.key` (combos) and `input.cursor` give raw
-  SendInput control. To click a point seen in a capture, pass its
-  image x/y plus that capture's `scale`, `origin_x`, `origin_y`.
-- GUI programs started by `system.run` open on the user's desktop.
-  `ui.*` commands operate GUI
-  programs through Windows UI Automation (accessibility tree):
-  `ui.windows` lists top-level windows, `ui.focus_window` raises one
-  by title, `ui.tree` shows the foreground window's element tree,
-  `ui.find` locates elements by name/automation_id/control_type,
-  `ui.click` invokes or mouse-clicks one, `ui.type` focuses an
-  element and types Unicode text, `ui.key` presses combos like
-  `ctrl+c`, `ui.text` reads an element's value/text. Start with
-  `ui.tree` or `ui.find` before clicking or typing.
-- `ui.*`, `screen.*` and `input.*` need an unlocked screen in the
-  user's session; elevated
-  (admin/UAC) windows cannot be controlled unless the daemon itself
-  runs elevated. Commands needing administrator rights likewise fail
-  unless the daemon was started elevated.
+Route priority: commands (`system.run`, `file.*`) > accessibility
+(`ui.*`; web pages: `browser.*`) > screen (`screen.*`, `input.*`,
+pixels, coordinates).
+
+- `system.run` is PowerShell: anything without its own command.
+- Elements from `ui.*`, lines from `screen.ocr` and matches from
+  `screen.find_image` carry a `ref`; any command that takes a target
+  takes a ref.
+- `input.sequence` and `trigger.*` run steps on the PC itself, with
+  millisecond timing and no round trip to you; triggers also wait for
+  process, file, clipboard and window events.
+- `input.post` and `background=true` work on a window that is not in
+  front, without moving the real mouse.
+- `browser.*` needs `browser.start` first. `attach=true` takes over
+  the user's own Chrome/Edge (remote debugging on at
+  chrome://inspect/#remote-debugging, Chrome 144+); the owner must
+  click Allow in the browser each time it reconnects.
+- `device.health` reports what may stop GUI work; this guide's
+  `capabilities` is the PC's state right now.
+- Commands outside these families are the owner's own.
+
+Limits: nothing can answer an interactive prompt; work longer than a
+call runs only if started in the background with its output in a
+file. GUI commands need an unlocked screen. Admin windows need the
+daemon elevated. Web pages show in UI Automation only when Chrome/Edge
+run with --force-renderer-accessibility. Games and canvases have no
+UI Automation tree.
 """
 
 

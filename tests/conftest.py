@@ -1,0 +1,16 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    """An empty state dir, used by every config/identity call."""
+    directory = tmp_path / "state"
+    monkeypatch.setenv("MUSEGADGET_STATE_DIR", str(directory))
+    monkeypatch.delenv("MUSEGADGET_SDK_TOKEN", raising=False)
+    return directory

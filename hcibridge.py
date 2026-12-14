@@ -1,6 +1,6 @@
 """HCI relay bridge: lend this machine's Bluetooth chip to a remote winpair.
 
-Runs on the machine with the radio (zmt mini, Intel BT on WinUSB). A winpair
+Runs on the machine with the radio (any supported adapter on WinUSB). A winpair
 on a Bluetooth-less Windows VPS connects over TCP (--bridge host:port) and
 drives the chip with raw HCI packets; identity/pairing state land on the VPS,
 only HCI frames cross the wire.
@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import hmac
 import socket
-import struct
 import sys
 import threading
 import time
@@ -23,7 +22,10 @@ import time
 from hci_transport import (EP_ACL_IN, EP_ACL_OUT, EP_EVENT_IN, FRAME_ACL_IN,
                            FRAME_ACL_OUT, FRAME_AUTH, FRAME_AUTH_FAIL,
                            FRAME_AUTH_OK, FRAME_CMD, FRAME_EVENT,
-                           encode_frame, open_device, read_frame)
+                           encode_frame, open_device, open_device_auto,
+                           read_frame)
+
+AUTH_TIMEOUT_S = 10
 
 
 def log(msg: str) -> None:
@@ -66,10 +68,15 @@ class Bridge:
 
     def serve_client(self, conn: socket.socket, addr) -> None:
         log(f"connection from {addr[0]}:{addr[1]}")
-        frame = read_frame(conn)
+        # A client that connects and stays silent must not hold the single
+        # accept loop forever.
+        conn.settimeout(AUTH_TIMEOUT_S)
+        try:
+            frame = read_frame(conn)
+        except OSError:
+            frame = None
         if (not frame or frame[0] != FRAME_AUTH
-                or not hmac.compare_digest(frame[1].decode(errors="replace"),
-                                           self.token)):
+                or not hmac.compare_digest(frame[1], self.token.encode())):
             log(f"auth FAILED from {addr[0]}:{addr[1]}; closing")
             try:
                 conn.sendall(encode_frame(FRAME_AUTH_FAIL, b""))
@@ -78,6 +85,7 @@ class Bridge:
             conn.close()
             return
         log(f"auth ok from {addr[0]}:{addr[1]}; relaying HCI")
+        conn.settimeout(None)
         self.client = conn
         conn.sendall(encode_frame(FRAME_AUTH_OK, b""))
         try:
@@ -120,15 +128,21 @@ def main() -> int:
                     help="host:port to listen on (default 0.0.0.0:19355)")
     ap.add_argument("--token", required=True,
                     help="shared secret the VPS winpair must present")
-    ap.add_argument("--vid", default="8087", help="USB vendor id hex")
-    ap.add_argument("--pid", default="0032", help="USB product id hex")
+    ap.add_argument("--vid", default="", help="USB vendor id hex; empty = auto-detect known adapters")
+    ap.add_argument("--pid", default="", help="USB product id hex; empty = auto-detect")
     args = ap.parse_args()
     if len(args.token) < 8:
         print("--token too short; use at least 8 characters (long random preferred)")
         return 2
     host, _, port = args.listen.rpartition(":")
-    dev = open_device(int(args.vid, 16), int(args.pid, 16), log)
-    log(f"opened {args.vid}:{args.pid}")
+    if not port.isdigit():
+        print("--listen must be host:port")
+        return 2
+    if args.vid and args.pid:
+        dev = open_device(int(args.vid, 16), int(args.pid, 16), log)
+        log(f"opened {args.vid}:{args.pid}")
+    else:
+        dev, _vid, _pid = open_device_auto(log)
     try:
         Bridge(dev, args.token).serve(host or "0.0.0.0", int(port))
     except KeyboardInterrupt:

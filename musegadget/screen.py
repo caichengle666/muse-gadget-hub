@@ -22,7 +22,7 @@ reports the missing dependency.
 The result must fit one 256 KiB device control message, so the JPEG
 is capped (default ~180 KB raw, ~240 KB base64) by stepping quality
 and then width down. The reply carries the image size, the captured
-screen rect (``origin``/``screen_width``/``screen_height`` in virtual
+screen rect (``origin``/``source_width``/``source_height`` in virtual
 desktop pixels) and ``scale`` (image px per screen px), so a point
 read off the image maps back with ``input.mouse``'s ``scale`` +
 ``origin_x``/``origin_y`` parameters.
@@ -77,6 +77,44 @@ def clamp_params(params: dict) -> tuple[int, int, int, int]:
     return monitor, max_width, quality, max_bytes
 
 
+def clip_rect(rect: dict, bounds: dict) -> dict:
+    """The part of rect (left/top/width/height) inside bounds; ScreenError if none."""
+    left = max(int(rect["left"]), bounds["left"])
+    top = max(int(rect["top"]), bounds["top"])
+    right = min(int(rect["left"]) + int(rect["width"]), bounds["left"] + bounds["width"])
+    bottom = min(int(rect["top"]) + int(rect["height"]), bounds["top"] + bounds["height"])
+    if right <= left or bottom <= top:
+        raise ScreenError("that area is off screen")
+    return {"left": left, "top": top, "width": right - left, "height": bottom - top}
+
+
+def requested_rect(params: dict, find_window=None) -> dict | None:
+    """The window's or x/y/width/height area a capture asks for, else None."""
+    keys = ("x", "y", "width", "height")
+    given = [k for k in keys if params.get(k) is not None]
+    title = params.get("window")
+    if given and title:
+        raise ScreenError("give window or x/y/width/height, not both")
+    if given:
+        if len(given) != 4:
+            raise ScreenError("an area needs all of x, y, width, height")
+        try:
+            x, y, width, height = (int(params[k]) for k in keys)
+        except (TypeError, ValueError):
+            raise ScreenError("x, y, width, height must be integers") from None
+        if width <= 0 or height <= 0:
+            raise ScreenError("width and height must be positive")
+        return {"left": x, "top": y, "width": width, "height": height}
+    if title:
+        window = find_window({"title": title})
+        if window["state"] == "minimized":
+            raise ScreenError("window is minimized; ui.window restore it first")
+        box = window["rect"]
+        return {"left": box["left"], "top": box["top"],
+                "width": box["right"] - box["left"], "height": box["bottom"] - box["top"]}
+    return None
+
+
 def encode_jpeg_capped(image, max_width: int, quality: int,
                        max_bytes: int) -> tuple[bytes, int, int, float, int]:
     """Resize + JPEG-encode a Pillow image under max_bytes.
@@ -122,8 +160,12 @@ def _load_pillow():
     return Image
 
 
-def _dpi_aware() -> None:
-    """Per-monitor DPI awareness so capture/coords are physical pixels."""
+def set_dpi_aware() -> None:
+    """Per-monitor DPI awareness so capture/coords are physical pixels.
+
+    Called once at daemon start (windaemon.py), before any ui.*, capture or
+    input call, so every command sees the same physical-pixel coordinates.
+    """
     try:
         import ctypes
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -132,7 +174,7 @@ def _dpi_aware() -> None:
         pass
 
 
-def _capture_mss(monitor: int):
+def _capture_mss(monitor: int, area: dict | None = None):
     """(Pillow image, rect dict) via mss, or None if mss is missing."""
     try:
         import mss
@@ -141,11 +183,13 @@ def _capture_mss(monitor: int):
     Image = _load_pillow()
     with mss.mss() as sct:
         monitors = sct.monitors  # [0] = whole virtual desktop
+        if area is not None:
+            monitor = 0
         if monitor >= len(monitors):
             raise ScreenError(
                 f"monitor {monitor} not present; {len(monitors) - 1} "
                 f"monitor(s) plus 0 = all")
-        rect = monitors[monitor]
+        rect = area or monitors[monitor]
         shot = sct.grab(rect)
     image = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
     return image, {"left": rect["left"], "top": rect["top"],
@@ -162,84 +206,75 @@ def _virtual_screen_rect() -> dict:
             "height": user32.GetSystemMetrics(79)}
 
 
-def _capture_gdi(monitor: int):
-    """(Pillow image, rect) via GDI BitBlt of the virtual desktop.
+def _capture_gdi(monitor: int, area: dict | None = None):
+    """(Pillow image, rect) via GDI BitBlt of the virtual desktop or an area.
 
     Per-monitor selection needs mss; the fallback captures everything.
     """
-    if monitor:
+    if monitor and area is None:
         raise ScreenError("monitor selection needs mss; run: "
                           "python -m pip install mss Pillow "
                           "(or use monitor=0 for the whole desktop)")
     Image = _load_pillow()
-    import ctypes
-    from ctypes import wintypes
-    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
-    rect = _virtual_screen_rect()
-    width, height = rect["width"], rect["height"]
-    if width <= 0 or height <= 0:
-        raise ScreenError("no display found (locked/headless session?)")
-    screen_dc = user32.GetDC(0)
-    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
-    old = gdi32.SelectObject(mem_dc, bitmap)
+    from musegadget import pixels
+    rect = area or _virtual_screen_rect()
     try:
-        # SRCCOPY | CAPTUREBLT
-        if not gdi32.BitBlt(mem_dc, 0, 0, width, height,
-                            screen_dc, rect["left"], rect["top"],
-                            0x00CC0020 | 0x40000000):
-            raise ScreenError("BitBlt failed (screen locked?)")
+        data = pixels.grab(rect["left"], rect["top"], rect["width"], rect["height"],
+                           layered=True)
+    except pixels.PixelError as exc:
+        raise ScreenError(str(exc)) from None
+    image = Image.frombuffer("RGB", (rect["width"], rect["height"]), data,
+                             "raw", "BGRX", 0, 1)
+    return image.copy(), rect
 
-        class _BitmapInfoHeader(ctypes.Structure):
-            _fields_ = [("biSize", wintypes.DWORD),
-                        ("biWidth", wintypes.LONG),
-                        ("biHeight", wintypes.LONG),
-                        ("biPlanes", wintypes.WORD),
-                        ("biBitCount", wintypes.WORD),
-                        ("biCompression", wintypes.DWORD),
-                        ("biSizeImage", wintypes.DWORD),
-                        ("biXPelsPerMeter", wintypes.LONG),
-                        ("biYPelsPerMeter", wintypes.LONG),
-                        ("biClrUsed", wintypes.DWORD),
-                        ("biClrImportant", wintypes.DWORD)]
 
-        header = _BitmapInfoHeader(
-            biSize=ctypes.sizeof(_BitmapInfoHeader), biWidth=width,
-            biHeight=-height, biPlanes=1, biBitCount=32, biCompression=0)
-        buffer = ctypes.create_string_buffer(width * height * 4)
-        if not gdi32.GetDIBits(mem_dc, bitmap, 0, height, buffer,
-                               ctypes.byref(header), 0):
-            raise ScreenError("GetDIBits failed")
-        image = Image.frombuffer("RGB", (width, height), buffer.raw,
-                                 "raw", "BGRX", 0, 1)
-        return image.copy(), rect
-    finally:
-        gdi32.SelectObject(mem_dc, old)
-        gdi32.DeleteObject(bitmap)
-        gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(0, screen_dc)
+def grab_image(params: dict):
+    """(Pillow image, screen rect, backend, monitor) for the area params name."""
+    if os.name != "nt":
+        raise ScreenError("screen commands need Windows; this daemon is "
+                          "not running on Windows")
+    monitor = clamp_params(params)[0]
+    if params.get("background"):
+        return _grab_background(params)
+    area = requested_rect(params, _find_window)
+    if area is not None:
+        area = clip_rect(area, _virtual_screen_rect())
+    got = _capture_mss(monitor, area)
+    backend = "mss"
+    if got is None:
+        got = _capture_gdi(monitor, area)
+        backend = "gdi"
+    image, rect = got
+    return image, rect, backend, (None if area else monitor)
+
+
+def _grab_background(params: dict):
+    """A window drawn into a bitmap (it may be covered), cut to x/y/width/height."""
+    from musegadget import background
+    if not params.get("window"):
+        raise ScreenError("background needs window")
+    area = None
+    if any(params.get(k) is not None for k in ("x", "y", "width", "height")):
+        area = requested_rect({k: params.get(k) for k in ("x", "y", "width", "height")})
+    try:
+        image, rect, note = background.capture_window(params, area)
+    except background.BackgroundError as exc:
+        raise ScreenError(str(exc)) from None
+    if note:
+        log.info("background capture: %s", note)
+    return image, rect, "printwindow" + (" (black)" if note else ""), None
 
 
 def capture(params: dict) -> dict:
-    if os.name != "nt":
-        raise ScreenError("screen.capture needs Windows; this daemon is "
-                          "not running on Windows")
-    monitor, max_width, quality, max_bytes = clamp_params(params)
-    _dpi_aware()
-    got = _capture_mss(monitor)
-    backend = "mss"
-    if got is None:
-        got = _capture_gdi(monitor)
-        backend = "gdi"
-    image, rect = got
+    _monitor, max_width, quality, max_bytes = clamp_params(params)
+    image, rect, backend, monitor = grab_image(params)
     jpeg, width, height, scale, quality_used = encode_jpeg_capped(
         image, max_width, quality, max_bytes)
     log.info("screen.capture %s %dx%d -> %dx%d jpeg %d bytes q%d",
              backend, rect["width"], rect["height"], width, height,
              len(jpeg), quality_used)
-    return {
+    result = {
         "format": "jpeg",
-        "data_b64": base64.b64encode(jpeg).decode("ascii"),
         "bytes": len(jpeg),
         "width": width,
         "height": height,
@@ -248,9 +283,35 @@ def capture(params: dict) -> dict:
         "backend": backend,
         "monitor": monitor,
         "origin": {"x": rect["left"], "y": rect["top"]},
-        "screen_width": rect["width"],
-        "screen_height": rect["height"],
+        "source_width": rect["width"],
+        "source_height": rect["height"],
     }
+    if backend == "printwindow (black)":
+        result["note"] = ("the window drew itself black: it is GPU-drawn and does not support "
+                          "background capture; bring it to the front and capture the screen")
+    if params.get("save_path"):
+        result["saved"] = save_jpeg(params["save_path"], jpeg)
+    else:
+        result["data_b64"] = base64.b64encode(jpeg).decode("ascii")
+    return result
+
+
+def save_jpeg(path, jpeg: bytes) -> str:
+    """Write the JPEG on this PC instead of returning it; the full path."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ScreenError("save_path must be an absolute path such as C:\\shots\\a.jpg")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(jpeg)
+    return os.path.abspath(path)
+
+
+def _find_window(params: dict) -> dict:
+    from musegadget import winmgr
+    try:
+        return winmgr.find_window(params)
+    except winmgr.WindowError as exc:
+        raise ScreenError(str(exc)) from None
 
 
 OPERATIONS = {"screen.capture": capture}

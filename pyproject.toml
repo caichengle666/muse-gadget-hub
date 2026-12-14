@@ -9,7 +9,13 @@ description = "Pair a Windows PC as a Muse gadget over HCI-direct Bluetooth; Pow
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
-dependencies = ["pyusb", "libusb-package", "cryptography", "websockets>=15", "comtypes", "mss", "Pillow"]
+dependencies = ["pyusb", "libusb-package", "cryptography", "websockets>=15", "comtypes", "mss", "Pillow", "numpy"]
+
+[project.optional-dependencies]
+# screen.ocr and text triggers; everything else works without them.
+ocr = ["winrt-runtime", "winrt-Windows.Media.Ocr", "winrt-Windows.Globalization",
+       "winrt-Windows.Graphics.Imaging", "winrt-Windows.Storage.Streams",
+       "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections"]
 
 [tool.setuptools]
 py-modules = ["winpair", "windaemon", "hcibridge", "gatt", "hci_transport", "token_wizard"]

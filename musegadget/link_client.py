@@ -74,6 +74,7 @@ RECEIVE_BYTES_PER_TURN = 64 * 1024
 # length prefix in our budget, conservatively, not just the JSON payload.
 MAX_CONTROL_MESSAGE_BYTES = 256 * 1024
 REGISTER_ID_BYTES = 36  # str(uuid.uuid4())
+GUIDE_CAPABILITIES_TIMEOUT_S = 5
 MAX_CHAT_EVENT_BYTES = 256 * 1024
 MAX_STREAM_BUFFER_BYTES = 1024 * 1024
 MAX_TTS_BUFFER_BYTES = 8 * 1024 * 1024
@@ -233,8 +234,12 @@ class LinkSession:
         app_id: str | None = None,
         register_device: bool = True,
         owner_guard: Callable[[], bool] | None = None,
+        guide_capabilities: Callable[[], dict] | None = None,
     ) -> None:
         self._url = noise_url(noise_host, vm_id, app_id)
+        # Windows port: device.guide also returns this device's live state
+        # (protocols/DEVICE.md's optional ``capabilities``), read per call.
+        self._guide_capabilities = guide_capabilities
         self._register_device = register_device
         # Whether the pairing this session runs with is still the saved one (Service, voice-call): asked under the send
         # lock right before anything is encrypted, and in the worker thread right before a command Muse sent starts.
@@ -894,6 +899,20 @@ class LinkSession:
             task.add_done_callback(self._tasks.discard)
         return None
 
+    async def _read_capabilities(self) -> dict | None:
+        """The live capabilities for device.guide, or None (never fails the guide)."""
+        if self._guide_capabilities is None:
+            return None
+        try:
+            capabilities = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, self._guide_capabilities),
+                GUIDE_CAPABILITIES_TIMEOUT_S)
+            encode_message({"capabilities": capabilities})
+        except Exception as exc:
+            log.warning("device.guide capabilities unavailable: %s", type(exc).__name__)
+            return None
+        return capabilities if isinstance(capabilities, dict) else None
+
     async def _invoke(self, message: dict) -> None:
         invoke_id = message.get("id")
         command = message.get("command") or ""
@@ -908,8 +927,14 @@ class LinkSession:
         shown = printable(command)
         log.info("invoke %s", shown)
         if command == device_guide.COMMAND and self._device.guide is not None:
-            result = {"ok": True, "payload": device_guide.payload(self._device.guide)}
-            log.info("%s %s in 0 ms", shown, describe_result(result))
+            started = time.monotonic()
+            payload = device_guide.payload(self._device.guide)
+            capabilities = await self._read_capabilities()
+            if capabilities:
+                payload["capabilities"] = capabilities
+            result = {"ok": True, "payload": payload}
+            log.info("%s %s in %d ms", shown, describe_result(result),
+                     (time.monotonic() - started) * 1000)
             await self.send({"method": "link.result", "id": invoke_id, **result})
             return
         await self._invokes.acquire()

@@ -5,3 +5,4 @@ websockets>=15
 comtypes
 mss
 Pillow
+numpy

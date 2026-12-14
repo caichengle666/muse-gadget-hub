@@ -32,6 +32,8 @@ import os
 import threading
 import time
 
+from musegadget import refs
+
 log = logging.getLogger(__name__)
 
 # UIA control type ids (UIA_*ControlTypeId).
@@ -57,10 +59,86 @@ _CONTROL_TYPE_IDS = {name.lower(): cid for cid, name in CONTROL_TYPES.items()}
 PATTERN_INVOKE = 10000
 PATTERN_SELECTION_ITEM = 10010
 PATTERN_TOGGLE = 10015
+TOGGLE_NAMES = {0: "off", 1: "on", 2: "indeterminate"}
 PATTERN_VALUE = 10002
+PATTERN_RANGE_VALUE = 10003     # sliders, spinners, progress bars: a number in a range
 PATTERN_TEXT = 10014
+PATTERN_EXPAND_COLLAPSE = 10005
+PATTERN_SCROLL_ITEM = 10017
+# ui.act actions each pattern enables, reported per element as "actions".
+PATTERN_ACTIONS = {
+    PATTERN_INVOKE: ("invoke",), PATTERN_TOGGLE: ("toggle",),
+    PATTERN_SELECTION_ITEM: ("select",), PATTERN_VALUE: ("set_value",),
+    PATTERN_RANGE_VALUE: ("set_value",),
+    PATTERN_EXPAND_COLLAPSE: ("expand", "collapse"),
+    PATTERN_SCROLL_ITEM: ("scroll_into_view",),
+}
+BASIC_ACTIONS = ("click", "focus", "type", "get_text", "hover")   # any element
+ALL_ACTIONS = tuple(dict.fromkeys(
+    BASIC_ACTIONS + tuple(n for names in PATTERN_ACTIONS.values() for n in names)))
+_IS_AVAILABLE = {  # UIA_Is<Pattern>PatternAvailablePropertyId
+    PATTERN_INVOKE: 30031, PATTERN_TOGGLE: 30041, PATTERN_SELECTION_ITEM: 30036,
+    PATTERN_VALUE: 30043, PATTERN_EXPAND_COLLAPSE: 30028, PATTERN_SCROLL_ITEM: 30035,
+    PATTERN_RANGE_VALUE: 30033,
+}
 
-MAX_TREE_DEPTH = 10
+_ELEMENT = {
+    "name": {"type": "string", "description": "Name substring (case-insensitive)."},
+    "automation_id": {"type": "string", "description": "Exact automation id."},
+    "control_type": {"type": "string", "description": "e.g. Button, Edit, CheckBox, ListItem."},
+    "class_name": {"type": "string", "description": "Class substring (case-insensitive); on web pages the HTML class."},
+    "window": {"type": "string", "description": "Window title substring or hwnd. Default: foreground."},
+    "inside_class": {"type": "string", "description": "Only elements whose own class or an ancestor's contains this."},
+    "not_inside_class": {"type": "string", "description": "Skip elements whose own class or an ancestor's contains this."},
+}
+
+SPECS = {
+    "ui.tree": {
+        "description": (
+            "Accessibility tree of the foreground window (or `window`): per element "
+            "ref (a number ui.act takes), name, control_type, automation_id, class, rect, center, enabled, the "
+            "ui.act actions it supports, and toggle/value state where it has one."
+        ),
+        "required": {},
+        "optional": {
+            "window": _ELEMENT["window"],
+            "ref": {"type": "integer", "description": "Start at this element's ref (from ui.find)."},
+            "name": {"type": "string", "description": "Start at the element with this name (like ui.find) instead of the window."},
+            "automation_id": {"type": "string", "description": "Start at the element with this automation id."},
+            "control_type": {"type": "string", "description": "Start at the first element of this type, e.g. Document."},
+            "class_name": _ELEMENT["class_name"],
+            "index": {"type": "integer", "description": "Which match to start at, 0-based."},
+            "depth": {"type": "integer", "description": "Tree depth. Default 4, max 30."},
+            "limit": {"type": "integer", "description": "Max nodes. Default 300, max 1000."},
+            "include_offscreen": {"type": "boolean", "description": "Also scrolled-away/hidden elements. Default false."},
+        },
+    },
+    "ui.find": {
+        "description": (
+            "Find elements by name, automation_id, control_type, class_name, inside_class and/or "
+            "action at any depth (web pages included); same fields as ui.tree (ref included) plus parent "
+            "(its control_type and class). No criteria lists every element in order, up to limit; "
+            "more=true when it stopped at limit. The element with keyboard focus has focused=true."
+        ),
+        "required": {},
+        "optional": {
+            **_ELEMENT,
+            "exact": {"type": "boolean", "description": "Exact name match. Default false."},
+            "action": {"type": "string", "description": "Only elements supporting this ui.act action, e.g. toggle."},
+            "focused": {"type": "boolean", "description": "Only the element that has keyboard focus now."},
+            "limit": {"type": "integer", "description": "Max matches. Default 20."},
+            "include_offscreen": {"type": "boolean", "description": "Also scrolled-away/hidden elements. Default false."},
+        },
+    },
+}
+
+MAX_TREE_DEPTH = 30
+MAX_ANCESTOR_LEVELS = 12    # how far up inside_class looks
+MAX_WALK_DEPTH = 60         # ui.find's fallback walk, when FindAll fails
+MAX_SEARCH_NODES = 20_000
+PROP_CONTROL_TYPE, PROP_NAME, PROP_AUTOMATION_ID = 30003, 30005, 30011
+NAME_IGNORE_CASE, NAME_SUBSTRING = 1, 2     # PropertyConditionFlags
+TREE_SCOPE_DESCENDANTS = 4
 MAX_TREE_NODES = 1000
 MAX_FIND_MATCHES = 100
 MAX_TEXT_CHARS = 20000
@@ -122,8 +200,10 @@ def serialize_element(props: dict, children: list | None = None) -> dict:
 
 def matches(props: dict, name: str | None = None,
             automation_id: str | None = None,
-            control_type=None, exact: bool = False) -> bool:
+            control_type=None, exact: bool = False, class_name: str | None = None) -> bool:
     """Does an element's props satisfy all given find criteria?"""
+    if class_name and class_name.lower() not in (props.get("class_name") or "").lower():
+        return False
     if name:
         candidate = props.get("name") or ""
         if exact:
@@ -157,7 +237,15 @@ _VK = {
     "`": 0xC0, "[": 0xDB, "\\": 0xDC, "]": 0xDD, "'": 0xDE,
 }
 _VK.update({f"f{i}": 0x6F + i for i in range(1, 25)})
-_MODIFIERS = {"ctrl", "control", "alt", "shift", "win", "windows"}
+_VK["plus"] = 0xBB  # "+" separates keys, so ctrl+plus names the =/+ key
+# Keys SendInput must flag KEYEVENTF_EXTENDEDKEY: without it the arrows,
+# Home/End, PageUp/PageDown, Insert/Delete arrive as their numpad twins
+# (shift+arrow then fails to select) and the Windows key is ignored by some apps.
+EXTENDED_VKS = frozenset({0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+                          0x2C, 0x2D, 0x2E, 0x5B, 0x5D, 0x6F})
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 
 
 def parse_key_combo(combo: str) -> list[int]:
@@ -185,7 +273,7 @@ def parse_key_combo(combo: str) -> list[int]:
 def unicode_events(text: str) -> list[tuple[int, bool]]:
     """Text -> (UTF-16 code unit, is_surrogate) pairs for KEYEVENTF_UNICODE."""
     events = []
-    for char in text:
+    for char in text.replace("\r\n", "\n").replace("\r", "\n"):
         if char == "\n":
             events.append((0x0D, False))  # Enter, not a literal newline char
             continue
@@ -234,111 +322,606 @@ def _load_uia():
     return automation, module
 
 
-def _props(element) -> dict:
-    rect = element.CurrentBoundingRectangle
-    return {
-        "name": element.CurrentName or "",
-        "control_type": element.CurrentControlType,
-        "automation_id": element.CurrentAutomationId or "",
-        "class_name": element.CurrentClassName or "",
-        "rect": {"left": rect.left, "top": rect.top,
-                 "right": rect.right, "bottom": rect.bottom},
-        "enabled": bool(element.CurrentIsEnabled),
-        "offscreen": bool(element.CurrentIsOffscreen),
-        "hwnd": element.CurrentNativeWindowHandle or 0,
-        "process_id": element.CurrentProcessId or 0,
+
+# Everything describe() shows comes from these properties, so one UIA call
+# with a cache request brings an element (or all of an element's children,
+# or every search match) across the process boundary at once, instead of
+# a dozen calls per element.
+PROP_RUNTIME_ID, PROP_IS_PASSWORD, PROP_HAS_FOCUS = 30000, 30019, 30008
+PROP_TOGGLE_STATE, PROP_VALUE = 30086, 30045
+PROP_RANGE_VALUE, PROP_RANGE_MIN, PROP_RANGE_MAX = 30047, 30049, 30050
+CACHED_PROPS = (PROP_RUNTIME_ID, 30001, 30002, PROP_CONTROL_TYPE, PROP_NAME, 30010,
+                PROP_AUTOMATION_ID, 30012, 30020, 30022, PROP_IS_PASSWORD, PROP_HAS_FOCUS,
+                PROP_TOGGLE_STATE, PROP_VALUE, PROP_RANGE_VALUE, PROP_RANGE_MIN, PROP_RANGE_MAX,
+                *_IS_AVAILABLE.values())
+TREE_SCOPE_ELEMENT, TREE_SCOPE_CHILDREN = 1, 2
+
+
+def pattern_state(get) -> dict:
+    """actions / toggle / value from a property getter (cached or current)."""
+    actions = ["click", "focus"]   # plus type/get_text, which any element takes
+    has_range = False
+    for pattern_id, names in PATTERN_ACTIONS.items():
+        try:
+            if get(_IS_AVAILABLE[pattern_id]):
+                actions.extend(n for n in names if n not in actions)
+                has_range = has_range or pattern_id == PATTERN_RANGE_VALUE
+        except Exception:
+            continue
+    out: dict = {"actions": actions}
+    if has_range:
+        try:
+            numbers = [get(prop) for prop in (PROP_RANGE_VALUE, PROP_RANGE_MIN, PROP_RANGE_MAX)]
+            if all(isinstance(n, (int, float)) and not isinstance(n, bool) for n in numbers):
+                out["range"] = {"value": numbers[0], "min": numbers[1], "max": numbers[2]}
+        except Exception:
+            pass
+    if "toggle" in actions:
+        try:
+            state = get(PROP_TOGGLE_STATE)
+            if isinstance(state, int) and not isinstance(state, bool):
+                out["toggle"] = TOGGLE_NAMES.get(state, "unknown")
+        except Exception:
+            pass
+    if "set_value" in actions:
+        try:
+            value = get(PROP_VALUE)
+            if isinstance(value, str):
+                out["value"] = value
+        except Exception:
+            pass
+    return out
+
+
+def read(element, cached: bool = False) -> dict:
+    """An element's props: from its cache (one call fetched them all) or live."""
+    prefix = "Cached" if cached else "Current"
+    get = element.GetCachedPropertyValue if cached else element.GetCurrentPropertyValue
+
+    def attr(name):
+        return getattr(element, prefix + name)
+    rect = attr("BoundingRectangle")
+    hwnd = attr("NativeWindowHandle") or 0
+    box = {"left": rect.left, "top": rect.top, "right": rect.right, "bottom": rect.bottom}
+    if hwnd:    # a top-level window: its visible frame, same as ui.windows
+        from musegadget import winmgr
+        box = winmgr.visible_rect(hwnd) or box
+    props = {
+        "name": attr("Name") or "",
+        "control_type": attr("ControlType"),
+        "automation_id": attr("AutomationId") or "",
+        "class_name": attr("ClassName") or "",
+        "rect": box,
+        "enabled": bool(attr("IsEnabled")),
+        "offscreen": bool(attr("IsOffscreen")),
+        "hwnd": hwnd,
+        "process_id": attr("ProcessId") or 0,
+        "runtime_id": runtime_id(get),
+        "password": _flag(get, PROP_IS_PASSWORD),
+        "focused": _flag(get, PROP_HAS_FOCUS),
     }
+    props.update(pattern_state(get))
+    return props
 
 
-def _foreground_hwnd() -> int:
+def _props(element) -> dict:
+    return read(element, cached=False)
+
+
+def runtime_id(get) -> tuple:
+    try:
+        value = get(PROP_RUNTIME_ID)
+        return tuple(int(part) for part in value) if value else ()
+    except Exception:
+        return ()
+
+
+def _flag(get, prop) -> bool:
+    try:
+        return get(prop) is True
+    except Exception:
+        return False
+
+
+def _cache_request(children: bool = False):
+    """This thread's cache request (element, or element + its children); None if UIA lacks it."""
+    key = "cache_children" if children else "cache_element"
+    if not hasattr(_local, key):
+        request = None
+        try:
+            automation, _ = _load_uia()
+            request = automation.CreateCacheRequest()
+            request.TreeFilter = automation.ControlViewCondition
+            for prop in CACHED_PROPS:
+                request.AddProperty(prop)
+            if children:
+                request.TreeScope = TREE_SCOPE_ELEMENT | TREE_SCOPE_CHILDREN
+        except UiaError:
+            raise
+        except Exception as exc:
+            log.debug("no UIA cache request (%s); reading properties one by one", exc)
+            request = None
+        setattr(_local, key, request)
+    return getattr(_local, key)
+
+
+def _cached(element):
+    """(element, cached) with all of describe()'s properties fetched in one call."""
+    request = _cache_request()
+    if request is not None:
+        try:
+            return element.BuildUpdatedCache(request), True
+        except Exception:
+            pass
+    return element, False
+
+
+def _window_hwnd(params: dict) -> int:
+    """The named window's hwnd, else the foreground window's (0: none)."""
+    title = params.get("window")
+    if title:
+        from musegadget import winmgr
+        try:
+            return winmgr.find_window({"title": str(title)})["hwnd"]
+        except winmgr.WindowError as exc:
+            raise UiaError(str(exc)) from None
     import ctypes
-    return ctypes.windll.user32.GetForegroundWindow()
+    return ctypes.windll.user32.GetForegroundWindow() or 0
 
 
 def _root_for(params: dict):
-    """The element to search under: named window, else foreground window."""
+    """(element, hwnd) to search under: named window, else foreground window."""
     automation, _ = _load_uia()
-    title = params.get("window")
-    if title:
-        for window in _top_windows():
-            if title.lower() in (window["name"] or "").lower():
-                return automation.ElementFromHandle(window["hwnd"])
-        raise UiaError(f"no top-level window with title containing {title!r}")
-    hwnd = _foreground_hwnd()
+    hwnd = _window_hwnd(params)
+    if params.get("window"):
+        return automation.ElementFromHandle(hwnd), hwnd
     if hwnd:
         try:
-            return automation.ElementFromHandle(hwnd)
+            return automation.ElementFromHandle(hwnd), hwnd
         except Exception:
             pass
-    return automation.GetRootElement()
+    return automation.GetRootElement(), 0
+
+
+def _children(element) -> list:
+    """(child, cached) pairs in order: one UIA call for all of them and their props."""
+    request = _cache_request(children=True)
+    if request is not None:
+        try:
+            array = element.BuildUpdatedCache(request).GetCachedChildren()
+            if not array:           # NULL: no children
+                return []
+            return [(array.GetElement(i), True) for i in range(array.Length)]
+        except Exception:
+            pass                    # provider without caching: walk instead
+    automation, _ = _load_uia()
+    walker = automation.ControlViewWalker
+    children = []
+    try:
+        child = walker.GetFirstChildElement(element)
+        while child and len(children) < MAX_TREE_NODES:
+            children.append((child, False))
+            child = walker.GetNextSiblingElement(child)
+    except Exception:
+        pass                        # the element went away mid-walk
+    return children
 
 
 def _walk(root, max_depth: int, limit: int):
-    """Yield (element, depth) breadth-first-ish via the control view."""
-    automation, _ = _load_uia()
-    walker = automation.ControlViewWalker
-    stack = [(root, 0)]
-    seen = 0
-    while stack and seen < limit:
-        element, depth = stack.pop(0)
-        seen += 1
-        yield element, depth
+    """Yield (element, cached, depth) depth-first in tree order, each element once."""
+    stack = [(root, False, 0)]
+    seen: set = set()
+    yielded = 0
+    while stack and yielded < limit:
+        element, cached, depth = stack.pop()
+        yielded += 1
+        yield element, cached, depth
         if depth < max_depth:
-            child = walker.GetFirstChildElement(element)
-            children = []
-            while child:
-                children.append((child, depth + 1))
-                child = walker.GetNextSiblingElement(child)
-            stack = children + stack
+            fresh = []
+            for child, child_cached in _children(element):
+                key = runtime_id(child.GetCachedPropertyValue if child_cached
+                                 else child.GetCurrentPropertyValue)
+                if key and key in seen:
+                    continue        # some providers loop back to an ancestor
+                if key:
+                    seen.add(key)
+                fresh.append((child, child_cached, depth + 1))
+            stack.extend(reversed(fresh))
 
 
-def _top_windows() -> list[dict]:
-    automation, _ = _load_uia()
-    walker = automation.ControlViewWalker
-    root = automation.GetRootElement()
-    foreground = _foreground_hwnd()
-    windows = []
-    child = walker.GetFirstChildElement(root)
-    while child:
-        props = _props(child)
-        if props["hwnd"] and (props["name"] or props["control_type"] == 50032):
-            entry = serialize_element(props)
-            entry["foreground"] = props["hwnd"] == foreground
-            windows.append(entry)
-        child = walker.GetNextSiblingElement(child)
-    return windows
+def _find_elements(params: dict, limit: int, visible_only: bool = False, action: str = "",
+                   require_criteria: bool = True):
+    """(element, props) matches in tree order, at any depth.
 
-
-def _find_elements(params: dict, limit: int):
+    ``action`` keeps only elements ui.act can do it to. The search runs in
+    UI Automation itself (FindAll over all descendants, every match's
+    properties fetched in the same call), so it reaches deep trees such as
+    web pages, which are far deeper than ui.tree shows.
+    """
     name = params.get("name")
     automation_id = params.get("automation_id")
     control_type = params.get("control_type")
-    if not (name or automation_id or control_type):
-        raise UiaError("give at least one of name, automation_id, control_type")
+    class_name = params.get("class_name")
+    if require_criteria and not (name or automation_id or control_type or class_name or action):
+        raise UiaError("give at least one of name, automation_id, control_type, class_name")
     if control_type and control_type_id(control_type) is None:
         raise UiaError(f"unknown control_type: {control_type!r}")
-    depth = min(int(params.get("depth") or MAX_TREE_DEPTH), MAX_TREE_DEPTH)
+    if action and action not in ALL_ACTIONS:
+        raise UiaError(f"unknown action {action!r}; one of {', '.join(ALL_ACTIONS)}")
+    exact = bool(params.get("exact"))
+    inside = str(params.get("inside_class") or "").strip().lower()
+    outside = str(params.get("not_inside_class") or "").strip().lower()
+    root, _hwnd = _root_for(params)
     found = []
-    for element, _depth in _walk(_root_for(params), depth, MAX_TREE_NODES * 4):
+    for element, cached in _candidates(root, name, automation_id, control_type, exact):
         try:
-            props = _props(element)
+            props = read(element, cached)
         except Exception:
+            continue                # gone while we looked
+        if visible_only and props.get("offscreen"):
             continue
-        if matches(props, name, automation_id, control_type,
-                   exact=bool(params.get("exact"))):
+        if matches(props, name, automation_id, control_type, exact=exact,
+                   class_name=class_name) \
+                and supports(props, action) \
+                and (not inside or fragment_in(props.get("class_name"), inside)
+                     or _inside_class(element, inside)) \
+                and not (outside and (fragment_in(props.get("class_name"), outside)
+                                      or _inside_class(element, outside))):
             found.append((element, props))
             if len(found) >= limit:
                 break
     return found
 
 
+def fragment_in(class_name, fragment: str) -> bool:
+    return fragment in (class_name or "").lower()
+
+
+def _ancestors(element, levels: int):
+    automation, _ = _load_uia()
+    walker = automation.ControlViewWalker
+    for _ in range(levels):
+        try:
+            element = walker.GetParentElement(element)
+        except Exception:
+            return
+        if not element:
+            return
+        yield element
+
+
+def _inside_class(element, fragment: str) -> bool:
+    for ancestor in _ancestors(element, MAX_ANCESTOR_LEVELS):
+        try:
+            if fragment_in(ancestor.CurrentClassName, fragment):
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _parent_summary(element) -> dict | None:
+    for parent in _ancestors(element, 1):
+        try:
+            return {"control_type": control_type_name(parent.CurrentControlType),
+                    "class": parent.CurrentClassName or ""}
+        except Exception:
+            return None
+    return None
+
+
+def _background_note(params: dict) -> str | None:
+    """A named window that is not in front: say results may be partial."""
+    if not params.get("window"):
+        return None
+    import ctypes
+    from musegadget import winmgr
+    try:
+        hwnd = winmgr.find_window({"title": str(params["window"])})["hwnd"]
+    except winmgr.WindowError:
+        return None
+    if hwnd == ctypes.windll.user32.GetForegroundWindow():
+        return None
+    return ("this window is not in front; some apps (browsers especially) expose only "
+            "part of their tree until focused - focus it with ui.window if results look thin")
+
+
+def _candidates(root, name, automation_id, control_type, exact):
+    """(element, cached) under ``root`` (itself included) that may match, in tree order.
+
+    Narrowed by UI Automation where it can; matches() still checks each one.
+    """
+    yield _cached(root)
+    automation, _ = _load_uia()
+    request = _cache_request()
+    try:
+        conditions = [automation.ControlViewCondition]
+        if control_type:
+            conditions.append(automation.CreatePropertyCondition(
+                PROP_CONTROL_TYPE, control_type_id(control_type)))
+        if automation_id:
+            conditions.append(automation.CreatePropertyCondition(PROP_AUTOMATION_ID, automation_id))
+        if name:
+            flags = NAME_IGNORE_CASE if exact else NAME_IGNORE_CASE | NAME_SUBSTRING
+            try:
+                conditions.append(automation.CreatePropertyConditionEx(PROP_NAME, name, flags))
+            except Exception:
+                pass                # older Windows: no substring flag, filter below
+        condition = conditions[0]
+        for extra in conditions[1:]:
+            condition = automation.CreateAndCondition(condition, extra)
+        cached = request is not None
+        if cached:
+            array = root.FindAllBuildCache(TREE_SCOPE_DESCENDANTS, condition, request)
+        else:
+            array = root.FindAll(TREE_SCOPE_DESCENDANTS, condition)
+        count = min(array.Length, MAX_SEARCH_NODES)
+    except Exception as exc:
+        log.debug("FindAll failed (%s); walking the tree instead", exc)
+        for element, was_cached, _depth in _walk(root, MAX_WALK_DEPTH, MAX_SEARCH_NODES):
+            if element is not root:
+                yield element, was_cached
+        return
+    for index in range(count):
+        try:
+            yield array.GetElement(index), cached
+        except Exception:
+            continue
+
+
+MAX_APPEARED = 40
+
+
+def _id_request():
+    """A cache request for runtime ids alone: a cheap census of a window."""
+    if not hasattr(_local, "cache_ids"):
+        request = None
+        try:
+            automation, _ = _load_uia()
+            request = automation.CreateCacheRequest()
+            request.TreeFilter = automation.ControlViewCondition
+            request.AddProperty(PROP_RUNTIME_ID)
+        except UiaError:
+            raise
+        except Exception:
+            request = None
+        _local.cache_ids = request
+    return _local.cache_ids
+
+
+def _all_under(root, request):
+    """(element, cached) for every control under ``root``, in tree order."""
+    automation, _ = _load_uia()
+    try:
+        if request is not None:
+            array = root.FindAllBuildCache(TREE_SCOPE_DESCENDANTS,
+                                           automation.ControlViewCondition, request)
+        else:
+            array = root.FindAll(TREE_SCOPE_DESCENDANTS, automation.ControlViewCondition)
+    except Exception:
+        return
+    for index in range(min(array.Length, MAX_SEARCH_NODES)):
+        try:
+            yield array.GetElement(index), request is not None
+        except Exception:
+            continue
+
+
+def census(window: int) -> dict:
+    """What is on screen now: the window's element ids and the top-level windows."""
+    from musegadget import winmgr
+    automation, _ = _load_uia()
+    request = _id_request()
+    ids = set()
+    root = None
+    if window:
+        try:
+            root = automation.ElementFromHandle(window)
+        except Exception:
+            root = None
+    if root is not None:
+        for element, cached in _all_under(root, request):
+            ids.add(runtime_id(element.GetCachedPropertyValue if cached
+                               else element.GetCurrentPropertyValue))
+    return {"ids": ids, "windows": winmgr.visible_top_levels()}
+
+
+def new_items(before_ids: set, items) -> list[dict]:
+    """The props (in order) of on-screen elements whose id was not there before."""
+    out = []
+    for props in items:
+        rect = props.get("rect") or {}
+        if props.get("offscreen") or props.get("runtime_id") in before_ids \
+                or rect.get("right", 0) <= rect.get("left", 0) \
+                or rect.get("bottom", 0) <= rect.get("top", 0):
+            continue
+        out.append(props)
+    return out
+
+
+def _new_under(root, before_ids: set, include_root: bool):
+    """Props of elements under ``root`` not in ``before_ids``: ids first (cheap),
+    full properties only for the new ones."""
+    elements = [(root, False)] if include_root else []
+    for element, cached in elements + list(_all_under(root, _id_request())):
+        key = runtime_id(element.GetCachedPropertyValue if cached
+                         else element.GetCurrentPropertyValue)
+        if key and key in before_ids:
+            continue
+        try:
+            yield read(*_cached(element))
+        except Exception:
+            continue                # gone again already
+
+
+def appeared(before: dict, window: int) -> tuple[list[dict], int]:
+    """Elements shown since ``before`` (census): new ones in the window, then
+    everything in windows that opened since (menus, popups); (entries, total)."""
+    from musegadget import winmgr
+    automation, _ = _load_uia()
+    roots = [(window, False)] + [(hwnd, True) for hwnd in
+                                 sorted(winmgr.visible_top_levels() - before["windows"])]
+    entries, total = [], 0
+    for hwnd, is_new in roots:
+        if not hwnd:
+            continue
+        try:
+            root = automation.ElementFromHandle(hwnd)
+        except Exception:
+            continue
+        before_ids = set() if is_new else before["ids"]
+        fresh = new_items(before_ids, _new_under(root, before_ids, is_new))
+        total += len(fresh)
+        for props in fresh[:max(0, MAX_APPEARED - len(entries))]:
+            entries.append(describe(props, ref=remember(props, hwnd)))
+    return entries, total
+
+
+def top_level_count() -> int:
+    """How many top-level windows UI Automation sees (0: it sees nothing)."""
+    automation, _ = _load_uia()
+    root = automation.GetRootElement()
+    return int(root.FindAll(TREE_SCOPE_CHILDREN, automation.ControlViewCondition).Length)
+
+
 def _find_one(params: dict):
     index = int(params.get("index") or 0)
     found = _find_elements(params, index + 1)
     if len(found) <= index:
-        raise UiaError("no matching element found; try ui.tree or ui.find "
-                       "to see what is on screen")
+        raise UiaError("no matching element found")
     return found[index]
+
+
+# ---------------------------------------------------------------------------
+# refs: act on what was reported by its number
+# ---------------------------------------------------------------------------
+
+def ref_of(params: dict) -> int | None:
+    try:
+        return refs.ref_param(params.get("ref"))
+    except ValueError as exc:
+        raise UiaError(str(exc)) from None
+
+
+def remember(props: dict, window: int) -> int:
+    return refs.TABLE.add_element(props, window, control_type_name(props.get("control_type")))
+
+
+def ref_entry(ref: int) -> dict:
+    entry = refs.TABLE.get(ref)
+    if entry is None:
+        raise UiaError(f"unknown ref {ref}; refs come from ui.find, ui.tree, ui.element_at "
+                       f"screen.ocr and screen.find_image. Newest: {'; '.join(refs.TABLE.recent()) or 'none yet'}")
+    return entry
+
+
+def same_control(entry: dict, props: dict) -> bool:
+    """Same name and type: what survives an app re-creating a control (a
+    page reload gives web controls new runtime ids and often new ids)."""
+    return (props.get("name") or "") == entry["name"] \
+        and int(props.get("control_type") or 0) == int(entry["control_type"] or 0)
+
+
+RESOLVE_TRIES = 3           # a reloading page needs a moment to rebuild
+RESOLVE_GAP_S = 0.4
+NEAR_PX = 40                # a twin this close to where the control was
+
+
+def pick_twin(entry: dict, twins: list):
+    """The one re-created control among same-name same-type ``twins``:
+    the only one, the only one with the old automation id, or the only one
+    near the old spot. (element, props, how) or None when it is unclear."""
+    if len(twins) == 1:
+        return (*twins[0], "name and type")
+    if entry["automation_id"]:
+        same_id = [t for t in twins if (t[1].get("automation_id") or "") == entry["automation_id"]]
+        if len(same_id) == 1:
+            return (*same_id[0], "name, type and id")
+    if entry.get("rect"):
+        old = refs.center(entry["rect"])
+
+        def distance(twin):
+            point = refs.center(twin[1].get("rect") or {})
+            return abs(point["x"] - old["x"]) + abs(point["y"] - old["y"])
+        near = [t for t in twins if distance(t) <= NEAR_PX]
+        if len(near) == 1:
+            return (*near[0], "name, type and position")
+    return None
+
+
+def resolve(ref: int):
+    """(element, props, note) for an element ref, looked up afresh in its window.
+
+    Same runtime id: the very element. Else the control the app re-created
+    in its place (same name and type, told apart by id or position when
+    several share them), with a note; a reloading page gets a few short
+    retries. Else UiaError naming the newest refs.
+    """
+    entry = ref_entry(ref)
+    if entry["kind"] != "element":
+        raise UiaError(f"ref {ref} is OCR text {entry['text']!r}, not a control")
+    automation, _ = _load_uia()
+    window = entry["window"]
+    twins: list = []
+    for attempt in range(RESOLVE_TRIES):
+        if attempt:
+            time.sleep(RESOLVE_GAP_S)
+        if window:
+            from musegadget import winmgr
+            if not winmgr.is_window(window):
+                raise stale(ref, "its window has closed")
+            root = automation.ElementFromHandle(window)
+        else:
+            root = automation.GetRootElement()
+        twins = []
+        # not narrowed by name: the very element may have been renamed
+        for element, cached in _candidates(root, None, None, entry["control_type"], False):
+            try:
+                props = read(element, cached)
+            except Exception:
+                continue
+            if entry["runtime_id"] and props["runtime_id"] == entry["runtime_id"]:
+                refs.TABLE.touch(ref, props)
+                return element, props, None
+            if entry["name"] and same_control(entry, props):
+                twins.append((element, props))
+        picked = pick_twin(entry, twins)
+        if picked:
+            element, props, how = picked
+            refs.TABLE.touch(ref, props)
+            return element, props, f"the app re-created this control; matched it by {how}"
+        if twins or not entry["name"]:
+            break           # ambiguous, or nothing to match a new one by: waiting won't help
+    raise stale(ref, f"{len(twins)} controls look like it" if twins
+                else "it is gone" if entry["name"] else "it is gone and has no name to match")
+
+
+def stale(ref: int, why: str) -> UiaError:
+    return UiaError(f"ref {ref} no longer resolves ({why}); find it again with ui.find. "
+                    f"Newest refs: {'; '.join(refs.TABLE.recent())}")
+
+
+def name_warning(wanted, props: dict) -> str | None:
+    """ref plus name: act anyway, but say so when the name no longer fits."""
+    if not wanted or str(wanted).lower() in (props.get("name") or "").lower():
+        return None
+    return f"ref's element is now named {props.get('name')!r}, not {wanted!r}; acted on it anyway"
+
+
+def ref_point(ref: int) -> tuple[int, int]:
+    """Where to click a ref now: an element's live center (it must be on
+    screen and enabled), or the screen box OCR read the text in."""
+    entry = ref_entry(ref)
+    if entry["kind"] == "text":
+        point = refs.center(entry["rect"])
+        return point["x"], point["y"]
+    _element, props, _note = resolve(ref)
+    if props["offscreen"]:
+        raise UiaError(f"ref {ref} is offscreen; scroll_into_view it first")
+    if not props["enabled"]:
+        raise UiaError(f"ref {ref} ({props['name']!r}) is disabled")
+    point = serialize_element(props)["center"]
+    return point["x"], point["y"]
 
 
 def _pattern(element, pattern_id, interface_name):
@@ -378,6 +961,7 @@ def _send_input(events: list) -> None:
 
     array = (_Input * len(events))()
     for i, (kind, fields) in enumerate(events):
+        fields = with_scan_code(kind, fields, _scan_code)
         array[i].type = 0 if kind == "mouse" else 1
         target = array[i].mi if kind == "mouse" else array[i].ki
         for key, value in fields.items():
@@ -389,197 +973,253 @@ def _send_input(events: list) -> None:
                        "target window runs elevated)")
 
 
+def with_scan_code(kind: str, fields: dict, scan) -> dict:
+    """Key events also carry the hardware scan code: games reading raw or
+    DirectInput keyboard input ignore the virtual-key code alone."""
+    if kind != "key" or fields.get("wScan") or not fields.get("wVk") \
+            or fields.get("dwFlags", 0) & KEYEVENTF_UNICODE:
+        return fields
+    return {**fields, "wScan": scan(fields["wVk"])}
+
+
+_scan_codes: dict[int, int] = {}
+
+
+def _scan_code(vk: int) -> int:
+    if vk not in _scan_codes:
+        import ctypes
+        _scan_codes[vk] = ctypes.windll.user32.MapVirtualKeyW(vk, 0) & 0xFF  # MAPVK_VK_TO_VSC
+    return _scan_codes[vk]
+
+
+HOVER_S = 0.05          # cursor rests on the target before pressing (hover menus, tooltips)
+PRESS_S = 0.03          # button held: some apps ignore a press and release in one instant
+DOUBLE_GAP_S = 0.06     # between the clicks of a double click, well inside its time limit
+
+
+def paced_clicks(send, down_event, up_event, count: int, sleep=None) -> None:
+    """Press and release ``count`` times like a hand: held a moment, with a
+    short gap between clicks. The cursor is already on the target."""
+    sleep = sleep or time.sleep
+    sleep(HOVER_S)
+    for turn in range(count):
+        if turn:
+            sleep(DOUBLE_GAP_S)
+        send([down_event])
+        sleep(PRESS_S)
+        send([up_event])
+
+
+def _cursor_at(user32) -> tuple[int, int]:
+    import ctypes
+    from ctypes import wintypes
+    point = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+
 def _mouse_click(x: int, y: int, double: bool = False,
                  button: str = "left") -> None:
+    """Put the cursor on (x, y), check it got there, then click, paced."""
     import ctypes
     user32 = ctypes.windll.user32
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.05)
-    down, up = (0x0002, 0x0004) if button == "left" else (0x0008, 0x0010)
-    events = []
-    for _ in range(2 if double else 1):
-        events += [("mouse", {"dwFlags": down}), ("mouse", {"dwFlags": up})]
-    _send_input(events)
+    x, y = int(x), int(y)
+    for _ in range(3):
+        user32.SetCursorPos(x, y)
+        time.sleep(0.02)
+        at = _cursor_at(user32)
+        if abs(at[0] - x) <= 1 and abs(at[1] - y) <= 1:
+            break
+    else:
+        raise UiaError(f"the cursor would not move to ({x}, {y}); it is at {at} "
+                       "(a window running elevated, or a full-screen app, may hold it)")
+    flags = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
+    down, up = flags.get(button, flags["left"])
+    paced_clicks(_send_input, ("mouse", {"dwFlags": down}), ("mouse", {"dwFlags": up}),
+                 2 if double else 1)
 
 
-def _type_text(text: str) -> None:
+MODIFIER_VKS = (0x10, 0x11, 0x12, 0x5B, 0x5C)       # shift, ctrl, alt, left/right win
+MODIFIER_NAMES = {0x10: "shift", 0x11: "ctrl", 0x12: "alt", 0x5B: "win", 0x5C: "win"}
+
+
+def release_modifiers(is_down=None, send=None) -> list[str]:
+    """Let go of shift/ctrl/alt/win left held down (by a stopped run or a
+    stuck key): typed text would turn into shortcuts and a click into a
+    ctrl-click. Names of what was released."""
+    if is_down is None:
+        if os.name != "nt":
+            return []
+        import ctypes
+        state = ctypes.windll.user32.GetAsyncKeyState
+        is_down = lambda vk: bool(state(vk) & 0x8000)   # noqa: E731
+    send = send or _send_input
+    held = [vk for vk in MODIFIER_VKS if is_down(vk)]
+    if held:
+        send([("key", {"wVk": vk, "dwFlags": KEYEVENTF_KEYUP
+                       | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0)}) for vk in held])
+    return sorted({MODIFIER_NAMES[vk] for vk in held})
+
+
+def text_key_events(text: str) -> list:
+    """SendInput key events typing text: Unicode units, Enter for newlines."""
     events = []
     for unit, _surrogate in unicode_events(text):
         if unit == 0x0D:
             events += [("key", {"wVk": 0x0D}),
-                       ("key", {"wVk": 0x0D, "dwFlags": 0x0002})]
+                       ("key", {"wVk": 0x0D, "dwFlags": KEYEVENTF_KEYUP})]
         else:
-            events += [("key", {"wScan": unit, "dwFlags": 0x0004}),
-                       ("key", {"wScan": unit, "dwFlags": 0x0004 | 0x0002})]
-    # SendInput in chunks; very long single calls can drop events.
-    for i in range(0, len(events), 200):
-        _send_input(events[i:i + 200])
+            events += [("key", {"wScan": unit, "dwFlags": KEYEVENTF_UNICODE}),
+                       ("key", {"wScan": unit,
+                                "dwFlags": KEYEVENTF_UNICODE | KEYEVENTF_KEYUP})]
+    return events
+
+
+def combo_key_events(vks: list[int]) -> list:
+    """Press the keys in order, release in reverse; extended keys flagged."""
+    def event(vk, up):
+        flags = (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0) \
+            | (KEYEVENTF_KEYUP if up else 0)
+        return ("key", {"wVk": vk, "dwFlags": flags})
+    return [event(vk, False) for vk in vks] + \
+        [event(vk, True) for vk in reversed(vks)]
+
+
+TYPE_CHUNK = 32         # events (16 characters) per SendInput call
+TYPE_GAP_S = 0.004      # between chunks: browsers and remote apps drop a flood of keys
+
+
+def _type_text(text: str, sleep=None, send=None) -> None:
+    sleep, send = sleep or time.sleep, send or _send_input
+    events = text_key_events(text)
+    # Even chunk size keeps each key's down/up pair together.
+    for i in range(0, len(events), TYPE_CHUNK):
+        if i:
+            sleep(TYPE_GAP_S)
+        send(events[i:i + TYPE_CHUNK])
 
 
 def _press_keys(vks: list[int]) -> None:
-    events = [("key", {"wVk": vk}) for vk in vks]
-    events += [("key", {"wVk": vk, "dwFlags": 0x0002})
-               for vk in reversed(vks)]
-    _send_input(events)
+    _send_input(combo_key_events(vks))
 
 
 # ---------------------------------------------------------------------------
 # ui.* operations
 # ---------------------------------------------------------------------------
 
-def ui_windows(params: dict) -> dict:
-    return {"windows": _top_windows()}
-
-
-def ui_focus_window(params: dict) -> dict:
-    title = params.get("title") or params.get("name")
-    if not title:
-        raise UiaError("title is required")
-    import ctypes
-    user32 = ctypes.windll.user32
-    for window in _top_windows():
-        if title.lower() in (window["name"] or "").lower():
-            hwnd = window["hwnd"]
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
-            time.sleep(0.2)
-            window["foreground"] = _foreground_hwnd() == hwnd
-            return {"focused": window}
-    raise UiaError(f"no top-level window with title containing {title!r}")
-
-
 def ui_tree(params: dict) -> dict:
     depth = min(int(params.get("depth") or 4), MAX_TREE_DEPTH)
     limit = min(int(params.get("limit") or 300), MAX_TREE_NODES)
     include_offscreen = bool(params.get("include_offscreen"))
-    automation, _ = _load_uia()
-    walker = automation.ControlViewWalker
     count = [0]
     truncated = [False]
+    seen: set = set()
+    ref = ref_of(params)
 
-    def build(element, level):
+    def build(element, props, level):
         count[0] += 1
-        props = _props(element)
+        if props["runtime_id"]:
+            seen.add(props["runtime_id"])
         children = []
         if level < depth:
-            child = walker.GetFirstChildElement(element)
-            while child:
+            for child, cached in _children(element):
                 if count[0] >= limit:
                     truncated[0] = True
                     break
                 try:
-                    child_props_offscreen = bool(child.CurrentIsOffscreen)
+                    child_props = read(child, cached)
                 except Exception:
-                    child_props_offscreen = False
-                if include_offscreen or not child_props_offscreen:
-                    children.append(build(child, level + 1))
-                child = walker.GetNextSiblingElement(child)
-        return serialize_element(props, children)
+                    continue        # gone mid-walk
+                if child_props["runtime_id"] in seen and child_props["runtime_id"]:
+                    continue        # a provider looping back to an ancestor
+                if include_offscreen or not child_props["offscreen"]:
+                    children.append(build(child, child_props, level + 1))
+        return describe(props, children, remember(props, window))
 
-    tree = build(_root_for(params), 0)
+    if ref is not None:
+        root, props, _note = resolve(ref)
+        window = ref_entry(ref)["window"]
+    else:
+        if any(params.get(k) for k in ("name", "automation_id", "control_type", "class_name")):
+            root, props = _find_one(params)
+            window = _window_hwnd(params)
+        else:
+            root, window = _root_for(params)
+            root, cached = _cached(root)
+            props = read(root, cached)
+    tree = build(root, props, 0)
     return {"tree": tree, "nodes": count[0], "truncated": truncated[0]}
+
+
+def _focused_element():
+    """(element, props, window) of the element with keyboard focus."""
+    automation, _ = _load_uia()
+    try:
+        element = automation.GetFocusedElement()
+    except Exception as exc:
+        raise UiaError(f"could not read the focused element: {exc}") from None
+    if not element:
+        raise UiaError("no element has keyboard focus")
+    element, cached = _cached(element)
+    props = read(element, cached)
+    props["focused"] = True
+    import ctypes
+    return element, props, ctypes.windll.user32.GetForegroundWindow() or 0
 
 
 def ui_find(params: dict) -> dict:
     limit = min(int(params.get("limit") or 20), MAX_FIND_MATCHES)
-    found = _find_elements(params, limit)
-    return {"matches": [serialize_element(props) for _el, props in found],
-            "count": len(found)}
+    action = str(params.get("action") or "").strip().lower()
+    if params.get("focused"):
+        element, props, window = _focused_element()
+        found = [(element, props)]
+    else:
+        found = _find_elements(params, limit, not params.get("include_offscreen"), action,
+                               require_criteria=False)
+        window = _window_hwnd(params) if found else 0
+    entries = []
+    for element, props in found:
+        entry = describe(props, ref=remember(props, window))
+        parent = _parent_summary(element)
+        if parent:
+            entry["parent"] = parent
+        entries.append(entry)
+    out = {"matches": entries, "count": len(entries)}
+    if len(entries) >= limit and not params.get("focused"):
+        out["more"] = True
+    note = _background_note(params)
+    if note:
+        out["note"] = note
+    return out
 
 
-def ui_click(params: dict) -> dict:
-    element, props = _find_one(params)
-    method = (params.get("method") or "auto").lower()
-    entry = serialize_element(props)
-    if method in ("auto", "invoke"):
-        invoke = _pattern(element, PATTERN_INVOKE, "IUIAutomationInvokePattern")
-        if invoke is not None:
-            invoke.Invoke()
-            return {"clicked": entry, "method": "invoke"}
-        select = _pattern(element, PATTERN_SELECTION_ITEM,
-                          "IUIAutomationSelectionItemPattern")
-        if select is not None:
-            select.Select()
-            return {"clicked": entry, "method": "select"}
-        toggle = _pattern(element, PATTERN_TOGGLE, "IUIAutomationTogglePattern")
-        if toggle is not None:
-            toggle.Toggle()
-            return {"clicked": entry, "method": "toggle"}
-        if method == "invoke":
-            raise UiaError("element has no Invoke/Select/Toggle pattern; "
-                           "use method=mouse")
-    if props["offscreen"]:
-        raise UiaError("element is offscreen; scroll it into view first")
-    center = entry["center"]
-    _mouse_click(center["x"], center["y"],
-                 double=bool(params.get("double")),
-                 button=(params.get("button") or "left").lower())
-    return {"clicked": entry, "method": "mouse"}
+def supports(props: dict, action: str) -> bool:
+    """Can ui.act do ``action`` to an element with these props? (Always true for no action.)"""
+    if not action or action in BASIC_ACTIONS:
+        return True
+    return action in props.get("actions", ())
 
 
-def ui_type(params: dict) -> dict:
-    text = params.get("text")
-    if not isinstance(text, str) or text == "":
-        raise UiaError("text is required")
-    if len(text) > MAX_TEXT_CHARS:
-        raise UiaError(f"text too long (max {MAX_TEXT_CHARS} chars)")
-    entry = None
-    if params.get("name") or params.get("automation_id") \
-            or params.get("control_type"):
-        element, props = _find_one(params)
-        entry = serialize_element(props)
-        if (params.get("via") or "").lower() == "value":
-            value = _pattern(element, PATTERN_VALUE,
-                             "IUIAutomationValuePattern")
-            if value is None or value.CurrentIsReadOnly:
-                raise UiaError("element has no writable Value pattern; "
-                               "drop via=value to type with the keyboard")
-            value.SetValue(text)
-            return {"typed": len(text), "method": "value", "element": entry}
-        try:
-            element.SetFocus()
-        except Exception as exc:
-            raise UiaError(f"could not focus element: {exc}")
-        time.sleep(0.1)
-    _type_text(text)
-    return {"typed": len(text), "method": "keyboard", "element": entry}
+def describe(props: dict, children: list | None = None, ref: int | None = None) -> dict:
+    """serialize_element plus its ref, what ui.act can do with it and its state."""
+    entry = serialize_element(props, children)
+    if ref is not None:
+        entry = {"ref": ref, **entry}
+    entry["actions"] = list(props.get("actions") or ["click", "focus"])
+    if "toggle" in props:
+        entry["toggle"] = props["toggle"]
+    if "range" in props:
+        entry["range"] = props["range"]
+    if "value" in props and not props.get("password"):
+        entry["value"] = unix_lines(props["value"])[:200]
+    if props.get("focused"):
+        entry["focused"] = True
+    return entry
 
 
-def ui_key(params: dict) -> dict:
-    combo = params.get("keys") or params.get("key")
-    vks = parse_key_combo(combo)
-    _press_keys(vks)
-    return {"pressed": combo}
+def unix_lines(text: str) -> str:
+    """Controls report \\r\\n or a bare \\r (RichEdit); the wire uses \\n."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def ui_text(params: dict) -> dict:
-    element, props = _find_one(params)
-    entry = serialize_element(props)
-    value = _pattern(element, PATTERN_VALUE, "IUIAutomationValuePattern")
-    if value is not None and value.CurrentValue:
-        return {"text": value.CurrentValue, "source": "value",
-                "element": entry}
-    text_pattern = _pattern(element, PATTERN_TEXT,
-                            "IUIAutomationTextPattern")
-    if text_pattern is not None:
-        try:
-            text = text_pattern.DocumentRange.GetText(-1)
-        except Exception:
-            text = ""
-        if text:
-            return {"text": text[:MAX_TEXT_CHARS], "source": "text",
-                    "element": entry}
-    return {"text": props["name"], "source": "name", "element": entry}
-
-
-OPERATIONS = {
-    "ui.windows": ui_windows,
-    "ui.focus_window": ui_focus_window,
-    "ui.tree": ui_tree,
-    "ui.find": ui_find,
-    "ui.click": ui_click,
-    "ui.type": ui_type,
-    "ui.key": ui_key,
-    "ui.text": ui_text,
-}
+OPERATIONS = {"ui.tree": ui_tree, "ui.find": ui_find}

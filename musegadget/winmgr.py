@@ -1,0 +1,406 @@
+"""``ui.window``: minimize, maximize, restore, close, move, resize, pin.
+
+Plain Win32 (EnumWindows / ShowWindow / SetWindowPos), no UI Automation,
+so it works without comtypes and on windows whose UIA tree is empty.
+``find_windows`` is shared with ``screen.capture`` and ``ui.*``.
+"""
+
+from __future__ import annotations
+
+import functools
+import os
+import time
+
+STATES = {"minimize": 6, "maximize": 3, "restore": 9}   # SW_* for ShowWindow
+ACTIONS = ("focus", "minimize", "maximize", "restore", "close", "move", "topmost", "untopmost")
+_WM_CLOSE = 0x0010
+_SWP_NOSIZE, _SWP_NOMOVE, _SWP_NOZORDER, _SWP_NOACTIVATE = 0x1, 0x2, 0x4, 0x10
+_HWND_TOPMOST, _HWND_NOTOPMOST = -1, -2
+_GWL_EXSTYLE, _WS_EX_TOPMOST = -20, 0x8
+
+SPECS = {
+    "ui.windows": {
+        "description": "List visible app windows: hwnd, title, pid, exe, class_name, state, visible rect (null when minimized), topmost, foreground.",
+        "required": {},
+        "optional": {},
+    },
+    "ui.window": {
+        "description": (
+            "Change a top-level window found by title substring (or hwnd): "
+            "focus (bring to front), minimize, maximize, restore, close (asks "
+            "politely, like the X button), move (x/y and/or width/height of the "
+            "visible frame, virtual-desktop pixels), topmost, untopmost."
+        ),
+        "required": {
+            "action": {"type": "string", "description": "focus/minimize/maximize/restore/close/move/topmost/untopmost."},
+        },
+        "optional": {
+            "title": {"type": "string", "description": "Window title substring (case-insensitive)."},
+            "hwnd": {"type": "integer", "description": "Exact window handle, e.g. from ui.windows."},
+            "x": {"type": "integer", "description": "move: new left edge."},
+            "y": {"type": "integer", "description": "move: new top edge."},
+            "width": {"type": "integer", "description": "move: new width."},
+            "height": {"type": "integer", "description": "move: new height."},
+        },
+    },
+}
+
+
+class WindowError(Exception):
+    """A ui.window command could not be carried out."""
+
+
+# Shell surfaces that are windows but not apps: taskbar, desktop.
+SHELL_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"})
+
+
+def as_hwnd(value) -> int | None:
+    """An hwnd given as a number, or a title that is all digits; else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def match_windows(windows: list[dict], title=None, hwnd=None) -> list[dict]:
+    """Windows matching an exact hwnd, else a title substring; foreground first.
+
+    A title that is all digits is taken as an hwnd, so callers can pass
+    the hwnd from ui.windows anywhere a title goes.
+    """
+    hwnd = hwnd or as_hwnd(title)
+    if hwnd:
+        try:
+            hwnd = int(hwnd)
+        except (TypeError, ValueError):
+            raise WindowError("hwnd must be an integer") from None
+        return [w for w in windows if w["hwnd"] == hwnd]
+    if not isinstance(title, str) or not title.strip():
+        raise WindowError("give title or hwnd")
+    needle = title.strip().lower()
+    found = [w for w in windows if needle in w["title"].lower()]
+    return sorted(found, key=lambda w: not w["foreground"])
+
+
+def visible_to_outer(x: int, y: int, width: int, height: int,
+                     outer: dict, visible: dict) -> tuple[int, int, int, int]:
+    """SetWindowPos args that put the visible frame at x/y/width/height.
+
+    Windows 10/11 windows carry invisible resize borders (~7 px left,
+    right, bottom); SetWindowPos takes the outer rect including them.
+    """
+    left = visible["left"] - outer["left"]
+    top = visible["top"] - outer["top"]
+    right = outer["right"] - visible["right"]
+    bottom = outer["bottom"] - visible["bottom"]
+    return x - left, y - top, width + left + right, height + top + bottom
+
+
+def move_args(rect: dict, params: dict) -> tuple[int, int, int, int, int]:
+    """(x, y, width, height, SWP flags) for SetWindowPos from a move request."""
+    keys = ("x", "y", "width", "height")
+    given = {k: int(params[k]) for k in keys if params.get(k) is not None}
+    if not given:
+        raise WindowError("move needs x/y and/or width/height")
+    if given.get("width", 1) <= 0 or given.get("height", 1) <= 0:
+        raise WindowError("width and height must be positive")
+    flags = _SWP_NOZORDER | _SWP_NOACTIVATE
+    if "x" not in given and "y" not in given:
+        flags |= _SWP_NOMOVE
+    if "width" not in given and "height" not in given:
+        flags |= _SWP_NOSIZE
+    return (given.get("x", rect["left"]), given.get("y", rect["top"]),
+            given.get("width", rect["right"] - rect["left"]),
+            given.get("height", rect["bottom"] - rect["top"]), flags)
+
+
+@functools.lru_cache(maxsize=1)
+def _user32():
+    if os.name != "nt":
+        raise WindowError("ui.window needs Windows; this daemon is not running on Windows")
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    hwnd = wintypes.HWND
+    user32.GetWindowTextLengthW.argtypes = [hwnd]
+    user32.GetWindowTextW.argtypes = [hwnd, wintypes.LPWSTR, ctypes.c_int]
+    user32.IsWindowVisible.argtypes = [hwnd]
+    user32.IsIconic.argtypes = [hwnd]
+    user32.IsZoomed.argtypes = [hwnd]
+    user32.GetWindowRect.argtypes = [hwnd, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowThreadProcessId.argtypes = [hwnd, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetForegroundWindow.restype = hwnd
+    user32.ShowWindow.argtypes = [hwnd, ctypes.c_int]
+    user32.PostMessageW.argtypes = [hwnd, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SetWindowPos.argtypes = [hwnd, hwnd, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.GetWindowLongW.argtypes = [hwnd, ctypes.c_int]
+    user32.IsWindow.argtypes = [hwnd]
+    user32.GetClassNameW.argtypes = [hwnd, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetAncestor.argtypes = [hwnd, wintypes.UINT]
+    user32.GetAncestor.restype = hwnd
+    return ctypes, wintypes, user32
+
+
+def _exe_name(ctypes, wintypes, pid: int) -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return ""
+        return os.path.basename(buffer.value)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _outer_rect(ctypes, wintypes, user32, hwnd: int) -> dict:
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    return {"left": rect.left, "top": rect.top, "right": rect.right, "bottom": rect.bottom}
+
+
+def visible_rect(hwnd: int) -> dict | None:
+    """A top-level window's visible frame, or None if hwnd is not top-level."""
+    ctypes, wintypes, user32 = _user32()
+    if not hwnd or user32.GetAncestor(hwnd, 2) != hwnd:   # GA_ROOT
+        return None
+    rect = wintypes.RECT()
+    if not _dwm_attr(ctypes, hwnd, 9, rect):
+        return None
+    return {"left": rect.left, "top": rect.top, "right": rect.right, "bottom": rect.bottom}
+
+
+def _dwm_attr(ctypes, hwnd: int, attribute: int, out) -> bool:
+    try:
+        dwm = ctypes.WinDLL("dwmapi")
+    except OSError:
+        return False
+    return dwm.DwmGetWindowAttribute(ctypes.c_void_p(hwnd), attribute,
+                                     ctypes.byref(out), ctypes.sizeof(out)) == 0
+
+
+def _is_cloaked(ctypes, wintypes, hwnd: int) -> bool:
+    """Suspended UWP windows and other desktops' windows are 'visible' but cloaked."""
+    cloaked = wintypes.DWORD()
+    return _dwm_attr(ctypes, hwnd, 14, cloaked) and bool(cloaked.value)  # DWMWA_CLOAKED
+
+
+def _describe(ctypes, wintypes, user32, hwnd: int, foreground: int) -> dict:
+    length = user32.GetWindowTextLengthW(hwnd)
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buffer, length + 1)
+    class_name = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, class_name, 256)
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    state = ("minimized" if user32.IsIconic(hwnd)
+             else "maximized" if user32.IsZoomed(hwnd) else "normal")
+    box = None
+    if state != "minimized":            # a minimized window sits at -32000
+        rect = wintypes.RECT()
+        # The visible frame, without Windows 10/11's invisible resize borders
+        # (which make a maximized window start at -8 or -11).
+        if _dwm_attr(ctypes, hwnd, 9, rect):   # DWMWA_EXTENDED_FRAME_BOUNDS
+            box = {"left": rect.left, "top": rect.top, "right": rect.right, "bottom": rect.bottom}
+        else:
+            box = _outer_rect(ctypes, wintypes, user32, hwnd)
+    return {"hwnd": hwnd, "title": buffer.value, "pid": pid.value,
+            "exe": _exe_name(ctypes, wintypes, pid.value),
+            "class_name": class_name.value, "state": state, "rect": box,
+            "topmost": bool(user32.GetWindowLongW(hwnd, _GWL_EXSTYLE) & _WS_EX_TOPMOST),
+            "foreground": hwnd == foreground}
+
+
+def list_windows() -> list[dict]:
+    """Visible, uncloaked top-level app windows with a title, in Z order."""
+    ctypes, wintypes, user32 = _user32()
+    foreground = user32.GetForegroundWindow() or 0
+    handles: list[int] = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def collect(hwnd, _lparam):
+        if hwnd and user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd):
+            handles.append(hwnd)
+        return True
+
+    user32.EnumWindows(callback_type(collect), 0)
+    windows = [_describe(ctypes, wintypes, user32, h, foreground) for h in handles
+               if not _is_cloaked(ctypes, wintypes, h)]
+    return [w for w in windows if w["class_name"] not in SHELL_CLASSES]
+
+
+def visible_top_levels() -> set[int]:
+    """Every visible, uncloaked top-level window, titled or not (menus and popups too)."""
+    ctypes, wintypes, user32 = _user32()
+    handles: set[int] = set()
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def collect(hwnd, _lparam):
+        if hwnd and user32.IsWindowVisible(hwnd) and not _is_cloaked(ctypes, wintypes, hwnd):
+            handles.add(int(hwnd))
+        return True
+
+    user32.EnumWindows(callback_type(collect), 0)
+    return handles
+
+
+def describe(hwnd: int) -> dict | None:
+    """One window's current description, or None if it is gone."""
+    ctypes, wintypes, user32 = _user32()
+    if not user32.IsWindow(hwnd):
+        return None
+    return _describe(ctypes, wintypes, user32, hwnd, user32.GetForegroundWindow() or 0)
+
+
+def root_window(hwnd: int) -> int:
+    """The top-level window ``hwnd`` belongs to (itself when top-level)."""
+    _ctypes, _wintypes, user32 = _user32()
+    return int(user32.GetAncestor(hwnd, 2) or hwnd)    # GA_ROOT
+
+
+def is_window(hwnd: int) -> bool:
+    _ctypes, _wintypes, user32 = _user32()
+    return bool(user32.IsWindow(hwnd))
+
+
+def check_in_front(title) -> None:
+    """WindowError unless the window named by title/hwnd is the foreground one."""
+    _ctypes, _wintypes, user32 = _user32()
+    wanted = find_window({"title": title})
+    hwnd = user32.GetForegroundWindow()
+    foreground = root_window(hwnd) if hwnd else 0
+    if wanted["hwnd"] != foreground:
+        now = describe(foreground) if foreground else None
+        shown = f" (in front: {now['title']!r})" if now else ""
+        raise WindowError(f"window {wanted['title']!r} is not in front{shown}")
+
+
+def ui_windows(params: dict) -> dict:
+    return {"windows": list_windows()}
+
+
+def focus(window: dict) -> dict:
+    """Restore if minimized and bring to the foreground; the fresh
+    description, with ``foreground`` saying whether it really came forward."""
+    ctypes, wintypes, user32 = _user32()
+    hwnd = window["hwnd"]
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, STATES["restore"])
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    in_front = lambda: root_window(user32.GetForegroundWindow() or 0) == hwnd  # noqa: E731
+    for attempt in FOCUS_ATTEMPTS:
+        attempt(ctypes, user32, hwnd)
+        time.sleep(0.1)
+        if in_front():
+            break
+    time.sleep(0.1)
+    out = dict(describe(hwnd) or window)
+    out["foreground"] = in_front()
+    if not out["foreground"]:
+        out["note"] = ("Windows kept another window in front (foreground lock); "
+                       "clicking on this window brings it forward")
+    return out
+
+
+def _plain(ctypes, user32, hwnd) -> None:
+    user32.SetForegroundWindow(hwnd)
+
+
+def _after_alt(ctypes, user32, hwnd) -> None:
+    # Foreground lock: the process that last got input may take the
+    # foreground, so send input (an Alt tap) and try again.
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.keybd_event(0x12, 0, 2, 0)
+    user32.SetForegroundWindow(hwnd)
+
+
+def _attached(ctypes, user32, hwnd) -> None:
+    # Share input state with the foreground window's thread for the call.
+    kernel32 = ctypes.windll.kernel32
+    mine = kernel32.GetCurrentThreadId()
+    theirs = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    attached = bool(theirs and theirs != mine and user32.AttachThreadInput(mine, theirs, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(mine, theirs, False)
+
+
+FOCUS_ATTEMPTS = (_plain, _after_alt, _attached)
+
+
+def find_windows(title=None, hwnd=None) -> list[dict]:
+    return match_windows(list_windows(), title, hwnd)
+
+
+def find_window(params: dict) -> dict:
+    title = params.get("title") or params.get("window") or params.get("name")
+    found = find_windows(title, params.get("hwnd"))
+    if not found:
+        what = f"hwnd {params['hwnd']}" if params.get("hwnd") else f"title containing {title!r}"
+        raise WindowError(f"no visible window with {what}")
+    return found[0]
+
+
+def wait_closed(hwnd: int, pid: int, seconds: float = 3.0) -> tuple[bool, dict | None]:
+    """(closed, the program's other window such as 'Save changes?' if open)."""
+    ctypes, _wintypes, user32 = _user32()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not user32.IsWindow(hwnd):
+            return True, None
+        time.sleep(0.2)
+    others = [w for w in list_windows() if w["pid"] == pid and w["hwnd"] != hwnd]
+    return False, (others[0] if others else None)
+
+
+def ui_window(params: dict) -> dict:
+    action = (params.get("action") or "").lower()
+    if action not in ACTIONS:
+        raise WindowError(f"action must be one of {', '.join(ACTIONS)}")
+    window = find_window(params)
+    ctypes, wintypes, user32 = _user32()
+    hwnd = window["hwnd"]
+    if action == "focus":
+        return {"window": focus(window), "action": action}
+    if action in STATES:
+        user32.ShowWindow(hwnd, STATES[action])
+    elif action == "close":
+        if not user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0):
+            raise WindowError(f"could not close window (error {ctypes.get_last_error()})")
+        closed, dialog = wait_closed(hwnd, window["pid"])
+        result = {"window": window, "action": action, "closed": closed}
+        if dialog is not None:
+            result["dialog"] = dialog       # e.g. "Save changes?"
+        return result
+    elif action == "move":
+        if window["state"] != "normal":
+            user32.ShowWindow(hwnd, STATES["restore"])
+            window = _describe(ctypes, wintypes, user32, hwnd, 0)
+        x, y, width, height, flags = move_args(window["rect"], params)
+        x, y, width, height = visible_to_outer(
+            x, y, width, height, _outer_rect(ctypes, wintypes, user32, hwnd), window["rect"])
+        if not user32.SetWindowPos(hwnd, None, x, y, width, height, flags):
+            raise WindowError(f"SetWindowPos failed (error {ctypes.get_last_error()}); "
+                              "elevated windows need an elevated daemon")
+    else:
+        after = _HWND_TOPMOST if action == "topmost" else _HWND_NOTOPMOST
+        if not user32.SetWindowPos(hwnd, after, 0, 0, 0, 0,
+                                   _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE):
+            raise WindowError(f"SetWindowPos failed (error {ctypes.get_last_error()})")
+    time.sleep(0.15)
+    foreground = user32.GetForegroundWindow() or 0
+    return {"window": _describe(ctypes, wintypes, user32, hwnd, foreground), "action": action}
+
+
+OPERATIONS = {"ui.window": ui_window, "ui.windows": ui_windows}

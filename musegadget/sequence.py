@@ -1,0 +1,387 @@
+"""``input.sequence``: many mouse/keyboard steps in one command.
+
+One round trip to Muse takes seconds; a sequence runs its steps back to
+back on the PC with exact gaps, so "press W three times 200 ms apart,
+then click" is one call. ``trigger.start`` runs the same steps when its
+condition fires, so both share this parser and runner.
+
+Steps are an array of objects, each ``{"do": ..., ...}``:
+
+- click / double / right / middle / move / down / up / drag / scroll:
+  x, y (screen pixels; in a trigger they default to the matched point),
+  button, end_x/end_y (drag), dx/dy (scroll notches, or drag offset)
+- move_by: dx, dy relative motion (games turn it into camera moves)
+- key: keys combo ("space", "ctrl+s"); key_down / key_up hold or release
+- type: text
+- wait: ms
+
+A pointer step may name its target by ``ref`` (from ui.find/ui.tree/
+screen.ocr) instead of x/y, and a drag where it ends by ``to_ref``: the element is looked up again right before
+the step, so a control that moved is still hit and one that is gone,
+hidden or disabled stops the sequence. Any step may add ``window``: it
+runs only while that window is in front, else the sequence stops. Any
+step may add ``repeat`` (times) and ``gap_ms`` (pause between repeats). The whole list is checked before anything is sent, and keys or
+buttons still held when it ends (finished, failed or stopped) are
+released, so a failed sequence never leaves a key stuck down.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from musegadget import raw_input, refs, uia, winmgr
+from musegadget.raw_input import InputError
+
+MAX_STEPS = 100
+MAX_REPEAT = 1000
+MAX_ACTIONS = 2000
+MAX_TOTAL_WAIT_MS = 600_000
+
+MOUSE = ("click", "double", "right", "middle", "move", "move_by", "down", "up", "drag", "scroll")
+KEYS = ("key", "key_down", "key_up")
+KINDS = MOUSE + KEYS + ("type", "wait")
+_COMMON = {"do", "repeat", "gap_ms", "window"}
+_FIELDS = {
+    **{kind: {"x", "y", "ref", "button"} for kind in MOUSE},
+    "drag": {"x", "y", "ref", "button", "end_x", "end_y", "to_ref", "dx", "dy"},
+    "scroll": {"x", "y", "ref", "dx", "dy"},
+    "move_by": {"dx", "dy"},
+    **{kind: {"keys"} for kind in KEYS},
+    "type": {"text"},
+    "wait": {"ms"},
+}
+_NEEDS_POINT = {"click", "double", "right", "middle", "move", "down", "up", "drag"}
+
+SPECS = {
+    "input.sequence": {
+        "description": (
+            "Run many mouse/keyboard steps back to back on the PC, with exact "
+            "gaps, in one call. steps is an array of objects with do = "
+            "click/double/right/middle/move/move_by/down/up/drag/scroll (x, y or ref, "
+            "button, end_x, end_y or to_ref, dx, dy), key/key_down/key_up (keys), type (text) or "
+            "wait (ms); any step may add repeat, gap_ms and window (runs only while "
+            "that window is in front). A run that stops returns completed=false, "
+            "stopped_at and error."
+        ),
+        "required": {
+            "steps": {"type": "array", "description": "Step objects, run in order."},
+        },
+        "optional": {
+            "scale": {"type": "number", "description": "screen.capture scale, if step x/y are image pixels."},
+            "origin_x": {"type": "integer", "description": "screen.capture origin.x."},
+            "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
+        },
+        "timeout_ms": MAX_TOTAL_WAIT_MS + 30_000,
+    },
+}
+
+
+def _int(step: dict, key: str, low: int, high: int, default: int, where: str) -> int:
+    value = step.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+        raise InputError(f"{where}: {key} must be a whole number")
+    value = int(value)
+    if not low <= value <= high:
+        raise InputError(f"{where}: {key} must be {low}..{high}")
+    return value
+
+
+def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = False) -> list[dict]:
+    """Validate the steps array into runnable dicts; InputError if any is bad.
+
+    Coordinates come back as screen pixels. With ``allow_match`` a pointer
+    step may leave out x/y: it then acts at the trigger's matched point.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise InputError("steps must be a non-empty array of step objects")
+    if len(raw) > MAX_STEPS:
+        raise InputError(f"too many steps ({len(raw)}, max {MAX_STEPS})")
+    steps, actions, waited = [], 0, 0
+    for index, step in enumerate(raw):
+        where = f"step {index}"
+        if not isinstance(step, dict):
+            raise InputError(f"{where}: must be an object like {{\"do\": \"click\"}}")
+        kind = str(step.get("do") or "").lower()
+        if kind not in KINDS:
+            raise InputError(f"{where}: do must be one of {', '.join(KINDS)}")
+        unknown = set(step) - _COMMON - _FIELDS[kind]
+        if unknown:
+            raise InputError(f"{where}: {kind} does not take {', '.join(sorted(unknown))} "
+                             f"(it takes {', '.join(sorted(_FIELDS[kind]))})")
+        repeat = _int(step, "repeat", 1, MAX_REPEAT, 1, where)
+        gap = _int(step, "gap_ms", 0, MAX_TOTAL_WAIT_MS, 0, where)
+        out = {"do": kind, "repeat": repeat, "gap_ms": gap}
+        if step.get("window") is not None:
+            window = str(step["window"]).strip()
+            if not window:
+                raise InputError(f"{where}: window must be a title or hwnd")
+            out["window"] = window
+        if kind in MOUSE:
+            out.update(_pointer(step, kind, scale, origin_x, origin_y, allow_match, where))
+        elif kind in KEYS:
+            out["vks"] = uia_keys(step.get("keys"), where)
+        elif kind == "type":
+            text = step.get("text")
+            if not isinstance(text, str) or not text:
+                raise InputError(f"{where}: type needs text")
+            if len(text) > uia.MAX_TEXT_CHARS:
+                raise InputError(f"{where}: text too long (max {uia.MAX_TEXT_CHARS} chars)")
+            out["text"] = text
+        else:
+            out["ms"] = _int(step, "ms", 0, MAX_TOTAL_WAIT_MS, 0, where)
+            waited += out["ms"] * repeat
+        actions += repeat
+        waited += gap * (repeat - 1)
+        steps.append(out)
+    if actions > MAX_ACTIONS:
+        raise InputError(f"too many actions in total ({actions}, max {MAX_ACTIONS})")
+    if waited > MAX_TOTAL_WAIT_MS:
+        raise InputError(f"waits add up to {waited} ms (max {MAX_TOTAL_WAIT_MS})")
+    return steps
+
+
+def uia_keys(combo, where: str) -> list[int]:
+    try:
+        return uia.parse_key_combo(combo)
+    except uia.UiaError as exc:
+        raise InputError(f"{where}: {exc}") from None
+
+
+def _pointer(step, kind, scale, origin_x, origin_y, allow_match, where) -> dict:
+    out = {"button": str(step.get("button") or "left").lower()}
+    if out["button"] not in ("left", "right", "middle"):
+        raise InputError(f"{where}: button must be left, right or middle")
+    has_x, has_y = step.get("x") is not None, step.get("y") is not None
+    if has_x != has_y:
+        raise InputError(f"{where}: give both x and y")
+    if step.get("ref") is not None:
+        if has_x:
+            raise InputError(f"{where}: give x/y or ref, not both")
+        try:
+            out["ref"] = refs.ref_param(step["ref"])
+        except ValueError as exc:
+            raise InputError(f"{where}: {exc}") from None
+    elif has_x:
+        out["x"], out["y"] = _point(step["x"], step["y"], scale, origin_x, origin_y, where)
+    elif kind in _NEEDS_POINT and not allow_match:
+        raise InputError(f"{where}: {kind} needs x and y (or ref)")
+    if kind == "drag":
+        if step.get("to_ref") is not None:
+            if step.get("end_x") is not None or step.get("dx") is not None:
+                raise InputError(f"{where}: give end_x/end_y, dx/dy or to_ref, one of them")
+            try:
+                out["to_ref"] = refs.ref_param(step["to_ref"])
+            except ValueError as exc:
+                raise InputError(f"{where}: to_ref: {exc}") from None
+        elif step.get("end_x") is not None or step.get("end_y") is not None:
+            out["end"] = _point(step.get("end_x"), step.get("end_y"), scale,
+                                origin_x, origin_y, where)
+        elif step.get("dx") is not None or step.get("dy") is not None:
+            out["offset"] = (_int(step, "dx", -100_000, 100_000, 0, where),
+                             _int(step, "dy", -100_000, 100_000, 0, where))
+        else:
+            raise InputError(f"{where}: drag needs end_x/end_y, dx/dy or to_ref")
+    if kind == "move_by":
+        out["dx"] = _int(step, "dx", -100_000, 100_000, 0, where)
+        out["dy"] = _int(step, "dy", -100_000, 100_000, 0, where)
+        if not out["dx"] and not out["dy"]:
+            raise InputError(f"{where}: move_by needs dx and/or dy")
+    if kind == "scroll":
+        out["dx"] = _int(step, "dx", -raw_input.MAX_SCROLL_NOTCHES, raw_input.MAX_SCROLL_NOTCHES, 0, where)
+        out["dy"] = _int(step, "dy", -raw_input.MAX_SCROLL_NOTCHES, raw_input.MAX_SCROLL_NOTCHES, 0, where)
+        if not out["dx"] and not out["dy"]:
+            raise InputError(f"{where}: scroll needs dy and/or dx")
+    return out
+
+
+def _point(x, y, scale, origin_x, origin_y, where) -> tuple[int, int]:
+    for value in (x, y):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise InputError(f"{where}: x/y must be numbers")
+    return raw_input.to_screen_point(x, y, scale, origin_x or 0, origin_y or 0)
+
+
+MAX_TIMES = 20      # per-repeat timestamps kept for one step
+
+
+def _locate(ref: int) -> tuple[int, int]:
+    try:
+        return uia.ref_point(ref)
+    except uia.UiaError as exc:
+        raise InputError(str(exc)) from None
+
+
+def _check_window(window: str) -> None:
+    try:
+        winmgr.check_in_front(window)
+    except winmgr.WindowError as exc:
+        raise InputError(str(exc)) from None
+
+
+def _precise_wait(stop: threading.Event, seconds: float) -> None:
+    """Sleep ``seconds`` accurately (Event.wait alone can overshoot by a
+    timer tick); returns early when ``stop`` is set."""
+    deadline = time.perf_counter() + seconds
+    while not stop.is_set():
+        left = deadline - time.perf_counter()
+        if left <= 0:
+            return
+        stop.wait(left - 0.002 if left > 0.004 else 0)
+        if left <= 0.004:
+            time.sleep(0)       # spin the last few ms
+
+
+class Runner:
+    """Sends parsed steps; remembers held keys/buttons so they can be released."""
+
+    def __init__(self, send=None, send_mouse=None, sleep=None,
+                 locate=None, check_window=None) -> None:
+        self.send = send or raw_input._send
+        self.send_mouse = send_mouse or raw_input.send_mouse
+        self.locate = locate or _locate
+        self.check_window = check_window or _check_window
+        self.held_keys: list[int] = []
+        self.held_buttons: list[str] = []
+        self.released: list[str] = []   # everything release() let go of
+        self.timeline: list[dict] = []   # last run: when each step started and ended
+        self.sent = 0                    # last run: actions sent, even when it failed
+        self._sleep = sleep
+
+    def run(self, steps: list[dict], match=None, stop: threading.Event | None = None) -> int:
+        """Run every step (``match`` is the point for steps without x/y); actions sent."""
+        stop = stop or threading.Event()
+        wait = self._sleep or (lambda seconds: _precise_wait(stop, seconds))
+        sent, began = 0, time.perf_counter()
+        self.timeline, self.sent = [], 0
+
+        def ms() -> float:
+            return round((time.perf_counter() - began) * 1000, 1)
+        try:
+            for index, step in enumerate(steps):
+                entry = {"step": index, "do": step["do"], "start_ms": ms()}
+                self.timeline.append(entry)
+                for turn in range(step["repeat"]):
+                    if stop.is_set():
+                        return sent
+                    if turn and step["gap_ms"]:
+                        wait(step["gap_ms"] / 1000)
+                        if stop.is_set():
+                            return sent
+                    try:
+                        if turn == 0:
+                            target = self._prepare(step, match)
+                        self._one(step, target, wait)
+                    except InputError as exc:
+                        entry.update(failed=True, error=str(exc), end_ms=ms())
+                        raise InputError(f"step {index} ({step['do']}): {exc}") from None
+                    sent += 1
+                    self.sent = sent
+                    if step["repeat"] > 1 and len(entry.setdefault("at_ms", [])) < MAX_TIMES:
+                        entry["at_ms"].append(ms())
+                entry["end_ms"] = ms()
+        finally:
+            self.release()
+        return sent
+
+    def _prepare(self, step: dict, match):
+        """Check the step's window is in front; the point its ref is at now."""
+        if step.get("window"):
+            self.check_window(step["window"])
+        if step.get("ref") is not None:
+            return self.locate(step["ref"])
+        return match
+
+    def _one(self, step: dict, match, wait) -> None:
+        kind = step["do"]
+        if kind == "wait":
+            wait(step["ms"] / 1000)
+        elif kind == "type":
+            try:
+                uia._type_text(step["text"])
+            except uia.UiaError as exc:
+                raise InputError(str(exc)) from None
+        elif kind in KEYS:
+            events = uia.combo_key_events(step["vks"])
+            half = len(step["vks"])
+            if kind == "key":
+                self.send(events)
+            elif kind == "key_down":
+                self.send(events[:half])
+                self.held_keys.extend(vk for vk in step["vks"] if vk not in self.held_keys)
+            else:
+                self.send(events[half:])
+                self.held_keys = [vk for vk in self.held_keys if vk not in step["vks"]]
+        else:
+            self._mouse(step, match)
+
+    def _mouse(self, step: dict, match) -> None:
+        kind = step["do"]
+        x, y = step.get("x"), step.get("y")
+        if x is None and match is not None:
+            x, y = match
+        if x is None and kind in _NEEDS_POINT:
+            raise InputError("no x/y and nothing matched to act on")
+        button = step["button"]
+        options = {"button": button}
+        if kind == "drag":
+            if step.get("to_ref") is not None:
+                end = self.locate(step["to_ref"])       # where the target is now
+            else:
+                end = step.get("end") or (x + step["offset"][0], y + step["offset"][1])
+            options.update(end_x=end[0], end_y=end[1])
+        elif kind in ("scroll", "move_by"):
+            options.update(dx=step["dx"], dy=step["dy"])
+            if kind == "move_by":
+                x = y = None        # relative: never jump to a point first
+        self.send_mouse(kind, x, y, **options)
+        if kind == "down" and button not in self.held_buttons:
+            self.held_buttons.append(button)
+        elif kind in ("up", "click", "double", "drag") and button in self.held_buttons:
+            self.held_buttons.remove(button)
+
+    def release(self) -> list[str]:
+        """Let go of everything still held; names of what was released."""
+        released = []
+        for vk in reversed(self.held_keys):
+            try:
+                self.send([("key", {"wVk": vk, "dwFlags": uia.KEYEVENTF_KEYUP
+                                    | (uia.KEYEVENTF_EXTENDEDKEY if vk in uia.EXTENDED_VKS else 0)})])
+                released.append(f"key 0x{vk:02X}")
+            except Exception:
+                pass
+        for button in self.held_buttons:
+            try:
+                self.send([("mouse", {"dwFlags": raw_input._BUTTONS[button][1]})])
+                released.append(f"{button} button")
+            except Exception:
+                pass
+        self.held_keys, self.held_buttons = [], []
+        self.released += released
+        return released
+
+
+def run_sequence(params: dict, runner: Runner | None = None) -> dict:
+    """Run the steps. A step that stops the run (its window not in front,
+    its ref gone) is reported, not raised, so Muse sees what already ran:
+    completed=false, stopped_at, error and the timeline so far."""
+    raw_input._require_windows()
+    steps = parse_steps(params.get("steps"), params.get("scale"),
+                        params.get("origin_x") or 0, params.get("origin_y") or 0)
+    runner = runner or Runner()
+    started = time.perf_counter()
+    result = {"steps": len(steps), "completed": True}
+    try:
+        runner.run(steps)
+    except InputError as exc:
+        failed = next((e["step"] for e in runner.timeline if e.get("failed")), None)
+        result.update(completed=False, stopped_at=failed, error=str(exc))
+    result["actions"] = runner.sent
+    result["timeline"] = runner.timeline
+    if runner.released:
+        result["released"] = runner.released
+    result["duration_ms"] = int((time.perf_counter() - started) * 1000)
+    return result
+
+
+OPERATIONS = {"input.sequence": run_sequence}

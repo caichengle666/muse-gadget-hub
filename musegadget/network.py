@@ -23,6 +23,29 @@ from __future__ import annotations
 import os
 import socket
 import urllib.parse
+from pathlib import Path
+
+PROXY_FILE = "proxy.txt"
+
+
+def apply_proxy(arg: str = "", base_dir: Path | None = None) -> str:
+    """Pick the proxy and export it for urllib and websockets; return it.
+
+    Order: the --proxy argument, then the first non-comment line of
+    proxy.txt in ``base_dir`` (the program folder), then the environment.
+    """
+    proxy = arg.strip()
+    if not proxy and base_dir is not None:
+        try:
+            lines = (base_dir / PROXY_FILE).read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            lines = []
+        proxy = next((line.strip() for line in lines
+                      if line.strip() and not line.lstrip().startswith("#")), "")
+    if proxy:
+        os.environ["https_proxy"] = proxy
+        os.environ["http_proxy"] = proxy
+    return os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or ""
 
 
 def _proxy() -> tuple[str, int] | None:

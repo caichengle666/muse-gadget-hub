@@ -26,14 +26,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gatt import MG_CONTROL_UUID, build_database          # noqa: E402
-from hci_transport import HciTransport, TcpHciDevice, open_device, open_device_auto
+from hci_transport import HciTransport, TcpHciDevice, open_device, open_device_auto  # noqa: E402
 from token_wizard import ensure_sdk_token       # noqa: E402
 from musegadget import __version__, config, identity, muse_api, network  # noqa: E402
 from musegadget.ble_setup import Credentials, ProvisionFailed, SetupController  # noqa: E402
 from musegadget.pairing import PairingSession             # noqa: E402
 
 SETUP_WINDOW_S = 600
-LOG_FILE = Path(__file__).resolve().parent / "winpair.log"
+HERE = Path(__file__).resolve().parent
+LOG_FILE = HERE / "winpair.log"
 
 
 _log_file_ok = True
@@ -135,12 +136,21 @@ def verify_and_save(credentials: Credentials, commit, node_id: str,
     log(f"pairing saved for {node_id} ({len(vms)} VM(s) verified)")
 
 
+def parse_host_port(text: str) -> tuple[str, int] | None:
+    """'host:port' or '[v6]:port' -> (host, port); None when malformed."""
+    host, _, port = text.rpartition(":")
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        return None
+    return host, int(port)
+
+
 class _Network:
     is_online = staticmethod(network.is_online)
     current_connection_entry = staticmethod(network.current_connection_entry)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--vid", default="", help="USB vendor id hex; empty = auto-detect known adapters")
     ap.add_argument("--pid", default="", help="USB product id hex; empty = auto-detect")
@@ -151,15 +161,16 @@ def main() -> int:
                          "or $MUSEGADGET_STATE_DIR)")
     ap.add_argument("--proxy", default="",
                     help="HTTP proxy for Muse API, e.g. http://PROXY_HOST:PORT "
-                         "(default: $https_proxy)")
+                         "(default: proxy.txt next to this script, then $https_proxy)")
     ap.add_argument("--timeout", type=int, default=SETUP_WINDOW_S,
                     help="seconds to keep the setup window open (default 600)")
     ap.add_argument("--force", action="store_true", help="pair even if already paired")
     ap.add_argument("--profile", choices=["linux", "gadget"], default="",
-                    help="linux (default): HomeLink path -- name MuseGadgetXXXXXX "
+                    help="gadget (default): BLE-gadget path -- hyphen name, rotating "
+                         "UUIDs, flags 02, full ESP32 GATT incl. SMP, MTU 256. "
+                         "linux (experimental): HomeLink path -- name MuseGadgetXXXXXX "
                          "no hyphen, setup UUID only, flags 00, GATT GAP+GATT+setup, "
-                         "MTU 256. gadget: BLE-gadget path -- hyphen name, rotating "
-                         "UUIDs, flags 02, full ESP32 GATT incl. SMP, MTU 256")
+                         "MTU 256")
     ap.add_argument("--adv-mode", choices=["rotate", "setup", "mg"], default="",
                     help="advertisement override (default from --profile)")
     ap.add_argument("--adv-flags", default="",
@@ -190,9 +201,21 @@ def main() -> int:
                          "saved into the state dir")
     ap.add_argument("--no-token-prompt", action="store_true",
                     help="do not prompt for an SDK token on first run")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.bridge and not args.bridge_token:
         ap.error("--bridge requires --bridge-token")
+    bridge = parse_host_port(args.bridge) if args.bridge else None
+    if args.bridge and bridge is None:
+        ap.error("--bridge must be host:port")
+    if bool(args.vid) != bool(args.pid):
+        ap.error("--vid and --pid go together (or leave both empty to auto-detect)")
+    try:
+        usb_id = (int(args.vid, 16), int(args.pid, 16)) if args.vid else None
+        adv_flags = int(args.adv_flags, 16) if args.adv_flags else None
+    except ValueError:
+        ap.error("--vid, --pid and --adv-flags are hex numbers")
+    if adv_flags is not None and not 0 <= adv_flags <= 0xFF:
+        ap.error("--adv-flags is one byte (00-FF)")
     if not args.profile:
         args.profile = "gadget"  # proven pairing form; linux profile is experimental
     if args.bridge:
@@ -201,13 +224,13 @@ def main() -> int:
 
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(name)s: %(message)s",
                         datefmt="%H:%M:%S", stream=sys.stdout)
-    if args.proxy:
-        os.environ["https_proxy"] = args.proxy
-        os.environ["http_proxy"] = args.proxy
-    proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or ""
+    proxy = network.apply_proxy(args.proxy, HERE)
     log(f"proxy: {proxy or '(none, direct)'}; online check: {network.is_online()}")
 
-    state = Path(args.state_dir) if args.state_dir else config.state_dir()
+    if args.state_dir:
+        # Every module (identity, config) reads the state dir from here.
+        os.environ[config.STATE_DIR_ENV] = args.state_dir
+    state = config.state_dir()
     state.mkdir(parents=True, exist_ok=True)
     log(f"state dir: {state}")
 
@@ -222,14 +245,13 @@ def main() -> int:
     log(f"SDK token: {config.sdk_token_fingerprint(sdk_token)}"
         + ("" if sdk_token else "  <-- none; pairing may be refused by the app/server"))
 
-    if args.bridge:
-        host, _, port = args.bridge.rpartition(":")
-        dev = TcpHciDevice(host, int(port), args.bridge_token, log)
+    if bridge:
+        dev = TcpHciDevice(*bridge, args.bridge_token, log)
     else:
-        if args.vid and args.pid:
-            dev = open_device(int(args.vid, 16), int(args.pid, 16), log)
+        if usb_id:
+            dev = open_device(*usb_id, log)
             log(f"opened {args.vid}:{args.pid}")
-            _vid = int(args.vid, 16)
+            _vid = usb_id[0]
         else:
             dev, _vid, _pid = open_device_auto(log)
         if _vid == 0x8087 and not args.no_reset:
@@ -243,7 +265,8 @@ def main() -> int:
 
     linux = args.profile == "linux"
     adv_mode = args.adv_mode or ("setup" if linux else "rotate")
-    adv_flags = int(args.adv_flags, 16) if args.adv_flags else (0x00 if linux else 0x02)
+    if adv_flags is None:
+        adv_flags = 0x00 if linux else 0x02
     gatt_profile = args.gatt_profile or ("linux" if linux else "esp32")
     max_mtu = 256  # ESP32 base sdkconfig CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU
     # ESP32 gadgets report version.txt (1.0.0) in DIS firmware revision;
@@ -365,11 +388,11 @@ def main() -> int:
             time.sleep(1.5)     # let the phone read auth_ok
             print(f"\nPAIRED. node_id={ident.setup_node_id}")
             print(f"State saved in {state} (identity.json, pairing.json).")
-            print("Next steps: restore the Intel Bluetooth driver if you want "
-                  "Windows Bluetooth back (Device Manager > uninstall device + "
-                  "delete driver, then scan for hardware changes / reboot); "
-                  "the Windows daemon executor is the next build step and "
-                  "will read this state dir.")
+            print("Next: Muse-Gadget.bat item 5 or 2 (or python windaemon.py"
+                  + (f" --state-dir \"{state}\"" if args.state_dir else "")
+                  + ") to go online. Bluetooth is not needed any more: to get "
+                  "Windows Bluetooth back, uninstall the adapter in Device "
+                  "Manager with 'delete the driver' ticked, then reboot.")
             return 0
         print("\nSetup window closed without pairing. Check winpair.log; "
               "common causes: app not tapping the device, proxy unreachable, "

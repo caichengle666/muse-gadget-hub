@@ -48,6 +48,10 @@ WHEEL_DELTA = 120
 MAX_CLICKS = 10
 MAX_SCROLL_NOTCHES = 100
 DRAG_STEPS = 20
+DRAG_HOLD_S = 0.12      # after pressing: apps start a drag only once the press has settled
+DRAG_MOVE_S = 0.015     # between moves
+DRAG_DWELL_S = 0.35     # over the target before letting go: a drop target (an Explorer
+                        # folder) must see the drag hover there, or the drop is lost
 
 
 class InputError(Exception):
@@ -79,8 +83,10 @@ def normalize_absolute(x: int, y: int, rect: dict) -> tuple[int, int]:
     width, height = int(rect["width"]), int(rect["height"])
     if width <= 1 or height <= 1:
         raise InputError("bad virtual screen size")
-    nx = round((x - int(rect["left"])) * 65535 / (width - 1))
-    ny = round((y - int(rect["top"])) * 65535 / (height - 1))
+    # Aim at the pixel's center: Windows maps back with floor(n * size / 65536),
+    # so this lands on exactly (x, y) at any desktop size.
+    nx = ((x - int(rect["left"])) * 2 + 1) * 65536 // (2 * width)
+    ny = ((y - int(rect["top"])) * 2 + 1) * 65536 // (2 * height)
     return max(0, min(65535, nx)), max(0, min(65535, ny))
 
 
@@ -92,7 +98,7 @@ def mouse_events(action: str, x=None, y=None, rect: dict | None = None,
 
     Events are (kind, fields) tuples in uia._send_input's shape.
     ``x``/``y``/``end_x``/``end_y`` are screen pixels; ``rect`` is the
-    virtual screen. Drag interpolates DRAG_STEPS moves.
+    virtual screen. Drag interpolates DRAG_STEPS moves, then wiggles on the target.
     """
     action = (action or "").lower()
     if button not in _BUTTONS:
@@ -124,6 +130,12 @@ def mouse_events(action: str, x=None, y=None, rect: dict | None = None,
                                      & 0xFFFFFFFF, "dwFlags": HWHEEL}))
         return events
 
+    if action == "move_by":
+        # Relative motion: what games reading raw mouse input turn into camera moves.
+        if not dx and not dy:
+            raise InputError("move_by needs dx and/or dy (pixels)")
+        return [("mouse", {"dx": int(dx), "dy": int(dy), "dwFlags": MOVE})]
+
     if x is None or y is None:
         raise InputError(f"input.mouse action={action or '?'} needs x and y")
     if action == "move":
@@ -152,10 +164,12 @@ def mouse_events(action: str, x=None, y=None, rect: dict | None = None,
             px = round(x + (end_x - x) * step / DRAG_STEPS)
             py = round(y + (end_y - y) * step / DRAG_STEPS)
             events.append(move_event(px, py))
+        # a small wiggle on the target, so it gets drag-over events, then back
+        events += [move_event(end_x + 3, end_y + 3), move_event(end_x, end_y)]
         events.append(("mouse", {"dwFlags": up}))
         return events
     raise InputError("unknown mouse action: "
-                     f"{action!r} (move/click/double/right/middle/"
+                     f"{action!r} (move/move_by/click/double/right/middle/"
                      "down/up/drag/scroll)")
 
 
@@ -170,9 +184,31 @@ def _require_windows() -> None:
 
 
 def _virtual_rect() -> dict:
-    from musegadget.screen import _dpi_aware, _virtual_screen_rect
-    _dpi_aware()
+    from musegadget.screen import _virtual_screen_rect
     return _virtual_screen_rect()
+
+
+def _ref(params: dict, key: str) -> int | None:
+    from musegadget import refs
+    try:
+        return refs.ref_param(params.get(key))
+    except ValueError as exc:
+        raise InputError(f"{key}: {exc}") from None
+
+
+def _ref_point(ref: int) -> tuple[int, int]:
+    """Where a ref is right now (on screen and enabled), from UI Automation."""
+    try:
+        return uia.ref_point(ref)
+    except uia.UiaError as exc:
+        raise InputError(str(exc)) from None
+
+
+def _release_modifiers() -> list[str]:
+    try:
+        return uia.release_modifiers()
+    except uia.UiaError as exc:
+        raise InputError(str(exc))
 
 
 def _send(events: list) -> None:
@@ -188,11 +224,22 @@ def mouse(params: dict) -> dict:
     scale = params.get("scale")
     origin_x, origin_y = params.get("origin_x") or 0, params.get("origin_y") or 0
     x = y = end_x = end_y = None
-    if params.get("x") is not None or action != "scroll":
+    ref, to_ref = _ref(params, "ref"), _ref(params, "to_ref")
+    if ref is not None:
+        if params.get("x") is not None:
+            raise InputError("give x/y or ref, not both")
+        x, y = _ref_point(ref)
+    elif params.get("x") is not None or action not in ("scroll", "move_by"):
         x, y = to_screen_point(params.get("x"), params.get("y"),
                                scale, origin_x, origin_y)
+    if to_ref is not None and action != "drag":
+        raise InputError("to_ref is only for action=drag")
     if action == "drag":
-        if params.get("end_x") is not None:
+        if to_ref is not None:
+            if params.get("end_x") is not None:
+                raise InputError("give end_x/end_y or to_ref, not both")
+            end_x, end_y = _ref_point(to_ref)
+        elif params.get("end_x") is not None:
             end_x, end_y = to_screen_point(params.get("end_x"),
                                            params.get("end_y"),
                                            scale, origin_x, origin_y)
@@ -200,51 +247,71 @@ def mouse(params: dict) -> dict:
             # dx/dy are screen-pixel offsets for drag.
             end_x = x + int(params.get("dx") or 0)
             end_y = y + int(params.get("dy") or 0)
-    events = mouse_events(
-        action, x, y, _virtual_rect(),
-        button=(params.get("button") or "left").lower(),
-        clicks=params.get("clicks") or 1,
-        dx=params.get("dx") or 0, dy=params.get("dy") or 0,
-        end_x=end_x, end_y=end_y)
-    if action == "drag":
-        # One call can outrun the target app; pace the moves.
-        _send(events[:2])
-        for event in events[2:-1]:
-            _send([event])
-            time.sleep(0.015)
-        _send(events[-1:])
-    else:
-        _send(events)
+    released = _release_modifiers() if action in CLICKS + ("drag", "down") else []
+    send_mouse(action, x, y, paced=True, button=(params.get("button") or "left").lower(),
+               clicks=params.get("clicks") or 1, dx=params.get("dx") or 0,
+               dy=params.get("dy") or 0, end_x=end_x, end_y=end_y)
     result = {"action": action, "x": x, "y": y}
+    if released:
+        result["released_modifiers"] = released
     if end_x is not None:
         result["end_x"], result["end_y"] = end_x, end_y
     result["cursor"] = cursor({})["cursor"]
     return result
 
 
+CLICKS = ("click", "double", "right", "middle")
+
+
+def send_mouse(action: str, x=None, y=None, paced: bool = False, **options) -> None:
+    """Build and send one mouse action (screen pixels). Drags are always
+    paced; with ``paced`` clicks are too (hover, hold, gap), as a hand
+    would. input.sequence leaves clicks instant: it has wait steps."""
+    events = mouse_events(action, x, y, _virtual_rect(), **options)
+    if paced and action in CLICKS:
+        _send(events[:1])
+        uia.paced_clicks(_send, events[1], events[2], (len(events) - 1) // 2)
+        return
+    if action == "drag":
+        # Sent in one go, the app sees press, move and release before its
+        # drag loop starts, so nothing drops; pace it like a hand would.
+        _send(events[:2])
+        time.sleep(DRAG_HOLD_S)
+        for event in events[2:-3]:
+            _send([event])
+            time.sleep(DRAG_MOVE_S)
+        for event in events[-3:-1]:
+            _send([event])
+            time.sleep(DRAG_DWELL_S / 2)
+        _send(events[-1:])
+    else:
+        _send(events)
+
+
 def keyboard(params: dict) -> dict:
+    """Type ``text`` and/or press the ``keys`` combo (in that order)."""
     _require_windows()
-    text = params.get("text")
-    if not isinstance(text, str) or text == "":
-        raise InputError("text is required")
-    if len(text) > uia.MAX_TEXT_CHARS:
+    text, combo = params.get("text"), params.get("keys") or params.get("key")
+    if not text and not combo:
+        raise InputError("give text and/or keys")
+    if text is not None and not isinstance(text, str):
+        raise InputError("text must be a string")
+    if text and len(text) > uia.MAX_TEXT_CHARS:
         raise InputError(f"text too long (max {uia.MAX_TEXT_CHARS} chars)")
+    result = {}
     try:
-        uia._type_text(text)
+        released = uia.release_modifiers()
+        if released:
+            result["released_modifiers"] = released
+        if text:
+            uia._type_text(text)
+            result["typed"] = len(text)
+        if combo:
+            uia._press_keys(uia.parse_key_combo(combo))
+            result["pressed"] = combo
     except uia.UiaError as exc:
         raise InputError(str(exc))
-    return {"typed": len(text)}
-
-
-def key(params: dict) -> dict:
-    _require_windows()
-    combo = params.get("keys") or params.get("key")
-    try:
-        vks = uia.parse_key_combo(combo)
-        uia._press_keys(vks)
-    except uia.UiaError as exc:
-        raise InputError(str(exc))
-    return {"pressed": combo}
+    return result
 
 
 def cursor(params: dict) -> dict:
@@ -258,9 +325,4 @@ def cursor(params: dict) -> dict:
             "virtual_screen": _virtual_rect()}
 
 
-OPERATIONS = {
-    "input.mouse": mouse,
-    "input.keyboard": keyboard,
-    "input.key": key,
-    "input.cursor": cursor,
-}
+OPERATIONS = {"input.mouse": mouse, "input.keyboard": keyboard}

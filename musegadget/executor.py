@@ -23,6 +23,7 @@ file operations run in-process via ``musegadget.fileops``, and
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import platform
@@ -31,7 +32,10 @@ import socket
 import subprocess
 import time
 
-from musegadget import __version__, fileops, raw_input, screen, uia
+from musegadget import (__version__, background, browser, device_guide, fileops, imagefind, ocr,
+                        pixels, raw_input, screen, sequence, session, triggers, uia, uia_actions,
+                        winmgr)
+from musegadget.commands import DropInCommand, InvalidCommand
 from musegadget.link_client import (
     DEFAULT_MODEL_ID, DEFAULT_MODEL_NAME, DeviceDescription,
     MAX_CONTROL_MESSAGE_BYTES, REGISTER_ID_BYTES, encode_message,
@@ -41,9 +45,15 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_S = 120
 MAX_TIMEOUT_S = 600
-# The control stream accepts at most 256 KiB per message from the device; leave
-# room for the JSON envelope and escaping.
+# The control stream accepts at most 256 KiB per message from the device.
+# Each output stream is capped by its JSON-escaped size (non-ASCII text
+# escapes to \uXXXX, up to 6 bytes a character), so stdout + stderr + the
+# envelope always fit.
 MAX_OUTPUT_BYTES = 96 * 1024
+_RESULT_ENVELOPE_BYTES = 1024
+# Windows: start PowerShell without a console window (the autostart daemon
+# runs under pythonw, which has none, so each command would flash one).
+_CREATE_NO_WINDOW = 0x08000000
 
 COMMAND_SPECS = {
     "system.run": {
@@ -76,15 +86,17 @@ COMMAND_SPECS = {
     },
     "file.write": {
         "description": (
-            "Write a file in chunks of up to 64 KiB (base64). Start at offset 0, "
-            "send chunks in order, and set final=true on the last one; the file "
-            "is replaced atomically, and only if sha256 (when given) matches."
+            "Write a file in chunks of up to 64 KiB: text (saved as UTF-8) or "
+            "data_b64 (binary). Start at offset 0 (bytes), send chunks in order, "
+            "set final=true on the last one; the file is replaced atomically, "
+            "and only if sha256 (when given) matches. One short text: text + final=true."
         ),
         "required": {
             "path": {"type": "string", "description": "Absolute Windows destination path."},
-            "data_b64": {"type": "string", "description": "This chunk's bytes, base64-encoded."},
         },
         "optional": {
+            "text": {"type": "string", "description": "This chunk as text, written as UTF-8 without BOM."},
+            "data_b64": {"type": "string", "description": "This chunk's bytes, base64-encoded."},
             "offset": {"type": "integer", "description": "Byte offset of this chunk. Default 0."},
             "final": {"type": "boolean", "description": "True on the last chunk. Default false."},
             "sha256": {"type": "string", "description": "Hex SHA-256 of the whole file, checked on the final chunk."},
@@ -93,128 +105,58 @@ COMMAND_SPECS = {
         },
     },
     "file.list": {
-        "description": "List a directory: name, is_dir, size and modified time per entry (max 1000).",
+        "description": "List a directory: name, is_dir, size and modified time per entry (max 1000; total and truncated tell when more exist).",
         "required": {
             "path": {"type": "string", "description": "Absolute Windows directory path."},
         },
         "optional": {},
     },
     "device.health": {
-        "description": "Device status: hostname, Windows version, uptime, memory, disk, software version.",
+        "description": ("Device status: hostname, Windows version, uptime, memory, disk, software version, "
+                        "elevated (admin: can drive admin windows), session (console/rdp/other, state, "
+                        "locked, note when GUI commands cannot work), dpi (scale, awareness), "
+                        "uia (top-level windows UI Automation sees), keep_awake."),
         "required": {},
         "optional": {},
-    },
-    "ui.windows": {
-        "description": "List top-level windows (title, rect, hwnd, foreground) via UI Automation.",
-        "required": {},
-        "optional": {},
-    },
-    "ui.focus_window": {
-        "description": "Bring a top-level window to the foreground by title substring.",
-        "required": {
-            "title": {"type": "string", "description": "Window title substring."},
-        },
-        "optional": {},
-    },
-    "ui.tree": {
-        "description": (
-            "Accessibility tree of the foreground window (or `window` title): "
-            "name, control_type, automation_id, class, rect, center, enabled. "
-            "Use before ui.click/ui.type to see what is on screen."
-        ),
-        "required": {},
-        "optional": {
-            "window": {"type": "string", "description": "Window title substring. Default: foreground."},
-            "depth": {"type": "integer", "description": "Tree depth. Default 4, max 10."},
-            "limit": {"type": "integer", "description": "Max nodes. Default 300, max 1000."},
-        },
-    },
-    "ui.find": {
-        "description": "Find elements by name substring, automation_id and/or control_type (e.g. Button, Edit).",
-        "required": {},
-        "optional": {
-            "name": {"type": "string", "description": "Name substring (case-insensitive)."},
-            "automation_id": {"type": "string", "description": "Exact automation id."},
-            "control_type": {"type": "string", "description": "e.g. Button, Edit, Text, ListItem."},
-            "window": {"type": "string", "description": "Window title substring. Default: foreground."},
-            "exact": {"type": "boolean", "description": "Exact name match. Default false."},
-            "limit": {"type": "integer", "description": "Max matches. Default 20."},
-        },
-    },
-    "ui.click": {
-        "description": "Click an element found like ui.find: Invoke pattern if available, else mouse click at its center.",
-        "required": {},
-        "optional": {
-            "name": {"type": "string", "description": "Name substring."},
-            "automation_id": {"type": "string", "description": "Exact automation id."},
-            "control_type": {"type": "string", "description": "e.g. Button."},
-            "window": {"type": "string", "description": "Window title substring."},
-            "index": {"type": "integer", "description": "Which match, 0-based. Default 0."},
-            "method": {"type": "string", "description": "auto (default), invoke, or mouse."},
-            "double": {"type": "boolean", "description": "Double-click (mouse method)."},
-            "button": {"type": "string", "description": "left (default) or right (mouse method)."},
-        },
-    },
-    "ui.type": {
-        "description": "Type text (Unicode). With name/automation_id/control_type, focuses that element first; via=value sets its Value pattern instead of keystrokes.",
-        "required": {
-            "text": {"type": "string", "description": "Text to type. Newline presses Enter."},
-        },
-        "optional": {
-            "name": {"type": "string", "description": "Element name substring to focus."},
-            "automation_id": {"type": "string", "description": "Exact automation id to focus."},
-            "control_type": {"type": "string", "description": "e.g. Edit."},
-            "window": {"type": "string", "description": "Window title substring."},
-            "via": {"type": "string", "description": "keyboard (default) or value."},
-        },
-    },
-    "ui.key": {
-        "description": "Press a key or combo, e.g. enter, tab, esc, ctrl+c, alt+f4, win+r.",
-        "required": {
-            "keys": {"type": "string", "description": "Key combo, +-separated."},
-        },
-        "optional": {},
-    },
-    "ui.text": {
-        "description": "Read an element's text (Value pattern, else Text pattern, else name), found like ui.find.",
-        "required": {},
-        "optional": {
-            "name": {"type": "string", "description": "Name substring."},
-            "automation_id": {"type": "string", "description": "Exact automation id."},
-            "control_type": {"type": "string", "description": "e.g. Edit, Document."},
-            "window": {"type": "string", "description": "Window title substring."},
-            "index": {"type": "integer", "description": "Which match, 0-based. Default 0."},
-        },
     },
     "screen.capture": {
         "description": (
-            "Screenshot as base64 JPEG (capped to fit one control message). "
-            "Returns width/height, scale (image px per screen px), origin "
-            "and screen size; pass scale+origin to input.mouse to click "
-            "image coordinates."
+            "Screenshot as base64 JPEG (capped to fit one control message): the "
+            "desktop, a monitor, a window or an area. Returns width/height, scale "
+            "(image px per screen px), origin and source_width/source_height; pass "
+            "scale+origin to input.mouse to click image coordinates."
         ),
         "required": {},
         "optional": {
             "monitor": {"type": "integer", "description": "0 = whole virtual desktop (default), 1..n = one monitor (needs mss)."},
+            "window": {"type": "string", "description": "Only this window's area (title substring or hwnd); it should be in front unless background."},
+            "x": {"type": "integer", "description": "Area: left edge, virtual-desktop pixels (with y, width, height)."},
+            "y": {"type": "integer", "description": "Area: top edge."},
+            "width": {"type": "integer", "description": "Area: width."},
+            "height": {"type": "integer", "description": "Area: height."},
             "max_width": {"type": "integer", "description": "Max image width. Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
+            "save_path": {"type": "string", "description": "Save the JPEG on the PC at this absolute path and return the path instead of the image."},
+            "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
         },
     },
     "input.mouse": {
         "description": (
             "Raw mouse via SendInput. x/y are virtual-desktop pixels, or "
             "screen.capture image pixels when scale (+origin_x/origin_y) "
-            "from that capture is passed."
+            "from that capture is passed. Returns the cursor position."
         ),
         "required": {},
         "optional": {
-            "action": {"type": "string", "description": "move/click (default)/double/right/middle/down/up/drag/scroll."},
+            "action": {"type": "string", "description": "move/move_by (relative dx/dy)/click (default)/double/right/middle/down/up/drag/scroll."},
             "x": {"type": "number", "description": "X coordinate."},
             "y": {"type": "number", "description": "Y coordinate."},
+            "ref": {"type": "integer", "description": "Act on this ref instead of x/y."},
             "end_x": {"type": "number", "description": "Drag end X."},
             "end_y": {"type": "number", "description": "Drag end Y."},
-            "dx": {"type": "integer", "description": "Scroll horizontal notches, or drag X offset."},
-            "dy": {"type": "integer", "description": "Scroll vertical notches (positive = up), or drag Y offset."},
+            "to_ref": {"type": "integer", "description": "Drag onto this ref instead of end_x/end_y."},
+            "dx": {"type": "integer", "description": "Scroll horizontal notches, or drag/move_by X offset."},
+            "dy": {"type": "integer", "description": "Scroll vertical notches (positive = up), or drag/move_by Y offset."},
             "button": {"type": "string", "description": "left (default)/right/middle."},
             "clicks": {"type": "integer", "description": "Click count. Default 1."},
             "scale": {"type": "number", "description": "screen.capture scale, if x/y are image pixels."},
@@ -223,25 +165,30 @@ COMMAND_SPECS = {
         },
     },
     "input.keyboard": {
-        "description": "Type Unicode text into the focused window (newline = Enter).",
-        "required": {
+        "description": "Raw keyboard via SendInput to the focused window: type text (any language), or press a key combo such as ctrl+s, alt+f4, win+r, enter.",
+        "required": {},
+        "optional": {
             "text": {"type": "string", "description": "Text to type."},
-        },
-        "optional": {},
-    },
-    "input.key": {
-        "description": "Press a key or combo, e.g. enter, tab, esc, ctrl+c, alt+f4, win+r.",
-        "required": {
             "keys": {"type": "string", "description": "Key combo, +-separated."},
         },
-        "optional": {},
-    },
-    "input.cursor": {
-        "description": "Current cursor position and virtual-screen rect.",
-        "required": {},
-        "optional": {},
     },
 }
+
+
+for _module in (uia, uia_actions, winmgr, sequence, ocr, imagefind, triggers, background,
+                browser):
+    COMMAND_SPECS.update(_module.SPECS)
+
+_HANDLERS = {name: handler
+             for module in (uia, uia_actions, winmgr, screen, raw_input, sequence, ocr, imagefind,
+                            triggers, background, browser)
+             for name, handler in module.OPERATIONS.items()}
+# Errors a handler raises to tell Muse what went wrong (no traceback logged).
+# Listed together because modules call each other (screen -> winmgr).
+_USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
+                ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
+                background.BackgroundError, browser.BrowserError)
+_FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
 
 def ok(payload: dict) -> dict:
@@ -266,19 +213,39 @@ def powershell_argv(command: str) -> list[str]:
 class Executor:
     """Runs Muse's commands as the user running the daemon."""
 
-    def __init__(self, home: str | None = None) -> None:
+    def __init__(self, home: str | None = None,
+                 drop_ins: "list[DropInCommand] | tuple" = ()) -> None:
         self.home = home or os.path.expanduser("~")
+        # The session answers device.guide itself, so a drop-in by that name would never run.
+        self._drop_ins = {c.name: c for c in drop_ins
+                          if c.name not in COMMAND_SPECS and c.name != device_guide.COMMAND}
+        self.drop_ins = dict(self._drop_ins)
 
     def specs(self, *, node_id: str = "", display_name: str = "",
               version: str = __version__, model_id: str = DEFAULT_MODEL_ID,
               model_name: str = DEFAULT_MODEL_NAME,
               guide: str | None = None) -> dict:
+        """Built-ins, then whole drop-ins in name order while link.register still fits."""
         specs = dict(COMMAND_SPECS)
         device = DeviceDescription(node_id, display_name, version, specs,
                                    model_id, model_name, guide)
-        encoded = encode_message(device.register_message("0" * REGISTER_ID_BYTES))
-        if len(encoded) > MAX_CONTROL_MESSAGE_BYTES:
+
+        def fits() -> bool:
+            encoded = encode_message(device.register_message("0" * REGISTER_ID_BYTES))
+            return len(encoded) <= MAX_CONTROL_MESSAGE_BYTES
+
+        if not fits():
             raise ValueError("device metadata and built-in commands exceed the registration budget")
+        admitted = {}
+        for name, command in sorted(self._drop_ins.items()):
+            specs[name] = command.spec
+            if fits():
+                admitted[name] = command
+            else:
+                del specs[name]
+                log.warning("skipping command %s: link.register would exceed %d bytes",
+                            name, MAX_CONTROL_MESSAGE_BYTES)
+        self.drop_ins = admitted
         return specs
 
     def run(self, command: str, params: dict, timeout_ms: int | None = None) -> dict:
@@ -286,18 +253,20 @@ class Executor:
         try:
             if command == "system.run":
                 result = self.system_run(params, timeout_ms)
-            elif command in ("file.read", "file.write", "file.list"):
+            elif command in _FILE_OPS:
                 result = self.file_op(command.split(".")[1], params)
             elif command == "device.health":
                 result = ok(device_health())
-            elif command in uia.OPERATIONS:
-                result = self.ui_op(command, params)
-            elif command in screen.OPERATIONS:
-                result = self.screen_op(command, params)
-            elif command in raw_input.OPERATIONS:
-                result = self.input_op(command, params)
+            elif command in self.drop_ins:
+                result = self.run_drop_in(self.drop_ins[command], params)
+            elif command in _HANDLERS:
+                try:
+                    result = ok(_HANDLERS[command](dict(params)))
+                except _USER_ERRORS as exc:
+                    result = error(str(exc))
             else:
                 return error(f"unsupported command: {command}")
+            result = fit_result(result)
         except Exception as exc:
             log.exception("%s failed", command)
             return error(f"{type(exc).__name__}: {exc}")
@@ -310,39 +279,57 @@ class Executor:
         command = params.get("command")
         if not isinstance(command, str) or not command.strip():
             return error("command is required")
-        requested = params.get("timeout_ms") or timeout_ms
-        timeout_s = min(int(requested) / 1000 if requested else DEFAULT_TIMEOUT_S,
-                        MAX_TIMEOUT_S)
+        try:
+            timeout_s = run_timeout_s(params.get("timeout_ms") or timeout_ms)
+        except (TypeError, ValueError):
+            return error("timeout_ms must be a number of milliseconds")
         cwd = params.get("cwd") or self.home
+        if not os.path.isdir(cwd):
+            return error(f"cwd is not a directory: {cwd}")
         log.info("system.run via PowerShell (timeout %ss)", timeout_s)
         started = time.monotonic()
-        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
-            proc = subprocess.Popen(
-                powershell_argv(command), cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                creationflags=creationflags,
-            )
+            stdout, stderr, exit_code, timed_out = run_child(powershell_argv(command), cwd, timeout_s)
         except OSError as exc:
             return error(f"could not start PowerShell: {exc}")
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
-            stdout, stderr = proc.communicate()
-        out, out_cut = _clip(stdout or b"")
-        err, err_cut = _clip(stderr or b"")
+        out, out_cut = clip_output(stdout or b"")
+        err, err_cut = clip_output(stderr or b"")
         return ok({
             "stdout": out,
             "stderr": err,
-            "exit_code": proc.returncode,
+            "exit_code": exit_code,
             "timed_out": timed_out,
             "truncated": out_cut or err_cut,
             "duration_ms": int((time.monotonic() - started) * 1000),
         })
+
+    def run_drop_in(self, command: DropInCommand, params: dict) -> dict:
+        try:
+            request = json.dumps(command.check_params(params)).encode()
+        except InvalidCommand as exc:
+            return error(str(exc))
+        timeout_s = command.timeout_ms / 1000
+        log.info("%s (timeout %ss)", command.name, timeout_s)
+        try:
+            stdout, stderr, exit_code, timed_out = run_child(
+                command.command_line(), self.home, timeout_s, stdin=request)
+        except OSError as exc:
+            return error(f"could not start {command.argv[0]}: {exc}")
+        if timed_out:
+            return error(f"{command.name} timed out after {timeout_s:g}s")
+        if exit_code != 0:
+            lines = stderr[-8192:].decode("utf-8", errors="replace").strip().splitlines()
+            reason = f": {lines[-1][:500]}" if lines else ""
+            return error(f"{command.name} exited with {exit_code}{reason}")
+        out, cut = clip_output(stdout or b"")
+        if not cut:
+            try:
+                payload = json.loads(out)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                return ok(payload)
+        return ok({"output": out, "truncated": True} if cut else {"output": out})
 
     def file_op(self, op: str, params: dict) -> dict:
         try:
@@ -350,23 +337,42 @@ class Executor:
         except (fileops.FileOpError, OSError, ValueError, KeyError) as exc:
             return error(str(exc) or type(exc).__name__)
 
-    def ui_op(self, command: str, params: dict) -> dict:
-        try:
-            return ok(uia.OPERATIONS[command](dict(params)))
-        except uia.UiaError as exc:
-            return error(str(exc))
 
-    def screen_op(self, command: str, params: dict) -> dict:
-        try:
-            return ok(screen.OPERATIONS[command](dict(params)))
-        except screen.ScreenError as exc:
-            return error(str(exc))
+def run_child(argv: list, cwd: str, timeout_s: float,
+              stdin: bytes | None = None) -> tuple[bytes, bytes, int | None, bool]:
+    """Run ``argv`` without a window. Returns stdout, stderr, exit code, timed out.
 
-    def input_op(self, command: str, params: dict) -> dict:
+    On timeout the whole process tree is killed. Raises OSError if it can't start.
+    """
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+    proc = subprocess.Popen(
+        argv, cwd=cwd,
+        stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=creationflags,
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(input=stdin, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
         try:
-            return ok(raw_input.OPERATIONS[command](dict(params)))
-        except raw_input.InputError as exc:
-            return error(str(exc))
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            # A grandchild still holds the pipes open, so reading them
+            # again would block forever: report without the output.
+            stdout, stderr = b"", "output lost: a child process kept the pipes open".encode()
+    return stdout or b"", stderr or b"", proc.returncode, timed_out
+
+
+def run_timeout_s(requested) -> float:
+    """system.run timeout in seconds from a timeout_ms value, clamped to 1..600."""
+    if requested in (None, ""):
+        return DEFAULT_TIMEOUT_S
+    return max(1.0, min(float(requested) / 1000, MAX_TIMEOUT_S))
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -374,15 +380,45 @@ def _kill_tree(proc: subprocess.Popen) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       check=False)
-    else:
+                       creationflags=_CREATE_NO_WINDOW, check=False)
+    if proc.poll() is None:
         proc.kill()
 
 
-def _clip(data: bytes) -> tuple[str, bool]:
-    cut = len(data) > MAX_OUTPUT_BYTES
-    text = data[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
-    return text, cut
+def clip_output(data: bytes, budget: int = MAX_OUTPUT_BYTES) -> tuple[str, bool]:
+    """Decode command output, cut so its JSON-escaped form fits ``budget``."""
+    text = data.replace(b"\r\n", b"\n").decode("utf-8", errors="replace")
+    if len(json.dumps(text)) <= budget:
+        return text, False
+    low, high = 0, min(len(text), budget)
+    while low < high:       # longest prefix whose JSON form fits
+        mid = (low + high + 1) // 2
+        if len(json.dumps(text[:mid])) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low], True
+
+
+def fit_result(result: dict) -> dict:
+    """The result, or an error naming its size when it cannot fit one control message."""
+    size = len(encode_message({"method": "link.result", "id": "0" * 36, **result}))
+    if size <= MAX_CONTROL_MESSAGE_BYTES - _RESULT_ENVELOPE_BYTES:
+        return result
+    return error(f"result too large ({size} bytes, limit "
+                 f"{MAX_CONTROL_MESSAGE_BYTES - _RESULT_ENVELOPE_BYTES}); "
+                 "ask for less, e.g. a lower limit/depth or a narrower path")
+
+
+def is_elevated() -> bool | None:
+    """True when the daemon runs as administrator (None off Windows)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return None
 
 
 def device_health() -> dict:
@@ -392,9 +428,14 @@ def device_health() -> dict:
         "platform": platform.platform(),
         "user": os.environ.get("USERNAME") or os.path.basename(os.path.expanduser("~")),
     }
+    elevated = is_elevated()
+    if elevated is not None:
+        health["elevated"] = elevated
     try:
         import ctypes
-        health["uptime_s"] = int(ctypes.windll.kernel32.GetTickCount64() // 1000)
+        tick = ctypes.windll.kernel32.GetTickCount64
+        tick.restype = ctypes.c_ulonglong  # default c_int wraps after 24.8 days
+        health["uptime_s"] = int(tick() // 1000)
     except Exception:
         pass
     try:
@@ -425,4 +466,6 @@ def device_health() -> dict:
                              "free": round(disk.free / 1e9, 1)}
     except OSError:
         pass
+    health.update(session.facts(uia.top_level_count))
+    health["keep_awake"] = session.awake()
     return health

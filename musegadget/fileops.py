@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+from datetime import datetime
 import errno
 import hashlib
 import json
@@ -44,6 +45,13 @@ MAX_CHUNK_BYTES = 64 * 1024
 _NO_HARD_LINKS = frozenset(
     {errno.EPERM, errno.EMLINK, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
 )
+# The same on Windows, by winerror: ERROR_INVALID_FUNCTION (FAT/exFAT),
+# ERROR_NOT_SUPPORTED (some shares), ERROR_TOO_MANY_LINKS.
+_NO_HARD_LINKS_WINERROR = frozenset({1, 50, 1142})
+# file.list answers in one control message (256 KiB); entries past this JSON
+# budget are dropped and truncated is set, as past MAX_LIST_ENTRIES.
+MAX_LIST_ENTRIES = 1000
+MAX_LIST_BYTES = 200 * 1024
 
 
 class FileOpError(Exception):
@@ -87,6 +95,20 @@ def _publish_without_link(partial: str, path: str) -> None:
         raise
 
 
+def _hard_link(src: str, dst: str) -> None:
+    # Windows' link() never follows symlinks and rejects follow_symlinks=False
+    # on some Pythons; elsewhere ask for it explicitly (3.14 follows by default).
+    if os.name == "nt":
+        os.link(src, dst)
+    else:
+        os.link(src, dst, follow_symlinks=False)
+
+
+def _no_hard_links(exc: OSError) -> bool:
+    return (exc.errno in _NO_HARD_LINKS
+            or getattr(exc, "winerror", None) in _NO_HARD_LINKS_WINERROR)
+
+
 def read(request: dict) -> dict:
     path = _require_absolute(request.get("path"))
     offset = int(request.get("offset") or 0)
@@ -112,10 +134,27 @@ def read(request: dict) -> dict:
     }
 
 
+def local_time(timestamp: float) -> str:
+    """ISO 8601 in the PC's local zone, e.g. 2026-12-13T21:20:05+08:00."""
+    return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="seconds")
+
+
+def chunk_bytes(request: dict) -> bytes:
+    """A write chunk from data_b64, or from text (UTF-8, as is)."""
+    text, data_b64 = request.get("text"), request.get("data_b64")
+    if text is not None and data_b64:
+        raise FileOpError("give text or data_b64, not both")
+    if text is not None:
+        if not isinstance(text, str):
+            raise FileOpError("text must be a string")
+        return text.encode("utf-8")
+    return base64.b64decode(data_b64 or "", validate=True)
+
+
 def write(request: dict) -> dict:
     path = _require_absolute(request.get("path"))
     offset = int(request.get("offset") or 0)
-    data = base64.b64decode(request.get("data_b64") or "", validate=True)
+    data = chunk_bytes(request)
     if len(data) > MAX_CHUNK_BYTES:
         raise FileOpError(f"chunk larger than {MAX_CHUNK_BYTES} bytes")
     partial = _partial_path(path)
@@ -146,6 +185,9 @@ def write(request: dict) -> dict:
         for block in iter(lambda: f.read(1 << 20), b""):
             digest.update(block)
     expected = request.get("sha256")
+    if expected is not None and not isinstance(expected, str):
+        os.unlink(partial)
+        raise FileOpError("sha256 must be a hex string")
     if expected and expected.lower() != digest.hexdigest():
         os.unlink(partial)
         raise FileOpError("sha256 mismatch; write discarded")
@@ -170,9 +212,9 @@ def write(request: dict) -> dict:
         # target (Python 3.14 changed link()'s default to follow it).
         try:
             try:
-                os.link(partial, path, follow_symlinks=False)
+                _hard_link(partial, path)
             except OSError as exc:
-                if exc.errno not in _NO_HARD_LINKS:
+                if not _no_hard_links(exc):
                     raise
                 _publish_without_link(partial, path)
         except FileExistsError:
@@ -194,14 +236,20 @@ def list_dir(request: dict) -> dict:
                     "name": entry.name,
                     "is_dir": entry.is_dir(follow_symlinks=False),
                     "size": st.st_size,
-                    "modified": int(st.st_mtime),
+                    "modified": local_time(st.st_mtime),
                 })
             except OSError:
                 entries.append({"name": entry.name, "is_dir": False,
                                 "size": None, "modified": None})
     entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
-    return {"path": path, "entries": entries[:1000],
-            "truncated": len(entries) > 1000}
+    kept, used = [], 0
+    for entry in entries[:MAX_LIST_ENTRIES]:
+        used += len(json.dumps(entry)) + 1
+        if used > MAX_LIST_BYTES:
+            break
+        kept.append(entry)
+    return {"path": path, "entries": kept, "total": len(entries),
+            "truncated": len(kept) < len(entries)}
 
 
 OPERATIONS = {"read": read, "write": write, "list": list_dir}

@@ -27,9 +27,10 @@ import asyncio
 import logging
 import socket
 import time
+from typing import Callable
 from dataclasses import dataclass, field
 
-from musegadget import __version__, config, device_guide, muse_api, server_hosts, tls
+from musegadget import __version__, config, device_guide, muse_api, notify, server_hosts, tls
 from musegadget.executor import Executor
 from musegadget.identity import Identity
 from musegadget.link_client import (
@@ -84,6 +85,8 @@ class Service:
     model_id: str = DEFAULT_MODEL_ID
     model_name: str = DEFAULT_MODEL_NAME
     guide: str | None = field(default_factory=device_guide.default_guide)
+    # Windows port: live state device.guide returns as capabilities (None: none).
+    guide_capabilities: Callable[[], dict] | None = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _last_refresh_attempt: float = float("-inf")
     _sdk_token_change_warned: bool = False
@@ -200,12 +203,14 @@ class Service:
             run_command=self.run_command,
             invoke_slots=self._invoke_slots,
             owner_guard=lambda: config.pairing_is(owner),
+            guide_capabilities=self.guide_capabilities,
         )
         log.info("connecting to %s as %s",
                  vm.get("vm_name") or vm.get("vm_id"), self.identity.node_id)
         started = time.monotonic()
         self._owner = owner
         self._current = session
+        notify.attach(asyncio.get_running_loop(), session)
         stop = asyncio.Event()
         watcher = asyncio.ensure_future(self._watch_owner(session, stop))
         try:
@@ -214,6 +219,7 @@ class Service:
             log.warning("session failed: %s: %s", type(exc).__name__, exc)
             outcome = Outcome.CLOSED
         finally:
+            notify.detach(session)
             self._current = None
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)

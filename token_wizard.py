@@ -58,7 +58,8 @@ def ensure_sdk_token(state: Path, token_file: str = "",
     token = config.sdk_token(state)
     if token:
         return token
-    if not prompt or not sys.stdin.isatty():
+    # pythonw (the autostart task) has no stdin at all.
+    if not prompt or sys.stdin is None or not sys.stdin.isatty():
         return None
     print("No Muse SDK token configured yet.")
     print("Get one: Muse app > Settings > Devices > Developer mode,")

@@ -11,8 +11,8 @@
                               | 配对凭证存 %LOCALAPPDATA%\MuseGadgetWin
 windaemon.py --Noise/WSS--> Muse 云端 <-- 你对话发命令
      |
-     +-- system.run = PowerShell, file.read/write/list, device.health,
-     ui.* (UI Automation), screen.capture, input.* (raw mouse/keyboard)
+     +-- system.run = PowerShell, file.*, ui.* (UI Automation),
+     screen.*, input.*, trigger.*, browser.* (CDP), device.health
 ```
 
 - `winpair.py` 配对程序（只跑一次）
@@ -34,12 +34,12 @@ Muse App 设置 > 设备 > 开发者模式里获取 SDK token，或到 https://g
 ## 配对（只做一次）
 
 1. Zadig（https://zadig.akeo.ie/）Options > List All Devices，选你的蓝牙适配器，目标驱动 WinUSB，Replace Driver。重启电脑。（接管期间蓝牙键盘耳机断开，配对后可恢复驱动。）
-2. 双击 `Pair-Muse-Device.bat`（自动装依赖、自动探测适配器、Intel 自动 `--no-reset`，首次运行隐藏输入 SDK token）。命令行等价：
+2. 双击 `Muse-Gadget.bat`，选 1 配对（菜单顶部显示配对、自启、守护进程状态；自动装依赖、自动探测适配器、Intel 自动 `--no-reset`，首次运行隐藏输入 SDK token）。命令行等价：
    ```powershell
    python -m pip install pyusb libusb-package cryptography websockets
    python .\winpair.py --random-addr
    ```
-   直连 Muse 受限的网络把代理地址写进同目录 `proxy.txt`，或加 `--proxy http://PROXY_HOST:PORT`。顺序别反：先配对，再双击 `Start-Muse-Control.bat`，没配对直接启动会报 `not paired`。
+   直连 Muse 受限的网络把代理地址写进同目录 `proxy.txt`，或加 `--proxy http://PROXY_HOST:PORT`。顺序别反：先配对再启动，没配对直接启动会报 `not paired`。
 3. 手机 Muse App > 添加设备，点 `MuseGadget-XXXXXX`，电脑控制台按回车确认（confirm_press），Wi-Fi 步骤填任意 SSID/密码（电脑本身有网）。
 4. 看到 `pairing saved for gadget-xxxxxx` 即配对成功。
 
@@ -48,33 +48,52 @@ Muse App 设置 > 设备 > 开发者模式里获取 SDK token，或到 https://g
 ```powershell
 python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:PORT
 ```
-或双击 `Start-Muse-Control.bat`。看到 `registered with the Muse` 设备上线。双击 `Install-Autostart-Admin.bat` 装管理员登录自启（弹一次 UAC，之后守护以最高权限运行，可控制管理员窗口；`Start-Muse-Control-Admin.bat` 为手动管理员启动），或 `Install-Autostart.bat` 装普通权限自启（计划任务，用户会话运行），`uninstall-autostart.ps1` 卸载。配对后不用蓝牙，驱动可恢复：设备管理器卸载蓝牙设备、勾选删除驱动、重启，Windows 自动装回原驱动。
+或用 `Muse-Gadget.bat` 菜单：2 启动、3 以管理员启动、4/5 安装普通/管理员开机自启（5 推荐，弹一次 UAC，之后可控制管理员窗口）、6 卸载自启、7 停止守护、8 看最近日志、9 断开系统远程桌面但保持桌面活动。启动或装自启前会先停掉已在运行的守护，避免两个抢同一身份。也可 `Muse-Gadget.bat 5` 直接执行某一项（菜单本体在 `Muse-Gadget.ps1`，bat 只负责启动它）。看到 `registered with the Muse` 设备上线。配对后不用蓝牙，驱动可恢复：设备管理器卸载蓝牙设备、勾选删除驱动、重启，Windows 自动装回原驱动。
 
-## 无障碍接口（UI Automation）
+## 命令
 
-守护进程还提供 `ui.*` 命令，通过 Windows 无障碍树（UIAutomationClient，依赖 `comtypes`，批处理会自动装）看和操作 GUI 程序，不用截图猜坐标：
+设计原则：只提供通用能力，怎么用由 Muse 自己判断。启动程序、进程、剪贴板、文件管理等用 `system.run` 的 PowerShell 就能做，不另做专用命令。说明里只告诉 Muse 三条路的优先级：命令（`system.run`/`file.*`）> 无障碍（`ui.*`）> 截图（`screen.ocr`、像素、坐标），怎么选由它自己判断。`device.guide` 和各命令说明只写有什么、优先级和限制，不写内部机制和用法建议；重试、找回、校验、节奏这些健壮性做在代码里，结果直接体现在返回值上。Muse 随时可以调用 `device.guide` 查看下面这些。
 
-- `ui.windows` 列顶层窗口；`ui.focus_window {title}` 按标题子串切到前台
-- `ui.tree {window?, depth?, limit?}` 前台窗口的无障碍树（名字/控件类型/automation_id/矩形/中心点）
-- `ui.find {name?, automation_id?, control_type?}` 按名字子串、id、类型（如 `Button`、`Edit`）找控件
-- `ui.click {name...}` 点击：优先 Invoke 模式，不行就鼠标点中心（`method: mouse`、`double`、`button: right`）
-- `ui.type {text, name?...}` 聚焦控件后输入 Unicode 文本；`via: value` 直接设 Value
-- `ui.key {keys}` 按键组合，如 `enter`、`ctrl+c`、`alt+f4`、`win+r`
-- `ui.text {name...}` 读控件文本（Value/Text 模式）
+- `system.run {command, cwd?, timeout_ms?}` 执行 PowerShell
+- `file.read` / `file.write` / `file.list` 读写文件、列目录：`file.write` 可以直接传 `text`（存成 UTF-8），二进制用 `data_b64`；时间是带时区的本地时间
+- `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?}` 截图，返回 base64 JPEG，以及 `scale/origin/source_width/source_height`；`save_path` 只把图存在电脑上；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
+- `screen.ocr {window?|x,y,width,height?, find?, language?, words?}` 用 Windows 自带 OCR 读屏幕文字，返回每行的编号 `ref`、文字、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置；返回 `duration_ms`。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；小字可缩小区域或用 `zoom`（0.5–4，默认小区域 2 倍）放大后再识别。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它（依赖 winrt 包，菜单启动时会自动尝试安装，装不上不影响其他功能；系统需有对应 OCR 语言包；指定的语言没装时改用已装的语言识别（也认英文字母和数字），返回 `note` 说明怎么装）
+- `screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, 区域?}` 以图找图：在屏幕上按原始分辨率找一小块图片（先缩小粗找、再原尺寸精确定位，按亮度比较，换了颜色的同形状也能找到），返回每处的编号 `ref`、矩形、中心点和相似度 `score`（0–1，默认 0.85 以上才算），最像的在前。模板可以是现在从屏幕上截的一块（`template_rect`，加 `save_as` 存下来以后用名字调）、存过的名字，或电脑上的图片文件路径；`list=true` 列出存过的模板（存在状态目录的 templates 里）。纯色模板会被拒绝（那种用像素触发）
+- `input.post {action, window?, x?, y? | ref?, text?, keys?, notches?}` 后台输入：给窗口投递窗口消息，不把它调到前台、不动真鼠标键盘，你同时用电脑也不冲突。鼠标动作（click/double/right/middle/move/down/up/scroll）发给坐标下最深的子窗口（先移过去再按），文字和按键发给该窗口当前有焦点的控件；带 `ref` 不给 `window` 时用找到那个控件的窗口。默认前后各画一次窗口比较，返回 `window_changed` 说明窗口有没有变化。读真实键盘鼠标状态的程序（多数游戏、部分自绘控件）不认；Ctrl/Shift 组合键多数程序不认（返回 `note`）
+- `input.mouse {action, x, y, ...}` 原始鼠标（click/double/right/middle/down/up/drag/scroll，带上截图的 `scale/origin_x/origin_y` 就能直接点图片坐标）；`input.keyboard {text?, keys?}` 输入文字或按组合键（`ctrl+s`、`win+r`）。动作按人手的节奏发送：点击前光标先停一下、按键按住片刻，拖放到目标上会停留再松开，长文字分小段输入；执行前如果发现 Shift/Ctrl/Alt/Win 被卡住会先松开（返回 `released_modifiers`）。`ui.act` 点经典 Win32 按钮时改为投递点击消息，打开模态对话框（另存为、提示框）也不会卡住；`ui.window` focus 返回 `foreground` 说明窗口是否真的到了前台
+- 无障碍接口（UI Automation，依赖 `comtypes`）：
+  - `ui.windows` 列出窗口（hwnd、标题、pid、exe、状态、可见矩形）
+  - `ui.window {action, title|hwnd}` 聚焦、最小化、最大化、还原、关闭（弹出保存框时返回 `dialog`）、移动、置顶
+  - `ui.tree` / `ui.find` 查看控件（一次跨进程调用批量取回所有属性，比逐个读快得多；遇到循环引用的控件树会跳过），每个控件带一个短编号 `ref`（同一个控件多次查到编号不变，编号不会被别的东西复用），并列出它支持哪些 `ui.act` 动作，以及开关状态、当前值；`ui.find` 不限深度（交给 UI Automation 自己搜，网页也能搜到，Chrome/Edge 要用 `--force-renderer-accessibility` 启动），可用 `action`（如 `toggle`）只找支持该动作的控件、用 `class_name` 按类名筛（网页上就是 HTML class）、`inside_class` 按自身或祖先的类名筛（一次拿到整张卡片里的元素，自身没 class 的链接也算），`not_inside_class` 反过来排除，`focused=true` 只取当前有键盘焦点的控件（结果里有焦点的控件带 `focused: true`），结果被 `limit` 截断时带 `more: true`，每个结果带父元素的类型和类名，窗口不在前台时会提示结果可能不全，不给条件就按顺序列出全部；`ui.tree` 可以从某个控件开始看（如 `automation_id=RootWebArea`）
+  - `ui.act {action, ref | name|automation_id|control_type, ...}` 对控件执行：click、invoke、type、get_text、set_value、toggle、select、expand、collapse、scroll_into_view、focus、hover。`hover` 把鼠标移到控件上停 `hover_ms`（默认 800，最长 5000）并留在那里，返回这期间新出现的控件（同一窗口里新增的，加上新弹出的窗口里的全部，带编号，最多 40 个，`appeared_count` 是总数），悬停菜单、提示框这类不点不出的东西直接拿到编号。用 `ref` 时会在原窗口里按运行时 ID 重新找到它（程序重建了控件，比如网页刷新后，按同名同类型找回；有几个同名的就按原来的 ID 或位置区分，页面还在加载时会稍等再找，找回后编号不变，并在返回里说明）；同时给 `name` 会核对名字，不符照样执行但返回 `warning`；编号失效时报错并列出最新的编号。OCR 文字的编号支持 click、get_text、type。`type` 和 `set_value` 写完会读回核对（`verified` 为 true/false；控件本身读不出文字的，比如画布、自绘控件，改为 OCR 控件区域核对，返回 `verified_by: ocr`，200 字以内才核对，密码框不读；两种都不行时为 null）；没有任何文字接口的控件 `get_text` 改为 OCR 读它的区域（`source: ocr`）；滑块、数值框（RangeValue）在 ui.find 里带 `range`（value/min/max），`set_value` 直接设数字并读回；`set_value` 没生效时自动改为全选后键盘输入，被程序改了格式的照实返回、不重输
+  - `ui.wait` 等控件或窗口出现或消失；`ui.element_at {x, y}` 查某一点下面是什么控件（也给编号）
+- `input.sequence {steps}` 一次提交一串鼠标键盘动作（`steps` 是对象数组），在电脑上按精确间隔连续执行（每步可带 `repeat`、`gap_ms`；有 `key_down/key_up` 可按住键）。鼠标步骤可以用 `ref` 代替 x/y，拖放可以用 `to_ref` 代替终点坐标（`input.mouse` 也支持 `ref`/`to_ref`）：执行到这一步时再找一次控件，用它当时的位置；控件没了、不在屏幕上或被禁用就停下。任何一步都可以带 `window`：那个窗口不在前台就停下。执行前先整体校验，结束或出错时自动松开还按着的键和鼠标；返回 `timeline`，列出每步开始、结束时间（有 repeat 时还有每次的时间）；中途停下时不报错，返回 `completed: false`、停在第几步 `stopped_at`、原因 `error`，以及已执行步骤的 timeline
+- `trigger.start {when, ..., steps?}` 在电脑上盯着屏幕，条件一满足就在毫秒级执行动作，不用等云端往返：`pixel`（某点变成某颜色，不给颜色就是变了）、`change`（区域画面变化，默认平均差超过 20 才算；开始时和每次触发的动作做完后，等画面静止 0.25 秒再取基准（一直在动最多等 1 秒），动作自己造成、还在渲染的变化不会再触发）、`element`（控件出现）、`window`（窗口出现）、`text`（OCR 读到文字，也认 `rotate`/`vertical`）、`image`（模板图片出现，参数同 `screen.find_image`，默认每 100 毫秒查一次，读屏走 DXGI）；`gone=true` 反过来触发。事件类条件报告两次检查之间发生的所有事，不会漏，每件事都触发（受 `cooldown_ms` 限制）：`process`（按 `exe` 名称，子串或通配符，有进程启动；`gone=true` 是结束）、`file`（`path` 文件夹或单个文件有新增/删除/修改/改名，可加 `recursive`、`pattern`、`events`；系统通知，一次变化太多时报 `overflow`）、`clipboard`（剪贴板变了，带上文字、文件列表或是否图片；`text` 只在包含它时触发）、`foreground`/`shown`（有窗口到前台/新出现，系统事件钩子，可按 `window`、`exe`、`class_name` 过滤，动作作用在窗口中心）。带 `notify`（一段文字）时，每次触发都会以这台设备的名义在 Muse 主聊天里发一条消息（`notify_chat` 给对话 id 就发到那个侧边聊天，`trigger.list` 的 `notify_to` 显示发往哪里），附上触发详情（最多每 5 秒一条，中间没发出去的次数会在下一条里注明），触发器出错停止时也会发；没连上 Muse 时发不出去，`last_error` 会说明。默认每次变成满足时触发一次（`fire=edge`），`fire=level` 满足期间持续触发；不写 x/y 的动作作用在匹配位置。后台运行到 `max_fires`、`duration_ms`（默认 60 秒，最长 1 小时）或 `trigger.stop`；`wait=true` 等结束再返回。`trigger.list` 看检查次数、触发次数、每次检查耗时和最近几次触发（`text` 触发会带上区域里所有识别到的行）；`pixel`/`change` 优先用 DXGI 桌面复制读屏（画面没变时几乎零开销），不可用时自动退回 GDI，`capture` / `capture_note` 字段说明用的哪种及原因；设环境变量 `MUSE_GADGET_CAPTURE=gdi` 可强制 GDI；最多同时 8 个
+- `browser.*` 用调试协议（CDP）直接操作 Chrome/Edge 网页，不走无障碍接口。`browser.start` 两种接法：默认用单独的配置目录（状态目录里的 browser-profiles，可多个，登录状态会保留）带调试端口启动浏览器，端口上已有浏览器就直接用（Chrome 136 起默认配置目录不允许开调试端口，所以用单独目录）；`attach=true` 接管你正在用的 Chrome/Edge（你自己的配置和登录状态）：先在浏览器里打开 chrome://inspect/#remote-debugging（Edge 是 edge://inspect/#remote-debugging）开启远程调试（Chrome 144 起），守护进程读浏览器用户数据目录里的 DevToolsActivePort 连上去，浏览器会弹「Allow remote debugging?」，要在 60 秒内点允许，连接期间顶部显示「受自动化软件控制」。守护进程只保持一条连接，所有 browser.* 命令共用，只在浏览器关闭或撤销后的下一条命令才重连（重连又要点一次允许）；之后的命令都用 browser.start 接上的那个浏览器。`browser.tabs` 列出（当前看的标签页排第一）/打开/关闭/切换标签页；`browser.eval` 在页面里执行 JavaScript 并返回结果（Promise 会等）；`browser.navigate` 打开网址或后退/前进/刷新，等到新页面加载完；`browser.input` 发可信的鼠标键盘事件（click/double/right/hover/type/keys/scroll），浏览器在后台、被挡住都能用，按选择器（CSS、`//` XPath、`text=` 按文字）找元素时会等它出现、滚到中间、位置稳定，被别的元素挡住就报出挡住的是谁（`force=true` 照点），输入后读回核对，点击打开了新页面或弹框会在返回里说明；`browser.screenshot` 截标签页（后台也行）；页面弹出 alert/confirm/prompt 时其他命令会报告，用 `browser.dialog` 回答。只连本机 127.0.0.1，不走系统代理，不允许网页连调试端口
+- `device.health` 查看主机名、系统版本、内存、磁盘，守护进程是否以管理员身份运行（`elevated`，为 true 才能操作管理员窗口），会话（`session`：本机控制台 console / 系统远程桌面 rdp / 其他，是否断开、是否锁屏，截图黑屏或输入无效时 `note` 说明原因），DPI 缩放（`dpi`），无障碍接口看到的顶层窗口数（`uia`），以及是否在防止息屏（`keep_awake`）
+- `device.guide` 除了说明文字，还现场附带 `capabilities`：本地时间、是否管理员、会话状态、各显示器的位置和缩放、前台窗口、前台窗口的输入语言和输入法是否打开/是否中文模式、已装的 OCR 语言、正在运行的触发器数。每次调用现读，读不到的项不写
 
-例子：先 `ui.tree` 看记事本窗口，再 `ui.type {text: "你好", control_type: "Edit"}` 输入，最后 `ui.key {keys: "ctrl+s"}` 保存。
+## 自定义命令
 
-限制：在登录用户会话里运行，屏幕须解锁；管理员/UAC 窗口控制不了（除非守护进程本身以管理员运行）。没装 comtypes 时 `ui.*` 返回明确报错，守护进程其他功能不受影响。
+不改代码也能给 Muse 加命令（做法和官方 Linux SDK 一样）。菜单选 10 打开自定义命令文件夹（默认 `%LOCALAPPDATA%\MuseGadgetWin\commands`，环境变量 `MUSEGADGET_COMMANDS_DIR` 可改），每个命令放一个 JSON 文件，文件名就是命令名，比如 `backup.photos.json`：
 
-## 截图 + 原始鼠标键盘
+```json
+{
+  "description": "把今天的照片复制到 NAS。",
+  "exec": ["C:\\Tools\\backup.ps1"],
+  "optional": {"dry_run": {"type": "boolean", "description": "只列出不复制。"}},
+  "timeout_ms": 120000
+}
+```
 
-- `screen.capture {monitor?, max_width?, quality?}` 截图返回 base64 JPEG（`mss`+Pillow，批处理会自动装；没 mss 时 GDI 兜底整屏）。`monitor: 0` 整块虚拟桌面（默认），`1..n` 单个显示器。图片自动压缩到一条控制消息装得下（约 180KB），返回 `width/height/scale/origin/screen_width/screen_height`。
-- `input.mouse {action, x, y, ...}` 原始鼠标（SendInput，虚拟桌面坐标，多显示器/负坐标都行）：`move/click/double/right/middle/down/up/drag/scroll`，`drag` 用 `end_x/end_y` 或 `dx/dy` 偏移，`scroll` 用 `dy`（正=向上滚）/`dx` 齿数。点截图里的位置时，把图片坐标作 `x/y`，再带上截图返回的 `scale`、`origin_x`、`origin_y`，自动换算回屏幕坐标。
-- `input.keyboard {text}` 输入 Unicode 文本；`input.key {keys}` 按键组合（同 `ui.key`）；`input.cursor` 查光标位置和虚拟桌面范围。
+- 命令名：小写字母、数字、下划线，用点分成至少两段；不能以 `system.`、`file.`、`device.`、`link.`、`ui.`、`screen.`、`input.`、`trigger.`、`browser.` 开头。
+- `description`、`required`、`optional` 原样发给 Muse；参数类型可用 `string`、`integer`、`number`、`boolean`、`object`、`array`。
+- `exec`：程序的绝对路径加参数，不经过 shell、不弹窗口，以守护进程的用户身份运行（管理员自启就是管理员）。`.ps1` 用 PowerShell 跑，`.bat`/`.cmd` 用 cmd 跑，`.py` 用守护进程自己的 Python 跑。
+- 参数以一个 JSON 对象从标准输入传给程序；程序在标准输出打印一个 JSON 对象就作为结果返回，打印别的就放在 `output` 里。退出码不为 0 或超过 `timeout_ms`（默认 30 秒，最长 600 秒）算失败，失败原因取标准错误的最后一行。
+- 守护进程启动时读一次，改完要重启守护进程。写错的文件跳过，原因记在日志里，不影响启动；命令太多、注册消息超过 256 KB 时多出来的会被跳过。
+- 这个文件夹里的东西等于让 Muse 直接执行的程序：只放你自己写的、信得过的。
 
-例子：`screen.capture {}` 看屏幕 → `input.mouse {action: "click", x: 640, y: 360, scale: <scale>, origin_x: <origin.x>, origin_y: <origin.y>}` 点图片中心附近 → `input.keyboard {text: "你好"}`。
-
-限制同 `ui.*`：屏幕须解锁；管理员窗口需要守护以管理员运行。没装 mss/Pillow 时只有 `screen.capture` 报错，其余命令不受影响。
+窗口参数都可以填标题子串或 hwnd。限制：屏幕须解锁；管理员窗口需要守护进程以管理员运行。守护进程运行期间会让显示器保持常亮（不按任何键，设环境变量 `MUSE_GADGET_KEEP_AWAKE=0` 可关闭）。用系统远程桌面连的电脑，关掉远程窗口桌面就停了：要断开又让 Muse 继续用，选菜单 9（把会话转给本机控制台，需要管理员）。没装 comtypes、mss 或 winrt 时，只有对应的命令报错。
 
 ## VPS / 没蓝牙的机器
 
@@ -136,7 +155,7 @@ with masked input and saves it with restricted permissions; or use
 ## Pair once
 
 Zadig: replace the Bluetooth adapter driver with WinUSB, reboot,
-then double-click `Pair-Muse-Device.bat` (installs dependencies,
+then double-click `Muse-Gadget.bat` and pick 1 (installs dependencies,
 auto-detects the adapter, Intel defaults to `--no-reset`, prompts
 for the SDK token on first run). Command-line equivalent:
 
@@ -145,7 +164,7 @@ python -m pip install pyusb libusb-package cryptography websockets
 python .\winpair.py --random-addr
 ```
 
-Pair first, then `Start-Muse-Control.bat`; starting unpaired
+Pair first, then start; starting unpaired
 reports `not paired`.
 Tap `MuseGadget-XXXXXX` in the Muse app, press Enter on the PC to
 confirm, enter any SSID at the Wi-Fi step. `pairing saved` = done.
@@ -157,30 +176,85 @@ blocked.
 ```powershell
 python .\windaemon.py
 ```
-or double-click `Start-Muse-Control.bat`; `Install-Autostart-Admin.bat`
-installs elevated logon autostart (one UAC prompt; the daemon then
-runs with full admin rights and can drive admin windows), or
-`Install-Autostart.bat` for a plain-user autostart. Bluetooth is not needed after pairing;
+or use the `Muse-Gadget.bat` menu: 2 start, 3 start as admin, 4/5
+plain/elevated logon autostart (5 recommended: one UAC prompt, then
+it can drive admin windows), 6 remove autostart, 7 stop, 8 recent log,
+9 disconnect Remote Desktop but keep the desktop running (tscon to console).
+`Muse-Gadget.bat 5` runs an item directly. Bluetooth is not needed after pairing;
 restore the original driver via Device Manager (uninstall device,
 delete driver, reboot).
 
-## Screenshot + raw mouse/keyboard
+## Commands
 
-- `screen.capture {monitor?, max_width?, quality?}` returns a base64
-  JPEG (mss + Pillow, installed by the .bat files; GDI full-desktop
-  fallback without mss). `monitor: 0` = whole virtual desktop
-  (default), `1..n` = one monitor. The image is capped to fit one
-  control message (~180 KB) and reports `width/height/scale/origin`.
-- `input.mouse {action, x, y, ...}` raw SendInput mouse in
-  virtual-desktop pixels: move/click/double/right/middle/down/up/
-  drag/scroll (`end_x/end_y` or `dx/dy` for drag, `dy`/`dx` wheel
-  notches for scroll). To click a point seen in a capture, pass image
-  x/y plus that capture's `scale`, `origin_x`, `origin_y`.
-- `input.keyboard {text}` Unicode typing, `input.key {keys}` combos,
-  `input.cursor` position + virtual-screen rect.
+General capabilities only; Muse decides how to use them (launching
+programs, processes, clipboard and file management go through
+PowerShell). `device.guide` describes them to Muse.
 
-Same limits as `ui.*`: unlocked screen; admin windows need the
-elevated daemon. Without mss/Pillow only `screen.capture` errors.
+- `system.run` PowerShell
+- `file.read` / `file.write` (`text` or `data_b64`) / `file.list`
+- `screen.capture` (desktop, monitor, window or area; `save_path`
+  keeps the image on the PC; `background` draws a covered window with
+  PrintWindow, also for `screen.ocr` and `screen.find_image`), `screen.ocr` (Windows OCR: lines with
+  refs and screen rects and centers; `find` locates text; `rotate` for
+  turned text, `vertical` for upright characters in columns),
+  `screen.find_image` (template matching at full resolution: a template
+  cut from the screen now, saved by name, or an image file; matches with
+  refs, rects and scores), `input.mouse`,
+  `input.keyboard` (`text` and/or `keys`)
+- `input.sequence`: many mouse/keyboard steps (an array of step
+  objects) with exact gaps in one call, validated first, held keys released at the end; pointer steps
+  may target a `ref` (looked up again right before the step) and any
+  step may require a `window` to be in front; a stopped run returns
+  `completed: false`, `stopped_at`, `error` and the timeline so far
+- `input.post`: input to a window without bringing it to the front or
+  touching the real mouse/keyboard (posted window messages: clicks to
+  the child under the point, text/keys to the focused control);
+  `window_changed` says whether the window changed; programs that read
+  the real input state ignore it
+- `browser.*`: Chrome/Edge over the DevTools protocol (127.0.0.1 only,
+  no proxy): `start` (own profile, or reuse a browser on the port; or
+  `attach=true`: the user's running Chrome/Edge once remote debugging is
+  on at chrome://inspect/#remote-debugging, Chrome 144+, read from
+  DevToolsActivePort; the user clicks Allow within 60 s, and again only
+  after a reconnect: one connection is kept and shared by every command),
+  `tabs` (active tab first), `eval`, `navigate` (waits for the new page), `input` (trusted
+  events that work in the background; selectors wait, scroll, check
+  what covers the target, typed text read back), `screenshot`, `dialog`
+- `trigger.start` / `trigger.list` / `trigger.stop`: watch a pixel,
+  an area, an element, a window, OCR text or a template image, or wait
+  for events (process start/exit, file changes, clipboard changes,
+  window shown/foreground; none lost between checks) on the PC and run steps
+  within milliseconds when it holds (edge or level, `max_fires`,
+  `duration_ms`, `wait`); up to 8 at once; `notify` sends Muse a chat
+  message from this device on each fire (at most every 5 s) and if it fails,
+  to the main chat or to the side chat `notify_chat` names
+- UI Automation: `ui.windows`, `ui.window` (focus, minimize,
+  maximize, restore, close, move, topmost), `ui.tree` / `ui.find`
+  (fetched in one cached UIA call; each element has a short `ref` and
+  lists the `ui.act` actions it supports plus its toggle state or value; `ui.find` searches every depth, web pages included,
+  and filters by `action`, `inside_class`, `not_inside_class` or `focused`;
+  `more` when the limit cut it; `ui.tree` can start at an element),
+  `ui.act` (by `ref` or criteria; type and set_value are read back,
+  by OCR when the control has no readable text, and get_text on such a
+  control is OCR: click, invoke, type, get_text, set_value, toggle,
+  select, expand, collapse, scroll_into_view, focus, hover - rests the
+  pointer on it and returns the elements that appeared, with refs),
+  `ui.wait`, `ui.element_at`
+- `device.health` (also session kind/lock state, DPI, UIA window count;
+  the daemon keeps the display awake, `MUSE_GADGET_KEEP_AWAKE=0` to
+  allow sleep; menu item 9 hands an RDP session to the console)
+- `device.guide` also returns live `capabilities`: local time,
+  elevation, session, monitors and scale, the foreground window, its
+  input language and IME state, installed OCR languages, running triggers
+
+Owner commands: one JSON file per command in the commands folder
+(menu item 10; `%LOCALAPPDATA%\MuseGadgetWin\commands`, or
+`MUSEGADGET_COMMANDS_DIR`), named after the command (`backup.photos.json`)
+with `description`, `exec` (absolute path; `.ps1`, `.bat`/`.cmd` and `.py`
+run through their interpreter), `required`/`optional` and `timeout_ms`,
+as in the official Linux SDK. Parameters arrive as JSON on stdin; a JSON
+object on stdout is the result. Read at daemon start; bad files are
+logged and skipped.
 
 ## VPS / no Bluetooth
 
