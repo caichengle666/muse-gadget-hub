@@ -9,6 +9,9 @@ file. Windows adaptations (HCI-direct Bluetooth transport, GATT server,
 PowerShell executor, pairing/daemon entry points, BT relay) are original
 work in this repository, also Apache License 2.0.
 
+Release zips bundle zadig.exe (Zadig, by Pete Batard / Akeo Consulting,
+GNU GPL v3, unmodified; source: https://github.com/pbatard/libwdi).
+
 Not affiliated with or endorsed by Meta. "Muse" is a trademark of its
 owner. Community device: pairing requires Developer mode / "Allow
 community devices" in the Muse app.

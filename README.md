@@ -33,7 +33,7 @@ Muse App 设置 > 设备 > 开发者模式里获取 SDK token，或到 https://g
 
 ## 配对（只做一次）
 
-1. Zadig（https://zadig.akeo.ie/）Options > List All Devices，选你的蓝牙适配器，目标驱动 WinUSB，Replace Driver。重启电脑。（接管期间蓝牙键盘耳机断开，配对后可恢复驱动。）
+1. Zadig（Release 压缩包里自带 zadig.exe，也可从 https://zadig.akeo.ie/ 下载）Options > List All Devices，选你的蓝牙适配器，目标驱动 WinUSB，Replace Driver。重启电脑。（接管期间蓝牙键盘耳机断开，配对后可恢复驱动。）
 2. 双击 `Muse-Gadget.bat`，选 1 配对（菜单顶部显示配对、自启、守护进程状态；自动装依赖、自动探测适配器、Intel 自动 `--no-reset`，首次运行隐藏输入 SDK token）。命令行等价：
    ```powershell
    python -m pip install pyusb libusb-package cryptography websockets
@@ -154,7 +154,7 @@ with masked input and saves it with restricted permissions; or use
 
 ## Pair once
 
-Zadig: replace the Bluetooth adapter driver with WinUSB, reboot,
+Zadig (zadig.exe ships in the release zip): replace the Bluetooth adapter driver with WinUSB, reboot,
 then double-click `Muse-Gadget.bat` and pick 1 (installs dependencies,
 auto-detects the adapter, Intel defaults to `--no-reset`, prompts
 for the SDK token on first run). Command-line equivalent:
