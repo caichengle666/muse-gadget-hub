@@ -15,6 +15,12 @@ Steps are an array of objects, each ``{"do": ..., ...}``:
 - type: text
 - wait: ms
 
+Any step may add ``expect``: a condition as for ``trigger.start``
+(pixel with a color, element, window, text, image; ``gone`` too) checked
+right before the step, waiting up to its ``timeout_ms``; when it does not
+hold the sequence stops there. A pointer step with an expect and no x/y
+acts where the condition matched.
+
 A pointer step may name its target by ``ref`` (from ui.find/ui.tree/
 screen.ocr) instead of x/y, and a drag where it ends by ``to_ref``: the element is looked up again right before
 the step, so a control that moved is still hit and one that is gone,
@@ -41,7 +47,9 @@ MAX_TOTAL_WAIT_MS = 600_000
 MOUSE = ("click", "double", "right", "middle", "move", "move_by", "down", "up", "drag", "scroll")
 KEYS = ("key", "key_down", "key_up")
 KINDS = MOUSE + KEYS + ("type", "wait")
-_COMMON = {"do", "repeat", "gap_ms", "window"}
+_COMMON = {"do", "repeat", "gap_ms", "window", "expect"}
+EXPECT_KINDS = ("pixel", "element", "window", "text", "image")
+MAX_EXPECT_MS = 60_000
 _FIELDS = {
     **{kind: {"x", "y", "ref", "button"} for kind in MOUSE},
     "drag": {"x", "y", "ref", "button", "end_x", "end_y", "to_ref", "dx", "dy"},
@@ -60,9 +68,12 @@ SPECS = {
             "gaps, in one call. steps is an array of objects with do = "
             "click/double/right/middle/move/move_by/down/up/drag/scroll (x, y or ref, "
             "button, end_x, end_y or to_ref, dx, dy), key/key_down/key_up (keys), type (text) or "
-            "wait (ms); any step may add repeat, gap_ms and window (runs only while "
-            "that window is in front). A run that stops returns completed=false, "
-            "stopped_at and error."
+            "wait (ms); any step may add repeat, gap_ms, window (runs only while "
+            "that window is in front) and expect (a trigger.start condition object: "
+            "pixel+color/element/window/text/image, gone, timeout_ms; checked before the "
+            "step, a pointer step without x/y acts where it matched). A run that stops "
+            "returns completed=false, stopped_at and error. observe returns, after the "
+            "screen settles, only what changed: rect, image, lines."
         ),
         "required": {
             "steps": {"type": "array", "description": "Step objects, run in order."},
@@ -71,6 +82,7 @@ SPECS = {
             "scale": {"type": "number", "description": "screen.capture scale, if step x/y are image pixels."},
             "origin_x": {"type": "integer", "description": "screen.capture origin.x."},
             "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
+            "observe": {"type": "object", "description": "Look after the steps: area x/y/width/height or window (default whole screen), settle_ms (250), timeout_ms (3000), image (true), text (OCR, false), full (whole area, not just the change), language, max_width."},
         },
         "timeout_ms": MAX_TOTAL_WAIT_MS + 30_000,
     },
@@ -117,8 +129,12 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
             if not window:
                 raise InputError(f"{where}: window must be a title or hwnd")
             out["window"] = window
+        if step.get("expect") is not None:
+            out["expect"] = _expect(step["expect"], scale, origin_x, origin_y, where)
+            waited += out["expect"]["timeout_ms"]
         if kind in MOUSE:
-            out.update(_pointer(step, kind, scale, origin_x, origin_y, allow_match, where))
+            out.update(_pointer(step, kind, scale, origin_x, origin_y,
+                                allow_match or "expect" in out, where))
         elif kind in KEYS:
             out["vks"] = uia_keys(step.get("keys"), where)
         elif kind == "type":
@@ -139,6 +155,40 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
     if waited > MAX_TOTAL_WAIT_MS:
         raise InputError(f"waits add up to {waited} ms (max {MAX_TOTAL_WAIT_MS})")
     return steps
+
+
+def _expect(raw, scale, origin_x, origin_y, where: str) -> dict:
+    """A checked expect: the condition object and how long to wait for it."""
+    from musegadget import triggers
+    if not isinstance(raw, dict):
+        raise InputError(f"{where}: expect must be an object like {{\"when\": \"pixel\", ...}}")
+    when = str(raw.get("when") or "").lower()
+    if when not in EXPECT_KINDS:
+        raise InputError(f"{where}: expect.when must be one of {', '.join(EXPECT_KINDS)}")
+    if when == "pixel" and not raw.get("color"):
+        raise InputError(f"{where}: expect pixel needs a color")
+    timeout = _int(raw, "timeout_ms", 0, MAX_EXPECT_MS, 0, f"{where}: expect")
+    interval = _int(raw, "interval_ms", triggers.MIN_INTERVAL_MS[when], 10_000,
+                    triggers.DEFAULT_INTERVAL_MS[when], f"{where}: expect")
+    params = {k: v for k, v in raw.items() if k not in ("timeout_ms", "interval_ms")}
+    params.update(scale=scale, origin_x=origin_x, origin_y=origin_y)
+    try:
+        condition = triggers.make_condition(params)
+    except triggers.TriggerError as exc:
+        raise InputError(f"{where}: expect: {exc}") from None
+    return {"when": when, "condition": condition, "timeout_ms": timeout,
+            "interval_s": interval / 1000}
+
+
+def close_steps(steps: list[dict] | None) -> None:
+    """Free the screen readers the steps' expect conditions hold."""
+    for step in steps or ():
+        close = getattr(step.get("expect", {}).get("condition"), "close", None)
+        if close:
+            try:
+                close()
+            except Exception:
+                pass
 
 
 def uia_keys(combo, where: str) -> list[int]:
@@ -270,7 +320,7 @@ class Runner:
                             return sent
                     try:
                         if turn == 0:
-                            target = self._prepare(step, match)
+                            target = self._prepare(step, match, stop, entry)
                         self._one(step, target, wait)
                     except InputError as exc:
                         entry.update(failed=True, error=str(exc), end_ms=ms())
@@ -284,13 +334,37 @@ class Runner:
             self.release()
         return sent
 
-    def _prepare(self, step: dict, match):
-        """Check the step's window is in front; the point its ref is at now."""
+    def _prepare(self, step: dict, match, stop: threading.Event, entry: dict):
+        """Check the step's window and expect; the point to act on."""
         if step.get("window"):
             self.check_window(step["window"])
+        if step.get("expect"):
+            point = self._expect(step["expect"], stop, entry)
+            if point is not None:
+                match = point
         if step.get("ref") is not None:
             return self.locate(step["ref"])
         return match
+
+    def _expect(self, expect: dict, stop: threading.Event, entry: dict):
+        """Wait until the condition holds (its matched point) or stop the run."""
+        began = time.perf_counter()
+        deadline = began + expect["timeout_ms"] / 1000
+        while True:
+            try:
+                hit, point, detail = expect["condition"].check()
+            except Exception as exc:
+                raise InputError(f"expect {expect['when']} check failed: "
+                                 f"{type(exc).__name__}: {exc}") from None
+            waited = round((time.perf_counter() - began) * 1000, 1)
+            if hit:
+                entry["expect"] = {"waited_ms": waited, **detail}
+                return point
+            if time.perf_counter() >= deadline or stop.is_set():
+                entry["expect"] = {"waited_ms": waited, **detail}
+                raise InputError(f"expect {expect['when']} did not hold"
+                                 + (f" within {expect['timeout_ms']} ms" if expect["timeout_ms"] else ""))
+            stop.wait(expect["interval_s"])
 
     def _one(self, step: dict, match, wait) -> None:
         kind = step["do"]
@@ -361,21 +435,35 @@ class Runner:
         return released
 
 
-def run_sequence(params: dict, runner: Runner | None = None) -> dict:
+def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> dict:
     """Run the steps. A step that stops the run (its window not in front,
-    its ref gone) is reported, not raised, so Muse sees what already ran:
-    completed=false, stopped_at, error and the timeline so far."""
+    its ref gone, its expect not met) is reported, not raised, so Muse sees
+    what already ran: completed=false, stopped_at, error and the timeline
+    so far. With observe, ``observed`` says what changed on screen."""
+    from musegadget import observe
     raw_input._require_windows()
-    steps = parse_steps(params.get("steps"), params.get("scale"),
-                        params.get("origin_x") or 0, params.get("origin_y") or 0)
+    scale, ox, oy = params.get("scale"), params.get("origin_x") or 0, params.get("origin_y") or 0
+    options = observe.parse(params.get("observe"), scale, ox, oy)
+    steps = parse_steps(params.get("steps"), scale, ox, oy)
     runner = runner or Runner()
     started = time.perf_counter()
     result = {"steps": len(steps), "completed": True}
     try:
-        runner.run(steps)
-    except InputError as exc:
-        failed = next((e["step"] for e in runner.timeline if e.get("failed")), None)
-        result.update(completed=False, stopped_at=failed, error=str(exc))
+        if options and observer is None:
+            observer = observe.Observer(options)
+        try:
+            runner.run(steps)
+        except InputError as exc:
+            failed = next((e["step"] for e in runner.timeline if e.get("failed")), None)
+            result.update(completed=False, stopped_at=failed, error=str(exc))
+    except BaseException:
+        if observer is not None:
+            getattr(observer, "close", lambda: None)()
+        raise
+    finally:
+        close_steps(steps)
+    if observer is not None:
+        result["observed"] = observer.report()
     result["actions"] = runner.sent
     result["timeline"] = runner.timeline
     if runner.released:

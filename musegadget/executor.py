@@ -33,8 +33,8 @@ import subprocess
 import time
 
 from musegadget import (__version__, background, browser, device_guide, fileops, imagefind, ocr,
-                        pixels, raw_input, screen, sequence, session, triggers, uia, uia_actions,
-                        winmgr)
+                        pixels, raw_input, routines, screen, sequence, session, triggers, uia,
+                        uia_actions, updater, winmgr)
 from musegadget.commands import DropInCommand, InvalidCommand
 from musegadget.link_client import (
     DEFAULT_MODEL_ID, DEFAULT_MODEL_NAME, DeviceDescription,
@@ -175,19 +175,19 @@ COMMAND_SPECS = {
 }
 
 
-for _module in (uia, uia_actions, winmgr, sequence, ocr, imagefind, triggers, background,
-                browser):
+for _module in (uia, uia_actions, winmgr, sequence, routines, ocr, imagefind, triggers,
+                background, browser, updater):
     COMMAND_SPECS.update(_module.SPECS)
 
 _HANDLERS = {name: handler
-             for module in (uia, uia_actions, winmgr, screen, raw_input, sequence, ocr, imagefind,
-                            triggers, background, browser)
+             for module in (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
+                            imagefind, triggers, background, browser, updater)
              for name, handler in module.OPERATIONS.items()}
 # Errors a handler raises to tell Muse what went wrong (no traceback logged).
 # Listed together because modules call each other (screen -> winmgr).
 _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
-                background.BackgroundError, browser.BrowserError)
+                background.BackgroundError, browser.BrowserError, updater.UpdateError)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
 
@@ -468,4 +468,5 @@ def device_health() -> dict:
         pass
     health.update(session.facts(uia.top_level_count))
     health["keep_awake"] = session.awake()
+    health.update(updater.health())
     return health

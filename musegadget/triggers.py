@@ -749,6 +749,7 @@ class Trigger:
             self._end("failed", "crashed", f"{type(exc).__name__}: {exc}")
         finally:
             self.runner.release()
+            sequence.close_steps(self.steps)
             close = getattr(self.condition, "close", None)
             if close:
                 try:

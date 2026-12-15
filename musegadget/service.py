@@ -30,7 +30,8 @@ import time
 from typing import Callable
 from dataclasses import dataclass, field
 
-from musegadget import __version__, config, device_guide, muse_api, notify, server_hosts, tls
+from musegadget import (__version__, config, device_guide, muse_api, notify, server_hosts, tls,
+                        updater)
 from musegadget.executor import Executor
 from musegadget.identity import Identity
 from musegadget.link_client import (
@@ -213,6 +214,7 @@ class Service:
         notify.attach(asyncio.get_running_loop(), session)
         stop = asyncio.Event()
         watcher = asyncio.ensure_future(self._watch_owner(session, stop))
+        reporter = asyncio.ensure_future(self._after_register(session))
         try:
             outcome = await session.run(stop)
         except Exception as exc:
@@ -222,11 +224,20 @@ class Service:
             notify.detach(session)
             self._current = None
             watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
+            reporter.cancel()
+            await asyncio.gather(watcher, reporter, return_exceptions=True)
         lasted = time.monotonic() - (session.registered_at or time.monotonic())
         log.info("session ended: %s after %.0fs",
                  outcome.value, time.monotonic() - started)
         return outcome, lasted
+
+    async def _after_register(self, session: LinkSession) -> None:
+        """Once registered: confirm or report a program update."""
+        await session.registered.wait()
+        try:
+            await asyncio.to_thread(updater.on_registered)
+        except Exception:
+            log.exception("reporting the update failed")
 
     async def _watch_owner(self, session: LinkSession,
                            stop: asyncio.Event) -> None:

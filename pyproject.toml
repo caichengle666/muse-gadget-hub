@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muse-gadget-windows"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pair a Windows PC as a Muse gadget over HCI-direct Bluetooth; PowerShell executor daemon"
 readme = "README.md"
 requires-python = ">=3.11"

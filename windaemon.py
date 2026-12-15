@@ -5,7 +5,7 @@ from %LOCALAPPDATA%\\MuseGadgetWin (override: --state-dir or
 MUSEGADGET_STATE_DIR), connects to the paired Muse VM over Noise/WSS,
 registers as the paired node id (e.g. gadget-xxxxxx) and serves
 system.run (PowerShell), file.*, ui.*, screen.*, input.*, trigger.*,
-device.health, and the owner's own commands from the commands folder
+routine.*, device.health, device.update, and the owner's own commands from the commands folder
 in the state dir (one JSON file each, read at start). Reconnects with backoff and rotates the device token
 before it expires. Logs go to the console and to windaemon.log in the
 state dir. Ctrl+C stops.
@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from musegadget import (__version__, capabilities, commands, config, identity,  # noqa: E402
-                        network, session, triggers)
+                        network, session, triggers, updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
 from musegadget.service import Service  # noqa: E402
@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("running without an SDK token: %s", exc)
         sdk_token = None
 
+    updater.on_start()      # a pending program update: this is the new version running
     ident = identity.load_or_create()
     log.info("musegadget-windows %s: node_id=%s state=%s proxy=%s",
              __version__, ident.node_id, state, proxy or "(none, direct)")
