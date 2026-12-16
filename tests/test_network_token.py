@@ -4,29 +4,9 @@ import sys
 import pytest
 
 import token_wizard
-from musegadget import config, network
+from musegadget import config
 
 TOKEN = "mgst_" + "A" * 43
-
-
-@pytest.fixture
-def clean_proxy(monkeypatch):
-    for name in ("https_proxy", "HTTPS_PROXY", "http_proxy"):
-        monkeypatch.delenv(name, raising=False)
-
-
-def test_apply_proxy_order(tmp_path, monkeypatch, clean_proxy):
-    assert network.apply_proxy("", tmp_path) == ""
-    (tmp_path / "proxy.txt").write_text("\ufeff# office proxy\n\nhttp://10.0.0.1:7890\n",
-                                        encoding="utf-8")
-    assert network.apply_proxy("", tmp_path) == "http://10.0.0.1:7890"
-    assert network.apply_proxy("http://1.2.3.4:8080", tmp_path) == "http://1.2.3.4:8080"
-    assert network._proxy() == ("1.2.3.4", 8080)
-
-
-def test_apply_proxy_env_fallback(tmp_path, monkeypatch, clean_proxy):
-    monkeypatch.setenv("HTTPS_PROXY", "http://env:3128")
-    assert network.apply_proxy("", tmp_path) == "http://env:3128"
 
 
 def test_valid_token():

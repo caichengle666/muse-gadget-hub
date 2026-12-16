@@ -48,7 +48,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Sequence
 from urllib.parse import quote
 
-from musegadget import device_guide, tls
+from musegadget import device_guide, network, tls
 from musegadget.muse_api import MAX_REDIRECTS, same_origin, user_agent
 from musegadget.noise import Header, NoiseTransport, NoiseXXInitiator
 from musegadget.streaming import MAX_BUFFER_BYTES, MAX_BUFFER_CHUNKS, StreamingRequest
@@ -365,6 +365,7 @@ class LinkSession:
                 max_size=128 * 1024,
                 ssl=tls.client_context(),
                 create_connection=_owned_connection(self.owned),
+                proxy=network.ws_proxy(),
             )
         except InvalidStatus as exc:
             status = exc.response.status_code

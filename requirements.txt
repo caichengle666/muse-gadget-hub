@@ -6,3 +6,4 @@ comtypes
 mss
 Pillow
 numpy
+python-socks[asyncio]

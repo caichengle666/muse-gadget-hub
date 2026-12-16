@@ -32,7 +32,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from musegadget import __version__, config
+from musegadget import __version__, config, network
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +94,7 @@ def version_tuple(text: str) -> tuple[int, ...]:
 def _get(url: str, accept: str = "application/vnd.github+json"):
     request = urllib.request.Request(url, headers={
         "Accept": accept, "User-Agent": f"muse-gadget-windows/{__version__}"})
-    return urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S)
+    return network.opener().open(request, timeout=HTTP_TIMEOUT_S)
 
 
 def fetch_release(version: str | None = None, get=_get) -> dict:

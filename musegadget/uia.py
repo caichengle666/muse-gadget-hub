@@ -32,7 +32,7 @@ import os
 import threading
 import time
 
-from musegadget import refs
+from musegadget import prune, refs, surfaces
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +97,9 @@ SPECS = {
         "description": (
             "Accessibility tree of the foreground window (or `window`): per element "
             "ref (a number ui.act takes), name, control_type, automation_id, class, rect, center, enabled, the "
-            "ui.act actions it supports, and toggle/value state where it has one."
+            "ui.act actions it supports, and toggle/value state where it has one. The window's open "
+            "menus, dropdowns and dialogs come as popups. Scroll bars, tooltips, separators and "
+            "empty layout wrappers are left out (pruned counts them)."
         ),
         "required": {},
         "optional": {
@@ -111,6 +113,7 @@ SPECS = {
             "depth": {"type": "integer", "description": "Tree depth. Default 4, max 30."},
             "limit": {"type": "integer", "description": "Max nodes. Default 300, max 1000."},
             "include_offscreen": {"type": "boolean", "description": "Also scrolled-away/hidden elements. Default false."},
+            "raw": {"type": "boolean", "description": "Everything as UI Automation reports it: nothing pruned, self-drawn windows read too."},
         },
     },
     "ui.find": {
@@ -118,7 +121,8 @@ SPECS = {
             "Find elements by name, automation_id, control_type, class_name, inside_class and/or "
             "action at any depth (web pages included); same fields as ui.tree (ref included) plus parent "
             "(its control_type and class). No criteria lists every element in order, up to limit; "
-            "more=true when it stopped at limit. The element with keyboard focus has focused=true."
+            "more=true when it stopped at limit. The element with keyboard focus has focused=true. "
+            "The window's open menus, dropdowns and dialogs are searched first (popup=true)."
         ),
         "required": {},
         "optional": {
@@ -128,6 +132,7 @@ SPECS = {
             "focused": {"type": "boolean", "description": "Only the element that has keyboard focus now."},
             "limit": {"type": "integer", "description": "Max matches. Default 20."},
             "include_offscreen": {"type": "boolean", "description": "Also scrolled-away/hidden elements. Default false."},
+            "raw": {"type": "boolean", "description": "Listing with no criteria: keep scroll bars, separators and empty wrappers; read self-drawn windows too."},
         },
     },
 }
@@ -529,8 +534,29 @@ def _walk(root, max_depth: int, limit: int):
             stack.extend(reversed(fresh))
 
 
+def _search_roots(params: dict, notes: list | None = None) -> list:
+    """[(root, popup hwnd or 0)]: the window's own popups first, then the window itself
+    unless it draws its own UI."""
+    root, hwnd = _root_for(params)
+    roots = []
+    for popup in surfaces.popups(hwnd):
+        try:
+            automation, _ = _load_uia()
+            roots.append((automation.ElementFromHandle(popup), popup))
+        except Exception:
+            continue                # closed while we looked
+    why = "" if params.get("raw") else surfaces.self_drawn(hwnd)
+    if why:
+        if notes is not None:
+            notes.append(f"{why}; it was not read (raw=true reads it anyway), screen.* sees it")
+    else:
+        roots.append((root, 0))
+    return roots
+
+
 def _find_elements(params: dict, limit: int, visible_only: bool = False, action: str = "",
-                   require_criteria: bool = True):
+                   require_criteria: bool = True, notes: list | None = None,
+                   prune_noise: bool = False):
     """(element, props) matches in tree order, at any depth.
 
     ``action`` keeps only elements ui.act can do it to. The search runs in
@@ -551,14 +577,12 @@ def _find_elements(params: dict, limit: int, visible_only: bool = False, action:
     exact = bool(params.get("exact"))
     inside = str(params.get("inside_class") or "").strip().lower()
     outside = str(params.get("not_inside_class") or "").strip().lower()
-    root, _hwnd = _root_for(params)
     found = []
-    for element, cached in _candidates(root, name, automation_id, control_type, exact):
-        try:
-            props = read(element, cached)
-        except Exception:
-            continue                # gone while we looked
+    for element, popup, props in _scan(_search_roots(params, notes), name, automation_id,
+                                       control_type, exact):
         if visible_only and props.get("offscreen"):
+            continue
+        if prune_noise and _is_noise(props):
             continue
         if matches(props, name, automation_id, control_type, exact=exact,
                    class_name=class_name) \
@@ -567,10 +591,36 @@ def _find_elements(params: dict, limit: int, visible_only: bool = False, action:
                      or _inside_class(element, inside)) \
                 and not (outside and (fragment_in(props.get("class_name"), outside)
                                       or _inside_class(element, outside))):
+            if popup:
+                props["popup_hwnd"] = popup
             found.append((element, props))
             if len(found) >= limit:
                 break
     return found
+
+
+def _scan(roots, name, automation_id, control_type, exact):
+    """(element, popup hwnd or 0, props) of every candidate under each root, each once
+    (some apps also show a popup inside the main window's tree)."""
+    seen: set = set()
+    for root, popup in roots:
+        for element, cached in _candidates(root, name, automation_id, control_type, exact):
+            try:
+                props = read(element, cached)
+            except Exception:
+                continue            # gone while we looked
+            key = props.get("runtime_id")
+            if key and len(roots) > 1:
+                if key in seen:
+                    continue
+                seen.add(key)
+            yield element, popup, props
+
+
+def _is_noise(props: dict) -> bool:
+    """Never a target in a listing: scroll bars, separators, tooltips, empty wrappers."""
+    entry = describe(props)
+    return prune.noise(entry["control_type"]) or prune.anonymous_container(entry)
 
 
 def fragment_in(class_name, fragment: str) -> bool:
@@ -786,9 +836,10 @@ def top_level_count() -> int:
 
 def _find_one(params: dict):
     index = int(params.get("index") or 0)
-    found = _find_elements(params, index + 1)
+    notes: list = []
+    found = _find_elements(params, index + 1, notes=notes)
     if len(found) <= index:
-        raise UiaError("no matching element found")
+        raise UiaError("; ".join(["no matching element found", *notes]))
     return found[index]
 
 
@@ -1111,12 +1162,14 @@ def ui_tree(params: dict) -> dict:
     depth = min(int(params.get("depth") or 4), MAX_TREE_DEPTH)
     limit = min(int(params.get("limit") or 300), MAX_TREE_NODES)
     include_offscreen = bool(params.get("include_offscreen"))
+    raw = bool(params.get("raw"))
     count = [0]
+    skipped = [0]
     truncated = [False]
     seen: set = set()
     ref = ref_of(params)
 
-    def build(element, props, level):
+    def build(element, props, level, window):
         count[0] += 1
         if props["runtime_id"]:
             seen.add(props["runtime_id"])
@@ -1132,23 +1185,56 @@ def ui_tree(params: dict) -> dict:
                     continue        # gone mid-walk
                 if child_props["runtime_id"] in seen and child_props["runtime_id"]:
                     continue        # a provider looping back to an ancestor
+                if not raw and prune.noise(control_type_name(child_props.get("control_type"))):
+                    skipped[0] += 1
+                    continue
                 if include_offscreen or not child_props["offscreen"]:
-                    children.append(build(child, child_props, level + 1))
+                    children.append(build(child, child_props, level + 1, window))
         return describe(props, children, remember(props, window))
 
+    def finish(tree):
+        if raw:
+            return tree
+        tree, removed = prune.collapse(tree)
+        skipped[0] += removed
+        return tree
+
+    out: dict = {}
     if ref is not None:
         root, props, _note = resolve(ref)
-        window = ref_entry(ref)["window"]
+        tree = finish(build(root, props, 0, ref_entry(ref)["window"]))
+    elif any(params.get(k) for k in ("name", "automation_id", "control_type", "class_name")):
+        root, props = _find_one(params)
+        tree = finish(build(root, props, 0, props.get("popup_hwnd") or _window_hwnd(params)))
     else:
-        if any(params.get(k) for k in ("name", "automation_id", "control_type", "class_name")):
-            root, props = _find_one(params)
-            window = _window_hwnd(params)
+        root, window = _root_for(params)
+        root, cached = _cached(root)
+        props = read(root, cached)
+        why = "" if raw else surfaces.self_drawn(window)
+        if why:
+            tree = describe(props, [], remember(props, window))
+            out["note"] = f"{why}; it was not read (raw=true reads it anyway), screen.* sees it"
         else:
-            root, window = _root_for(params)
-            root, cached = _cached(root)
-            props = read(root, cached)
-    tree = build(root, props, 0)
-    return {"tree": tree, "nodes": count[0], "truncated": truncated[0]}
+            tree = build(root, props, 0, window)
+            surfaces.record(window, count[0] - 1)
+            tree = finish(tree)
+        popups = []
+        for popup in surfaces.popups(window):
+            if count[0] >= limit:
+                truncated[0] = True
+                break
+            try:
+                automation, _ = _load_uia()
+                element, cached = _cached(automation.ElementFromHandle(popup))
+                popups.append(finish(build(element, read(element, cached), 0, popup)))
+            except Exception:
+                continue            # closed while we looked
+        if popups:
+            out["popups"] = popups
+    out.update({"tree": tree, "nodes": count[0], "truncated": truncated[0]})
+    if skipped[0]:
+        out["pruned"] = skipped[0]
+    return out
 
 
 def _focused_element():
@@ -1170,16 +1256,20 @@ def _focused_element():
 def ui_find(params: dict) -> dict:
     limit = min(int(params.get("limit") or 20), MAX_FIND_MATCHES)
     action = str(params.get("action") or "").strip().lower()
+    notes: list = []
     if params.get("focused"):
         element, props, window = _focused_element()
         found = [(element, props)]
     else:
+        criteria = any(params.get(k) for k in ("name", "automation_id", "control_type",
+                                               "class_name", "inside_class", "not_inside_class"))
         found = _find_elements(params, limit, not params.get("include_offscreen"), action,
-                               require_criteria=False)
-        window = _window_hwnd(params) if found else 0
+                               require_criteria=False, notes=notes,
+                               prune_noise=not (criteria or action or params.get("raw")))
+        window = _window_hwnd(params)
     entries = []
     for element, props in found:
-        entry = describe(props, ref=remember(props, window))
+        entry = describe(props, ref=remember(props, props.get("popup_hwnd") or window))
         parent = _parent_summary(element)
         if parent:
             entry["parent"] = parent
@@ -1187,7 +1277,7 @@ def ui_find(params: dict) -> dict:
     out = {"matches": entries, "count": len(entries)}
     if len(entries) >= limit and not params.get("focused"):
         out["more"] = True
-    note = _background_note(params)
+    note = "; ".join(filter(None, [_background_note(params), *notes]))
     if note:
         out["note"] = note
     return out
@@ -1214,6 +1304,8 @@ def describe(props: dict, children: list | None = None, ref: int | None = None) 
         entry["value"] = unix_lines(props["value"])[:200]
     if props.get("focused"):
         entry["focused"] = True
+    if props.get("popup_hwnd"):
+        entry["popup"] = True
     return entry
 
 

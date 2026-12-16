@@ -32,8 +32,8 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, background, browser, device_guide, fileops, imagefind, ocr,
-                        pixels, raw_input, routines, screen, sequence, session, triggers, uia,
+from musegadget import (__version__, background, browser, coderun, device_guide, fileops, imagefind,
+                        network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr)
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
 from musegadget.guard import Guard
@@ -139,6 +139,7 @@ COMMAND_SPECS = {
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "save_path": {"type": "string", "description": "Save the JPEG on the PC at this absolute path and return the path instead of the image."},
             "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
+            "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},
         },
     },
     "input.mouse": {
@@ -177,7 +178,7 @@ COMMAND_SPECS = {
 
 
 for _module in (uia, uia_actions, winmgr, sequence, routines, ocr, imagefind, triggers,
-                background, browser, updater):
+                background, browser, updater, coderun):
     COMMAND_SPECS.update(_module.SPECS)
 
 _HANDLERS = {name: handler
@@ -188,8 +189,19 @@ _HANDLERS = {name: handler
 # Listed together because modules call each other (screen -> winmgr).
 _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
-                background.BackgroundError, browser.BrowserError, updater.UpdateError)
+                background.BackgroundError, browser.BrowserError, updater.UpdateError,
+                coderun.CodeError)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
+
+
+def _release_keys() -> list[str]:
+    """Modifier keys a failed code.run left down, released (none off Windows)."""
+    if os.name != "nt":
+        return []
+    try:
+        return uia.release_modifiers()
+    except Exception:
+        return []
 
 
 def ok(payload: dict) -> dict:
@@ -223,6 +235,7 @@ class Executor:
         self._drop_ins = {c.name: c for c in drop_ins
                           if c.name not in COMMAND_SPECS and c.name != device_guide.COMMAND}
         self.drop_ins = dict(self._drop_ins)
+        self.code = coderun.Runtime(self.run, _release_keys)
 
     def specs(self, *, node_id: str = "", display_name: str = "",
               version: str = __version__, model_id: str = DEFAULT_MODEL_ID,
@@ -264,6 +277,11 @@ class Executor:
                 result = self.file_op(command.split(".")[1], params)
             elif command == "device.health":
                 result = ok(device_health())
+            elif command == "code.run":
+                try:
+                    result = ok(self.code.run(dict(params)))
+                except coderun.CodeError as exc:
+                    result = error(str(exc))
             elif command in self.drop_ins:
                 result = self.run_drop_in(self.drop_ins[command], params)
             elif command in _HANDLERS:
@@ -498,4 +516,6 @@ def device_health() -> dict:
     health.update(session.facts(uia.top_level_count))
     health["keep_awake"] = session.awake()
     health.update(updater.health())
+    if len(network.pool()) > 1:
+        health["proxies"] = network.pool()
     return health

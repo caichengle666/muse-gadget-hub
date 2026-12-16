@@ -47,17 +47,18 @@ pixels, coordinates).
   process, file, clipboard and window events. A step's `expect`
   checks the screen first; `observe` returns only what changed once
   the screen settles.
-- `routine.*` saves steps on the PC and replays them without you.
+- `routine.*` saves steps on the PC and replays them without you;
+  `code.run` runs Python in the daemon that can `call` any command.
 - `input.post` and `background=true` work on a window that is not in
   front, without moving the real mouse.
 - `browser.*` needs `browser.start` first. `attach=true` takes over
   the user's own Chrome/Edge (remote debugging on at
   chrome://inspect/#remote-debugging, Chrome 144+); the owner must
   click Allow in the browser each time it reconnects.
-- `device.health` reports what may stop GUI work; this guide's
-  `capabilities` is the PC's state right now.
+- `device.health`: what may stop GUI work; this guide's
+  `capabilities` is the PC's state now.
 - `device.update` installs the newest GitHub release and restarts
-  (offline about half a minute; rolls back if the new one fails).
+  (offline ~30 s; rolls back if the new one fails).
 - Commands outside these families are the owner's own.
 - Results carry `duration_ms` (OCR/image find also `capture_ms`).
 

@@ -268,6 +268,10 @@ def _grab_background(params: dict):
 def capture(params: dict) -> dict:
     _monitor, max_width, quality, max_bytes = clamp_params(params)
     image, rect, backend, monitor = grab_image(params)
+    legend, marks_note = None, ""
+    if params.get("marks"):
+        from musegadget import marks
+        legend, marks_note = marks.mark(image, rect, params)
     jpeg, width, height, scale, quality_used = encode_jpeg_capped(
         image, max_width, quality, max_bytes)
     log.info("screen.capture %s %dx%d -> %dx%d jpeg %d bytes q%d",
@@ -289,6 +293,10 @@ def capture(params: dict) -> dict:
     if backend == "printwindow (black)":
         result["note"] = ("the window drew itself black: it is GPU-drawn and does not support "
                           "background capture; bring it to the front and capture the screen")
+    if legend is not None:
+        result["marks"] = legend
+    if marks_note:
+        result["note"] = "; ".join(filter(None, [result.get("note"), marks_note]))
     if params.get("save_path"):
         result["saved"] = save_jpeg(params["save_path"], jpeg)
     else:

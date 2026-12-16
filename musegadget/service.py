@@ -30,8 +30,8 @@ import time
 from typing import Callable
 from dataclasses import dataclass, field
 
-from musegadget import (__version__, config, device_guide, muse_api, notify, server_hosts, tls,
-                        updater)
+from musegadget import (__version__, config, device_guide, muse_api, network, notify,
+                        server_hosts, tls, updater)
 from musegadget.executor import Executor
 from musegadget.identity import Identity
 from musegadget.link_client import (
@@ -109,6 +109,7 @@ class Service:
         tls.client_context()
         backoff = Backoff()
         token_rejected = False
+        quick_switches = 0      # proxy switches retried at once since the link last worked
         while not self._stop.is_set():
             pairing = config.load_json(config.PAIRING_FILE)
             if not pairing:
@@ -130,6 +131,8 @@ class Service:
             pairing = refreshed
 
             api = muse_api.api_root(pairing.get("api_url_v2", ""))
+            network.set_target(server_hosts.noise_host(pairing.get("noise_host")))
+            await asyncio.to_thread(network.rerank_if_stale)
             vms, status = await asyncio.to_thread(
                 muse_api.fetch_vms_with_status, pairing["access_token"], api)
             if not config.pairing_is(config.pairing_owner(pairing)):
@@ -145,6 +148,10 @@ class Service:
                 token_rejected = True
                 continue
             token_rejected = False
+            if (status is None and quick_switches < len(network.pool())
+                    and await self._failover("Muse API did not answer")):
+                quick_switches += 1
+                continue                # another proxy answered: try it right away
             vm = select_vm(vms, pairing.get("preferred_vm_id"))
             if vm is None:
                 log.warning("no VM available; retrying")
@@ -165,13 +172,32 @@ class Service:
             healthy = lasted >= HEALTHY_SESSION_S
             if healthy:
                 backoff.reset()
+                quick_switches = 0
             if outcome in (Outcome.AUTH_REJECTED, Outcome.FORBIDDEN):
                 backoff.floor = AUTH_BACKOFF_MIN_S
+            elif outcome is Outcome.CLOSED:
+                # A link that never came up moves to the next proxy; one that had
+                # been working keeps its proxy if the proxy still answers.
+                switched = await self._failover(
+                    "" if healthy else "Muse link failed or timed out", keep_if_alive=healthy)
+                if switched and quick_switches < len(network.pool()):
+                    quick_switches += 1
+                    healthy = True      # reconnect through the new proxy at once
             delay = (HEALTHY_RECONNECT_S
                      if healthy and outcome is Outcome.CLOSED
                      else backoff.next_delay())
             log.info("reconnecting in %.0fs", delay)
             await self._sleep(delay)
+
+    @staticmethod
+    async def _failover(reason: str, keep_if_alive: bool = False) -> bool:
+        """Let the proxy pool move on after a failure; True when it switched."""
+        before = network.current()
+        if keep_if_alive:
+            after = await asyncio.to_thread(network.check)
+        else:
+            after = await asyncio.to_thread(network.failover, reason)
+        return after != before
 
     def describe(self) -> DeviceDescription:
         model = {"model_id": self.model_id, "model_name": self.model_name,

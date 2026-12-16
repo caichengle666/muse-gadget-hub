@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from musegadget import __version__, server_hosts, tls
+from musegadget import __version__, network, server_hosts, tls
 
 log = logging.getLogger(__name__)
 
@@ -138,18 +138,19 @@ class _RedirectWithinOrigin(urllib.request.HTTPRedirectHandler):
 
 
 _opener: urllib.request.OpenerDirector | None = None
+_opener_generation = -1
 _opener_lock = threading.Lock()
 
 
 def _open(req: urllib.request.Request, timeout: float):
     """Send ``req`` through the one opener every API request uses: the shared
     TLS context, and redirects only within the origin. It reads the proxy
-    settings once, when it is built."""
-    global _opener
+    in use, built again whenever the proxy pool switches."""
+    global _opener, _opener_generation
     with _opener_lock:
-        if _opener is None:
-            _opener = urllib.request.build_opener(
-                urllib.request.HTTPSHandler(context=tls.client_context()), _RedirectWithinOrigin())
+        if _opener is None or _opener_generation != network.generation():
+            _opener_generation = network.generation()
+            _opener = network.opener(tls.client_context(), _RedirectWithinOrigin())
     return _opener.open(req, timeout=timeout)
 
 

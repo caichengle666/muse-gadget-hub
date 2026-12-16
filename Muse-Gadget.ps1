@@ -57,7 +57,7 @@ function Install-Deps {
         Write-Host "没找到 Python。去 python.org 装 3.11 以上，安装时勾选 Add python.exe to PATH。" -ForegroundColor Red
         return $false
     }
-    python -c "import usb, libusb_package, cryptography, websockets, comtypes, mss, PIL, numpy" 2>$null
+    python -c "import usb, libusb_package, cryptography, websockets, comtypes, mss, PIL, numpy, python_socks" 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "正在安装依赖..."
         python -m pip install --no-warn-script-location --disable-pip-version-check -r (Join-Path $Here "requirements.txt")
@@ -115,7 +115,7 @@ function Invoke-Item([string]$Number) {
             Write-Host ""
             Write-Host "手机 Muse App - 添加设备 - 点 MuseGadget-XXXXXX。"
             Write-Host "要求确认时在这个窗口按回车；Wi-Fi 步骤随便填（电脑本身有网）。"
-            Write-Host "首次运行会隐藏输入 SDK token。需要代理就写进同目录 proxy.txt。"
+            Write-Host "首次运行会隐藏输入 SDK token。需要代理就写进同目录 proxy.txt（http://地址:端口 或 socks5://用户名:密码@地址:端口，可写多行自动选最快）。"
             Write-Host ""
             python winpair.py --random-addr
             if ($LASTEXITCODE -eq 0) {

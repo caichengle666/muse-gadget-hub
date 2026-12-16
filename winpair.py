@@ -11,6 +11,7 @@ executor is a later step; this program only pairs.
 
 Example (Intel built-in Bluetooth):
     python winpair.py --vid 8087 --pid 0032 --no-reset --proxy http://PROXY_HOST:PORT
+    (a SOCKS5 proxy works too: --proxy socks5://[user:pass@]HOST:PORT)
 """
 
 from __future__ import annotations
@@ -160,7 +161,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin "
                          "or $MUSEGADGET_STATE_DIR)")
     ap.add_argument("--proxy", default="",
-                    help="HTTP proxy for Muse API, e.g. http://PROXY_HOST:PORT "
+                    help="proxy for Muse API: http://HOST:PORT, socks5://[user:pass@]HOST:PORT or direct, "
+                         "several comma separated "
                          "(default: proxy.txt next to this script, then $https_proxy)")
     ap.add_argument("--timeout", type=int, default=SETUP_WINDOW_S,
                     help="seconds to keep the setup window open (default 600)")
@@ -224,8 +226,12 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(name)s: %(message)s",
                         datefmt="%H:%M:%S", stream=sys.stdout)
-    proxy = network.apply_proxy(args.proxy, HERE)
-    log(f"proxy: {proxy or '(none, direct)'}; online check: {network.is_online()}")
+    try:
+        proxy = network.apply_proxy(args.proxy, HERE)
+    except network.ProxyError as exc:
+        log(str(exc))
+        return 2
+    log(f"proxy: {network.shown(proxy) or '(none, direct)'}; online check: {network.is_online()}")
 
     if args.state_dir:
         # Every module (identity, config) reads the state dir from here.

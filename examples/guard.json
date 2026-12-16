@@ -1,5 +1,5 @@
 {
   "exec": ["%LOCALAPPDATA%\\MuseGadgetWin\\guard.ps1"],
-  "commands": ["system.run", "file.write"],
+  "commands": ["system.run", "file.write", "code.run"],
   "timeout_ms": 5000
 }

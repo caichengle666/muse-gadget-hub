@@ -11,7 +11,7 @@ program of the owner's that may refuse commands first. Reconnects with backoff a
 before it expires. Logs go to the console and to windaemon.log in the
 state dir. Ctrl+C stops.
 
-    python .\\windaemon.py --proxy http://PROXY_HOST:PORT
+    python .\\windaemon.py --proxy http://PROXY_HOST:PORT   (or socks5://[user:pass@]HOST:PORT)
 """
 
 from __future__ import annotations
@@ -59,8 +59,9 @@ def setup_logging(state: Path, verbose: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--proxy", default="",
-                    help="HTTP proxy for Muse API + Noise WSS, e.g. "
-                         "http://PROXY_HOST:PORT (default: proxy.txt next "
+                    help="proxy for Muse API + Noise WSS + updates: http://HOST:PORT, "
+                         "socks5://[user:pass@]HOST:PORT or direct; several, comma separated, "
+                         "make a pool that uses the fastest and fails over (default: proxy.txt next "
                          "to this script, then $https_proxy)")
     ap.add_argument("--name", default="",
                     help="display name registered with Muse "
@@ -82,7 +83,11 @@ def main(argv: list[str] | None = None) -> int:
     # One DPI mode for the whole process, before any UIA, capture or input
     # call: otherwise ui.* coordinates are scaled until the first screen.capture.
     set_dpi_aware()
-    proxy = network.apply_proxy(args.proxy, HERE)
+    try:
+        proxy = network.apply_proxy(args.proxy, HERE)
+    except network.ProxyError as exc:
+        log.error("%s", exc)
+        return 2
 
     pairing = config.load_json(config.PAIRING_FILE)
     if not pairing:
@@ -101,7 +106,9 @@ def main(argv: list[str] | None = None) -> int:
     updater.on_start()      # a pending program update: this is the new version running
     ident = identity.load_or_create()
     log.info("musegadget-windows %s: node_id=%s state=%s proxy=%s",
-             __version__, ident.node_id, state, proxy or "(none, direct)")
+             __version__, ident.node_id, state, network.shown(proxy) or "(none, direct)")
+    for entry in network.pool():
+        log.info("proxy pool: %s", entry)
     log.info("commands run as %s via PowerShell; Ctrl+C to stop",
              os.environ.get("USERNAME", "current user"))
     drop_ins = commands.load(commands.commands_dir(state))
