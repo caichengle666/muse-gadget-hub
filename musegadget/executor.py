@@ -34,7 +34,7 @@ import time
 
 from musegadget import (__version__, background, host, browser, coderun, control, device_guide, fileops, imagefind,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
-                        uia_actions, updater, winmgr)
+                        uia_actions, updater, winmgr, xinput, xscreen, xsession, xwindows)
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
 from musegadget.guard import Guard
 from musegadget.link_client import (
@@ -180,6 +180,8 @@ WINDOWS_SPECS = {
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
                     imagefind, triggers, background, browser)
 _COMMON_MODULES = (updater, coderun)
+# Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
+_X_MODULES = (xwindows, xscreen, xinput)
 
 LINUX_SPECS = {
     "system.run": {
@@ -212,13 +214,23 @@ for _module in _COMMON_MODULES:
     LINUX_SPECS.update(_module.SPECS)
 
 
-def command_specs(windows: bool) -> dict:
+LINUX_DESKTOP_SPECS = dict(LINUX_SPECS)
+for _module in _X_MODULES:
+    LINUX_DESKTOP_SPECS.update(_module.SPECS)
+
+
+def command_specs(windows: bool, desktop: bool = False) -> dict:
     """The built-in commands this platform registers."""
-    return WINDOWS_SPECS if windows else LINUX_SPECS
+    if windows:
+        return WINDOWS_SPECS
+    return LINUX_DESKTOP_SPECS if desktop else LINUX_SPECS
 
 
-def handlers(windows: bool) -> dict:
-    modules = _DESKTOP_MODULES + _COMMON_MODULES if windows else _COMMON_MODULES
+def handlers(windows: bool, desktop: bool = False) -> dict:
+    if windows:
+        modules = _DESKTOP_MODULES + _COMMON_MODULES
+    else:
+        modules = _COMMON_MODULES + (_X_MODULES if desktop else ())
     return {name: handler for module in modules
             for name, handler in getattr(module, "OPERATIONS", {}).items()}
 
@@ -227,14 +239,19 @@ def handlers(windows: bool) -> dict:
 _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
                 background.BackgroundError, browser.BrowserError, updater.UpdateError,
-                coderun.CodeError)
+                coderun.CodeError, xsession.XError)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
 
 def _release_keys() -> list[str]:
-    """Modifier keys a failed code.run left down, released (none off Windows)."""
+    """Modifier keys a failed code.run left down, released."""
     if os.name != "nt":
-        return []
+        if not xsession.facts():
+            return []
+        try:
+            return xsession.run(xinput.release_modifiers)
+        except Exception:
+            return []
     try:
         return uia.release_modifiers()
     except Exception:
@@ -271,12 +288,14 @@ class Executor:
 
     def __init__(self, home: str | None = None,
                  drop_ins: "list[DropInCommand] | tuple" = (),
-                 guard: Guard | None = None, windows: bool | None = None) -> None:
+                 guard: Guard | None = None, windows: bool | None = None,
+                 desktop: bool | None = None) -> None:
         self.home = home or os.path.expanduser("~")
         self.guard = guard
         self.windows = host.WINDOWS if windows is None else windows
-        self.builtins = command_specs(self.windows)
-        self._handlers = handlers(self.windows)
+        self.desktop = (not self.windows and xsession.desktop()) if desktop is None else desktop
+        self.builtins = command_specs(self.windows, self.desktop)
+        self._handlers = handlers(self.windows, self.desktop)
         # The session answers device.guide itself, so a drop-in by that name would never run.
         self._drop_ins = {c.name: c for c in drop_ins
                           if c.name not in self.builtins and c.name != device_guide.COMMAND}
@@ -539,6 +558,8 @@ def device_health(windows: bool | None = None) -> dict:
     if windows:
         health.update(session.facts(uia.top_level_count))
         health["keep_awake"] = session.awake()
+    else:
+        health.update(xsession.facts())
     health.update(updater.health())
     if len(network.pool()) > 1:
         health["proxies"] = network.pool()

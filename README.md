@@ -126,7 +126,7 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 
 ## Linux
 
-同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；截图、点击、读界面这些桌面命令暂不提供（后续加）。
+同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时（云主机的 xrdp、VNC，或本机登录的 Xorg 桌面）还会提供 `ui.windows`、`ui.window`、`screen.capture`、`input.mouse`、`input.keyboard`（能打中文）。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。没人登录桌面时这些命令会说明原因。Wayland 桌面和读界面控件暂不支持。
 
 - 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、有 BLE 的蓝牙（没有就用下面的蓝牙中继）。
 - 和官方一样以 root 运行，菜单会自己用 sudo 提权：`bash muse-gadget.sh`。1 配对（配对时把蓝牙从系统手里借来，配完自动还回去，不用 Zadig）、2 前台启动、3 安装开机自启（systemd 系统服务，开机不用登录就运行）、4 卸载、5 开关守护进程、6 日志、7 自定义命令文件夹、8 再配对一个账号、9 设定主账号。第一次运行会在程序目录建 `.venv` 并装依赖。
@@ -350,7 +350,7 @@ deliberate evasion).
 
 ## Linux
 
-The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; desktop commands (capture, input, UI) are not offered yet.
+The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop (a cloud host's xrdp or VNC session, or a local Xorg login) it also offers `ui.windows`, `ui.window`, `screen.capture`, `input.mouse` and `input.keyboard` (any language). The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. With nobody on a desktop those commands say so. Wayland desktops and reading UI controls are not supported yet.
 
 - Needs Python 3.10+, `python3-venv`, and Bluetooth LE (or the relay below).
 - Runs as root like the official gadget; the menu raises itself with sudo: `bash muse-gadget.sh` — 1 pair (the adapter is borrowed from BlueZ through the kernel's HCI user channel and handed back after, no driver swap), 2 run in the foreground, 3 autostart (systemd system service, runs at boot without a login), 4 remove it, 5 toggle the daemon, 6 log, 7 drop-in folder, 8 pair another account, 9 primary account. The first run makes `.venv` in the program folder.

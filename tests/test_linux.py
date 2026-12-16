@@ -1,4 +1,4 @@
-"""Linux: the command set without a desktop, bash, health, guide, state dir, HCI user channel."""
+"""Linux: the command set with and without a desktop, bash, health, guide, state dir, HCI user channel."""
 import os
 import socket
 import subprocess
@@ -13,7 +13,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="Linux only")
 
 
 def test_linux_registers_no_desktop_commands():
-    specs = Executor(windows=False).specs(node_id="gadget-abcdef", display_name="box")
+    specs = Executor(windows=False, desktop=False).specs(node_id="gadget-abcdef", display_name="box")
     assert {"system.run", "file.read", "file.write", "file.list", "device.health",
             "device.update", "code.run"} <= set(specs)
     assert not [n for n in specs if n.split(".")[0] in ("ui", "screen", "input", "trigger",
@@ -23,7 +23,7 @@ def test_linux_registers_no_desktop_commands():
 
 
 def test_linux_has_no_desktop_handlers():
-    result = Executor(windows=False).run("input.mouse", {"action": "move", "x": 1, "y": 1})
+    result = Executor(windows=False, desktop=False).run("input.mouse", {"action": "move", "x": 1, "y": 1})
     assert result == {"ok": False, "error": "unsupported command: input.mouse"}
 
 
@@ -51,17 +51,33 @@ def test_linux_health(tmp_path):
     assert health["user"]
 
 
+def test_linux_desktop_registers_x_commands():
+    specs = Executor(windows=False, desktop=True).specs(node_id="gadget-abcdef", display_name="box")
+    assert {"ui.windows", "ui.window", "screen.capture", "input.mouse", "input.keyboard",
+            "system.run", "code.run"} <= set(specs)
+    assert not [n for n in specs if n.split(".")[0] in ("trigger", "routine", "browser")]
+    assert "ui.tree" not in specs and "SendInput" not in specs["input.mouse"]["description"]
+
+
 def test_guide_follows_platform(monkeypatch):
+    from musegadget import xsession
     monkeypatch.setattr(host, "WINDOWS", False)
+    monkeypatch.setattr(xsession, "_desktop", [False])
     guide = device_guide.default_guide()
-    assert guide.startswith("# Linux") and "bash" in guide
+    assert guide.startswith("# Linux") and "bash" in guide and "screen.capture" not in guide
+    monkeypatch.setattr(xsession, "_desktop", [True])
+    guide = device_guide.default_guide()
+    assert guide.startswith("# Linux") and "screen.capture" in guide
     monkeypatch.setattr(host, "WINDOWS", True)
     assert device_guide.default_guide().startswith("# Windows")
 
 
 def test_default_executor_follows_host(monkeypatch):
+    from musegadget import xsession
     monkeypatch.setattr(host, "WINDOWS", False)
-    assert "ui.tree" not in Executor().specs()
+    monkeypatch.setattr(xsession, "_desktop", [True])
+    specs = Executor().specs()
+    assert "ui.tree" not in specs and "screen.capture" in specs
 
 
 def test_state_dir_is_var_lib(monkeypatch):

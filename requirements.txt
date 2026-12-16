@@ -7,3 +7,4 @@ mss
 Pillow
 numpy
 python-socks[asyncio]
+python-xlib; sys_platform == "linux"

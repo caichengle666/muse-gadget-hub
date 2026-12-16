@@ -10,7 +10,8 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = ['pyusb; sys_platform == "win32"', 'libusb-package; sys_platform == "win32"', "cryptography", "websockets>=15",
-                'comtypes; sys_platform == "win32"', "mss", "Pillow", "numpy", "python-socks[asyncio]"]
+                'comtypes; sys_platform == "win32"', "mss", "Pillow", "numpy", "python-socks[asyncio]",
+                'python-xlib; sys_platform == "linux"']
 
 [project.optional-dependencies]
 # screen.ocr and text triggers; everything else works without them.

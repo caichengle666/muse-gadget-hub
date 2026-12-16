@@ -96,9 +96,39 @@ only if started in the background with its output in a file.
 """
 
 
+LINUX_DESKTOP_GUIDE = """# Linux computer gadget
+
+A Linux computer with an X11 desktop, driven as root. How to get a task
+done is up to you.
+
+- `system.run` is bash: anything without its own command (packages,
+  services, network, scripts). Programs it starts open on the desktop.
+- `file.*` reads, writes and lists files in place.
+- Desktop: `ui.windows` / `ui.window` list and arrange windows;
+  `screen.capture` sees the screen; `input.mouse` / `input.keyboard`
+  act on it like a person (text in any language).
+- `code.run` runs Python in the daemon that can `call` any command,
+  with loops and waits on the computer itself.
+- `device.health`: version, uptime, memory, disk, root, and the X
+  display in use; this guide's `capabilities` is the computer's state now.
+- `device.update` installs the newest GitHub release and restarts
+  (offline ~30 s; rolls back if the new one fails).
+- Commands outside these families are the owner's own.
+- Results carry `duration_ms`.
+
+Limits: desktop commands need someone's X session (a local login, xrdp
+or VNC) to be running, and do not work on Wayland; the owner's guard may
+refuse a command, with its reason; work longer than a call runs only if
+started in the background with its output in a file.
+"""
+
+
 def default_guide() -> str:
     """This platform's own guide (upstream reads data/guide.md)."""
-    return check(WINDOWS_GUIDE if host.WINDOWS else LINUX_GUIDE)
+    if host.WINDOWS:
+        return check(WINDOWS_GUIDE)
+    from musegadget import xsession
+    return check(LINUX_DESKTOP_GUIDE if xsession.desktop() else LINUX_GUIDE)
 
 
 def check(guide: str) -> str:
