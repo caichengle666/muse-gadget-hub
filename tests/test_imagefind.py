@@ -81,7 +81,7 @@ def test_command_reports_screen_rects_and_refs(monkeypatch):
                                    "x": 1000, "y": 50, "width": 400, "height": 300})
     match = result["matches"][0]
     assert result["count"] == 1 and match["rect"] == {"left": 1200, "top": 150, "width": 32, "height": 32}
-    assert match["center"] == {"x": 1216, "y": 166}
+    assert match["center"] == {"x": 1216, "y": 166} and isinstance(result["capture_ms"], int)
     assert refs.TABLE.get(match["ref"])["kind"] == "text"
     with pytest.raises(ImageError, match="threshold"):
         imagefind.find_image({"template": "x", "threshold": 2})
@@ -153,7 +153,9 @@ def test_read_area_reads_turned_and_vertical_text(monkeypatch):
         seen.append((image.size, origin))
         return [{"text": "x", "words": [{"text": "x", "rect": {"left": 0, "top": 0, "width": 10, "height": 10}}]}], "zh-Hans-CN"
     monkeypatch.setattr(ocr, "recognize", recognize)
-    lines, _rect, _used = ocr.read_area({"rotate": 90})
+    timing = {}
+    lines, _rect, _used = ocr.read_area({"rotate": 90}, timing)
+    assert isinstance(timing["capture_ms"], int)
     assert seen[-1] == ((300, 300), {"left": 0, "top": 0}) and lines[0]["rect"]["left"] == 5 + 290
     ocr.read_area({"vertical": True})
     assert seen[-1][0][1] < 300

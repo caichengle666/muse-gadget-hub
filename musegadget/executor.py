@@ -35,7 +35,8 @@ import time
 from musegadget import (__version__, background, browser, device_guide, fileops, imagefind, ocr,
                         pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr)
-from musegadget.commands import DropInCommand, InvalidCommand
+from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
+from musegadget.guard import Guard
 from musegadget.link_client import (
     DEFAULT_MODEL_ID, DEFAULT_MODEL_NAME, DeviceDescription,
     MAX_CONTROL_MESSAGE_BYTES, REGISTER_ID_BYTES, encode_message,
@@ -214,8 +215,10 @@ class Executor:
     """Runs Muse's commands as the user running the daemon."""
 
     def __init__(self, home: str | None = None,
-                 drop_ins: "list[DropInCommand] | tuple" = ()) -> None:
+                 drop_ins: "list[DropInCommand] | tuple" = (),
+                 guard: Guard | None = None) -> None:
         self.home = home or os.path.expanduser("~")
+        self.guard = guard
         # The session answers device.guide itself, so a drop-in by that name would never run.
         self._drop_ins = {c.name: c for c in drop_ins
                           if c.name not in COMMAND_SPECS and c.name != device_guide.COMMAND}
@@ -251,6 +254,10 @@ class Executor:
     def run(self, command: str, params: dict, timeout_ms: int | None = None) -> dict:
         started = time.monotonic()
         try:
+            refused = self.check_guard(command, params)
+            if refused:
+                log.info("%s refused by the guard: %s", command, refused)
+                return error(refused)
             if command == "system.run":
                 result = self.system_run(params, timeout_ms)
             elif command in _FILE_OPS:
@@ -266,14 +273,38 @@ class Executor:
                     result = error(str(exc))
             else:
                 return error(f"unsupported command: {command}")
+            elapsed = int((time.monotonic() - started) * 1000)
+            if result.get("ok") and isinstance(result.get("payload"), dict):
+                result["payload"]["duration_ms"] = elapsed
             result = fit_result(result)
         except Exception as exc:
             log.exception("%s failed", command)
             return error(f"{type(exc).__name__}: {exc}")
         log.info("%s %s in %d ms", command,
-                 "ok" if result.get("ok") else "failed",
-                 int((time.monotonic() - started) * 1000))
+                 "ok" if result.get("ok") else "failed", elapsed)
         return result
+
+    def check_guard(self, command: str, params: dict) -> str:
+        """Why the owner's guard refuses this command; empty when it may run."""
+        guard = self.guard
+        if guard is None or not guard.covers(command):
+            return ""
+        if guard.problem:
+            return f"refused: {guard.problem}"
+        try:
+            stdout, stderr, exit_code, timed_out = run_child(
+                launch_argv(guard.argv), self.home, guard.timeout_ms / 1000,
+                stdin=guard.request(command, params))
+        except OSError as exc:
+            return f"refused: the guard could not start ({exc})"
+        if timed_out:
+            return f"refused: the guard did not answer within {guard.timeout_ms} ms"
+        if exit_code == 0:
+            return ""
+        text = (stdout or b"").decode("utf-8", "replace").strip() or \
+            (stderr or b"")[-8192:].decode("utf-8", "replace").strip()
+        lines = text.splitlines()
+        return "refused by the owner's guard" + (f": {lines[-1][:500]}" if lines else "")
 
     def system_run(self, params: dict, timeout_ms: int | None = None) -> dict:
         command = params.get("command")
@@ -287,7 +318,6 @@ class Executor:
         if not os.path.isdir(cwd):
             return error(f"cwd is not a directory: {cwd}")
         log.info("system.run via PowerShell (timeout %ss)", timeout_s)
-        started = time.monotonic()
         try:
             stdout, stderr, exit_code, timed_out = run_child(powershell_argv(command), cwd, timeout_s)
         except OSError as exc:
@@ -300,7 +330,6 @@ class Executor:
             "exit_code": exit_code,
             "timed_out": timed_out,
             "truncated": out_cut or err_cut,
-            "duration_ms": int((time.monotonic() - started) * 1000),
         })
 
     def run_drop_in(self, command: DropInCommand, params: dict) -> dict:

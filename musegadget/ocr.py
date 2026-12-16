@@ -391,7 +391,7 @@ def zoom_param(value) -> float | None:
     return zoom
 
 
-def read_area(params: dict) -> tuple[list[dict], dict, str]:
+def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dict, str]:
     """OCR the screen area the params name; (lines, rect, language)."""
     zoom = zoom_param(params.get("zoom"))
     try:
@@ -402,10 +402,13 @@ def read_area(params: dict) -> tuple[list[dict], dict, str]:
     if vertical and degrees:
         raise OcrError("give rotate or vertical, not both")
     area = {k: v for k, v in params.items() if k not in ("rotate", "vertical")}
+    started = time.perf_counter()
     try:
         image, rect, _backend, _monitor = screen.grab_image(area)
     except screen.ScreenError as exc:
         raise OcrError(str(exc)) from None
+    if timing is not None:
+        timing["capture_ms"] = int((time.perf_counter() - started) * 1000)
     language = params.get("language") or None
     if vertical:
         import numpy
@@ -430,8 +433,8 @@ def ocr(params: dict) -> dict:
     if find is not None and (not isinstance(find, str) or not find.strip()):
         raise OcrError("find must be non-empty text")
     max_lines = max(1, min(int(params.get("max_lines") or DEFAULT_LINES), MAX_LINES))
-    started = time.perf_counter()
-    lines, rect, used = read_area(params)
+    timing: dict = {}
+    lines, rect, used = read_area(params, timing)
     result = select(lines, find, bool(params.get("words")), max_lines)
     add_refs(result["lines"], find)
     result["language"] = used
@@ -439,7 +442,7 @@ def ocr(params: dict) -> dict:
     if note:
         result["note"] = note
     result["area"] = rect
-    result["duration_ms"] = int((time.perf_counter() - started) * 1000)
+    result.update(timing)
     return result
 
 

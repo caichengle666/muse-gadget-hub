@@ -446,7 +446,6 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
     options = observe.parse(params.get("observe"), scale, ox, oy)
     steps = parse_steps(params.get("steps"), scale, ox, oy)
     runner = runner or Runner()
-    started = time.perf_counter()
     result = {"steps": len(steps), "completed": True}
     try:
         if options and observer is None:
@@ -468,7 +467,6 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
     result["timeline"] = runner.timeline
     if runner.released:
         result["released"] = runner.released
-    result["duration_ms"] = int((time.perf_counter() - started) * 1000)
     return result
 
 

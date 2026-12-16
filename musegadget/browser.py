@@ -695,12 +695,10 @@ def eval_js(params: dict) -> dict:
     if not isinstance(expression, str) or not expression.strip():
         raise BrowserError("expression is required")
     timeout = timeout_param(params.get("timeout_ms"))
-    started = time.perf_counter()
     page, target = open_page(params)
     value = page.evaluate(expression, timeout)
     value, cut = clip(value)
-    result = {"value": value, "tab": target.get("id"),
-              "duration_ms": int((time.perf_counter() - started) * 1000)}
+    result = {"value": value, "tab": target.get("id")}
     if cut:
         result["truncated"] = True
     return result
@@ -739,7 +737,6 @@ def navigate(params: dict) -> dict:
     if bool(params.get("url")) == bool(history):
         raise BrowserError("give url or history (back, forward, reload)")
     timeout = timeout_param(params.get("timeout_ms"), 30_000)
-    started = time.perf_counter()
     deadline = time.monotonic() + timeout
     page, _target = open_page(params)
     before = page.evaluate("window.__museDoc || (window.__museDoc = Math.random())", 5)
@@ -763,7 +760,6 @@ def navigate(params: dict) -> dict:
         state = page.evaluate(_STATE, 5) or {}
     else:
         state = wait_ready(page, wait, deadline, before)
-    state["duration_ms"] = int((time.perf_counter() - started) * 1000)
     return state
 
 
@@ -985,7 +981,6 @@ def page_input(params: dict) -> dict:
             raise BrowserError(f"text too long (max {MAX_TEXT_CHARS} chars)")
     if action == "keys":
         key_events(params.get("keys"))         # check it before touching the page
-    started = time.perf_counter()
     page, _target = open_page(params)
     before = page.evaluate("location.href", 5)
     target = locate(page, params, timeout)
@@ -1003,7 +998,6 @@ def page_input(params: dict) -> dict:
         result["dialog"] = exc.dialog
     if "dialog" not in result:
         _settle(page, result, before)
-    result["duration_ms"] = int((time.perf_counter() - started) * 1000)
     return result
 
 

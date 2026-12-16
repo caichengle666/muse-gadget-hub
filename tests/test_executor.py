@@ -77,6 +77,7 @@ def test_system_run_maps_result(monkeypatch, tmp_path):
     payload = result["payload"]
     assert payload["stdout"] == "hello\n" and payload["stderr"] == "warn"
     assert payload["exit_code"] == 3 and payload["timed_out"] is False
+    assert isinstance(payload["duration_ms"], int)
     assert seen["cwd"] == str(tmp_path)
     assert seen["stdin"] == subprocess.DEVNULL
 
@@ -147,6 +148,7 @@ def test_drop_in_registered_and_run(tmp_path):
     specs = ex.specs(node_id="gadget-abcdef", display_name="PC")
     assert specs["photos.backup"]["description"] == "test"
     result = ex.run("photos.backup", {"n": 3, "ignored": 1})
+    assert isinstance(result["payload"].pop("duration_ms"), int)
     assert result == {"ok": True, "payload": {"got": {"n": 3}}}
     assert ex.run("photos.backup", {"n": "x"})["error"] == "n must be an integer"
 
@@ -155,7 +157,8 @@ def test_drop_in_plain_output_errors_and_timeout(tmp_path):
     plain = _drop_in(tmp_path, code="print('hi')")
     ex = Executor(home=str(tmp_path), drop_ins=[plain])
     ex.specs()
-    assert ex.run("photos.backup", {})["payload"] == {"output": "hi\n"}
+    payload = ex.run("photos.backup", {})["payload"]
+    assert payload.pop("duration_ms") >= 0 and payload == {"output": "hi\n"}
     failing = _drop_in(tmp_path, code="import sys\nsys.stderr.write('first\\nboom\\n')\nsys.exit(4)")
     ex = Executor(home=str(tmp_path), drop_ins=[failing])
     ex.specs()

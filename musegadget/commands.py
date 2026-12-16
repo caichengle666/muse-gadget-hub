@@ -119,17 +119,21 @@ class DropInCommand:
         return checked
 
     def command_line(self) -> list[str]:
-        """argv to start: scripts go through the program that runs them."""
-        program, rest = self.argv[0], list(self.argv[1:])
-        suffix = Path(program).suffix.lower()
-        if suffix == ".ps1":
-            return ["powershell", "-NoProfile", "-NonInteractive",
-                    "-ExecutionPolicy", "Bypass", "-File", program, *rest]
-        if suffix in (".bat", ".cmd"):
-            return [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", program, *rest]
-        if suffix == ".py":
-            return [sys.executable, program, *rest]
-        return [program, *rest]
+        return launch_argv(self.argv)
+
+
+def launch_argv(argv) -> list[str]:
+    """argv to start: scripts go through the program that runs them."""
+    program, rest = argv[0], list(argv[1:])
+    suffix = Path(program).suffix.lower()
+    if suffix == ".ps1":
+        return ["powershell", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-File", program, *rest]
+    if suffix in (".bat", ".cmd"):
+        return [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", program, *rest]
+    if suffix == ".py":
+        return [sys.executable, program, *rest]
+    return [program, *rest]
 
 
 def commands_dir(state: Path) -> Path:
@@ -153,12 +157,7 @@ def parse(name: str, data: dict) -> DropInCommand:
     description = data.get("description")
     if not isinstance(description, str) or not description.strip():
         raise InvalidCommand("description is required")
-    argv = data.get("exec")
-    if (not isinstance(argv, list) or not argv
-            or not all(isinstance(arg, str) and arg for arg in argv)):
-        raise InvalidCommand("exec must be a list of strings: the program and its arguments")
-    if not _is_absolute(argv[0]):
-        raise InvalidCommand("exec must start with the program's absolute path")
+    argv = check_exec(data.get("exec"))
     required = _params(data.get("required", {}), "required")
     optional = _params(data.get("optional", {}), "optional")
     both = set(required) & set(optional)
@@ -169,6 +168,16 @@ def parse(name: str, data: dict) -> DropInCommand:
             or not 0 < timeout_ms <= MAX_TIMEOUT_MS):
         raise InvalidCommand(f"timeout_ms must be an integer from 1 to {MAX_TIMEOUT_MS}")
     return DropInCommand(name, description, tuple(argv), required, optional, timeout_ms)
+
+
+def check_exec(argv) -> list:
+    """A valid ``exec`` list, or InvalidCommand."""
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(arg, str) and arg for arg in argv)):
+        raise InvalidCommand("exec must be a list of strings: the program and its arguments")
+    if not _is_absolute(argv[0]):
+        raise InvalidCommand("exec must start with the program's absolute path")
+    return argv
 
 
 def _is_absolute(path: str) -> bool:

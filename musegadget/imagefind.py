@@ -333,26 +333,27 @@ def to_matches(found, origin: dict, h: int, w: int, label: str, table=None) -> l
 def find_image(params: dict) -> dict:
     if params.get("list"):
         return {"templates": saved_templates()}
-    started = time.perf_counter()
     threshold = threshold_param(params.get("threshold"))
     limit = max(1, min(int(params.get("max_matches") or DEFAULT_MATCHES), MAX_MATCHES))
     template, label, saved = template_from(params)
     tmpl = gray(template)
     check_template(tmpl)
     area_params = {k: params[k] for k in _AREA if params.get(k) is not None}
+    started = time.perf_counter()
     try:
         image, rect, _backend, _monitor = screen.grab_image(area_params)
     except screen.ScreenError as exc:
         raise ImageError(str(exc)) from None
+    capture_ms = int((time.perf_counter() - started) * 1000)
     h, w = tmpl.shape
     found = find(gray(image), tmpl, threshold, limit)
     result = {"matches": to_matches(found, rect, h, w, label), "count": len(found),
-              "template": {"name": label, "width": w, "height": h}, "area": rect}
+              "template": {"name": label, "width": w, "height": h}, "area": rect,
+              "capture_ms": capture_ms}
     if saved:
         result["saved_as"] = saved
     if len(found) >= limit:
         result["more"] = True
-    result["duration_ms"] = int((time.perf_counter() - started) * 1000)
     return result
 
 

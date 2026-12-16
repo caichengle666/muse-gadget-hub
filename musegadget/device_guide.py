@@ -59,13 +59,15 @@ pixels, coordinates).
 - `device.update` installs the newest GitHub release and restarts
   (offline about half a minute; rolls back if the new one fails).
 - Commands outside these families are the owner's own.
+- Results carry `duration_ms` (OCR/image find also `capture_ms`).
 
-Limits: nothing can answer an interactive prompt; work longer than a
+Limits: the owner's guard may refuse a command, with its reason;
+nothing can answer an interactive prompt; work longer than a
 call runs only if started in the background with its output in a
 file. GUI commands need an unlocked screen. Admin windows need the
-daemon elevated. Web pages show in UI Automation only when Chrome/Edge
-run with --force-renderer-accessibility. Games and canvases have no
-UI Automation tree.
+daemon elevated. Hidden UI Automation trees: Chrome/Edge/Electron
+need --force-renderer-accessibility at launch, Java apps
+`jabswitch -enable`. Games and canvases have none.
 """
 
 

@@ -6,7 +6,8 @@ MUSEGADGET_STATE_DIR), connects to the paired Muse VM over Noise/WSS,
 registers as the paired node id (e.g. gadget-xxxxxx) and serves
 system.run (PowerShell), file.*, ui.*, screen.*, input.*, trigger.*,
 routine.*, device.health, device.update, and the owner's own commands from the commands folder
-in the state dir (one JSON file each, read at start). Reconnects with backoff and rotates the device token
+in the state dir (one JSON file each, read at start); guard.json there names a
+program of the owner's that may refuse commands first. Reconnects with backoff and rotates the device token
 before it expires. Logs go to the console and to windaemon.log in the
 state dir. Ctrl+C stops.
 
@@ -27,8 +28,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from musegadget import (__version__, capabilities, commands, config, identity,  # noqa: E402
-                        network, session, triggers, updater)
+from musegadget import (__version__, capabilities, commands, config, guard,  # noqa: E402
+                        identity, network, session, triggers, updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
 from musegadget.service import Service  # noqa: E402
@@ -106,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     drop_ins = commands.load(commands.commands_dir(state))
     service = Service(
         identity=ident,
-        executor=Executor(drop_ins=drop_ins),
+        executor=Executor(drop_ins=drop_ins, guard=guard.load(state)),
         sdk_token=sdk_token,
         display_name=args.name or socket.gethostname(),
         guide_capabilities=capabilities.read,

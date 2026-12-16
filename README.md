@@ -57,14 +57,14 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 - `system.run {command, cwd?, timeout_ms?}` 执行 PowerShell
 - `file.read` / `file.write` / `file.list` 读写文件、列目录：`file.write` 可以直接传 `text`（存成 UTF-8），二进制用 `data_b64`；时间是带时区的本地时间
 - `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?}` 截图，返回 base64 JPEG，以及 `scale/origin/source_width/source_height`；`save_path` 只把图存在电脑上；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
-- `screen.ocr {window?|x,y,width,height?, find?, language?, words?}` 用 Windows 自带 OCR 读屏幕文字，返回每行的编号 `ref`、文字、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置；返回 `duration_ms`。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；小字可缩小区域或用 `zoom`（0.5–4，默认小区域 2 倍）放大后再识别。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它（依赖 winrt 包，菜单启动时会自动尝试安装，装不上不影响其他功能；系统需有对应 OCR 语言包；指定的语言没装时改用已装的语言识别（也认英文字母和数字），返回 `note` 说明怎么装）
+- `screen.ocr {window?|x,y,width,height?, find?, language?, words?}` 用 Windows 自带 OCR 读屏幕文字，返回每行的编号 `ref`、文字、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；小字可缩小区域或用 `zoom`（0.5–4，默认小区域 2 倍）放大后再识别。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它（依赖 winrt 包，菜单启动时会自动尝试安装，装不上不影响其他功能；系统需有对应 OCR 语言包；指定的语言没装时改用已装的语言识别（也认英文字母和数字），返回 `note` 说明怎么装）
 - `screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, 区域?}` 以图找图：在屏幕上按原始分辨率找一小块图片（先缩小粗找、再原尺寸精确定位，按亮度比较，换了颜色的同形状也能找到），返回每处的编号 `ref`、矩形、中心点和相似度 `score`（0–1，默认 0.85 以上才算），最像的在前。模板可以是现在从屏幕上截的一块（`template_rect`，加 `save_as` 存下来以后用名字调）、存过的名字，或电脑上的图片文件路径；`list=true` 列出存过的模板（存在状态目录的 templates 里）。纯色模板会被拒绝（那种用像素触发）
 - `input.post {action, window?, x?, y? | ref?, text?, keys?, notches?}` 后台输入：给窗口投递窗口消息，不把它调到前台、不动真鼠标键盘，你同时用电脑也不冲突。鼠标动作（click/double/right/middle/move/down/up/scroll）发给坐标下最深的子窗口（先移过去再按），文字和按键发给该窗口当前有焦点的控件；带 `ref` 不给 `window` 时用找到那个控件的窗口。默认前后各画一次窗口比较，返回 `window_changed` 说明窗口有没有变化。读真实键盘鼠标状态的程序（多数游戏、部分自绘控件）不认；Ctrl/Shift 组合键多数程序不认（返回 `note`）
 - `input.mouse {action, x, y, ...}` 原始鼠标（click/double/right/middle/down/up/drag/scroll，带上截图的 `scale/origin_x/origin_y` 就能直接点图片坐标）；`input.keyboard {text?, keys?}` 输入文字或按组合键（`ctrl+s`、`win+r`）。动作按人手的节奏发送：点击前光标先停一下、按键按住片刻，拖放到目标上会停留再松开，长文字分小段输入；执行前如果发现 Shift/Ctrl/Alt/Win 被卡住会先松开（返回 `released_modifiers`）。`ui.act` 点经典 Win32 按钮时改为投递点击消息，打开模态对话框（另存为、提示框）也不会卡住；`ui.window` focus 返回 `foreground` 说明窗口是否真的到了前台
 - 无障碍接口（UI Automation，依赖 `comtypes`）：
   - `ui.windows` 列出窗口（hwnd、标题、pid、exe、状态、可见矩形）
   - `ui.window {action, title|hwnd}` 聚焦、最小化、最大化、还原、关闭（弹出保存框时返回 `dialog`）、移动、置顶
-  - `ui.tree` / `ui.find` 查看控件（一次跨进程调用批量取回所有属性，比逐个读快得多；遇到循环引用的控件树会跳过），每个控件带一个短编号 `ref`（同一个控件多次查到编号不变，编号不会被别的东西复用），并列出它支持哪些 `ui.act` 动作，以及开关状态、当前值；`ui.find` 不限深度（交给 UI Automation 自己搜，网页也能搜到，Chrome/Edge 要用 `--force-renderer-accessibility` 启动），可用 `action`（如 `toggle`）只找支持该动作的控件、用 `class_name` 按类名筛（网页上就是 HTML class）、`inside_class` 按自身或祖先的类名筛（一次拿到整张卡片里的元素，自身没 class 的链接也算），`not_inside_class` 反过来排除，`focused=true` 只取当前有键盘焦点的控件（结果里有焦点的控件带 `focused: true`），结果被 `limit` 截断时带 `more: true`，每个结果带父元素的类型和类名，窗口不在前台时会提示结果可能不全，不给条件就按顺序列出全部；`ui.tree` 可以从某个控件开始看（如 `automation_id=RootWebArea`）
+  - `ui.tree` / `ui.find` 查看控件（一次跨进程调用批量取回所有属性，比逐个读快得多；遇到循环引用的控件树会跳过），每个控件带一个短编号 `ref`（同一个控件多次查到编号不变，编号不会被别的东西复用），并列出它支持哪些 `ui.act` 动作，以及开关状态、当前值；`ui.find` 不限深度（交给 UI Automation 自己搜，网页也能搜到；Chrome/Edge 和 Electron 程序要用 `--force-renderer-accessibility` 启动，Java 程序要先 `jabswitch -enable` 打开 Java Access Bridge），可用 `action`（如 `toggle`）只找支持该动作的控件、用 `class_name` 按类名筛（网页上就是 HTML class）、`inside_class` 按自身或祖先的类名筛（一次拿到整张卡片里的元素，自身没 class 的链接也算），`not_inside_class` 反过来排除，`focused=true` 只取当前有键盘焦点的控件（结果里有焦点的控件带 `focused: true`），结果被 `limit` 截断时带 `more: true`，每个结果带父元素的类型和类名，窗口不在前台时会提示结果可能不全，不给条件就按顺序列出全部；`ui.tree` 可以从某个控件开始看（如 `automation_id=RootWebArea`）
   - `ui.act {action, ref | name|automation_id|control_type, ...}` 对控件执行：click、invoke、type、get_text、set_value、toggle、select、expand、collapse、scroll_into_view、focus、hover。`hover` 把鼠标移到控件上停 `hover_ms`（默认 800，最长 5000）并留在那里，返回这期间新出现的控件（同一窗口里新增的，加上新弹出的窗口里的全部，带编号，最多 40 个，`appeared_count` 是总数），悬停菜单、提示框这类不点不出的东西直接拿到编号。用 `ref` 时会在原窗口里按运行时 ID 重新找到它（程序重建了控件，比如网页刷新后，按同名同类型找回；有几个同名的就按原来的 ID 或位置区分，页面还在加载时会稍等再找，找回后编号不变，并在返回里说明）；同时给 `name` 会核对名字，不符照样执行但返回 `warning`；编号失效时报错并列出最新的编号。OCR 文字的编号支持 click、get_text、type。`type` 和 `set_value` 写完会读回核对（`verified` 为 true/false；控件本身读不出文字的，比如画布、自绘控件，改为 OCR 控件区域核对，返回 `verified_by: ocr`，200 字以内才核对，密码框不读；两种都不行时为 null）；没有任何文字接口的控件 `get_text` 改为 OCR 读它的区域（`source: ocr`）；滑块、数值框（RangeValue）在 ui.find 里带 `range`（value/min/max），`set_value` 直接设数字并读回；`set_value` 没生效时自动改为全选后键盘输入，被程序改了格式的照实返回、不重输
   - `ui.wait` 等控件或窗口出现或消失；`ui.element_at {x, y}` 查某一点下面是什么控件（也给编号）
 - `input.sequence {steps}` 一次提交一串鼠标键盘动作（`steps` 是对象数组），在电脑上按精确间隔连续执行（每步可带 `repeat`、`gap_ms`；有 `key_down/key_up` 可按住键）。鼠标步骤可以用 `ref` 代替 x/y，拖放可以用 `to_ref` 代替终点坐标（`input.mouse` 也支持 `ref`/`to_ref`）：执行到这一步时再找一次控件，用它当时的位置；控件没了、不在屏幕上或被禁用就停下。任何一步都可以带 `window`：那个窗口不在前台就停下。执行前先整体校验，结束或出错时自动松开还按着的键和鼠标；返回 `timeline`，列出每步开始、结束时间（有 repeat 时还有每次的时间）；中途停下时不报错，返回 `completed: false`、停在第几步 `stopped_at`、原因 `error`，以及已执行步骤的 timeline。任何一步都可以带 `expect`（条件对象，同 `trigger.start`：带颜色的 pixel、element、window、text、image，可加 `gone`、`timeout_ms`）：执行这一步前先检查，最多等 `timeout_ms`，不满足就停下；鼠标步骤带 expect 又不写 x/y 时，点在匹配到的位置。带 `observe` 时，动作前先拍一张，动作后等画面静止（默认 0.25 秒，最多等 3 秒），只返回变化的区域 `rect`、它的图片，`text=true` 时还有它的文字行（带 ref）；`full=true` 返回整个区域
@@ -74,6 +74,7 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 - `browser.*` 用调试协议（CDP）直接操作 Chrome/Edge 网页，不走无障碍接口。`browser.start` 两种接法：默认用单独的配置目录（状态目录里的 browser-profiles，可多个，登录状态会保留）带调试端口启动浏览器，端口上已有浏览器就直接用（Chrome 136 起默认配置目录不允许开调试端口，所以用单独目录）；`attach=true` 接管你正在用的 Chrome/Edge（你自己的配置和登录状态）：先在浏览器里打开 chrome://inspect/#remote-debugging（Edge 是 edge://inspect/#remote-debugging）开启远程调试（Chrome 144 起），守护进程读浏览器用户数据目录里的 DevToolsActivePort 连上去，浏览器会弹「Allow remote debugging?」，要在 60 秒内点允许，连接期间顶部显示「受自动化软件控制」。守护进程只保持一条连接，所有 browser.* 命令共用，只在浏览器关闭或撤销后的下一条命令才重连（重连又要点一次允许）；之后的命令都用 browser.start 接上的那个浏览器。`browser.tabs` 列出（当前看的标签页排第一）/打开/关闭/切换标签页；`browser.eval` 在页面里执行 JavaScript 并返回结果（Promise 会等）；`browser.navigate` 打开网址或后退/前进/刷新，等到新页面加载完；`browser.input` 发可信的鼠标键盘事件（click/double/right/hover/type/keys/scroll），浏览器在后台、被挡住都能用，按选择器（CSS、`//` XPath、`text=` 按文字）找元素时会等它出现、滚到中间、位置稳定，被别的元素挡住就报出挡住的是谁（`force=true` 照点），输入后读回核对，点击打开了新页面或弹框会在返回里说明；`browser.screenshot` 截标签页（后台也行）；页面弹出 alert/confirm/prompt 时其他命令会报告，用 `browser.dialog` 回答。只连本机 127.0.0.1，不走系统代理，不允许网页连调试端口
 - `device.health` 查看主机名、系统版本、内存、磁盘，守护进程是否以管理员身份运行（`elevated`，为 true 才能操作管理员窗口），会话（`session`：本机控制台 console / 系统远程桌面 rdp / 其他，是否断开、是否锁屏，截图黑屏或输入无效时 `note` 说明原因），DPI 缩放（`dpi`），无障碍接口看到的顶层窗口数（`uia`），以及是否在防止息屏（`keep_awake`）
 - `device.guide` 除了说明文字，还现场附带 `capabilities`：本地时间、是否管理员、会话状态、各显示器的位置和缩放、前台窗口、前台窗口的输入语言和输入法是否打开/是否中文模式、已装的 OCR 语言、正在运行的触发器数。每次调用现读，读不到的项不写
+- 每条命令的结果都带 `duration_ms`（这条命令在电脑上的总用时，毫秒）；`screen.ocr`、`screen.find_image` 另带 `capture_ms`（其中截屏的用时）
 
 ## 自定义命令
 
@@ -96,6 +97,24 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 - 这个文件夹里的东西等于让 Muse 直接执行的程序：只放你自己写的、信得过的。
 
 窗口参数都可以填标题子串或 hwnd。限制：屏幕须解锁；管理员窗口需要守护进程以管理员运行。守护进程运行期间会让显示器保持常亮（不按任何键，设环境变量 `MUSE_GADGET_KEEP_AWAKE=0` 可关闭）。用系统远程桌面连的电脑，关掉远程窗口桌面就停了：要断开又让 Muse 继续用，选菜单 9（把会话转给本机控制台，需要管理员）。没装 comtypes、mss 或 winrt 时，只有对应的命令报错。
+
+## 拦截规则（可选）
+
+想让某些命令先过你自己的检查，就在状态目录（`%LOCALAPPDATA%\MuseGadgetWin`）放一个 `guard.json`，重启守护进程生效：
+
+```json
+{
+  "exec": ["%LOCALAPPDATA%\\MuseGadgetWin\\guard.ps1"],
+  "commands": ["system.run", "file.write"],
+  "timeout_ms": 5000
+}
+```
+
+- 列在 `commands` 里的命令（默认 `system.run` 和 `file.write`，`["*"]` 表示全部）执行前，先运行 `exec`，把 `{"command": 命令名, "params": 参数}` 从标准输入传给它。退出码 0 放行；不为 0 就拒绝，它打印的最后一行作为原因返回给 Muse。
+- `exec` 写法同自定义命令，可以用 `%LOCALAPPDATA%` 这类环境变量。
+- 检查程序起不来、超过 `timeout_ms`（默认 5 秒，最长 60 秒），或 `guard.json` 写错，都按拒绝处理（写错时拒绝 `system.run` 和 `file.write`，原因记在日志里）。
+- 没有 `guard.json` 就不检查。每次检查要多启动一次程序（PowerShell 约几百毫秒），只列真正要管的命令。
+- `examples` 文件夹里有一份示例（`guard.json` + `guard.ps1`）：拒绝格式化/清空磁盘、删除盘符根目录和系统目录（Windows、Program Files、ProgramData）、结束系统关键进程，拒绝往系统目录写文件。它防的是误操作，不防故意绕过：同一件事 PowerShell 有很多写法。复制到状态目录即可启用。
 
 ## VPS / 没蓝牙的机器
 
@@ -264,6 +283,8 @@ PowerShell). `device.guide` describes them to Muse.
 - `device.guide` also returns live `capabilities`: local time,
   elevation, session, monitors and scale, the foreground window, its
   input language and IME state, installed OCR languages, running triggers
+- every result carries `duration_ms` (time on the PC); `screen.ocr` and
+  `screen.find_image` also `capture_ms`
 
 Owner commands: one JSON file per command in the commands folder
 (menu item 10; `%LOCALAPPDATA%\MuseGadgetWin\commands`, or
@@ -273,6 +294,16 @@ run through their interpreter), `required`/`optional` and `timeout_ms`,
 as in the official Linux SDK. Parameters arrive as JSON on stdin; a JSON
 object on stdout is the result. Read at daemon start; bad files are
 logged and skipped.
+
+Guard (optional): `guard.json` in the state folder (`exec`, `commands`,
+default `["system.run", "file.write"]` or `["*"]`, `timeout_ms`, default
+5000) runs your program before each listed command with
+`{"command", "params"}` on stdin; exit 0 allows, anything else refuses
+with its last output line as the reason. A guard that fails, times out
+or is misconfigured refuses. `examples/` has one that blocks wiping
+disks, deleting drive roots and system folders, killing critical system
+processes and writing into system folders (against mistakes, not
+deliberate evasion).
 
 ## VPS / no Bluetooth
 
