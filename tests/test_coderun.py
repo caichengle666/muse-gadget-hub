@@ -75,7 +75,7 @@ def test_executor_routes_code_run_through_the_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(ex, "check_guard", lambda c, p: "refused: no" if c == "device.health" else "")
     out = ex.run("code.run", {"code": "call('device.health')"})
     assert "CommandFailed: device.health: refused: no" in out["payload"]["error"]
-    assert "code.run" in executor.COMMAND_SPECS
+    assert "code.run" in executor.command_specs(True) and "code.run" in executor.command_specs(False)
 
 
 def test_marks_pick_and_draw():

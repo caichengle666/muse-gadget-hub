@@ -267,7 +267,7 @@ def tunnel(url: str, host: str, port: int, timeout: float) -> socket.socket:
                      unquote(parsed.username) if parsed.username is not None else None,
                      unquote(parsed.password) if parsed.password is not None else None,
                      rdns=True).connect(host, port, timeout=timeout)
-    except (Refused, TimeoutError) as exc:
+    except (Refused, TimeoutError, ValueError) as exc:     # ValueError: a login python-socks refuses
         raise OSError(f"proxy {shown(url)} could not reach {host}:{port}: {exc}") from None
     sock.settimeout(timeout)
     return sock

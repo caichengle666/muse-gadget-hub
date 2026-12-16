@@ -79,9 +79,9 @@ def test_detach_only_its_own_session():
     first, second = FakeSession(), FakeSession()
     notify.attach(loop, first)
     notify.detach(second)
-    assert notify._target[1] is first
+    assert notify._targets[None][1] is first
     notify.detach(first)
-    assert notify._target is None
+    assert notify._targets == {}
     loop.close()
 
 

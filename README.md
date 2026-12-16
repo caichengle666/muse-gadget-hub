@@ -22,7 +22,7 @@ windaemon.py --Noise/WSS--> Muse 云端 <-- 你对话发命令
 
 ## 要求
 
-- Windows 10/11，Python 3.11+
+- Windows 10/11 或 Linux，Python 3.10+
 - 蓝牙适配器：主板内置蓝牙（多数是内部 USB，如 Intel 8087:0032）或 USB 蓝牙适配器（CSR8510 0a12:0001、TP-Link UB500、Realtek RTL8761B 等）。自动探测这几种，其他型号用 `--vid/--pid` 指定（设备管理器 > 蓝牙 > 属性 > 详细信息 > 硬件 Id）。
 - Muse App 开启开发者模式：设置 > 设备 > 开发者模式 > 允许社群设备。
 - 实机验证（2026-12-13）：Intel 8087:0032 内置蓝牙 mini PC、CSR8510 0a12:0001 USB 透传到 Windows VPS，两台均配对成功并上线。
@@ -48,7 +48,7 @@ Muse App 设置 > 设备 > 开发者模式里获取 SDK token，或到 https://g
 ```powershell
 python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:PORT 或 socks5://HOST:PORT
 ```
-或用 `Muse-Gadget.bat` 菜单：2 启动、3 以管理员启动、4/5 安装普通/管理员开机自启（5 推荐，弹一次 UAC，之后可控制管理员窗口）、6 卸载自启、7 停止守护、8 看最近日志、9 断开系统远程桌面但保持桌面活动。启动或装自启前会先停掉已在运行的守护，避免两个抢同一身份。也可 `Muse-Gadget.bat 5` 直接执行某一项（菜单本体在 `Muse-Gadget.ps1`，bat 只负责启动它）。看到 `registered with the Muse` 设备上线。配对后不用蓝牙，驱动可恢复：设备管理器卸载蓝牙设备、勾选删除驱动、重启，Windows 自动装回原驱动。
+或用 `Muse-Gadget.bat` 菜单：2 启动、3 以管理员启动、4/5 安装普通/管理员开机自启（5 推荐，弹一次 UAC，之后可控制管理员窗口）、6 卸载自启、7 开关守护（在跑就停，没跑就后台启动，装了自启按自启权限开）、8 看最近日志、9 断开系统远程桌面但保持桌面活动。启动或装自启前会先停掉已在运行的守护，避免两个抢同一身份。也可 `Muse-Gadget.bat 5` 直接执行某一项（菜单本体在 `Muse-Gadget.ps1`，bat 只负责启动它）。看到 `registered with the Muse` 设备上线。配对后不用蓝牙，驱动可恢复：设备管理器卸载蓝牙设备、勾选删除驱动、重启，Windows 自动装回原驱动。
 
 ## 命令
 
@@ -117,6 +117,22 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 - 没有 `guard.json` 就不检查。每次检查要多启动一次程序（PowerShell 约几百毫秒），只列真正要管的命令。
 - `examples` 文件夹里有一份示例（`guard.json` + `guard.ps1`）：拒绝格式化/清空磁盘、删除盘符根目录和系统目录（Windows、Program Files、ProgramData）、结束系统关键进程，拒绝往系统目录写文件。它防的是误操作，不防故意绕过：同一件事 PowerShell 有很多写法。复制到状态目录即可启用。
 
+## 多个 Muse 账号控制一台电脑
+
+- 先按上面正常配对（主账号）。再配对一个账号：菜单选 11，或 `python .\winpair.py --random-addr --account work`（名字只能用字母、数字、`-`、`_`），用那个账号的手机和 SDK token。每个账号的配对信息存在状态目录的 `accounts\名字` 里，身份各自随机生成。
+- 守护进程只有一个：启动时把所有配好的账号一起连上，共用命令、拦截规则、自定义命令、浏览器连接和更新。重启守护进程后新账号才上线。
+- 控制权：哪个账号发了动鼠标键盘的命令（`input.*`、`ui.act`、`ui.window`、`routine.run`、`browser.input/navigate/dialog`，以及它的触发器动作），就由它控制，最后一次动作 60 秒后自动放开；这期间别的账号的这类命令会被拒绝，返回谁在控制、还剩几秒，触发器这次不执行动作（`last_fires` 里有 `skipped`）。截图、读界面、`system.run` 等不受限制。主账号随时能直接拿到控制权：菜单选 12 设定（写进状态目录的 `primary.txt`），或启动时加 `--primary 名字`（优先于文件）；都没设就是 main。改 `primary.txt` 几秒内生效，不用重启（用了 `--primary` 时以它为准，不看文件）。只能在这台电脑上改，Muse 那边改不了。
+- 触发器的 notify 发回创建它的账号；更新结果发给主账号。`device.health` 的 `accounts` 列出各账号是否在线，`control` 显示谁在控制（只有多个账号时才有）。
+
+## Linux
+
+同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；截图、点击、读界面这些桌面命令暂不提供（后续加）。
+
+- 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、有 BLE 的蓝牙（没有就用下面的蓝牙中继）。
+- 和官方一样以 root 运行，菜单会自己用 sudo 提权：`bash muse-gadget.sh`。1 配对（配对时把蓝牙从系统手里借来，配完自动还回去，不用 Zadig）、2 前台启动、3 安装开机自启（systemd 系统服务，开机不用登录就运行）、4 卸载、5 开关守护进程、6 日志、7 自定义命令文件夹、8 再配对一个账号、9 设定主账号。第一次运行会在程序目录建 `.venv` 并装依赖。
+- 状态目录 `/var/lib/muse-gadget`（只有 root 能读，`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。
+- 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（`--hci 1` 选第二块蓝牙），再 `sudo .venv/bin/python windaemon.py`。
+
 ## VPS / 没蓝牙的机器
 
 推荐 USB 蓝牙适配器透传到 VPS（如云电脑软件的 USB 重定向），在 VPS 里 Zadig 换 WinUSB 后按上面直接配对。
@@ -162,7 +178,7 @@ state machine (vendored, Apache-2.0).
 
 ## Requirements
 
-Windows 10/11, Python 3.11+, a Bluetooth adapter (built-in Intel
+Windows 10/11 or Linux, Python 3.10+, a Bluetooth adapter (built-in Intel
 8087:0032, CSR8510 0a12:0001, TP-Link UB500, Realtek RTL8761B
 auto-detected; others via `--vid/--pid`), Muse app with Developer
 mode > Allow community devices enabled. Verified 2026-12-13 on an Intel 8087:0032 mini PC and a CSR8510 0a12:0001 dongle USB-redirected into a Windows VPS; both paired and came online.
@@ -209,7 +225,8 @@ python .\windaemon.py
 ```
 or use the `Muse-Gadget.bat` menu: 2 start, 3 start as admin, 4/5
 plain/elevated logon autostart (5 recommended: one UAC prompt, then
-it can drive admin windows), 6 remove autostart, 7 stop, 8 recent log,
+it can drive admin windows), 6 remove autostart, 7 toggle the daemon (stop if running, else start
+in the background, at the autostart task's privilege if installed), 8 recent log,
 9 disconnect Remote Desktop but keep the desktop running (tscon to console).
 `Muse-Gadget.bat 5` runs an item directly. Bluetooth is not needed after pairing;
 restore the original driver via Device Manager (uninstall device,
@@ -323,6 +340,22 @@ or is misconfigured refuses. `examples/` has one that blocks wiping
 disks, deleting drive roots and system folders, killing critical system
 processes and writing into system folders (against mistakes, not
 deliberate evasion).
+
+## Several Muse accounts on one PC
+
+- Pair the main account as above, then each extra one with menu item 11 or `python .\winpair.py --random-addr --account work` (letters, digits, `-`, `_`), using that account's phone and SDK token. Its pairing lives in `accounts\NAME` in the state dir, with its own random identity.
+- One daemon connects every paired account at start and they share commands, the guard, drop-in commands, the browser connection and updates. Restart the daemon to bring a new account online.
+- Control: the account that runs a mouse/keyboard command (`input.*`, `ui.act`, `ui.window`, `routine.run`, `browser.input/navigate/dialog`, or its triggers' steps) holds control until 60 s after its last one; meanwhile other accounts' such commands are refused with the holder and seconds left, and their triggers skip their steps (`skipped` in `last_fires`). Captures, reading the UI and `system.run` are never held. The primary account takes control at once: set it with menu item 12 (saved as `primary.txt` in the state dir) or `--primary NAME` (wins over the file); otherwise main. A change to `primary.txt` applies within seconds without a restart (ignored while `--primary` is given). It changes only on this PC, never from Muse.
+- A trigger's notify goes to the account that started it; update reports go to the primary. With several accounts `device.health` lists `accounts` (connected or not) and `control` (who holds it).
+
+## Linux
+
+The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; desktop commands (capture, input, UI) are not offered yet.
+
+- Needs Python 3.10+, `python3-venv`, and Bluetooth LE (or the relay below).
+- Runs as root like the official gadget; the menu raises itself with sudo: `bash muse-gadget.sh` — 1 pair (the adapter is borrowed from BlueZ through the kernel's HCI user channel and handed back after, no driver swap), 2 run in the foreground, 3 autostart (systemd system service, runs at boot without a login), 4 remove it, 5 toggle the daemon, 6 log, 7 drop-in folder, 8 pair another account, 9 primary account. The first run makes `.venv` in the program folder.
+- State dir `/var/lib/muse-gadget` (root only; `MUSEGADGET_STATE_DIR` moves it), log `windaemon.log` there.
+- Without the menu: `sudo .venv/bin/python winpair.py --random-addr` (`--hci 1` for a second adapter), then `sudo .venv/bin/python windaemon.py`.
 
 ## VPS / no Bluetooth
 

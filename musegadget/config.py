@@ -32,12 +32,18 @@ import threading
 from pathlib import Path
 
 STATE_DIR_ENV = "MUSEGADGET_STATE_DIR"
+LINUX_STATE_DIR = "/var/lib/muse-gadget"
 IDENTITY_FILE = "identity.json"
 PAIRING_FILE = "pairing.json"
 SDK_TOKEN_ENV = "MUSEGADGET_SDK_TOKEN"
 SDK_TOKEN_FILE = "sdk_token"
 OWNER_LOCK_FILE = ".owner.lock"
 OWNED_MARK_FILE = ".musegadget-state"
+# More Muse accounts on this PC: one folder each under <state>/accounts.
+ACCOUNTS_DIR = "accounts"
+MAIN_ACCOUNT = "main"
+PRIMARY_FILE = "primary.txt"     # the owner's choice of primary account, one name
+_ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 CUSTOM_SERVER_HOSTS_ENV = "MUSEGADGET_CUSTOM_SERVER_HOSTS"
 # mgst_ plus 43 canonical base64url characters, as issued by gadgets.muse.ai.
 _SDK_TOKEN_RE = re.compile(r"mgst_[A-Za-z0-9_-]{43}")
@@ -55,7 +61,7 @@ def default_state_dir() -> Path:
     local = os.environ.get("LOCALAPPDATA")
     if local:
         return Path(local) / "MuseGadgetWin"
-    return Path.home() / ".local" / "share" / "MuseGadgetWin"
+    return Path(LINUX_STATE_DIR)     # Linux runs as root, like the official gadget
 
 
 def state_dir() -> Path:
@@ -63,13 +69,45 @@ def state_dir() -> Path:
     return Path(override) if override else default_state_dir()
 
 
-def sdk_token(directory: Path | None = None) -> str | None:
-    """The SDK token from $MUSEGADGET_SDK_TOKEN or the state dir, if any.
+def account_dir(name: str, root: Path | None = None) -> Path:
+    """The folder of account ``name``: the state dir itself for the main one."""
+    root = root or state_dir()
+    if name == MAIN_ACCOUNT:
+        return root
+    if not _ACCOUNT_RE.fullmatch(name):
+        raise ValueError("an account name is 1-32 letters, digits, - or _")
+    return root / ACCOUNTS_DIR / name
+
+
+def accounts(root: Path | None = None) -> list[tuple[str, Path]]:
+    """Every account with a pairing file: main first, then the others by name."""
+    root = root or state_dir()
+    found = [(MAIN_ACCOUNT, root)] if (root / PAIRING_FILE).is_file() else []
+    folder = root / ACCOUNTS_DIR
+    if folder.is_dir():
+        found += [(d.name, d) for d in sorted(folder.iterdir())
+                  if d.is_dir() and d.name != MAIN_ACCOUNT
+                  and _ACCOUNT_RE.fullmatch(d.name) and (d / PAIRING_FILE).is_file()]
+    return found
+
+
+def primary_account(root: Path | None = None) -> str:
+    """The account named in primary.txt in the state dir; empty when none is set."""
+    try:
+        name = ((root or state_dir()) / PRIMARY_FILE).read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        return ""
+    return name if name == MAIN_ACCOUNT or _ACCOUNT_RE.fullmatch(name) else ""
+
+
+def sdk_token(directory: Path | None = None, use_env: bool = True) -> str | None:
+    """The SDK token from $MUSEGADGET_SDK_TOKEN (unless not ``use_env``) or the
+    state dir, if any.
 
     Raises ValueError for a token that gadgets.muse.ai could not have issued.
     Never printed or logged by callers.
     """
-    token = os.environ.get(SDK_TOKEN_ENV, "").strip()
+    token = os.environ.get(SDK_TOKEN_ENV, "").strip() if use_env else ""
     if not token:
         try:
             token = ((directory or state_dir()) / SDK_TOKEN_FILE).read_text(
@@ -223,10 +261,10 @@ def pairing_owner(pairing: object) -> object:
     return None
 
 
-def pairing_is(owner: object) -> bool:
+def pairing_is(owner: object, directory: Path | None = None) -> bool:
     """Whether the pairing saved now is still that owner's."""
     try:
-        return pairing_owner(load_json(PAIRING_FILE)) == owner
+        return pairing_owner(load_json(PAIRING_FILE, directory)) == owner
     except OSError:
         return False
 

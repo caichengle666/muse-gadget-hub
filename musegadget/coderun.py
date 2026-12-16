@@ -14,6 +14,7 @@ Modifier keys still down when a run fails are released.
 from __future__ import annotations
 
 import ast
+import contextvars
 import json
 import sys
 import threading
@@ -148,7 +149,9 @@ class Runtime:
                 sys.settrace(None)
 
         started = time.monotonic()
-        worker = threading.Thread(target=work, name="code.run", daemon=True)
+        # The account the run is for (control.py) follows its calls into the worker.
+        worker = threading.Thread(target=contextvars.copy_context().run, args=(work,),
+                                  name="code.run", daemon=True)
         worker.start()
         worker.join(timeout_s + 5)
         result: dict = {"stdout": "".join(out), "completed": True}

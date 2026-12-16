@@ -1,11 +1,15 @@
-"""Windows musegadget daemon: keep this PC connected to its Muse.
+"""musegadget daemon (Windows and Linux): keep this computer connected to its Muse.
 
 Run after winpair.py pairing succeeded. Loads identity/pairing/sdk_token
-from %LOCALAPPDATA%\\MuseGadgetWin (override: --state-dir or
-MUSEGADGET_STATE_DIR), connects to the paired Muse VM over Noise/WSS,
+from %LOCALAPPDATA%\\MuseGadgetWin or /var/lib/muse-gadget (override: --state-dir or
+MUSEGADGET_STATE_DIR), plus each account paired with winpair.py --account
+NAME (accounts\\NAME there); connects every account to its Muse VM over
+Noise/WSS in this one process (one account at a time drives the mouse and
+keyboard: control.py),
 registers as the paired node id (e.g. gadget-xxxxxx) and serves
-system.run (PowerShell), file.*, ui.*, screen.*, input.*, trigger.*,
-routine.*, device.health, device.update, and the owner's own commands from the commands folder
+system.run (PowerShell on Windows, bash on Linux), file.*, code.run, device.health,
+device.update, on Windows also ui.*, screen.*, input.*, trigger.*, routine.*,
+browser.*, and the owner's own commands from the commands folder
 in the state dir (one JSON file each, read at start); guard.json there names a
 program of the owner's that may refuse commands first. Reconnects with backoff and rotates the device token
 before it expires. Logs go to the console and to windaemon.log in the
@@ -28,8 +32,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from musegadget import (__version__, capabilities, commands, config, guard,  # noqa: E402
-                        identity, network, session, triggers, updater)
+from musegadget import (__version__, capabilities, commands, config, control, host,  # noqa: E402
+                        guard, identity, network, session, triggers, updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
 from musegadget.service import Service  # noqa: E402
@@ -67,12 +71,16 @@ def main(argv: list[str] | None = None) -> int:
                     help="display name registered with Muse "
                          "(default: computer name)")
     ap.add_argument("--state-dir", default="",
-                    help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin "
-                         "or $MUSEGADGET_STATE_DIR)")
+                    help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin, "
+                         "/var/lib/muse-gadget on Linux, or $MUSEGADGET_STATE_DIR)")
     ap.add_argument("--token-file", default="",
                     help="file containing the Muse SDK token (mgst_...)")
     ap.add_argument("--no-token-prompt", action="store_true",
                     help="do not prompt for an SDK token on first run")
+    ap.add_argument("--primary", default="",
+                    help="account whose commands take the mouse and keyboard at once "
+                         "(default: the one in primary.txt in the state dir, else main, "
+                         "else the first)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -82,49 +90,72 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(state, args.verbose)
     # One DPI mode for the whole process, before any UIA, capture or input
     # call: otherwise ui.* coordinates are scaled until the first screen.capture.
-    set_dpi_aware()
+    if host.WINDOWS:
+        set_dpi_aware()
     try:
         proxy = network.apply_proxy(args.proxy, HERE)
     except network.ProxyError as exc:
         log.error("%s", exc)
         return 2
 
-    pairing = config.load_json(config.PAIRING_FILE)
-    if not pairing:
+    found = config.accounts(state)
+    if not found:
         log.error("not paired: no pairing.json in %s; run winpair.py first", state)
         return 2
-    problem = config.pairing_problem(pairing)
-    if problem is not None:
-        log.error("%s Run winpair.py --force to pair again.", problem)
+    paired = []
+    for name, directory in found:
+        problem = config.pairing_problem(config.load_json(config.PAIRING_FILE, directory))
+        if problem is None:
+            paired.append((name, directory))
+        else:
+            again = "" if name == config.MAIN_ACCOUNT else f" --account {name}"
+            log.error("account %s: %s Run winpair.py%s --force to pair again.",
+                      name, problem, again)
+    if not paired:
         return 2
-    try:
-        sdk_token = ensure_sdk_token(state, args.token_file, prompt=not args.no_token_prompt)
-    except ValueError as exc:
-        log.warning("running without an SDK token: %s", exc)
-        sdk_token = None
+    names = [name for name, _ in paired]
+    if args.primary and args.primary not in names:
+        log.error("--primary %s: no such paired account (%s)", args.primary, ", ".join(names))
+        return 2
+    chosen = config.primary_account(state)
+    if chosen and chosen not in names:
+        log.warning("%s names %s, which is not paired; using %s",
+                    config.PRIMARY_FILE, chosen, names[0])
+        chosen = ""
+    primary = args.primary or chosen or names[0]
 
     updater.on_start()      # a pending program update: this is the new version running
-    ident = identity.load_or_create()
-    log.info("musegadget-windows %s: node_id=%s state=%s proxy=%s",
-             __version__, ident.node_id, state, network.shown(proxy) or "(none, direct)")
+    log.info("musegadget (%s) %s: state=%s proxy=%s", host.name(), __version__, state,
+             network.shown(proxy) or "(none, direct)")
     for entry in network.pool():
         log.info("proxy pool: %s", entry)
-    log.info("commands run as %s via PowerShell; Ctrl+C to stop",
-             os.environ.get("USERNAME", "current user"))
-    drop_ins = commands.load(commands.commands_dir(state))
-    service = Service(
-        identity=ident,
-        executor=Executor(drop_ins=drop_ins, guard=guard.load(state)),
-        sdk_token=sdk_token,
-        display_name=args.name or socket.gethostname(),
-        guide_capabilities=capabilities.read,
-    )
+    log.info("commands run as %s via %s; Ctrl+C to stop",
+             os.environ.get("USERNAME") or os.environ.get("USER") or "current user",
+             "PowerShell" if host.WINDOWS else "bash")
+    executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
+                        guard=guard.load(state))
+    services = []
+    for name, directory in paired:
+        sdk_token = _sdk_token(name, directory, args)
+        ident = identity.load_or_create(directory)
+        control.register(name, primary=name == primary)
+        log.info("account %s: node_id=%s%s", name, ident.node_id,
+                 " (primary)" if name == primary and len(paired) > 1 else "")
+        services.append(Service(
+            identity=ident,
+            executor=executor,
+            sdk_token=sdk_token,
+            display_name=args.name or socket.gethostname(),
+            guide_capabilities=capabilities.read,
+            account=name,
+            directory=directory,
+        ))
     # Keep the display on while the daemon runs: a sleeping display (and the
     # idle lock after it) blacks out captures and blocks input. Set to 0 to allow.
     if session.keep_awake_wanted() and session.keep_awake():
         log.info("keeping the display awake (%s=0 to allow sleep)", session.KEEP_AWAKE_ENV)
     try:
-        asyncio.run(service.run())
+        asyncio.run(_run_all(services, None if args.primary else (state, names)))
     except KeyboardInterrupt:
         log.info("stopped")
     finally:
@@ -132,6 +163,48 @@ def main(argv: list[str] | None = None) -> int:
         if session.awake():
             session.keep_awake(False)
     return 0
+
+
+def _sdk_token(name: str, directory: Path, args) -> str | None:
+    """The main account may prompt; the others read their own folder only."""
+    try:
+        if name == config.MAIN_ACCOUNT:
+            return ensure_sdk_token(directory, args.token_file, prompt=not args.no_token_prompt)
+        return config.sdk_token(directory, use_env=False)
+    except ValueError as exc:
+        log.warning("account %s runs without an SDK token: %s", name, exc)
+        return None
+
+
+PRIMARY_POLL_S = 2.0
+
+
+async def _run_all(services: list, watch: tuple | None = None) -> None:
+    """Every account's service; with ``watch`` (state dir, account names) and
+    several accounts, a change to primary.txt applies at once, no restart."""
+    watcher = (asyncio.ensure_future(_watch_primary(*watch))
+               if watch is not None and len(watch[1]) > 1 else None)
+    try:
+        await asyncio.gather(*(service.run() for service in services))
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+
+async def _watch_primary(state: Path, names: list) -> None:
+    seen = config.primary_account(state)
+    while True:
+        await asyncio.sleep(PRIMARY_POLL_S)
+        chosen = await asyncio.to_thread(config.primary_account, state)
+        if chosen == seen:
+            continue
+        seen = chosen
+        if chosen and chosen not in names:
+            log.warning("%s names %s, which is not paired; primary stays %s",
+                        config.PRIMARY_FILE, chosen, control.primary())
+            continue
+        control.set_primary(chosen or names[0])
 
 
 if __name__ == "__main__":

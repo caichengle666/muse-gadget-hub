@@ -16,8 +16,9 @@
 
 from __future__ import annotations
 
-import functools
 import re
+
+from musegadget import host
 
 COMMAND = "device.guide"
 MAX_BYTES = 4096
@@ -72,10 +73,32 @@ need --force-renderer-accessibility at launch, Java apps
 """
 
 
-@functools.lru_cache(maxsize=1)
+LINUX_GUIDE = """# Linux computer gadget
+
+A Linux computer without a desktop session, driven as root. How to get
+a task done is up to you.
+
+- `system.run` is bash: anything without its own command (packages,
+  services, network, scripts).
+- `file.*` reads, writes and lists files in place.
+- `code.run` runs Python in the daemon that can `call` any command,
+  with loops and waits on the computer itself.
+- `device.health`: version, uptime, memory, disk, whether it runs as
+  root (it should); this guide's `capabilities` is the computer's state now.
+- `device.update` installs the newest GitHub release and restarts
+  (offline ~30 s; rolls back if the new one fails).
+- Commands outside these families are the owner's own.
+- Results carry `duration_ms`.
+
+Limits: the owner's guard may refuse a command, with its reason;
+nothing can answer an interactive prompt; work longer than a call runs
+only if started in the background with its output in a file.
+"""
+
+
 def default_guide() -> str:
-    """The Windows port's own guide (upstream reads data/guide.md)."""
-    return check(WINDOWS_GUIDE)
+    """This platform's own guide (upstream reads data/guide.md)."""
+    return check(WINDOWS_GUIDE if host.WINDOWS else LINUX_GUIDE)
 
 
 def check(guide: str) -> str:

@@ -289,7 +289,7 @@ def test_notify_sends_each_fire_with_a_gap(monkeypatch):
     sent = []
     chats = []
     monkeypatch.setattr(triggers.notify, "send",
-                        lambda text, on_error=None, chat=None: sent.append(text) or chats.append(chat) or True)
+                        lambda text, on_error=None, chat=None, account=None: sent.append(text) or chats.append(chat) or True)
     trigger = run(Script([True] * 4), fire="level", cooldown_ms=0, max_fires=3, notify="门铃亮了")
     assert trigger.fires == 3 and len(sent) == 1          # 5 s gap holds the next two
     assert sent[0].startswith("门铃亮了\n") and '"trigger":"' in sent[0]
@@ -302,7 +302,7 @@ def test_notify_sends_each_fire_with_a_gap(monkeypatch):
 
 def test_notify_offline_and_failure(monkeypatch):
     sent = []
-    monkeypatch.setattr(triggers.notify, "send", lambda text, on_error=None, chat=None: sent.append(text) and False)
+    monkeypatch.setattr(triggers.notify, "send", lambda text, on_error=None, chat=None, account=None: sent.append(text) and False)
     trigger = run(Script([], fail=10_000), notify="watch")
     assert trigger.state == "failed" and '"state":"failed"' in sent[-1]
     trigger = run(Script([True]), max_fires=1, notify="watch")

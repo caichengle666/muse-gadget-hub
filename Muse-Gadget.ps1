@@ -33,19 +33,51 @@ function Get-Daemons {
         Where-Object { $_.CommandLine -like "*windaemon.py*" })
 }
 
+function Get-AutostartTask { Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+
+# 普通权限读不到管理员进程的命令行，所以自启任务的状态也要算上。
+function Test-Running {
+    $task = Get-AutostartTask
+    ($task -and $task.State -eq "Running") -or (Get-Daemons).Count -gt 0
+}
+
 function Show-Status {
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    $daemons = Get-Daemons
+    $task = Get-AutostartTask
     $paired = Test-Path (Join-Path $StateDir "pairing.json")
     Write-Host ("  配对：    " + $(if ($paired) { "已配对" } else { "未配对" }))
     Write-Host ("  开机自启：" + $(if ($task) { "已安装（" + $task.Principal.RunLevel + "）" } else { "未安装" }))
-    Write-Host ("  守护进程：" + $(if ($daemons.Count) { "运行中（pid " + ($daemons.ProcessId -join ",") + "）" } else { "未运行" }))
+    Write-Host ("  守护进程：" + $(if (Test-Running) { "运行中" } else { "未运行" }))
 }
 
 # Two daemons with one identity fight over the session: stop any running one.
 function Stop-Daemons {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Get-Daemons | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+# 菜单 7：在跑就停，没跑就在后台开（装了自启就按自启的权限开）。
+function Switch-Daemon {
+    $task = Get-AutostartTask
+    $elevated = $task -and $task.Principal.RunLevel -eq "Highest"
+    if ($elevated -and -not (Request-Admin "7")) { exit }
+    if (Test-Running) {
+        Stop-Daemons
+        Start-Sleep -Seconds 1
+        if (Test-Running) { Write-Host "没停掉，试试以管理员打开菜单再选 7。" -ForegroundColor Red }
+        else { Write-Host "已停止。" -ForegroundColor Green }
+        return
+    }
+    if (-not (Install-Deps)) { return }
+    if ($task) {
+        Start-ScheduledTask -TaskName $TaskName
+    } else {
+        $python = (Get-Command python.exe).Source
+        $pythonw = Join-Path (Split-Path -Parent $python) "pythonw.exe"
+        if (-not (Test-Path $pythonw)) { $pythonw = $python }
+        Start-Process $pythonw -WorkingDirectory $Here -WindowStyle Hidden -ArgumentList @(
+            "`"$(Join-Path $Here "windaemon.py")`"", "--no-token-prompt")
+    }
+    Write-Host "已在后台启动，几秒后上线。再选 7 停止，选 8 看日志。" -ForegroundColor Green
 }
 
 $OcrPackages = @("winrt-runtime", "winrt-Windows.Media.Ocr", "winrt-Windows.Globalization",
@@ -134,7 +166,7 @@ function Invoke-Item([string]$Number) {
         "4" { Invoke-Autostart }
         "5" { if (Request-Admin "5") { Invoke-Autostart -Admin } else { exit } }
         "6" { & (Join-Path $Here "uninstall-autostart.ps1") }
-        "7" { Stop-Daemons; Write-Host "已停止。" }
+        "7" { Switch-Daemon }
         "8" {
             if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 -Encoding UTF8 }
             else { Write-Host "还没有日志（守护进程运行后才有）：$LogFile" }
@@ -147,8 +179,44 @@ function Invoke-Item([string]$Number) {
             New-Item -ItemType Directory -Force -Path $CommandsDir | Out-Null
             Write-Host "自定义命令文件夹：$CommandsDir"
             Write-Host "每个命令放一个 JSON 文件，文件名就是命令名（如 backup.photos.json），格式见 README。"
-            Write-Host "改完要重启守护进程（选 7 再选 2，或重启电脑）才会生效；写错的文件会被跳过，原因记在日志里。"
+            Write-Host "改完要重启守护进程（选 7 停止再选 7 开启，或重启电脑）才会生效；写错的文件会被跳过，原因记在日志里。"
             Start-Process explorer.exe $CommandsDir
+        }
+        "11" {
+            if (-not (Install-Deps)) { return }
+            $name = (Read-Host "给这个账号起个名字（字母、数字、- 或 _，如 work）").Trim()
+            if ($name -notmatch '^[A-Za-z0-9_-]{1,32}$' -or $name -eq "main") { Write-Host "名字不合规。"; return }
+            Write-Host "用另一个账号的手机 Muse App 添加设备，SDK token 填那个账号的。"
+            python winpair.py --random-addr --account $name
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "`n配对成功。重启守护进程（选 7 停止再选 7 开启，或重启电脑）后所有账号一起在线。" -ForegroundColor Green
+            } else {
+                Write-Host "`n配对失败，把上面的输出发给我。" -ForegroundColor Red
+            }
+        }
+        "12" {
+            $names = @()
+            if (Test-Path (Join-Path $StateDir "pairing.json")) { $names += "main" }
+            $extra = Join-Path $StateDir "accounts"
+            if (Test-Path $extra) {
+                Get-ChildItem -LiteralPath $extra -Directory | Sort-Object Name | ForEach-Object {
+                    if (Test-Path (Join-Path $_.FullName "pairing.json")) { $names += $_.Name }
+                }
+            }
+            if ($names.Count -lt 2) { Write-Host "只有一个账号，不用设主账号。"; return }
+            $file = Join-Path $StateDir "primary.txt"
+            $now = if (Test-Path $file) { (Get-Content -LiteralPath $file -Raw).Trim() } else { "" }
+            if (-not $now) { $now = $names[0] }
+            for ($i = 0; $i -lt $names.Count; $i++) {
+                $mark = if ($names[$i] -eq $now) { "  （当前主账号）" } else { "" }
+                Write-Host ("  {0}  {1}{2}" -f ($i + 1), $names[$i], $mark)
+            }
+            $n = 0
+            if (-not [int]::TryParse((Read-Host "选哪个当主账号？输入数字后回车").Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $names.Count) {
+                Write-Host "已取消。"; return
+            }
+            Set-Content -LiteralPath $file -Value $names[$n - 1] -Encoding UTF8
+            Write-Host "主账号改成 $($names[$n - 1])，守护进程在运行的话几秒内生效，不用重启。" -ForegroundColor Green
         }
         default { Write-Host "没有这个选项。" }
     }
@@ -173,10 +241,12 @@ while ($true) {
     Write-Host "  4  安装开机自启（普通权限）"
     Write-Host "  5  安装开机自启（管理员，推荐）"
     Write-Host "  6  卸载开机自启"
-    Write-Host "  7  停止守护进程"
+    Write-Host ("  7  " + $(if (Test-Running) { "停止守护进程" } else { "后台启动守护进程" }) + "（开关）")
     Write-Host "  8  查看最近日志"
     Write-Host "  9  断开远程桌面但保持桌面活动（系统远程桌面用）"
     Write-Host " 10  打开自定义命令文件夹"
+    Write-Host " 11  再配对一个 Muse 账号（多账号控制这台电脑）"
+    Write-Host " 12  设定主账号（多账号时，它随时能拿到控制权）"
     Write-Host "  0  退出"
     Write-Host ""
     $pick = (Read-Host "请输入数字后回车").Trim()

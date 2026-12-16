@@ -40,11 +40,11 @@ def save_token(state: Path, token: str) -> Path:
 
 
 def ensure_sdk_token(state: Path, token_file: str = "",
-                     prompt: bool = True) -> str | None:
+                     prompt: bool = True, use_env: bool = True) -> str | None:
     """Return the configured SDK token, prompting on first run.
 
-    Order: --token-file, $MUSEGADGET_SDK_TOKEN, <state>/sdk_token,
-    then an interactive masked prompt (only on a TTY).
+    Order: --token-file, $MUSEGADGET_SDK_TOKEN (unless not ``use_env``),
+    <state>/sdk_token, then an interactive masked prompt (only on a TTY).
     """
     from musegadget import config
 
@@ -55,7 +55,7 @@ def ensure_sdk_token(state: Path, token_file: str = "",
                              "a valid 48-character mgst_ SDK token")
         save_token(state, token)
         return token
-    token = config.sdk_token(state)
+    token = config.sdk_token(state, use_env)
     if token:
         return token
     # pythonw (the autostart task) has no stdin at all.

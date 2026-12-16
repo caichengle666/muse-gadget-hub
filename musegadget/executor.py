@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The commands a Muse can invoke on this Windows device.
+"""The commands a Muse can invoke on this device (Windows or Linux).
 
-Windows port of the Linux SDK's executor.py: same command names and result
-shapes, but ``system.run`` runs PowerShell as the signed-in user (the daemon
-itself runs in that user's session, so there is no separate run-as account),
-file operations run in-process via ``musegadget.fileops``, and
-``device.health`` reports Windows facts. ``file.list`` is added.
+Same command names and result shapes as the upstream Linux SDK. On Windows
+``system.run`` is PowerShell and the desktop families (``ui.*``,
+``screen.*``, ``input.*``, ``trigger.*``, ``routine.*``, ``browser.*``)
+are registered; on Linux ``system.run`` is bash and only the families that
+need no desktop are. Everything runs as the user running the daemon.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, background, browser, coderun, device_guide, fileops, imagefind,
+from musegadget import (__version__, background, host, browser, coderun, control, device_guide, fileops, imagefind,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr)
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
@@ -56,7 +56,7 @@ _RESULT_ENVELOPE_BYTES = 1024
 # runs under pythonw, which has none, so each command would flash one).
 _CREATE_NO_WINDOW = 0x08000000
 
-COMMAND_SPECS = {
+WINDOWS_SPECS = {
     "system.run": {
         "description": (
             "Run a PowerShell command on this Windows device "
@@ -177,14 +177,51 @@ COMMAND_SPECS = {
 }
 
 
-for _module in (uia, uia_actions, winmgr, sequence, routines, ocr, imagefind, triggers,
-                background, browser, updater, coderun):
-    COMMAND_SPECS.update(_module.SPECS)
+_DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
+                    imagefind, triggers, background, browser)
+_COMMON_MODULES = (updater, coderun)
 
-_HANDLERS = {name: handler
-             for module in (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
-                            imagefind, triggers, background, browser, updater)
-             for name, handler in module.OPERATIONS.items()}
+LINUX_SPECS = {
+    "system.run": {
+        "description": (
+            "Run a bash command on this Linux device (bash -c) and return its stdout, "
+            "stderr and exit code. Output over 96 KiB per stream is truncated."
+        ),
+        "required": {
+            "command": {"type": "string", "description": "bash command line to run."},
+        },
+        "optional": WINDOWS_SPECS["system.run"]["optional"],
+        "timeout_ms": MAX_TIMEOUT_S * 1000 + 5000,
+    },
+    "file.read": {**WINDOWS_SPECS["file.read"], "required": {
+        "path": {"type": "string", "description": "Absolute path, e.g. /home/name/file.txt."}}},
+    "file.write": {**WINDOWS_SPECS["file.write"], "required": {
+        "path": {"type": "string", "description": "Absolute destination path."}}},
+    "file.list": {**WINDOWS_SPECS["file.list"], "required": {
+        "path": {"type": "string", "description": "Absolute directory path."}}},
+    "device.health": {
+        "description": "Device status: hostname, OS, uptime, memory, disk, software version, user, root.",
+        "required": {},
+        "optional": {},
+    },
+}
+for _module in _DESKTOP_MODULES:
+    WINDOWS_SPECS.update(getattr(_module, "SPECS", {}))
+for _module in _COMMON_MODULES:
+    WINDOWS_SPECS.update(_module.SPECS)
+    LINUX_SPECS.update(_module.SPECS)
+
+
+def command_specs(windows: bool) -> dict:
+    """The built-in commands this platform registers."""
+    return WINDOWS_SPECS if windows else LINUX_SPECS
+
+
+def handlers(windows: bool) -> dict:
+    modules = _DESKTOP_MODULES + _COMMON_MODULES if windows else _COMMON_MODULES
+    return {name: handler for module in modules
+            for name, handler in getattr(module, "OPERATIONS", {}).items()}
+
 # Errors a handler raises to tell Muse what went wrong (no traceback logged).
 # Listed together because modules call each other (screen -> winmgr).
 _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
@@ -212,6 +249,12 @@ def error(message: str) -> dict:
     return {"ok": False, "error": message}
 
 
+def bash_argv(command: str) -> list[str]:
+    """The argv system.run executes on Linux: bash (sh when there is none)."""
+    shell = shutil.which("bash") or "/bin/sh"
+    return [shell, "-c", command]
+
+
 def powershell_argv(command: str) -> list[str]:
     """The argv system.run executes: PowerShell, no profile, UTF-8 output."""
     script = (
@@ -228,12 +271,15 @@ class Executor:
 
     def __init__(self, home: str | None = None,
                  drop_ins: "list[DropInCommand] | tuple" = (),
-                 guard: Guard | None = None) -> None:
+                 guard: Guard | None = None, windows: bool | None = None) -> None:
         self.home = home or os.path.expanduser("~")
         self.guard = guard
+        self.windows = host.WINDOWS if windows is None else windows
+        self.builtins = command_specs(self.windows)
+        self._handlers = handlers(self.windows)
         # The session answers device.guide itself, so a drop-in by that name would never run.
         self._drop_ins = {c.name: c for c in drop_ins
-                          if c.name not in COMMAND_SPECS and c.name != device_guide.COMMAND}
+                          if c.name not in self.builtins and c.name != device_guide.COMMAND}
         self.drop_ins = dict(self._drop_ins)
         self.code = coderun.Runtime(self.run, _release_keys)
 
@@ -242,7 +288,7 @@ class Executor:
               model_name: str = DEFAULT_MODEL_NAME,
               guide: str | None = None) -> dict:
         """Built-ins, then whole drop-ins in name order while link.register still fits."""
-        specs = dict(COMMAND_SPECS)
+        specs = dict(self.builtins)
         device = DeviceDescription(node_id, display_name, version, specs,
                                    model_id, model_name, guide)
 
@@ -267,6 +313,10 @@ class Executor:
     def run(self, command: str, params: dict, timeout_ms: int | None = None) -> dict:
         started = time.monotonic()
         try:
+            refused = control.check(command)
+            if refused:
+                log.info("%s %s", command, refused)
+                return error(refused)
             refused = self.check_guard(command, params)
             if refused:
                 log.info("%s refused by the guard: %s", command, refused)
@@ -276,7 +326,7 @@ class Executor:
             elif command in _FILE_OPS:
                 result = self.file_op(command.split(".")[1], params)
             elif command == "device.health":
-                result = ok(device_health())
+                result = ok(device_health(self.windows))
             elif command == "code.run":
                 try:
                     result = ok(self.code.run(dict(params)))
@@ -284,9 +334,9 @@ class Executor:
                     result = error(str(exc))
             elif command in self.drop_ins:
                 result = self.run_drop_in(self.drop_ins[command], params)
-            elif command in _HANDLERS:
+            elif command in self._handlers:
                 try:
-                    result = ok(_HANDLERS[command](dict(params)))
+                    result = ok(self._handlers[command](dict(params)))
                 except _USER_ERRORS as exc:
                     result = error(str(exc))
             else:
@@ -335,11 +385,13 @@ class Executor:
         cwd = params.get("cwd") or self.home
         if not os.path.isdir(cwd):
             return error(f"cwd is not a directory: {cwd}")
-        log.info("system.run via PowerShell (timeout %ss)", timeout_s)
+        shell = "PowerShell" if self.windows else "bash"
+        log.info("system.run via %s (timeout %ss)", shell, timeout_s)
+        argv = powershell_argv(command) if self.windows else bash_argv(command)
         try:
-            stdout, stderr, exit_code, timed_out = run_child(powershell_argv(command), cwd, timeout_s)
+            stdout, stderr, exit_code, timed_out = run_child(argv, cwd, timeout_s)
         except OSError as exc:
-            return error(f"could not start PowerShell: {exc}")
+            return error(f"could not start {shell}: {exc}")
         out, out_cut = clip_output(stdout or b"")
         err, err_cut = clip_output(stderr or b"")
         return ok({
@@ -468,21 +520,64 @@ def is_elevated() -> bool | None:
         return None
 
 
-def device_health() -> dict:
+def device_health(windows: bool | None = None) -> dict:
+    windows = host.WINDOWS if windows is None else windows
     health: dict = {
         "version": __version__,
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
-        "user": os.environ.get("USERNAME") or os.path.basename(os.path.expanduser("~")),
+        "user": (os.environ.get("USERNAME") or os.environ.get("USER")
+                 or os.path.basename(os.path.expanduser("~"))),
     }
+    health.update(_windows_facts() if windows else _linux_facts())
+    try:
+        disk = shutil.disk_usage(os.path.expanduser("~"))
+        health["disk_gb"] = {"total": round(disk.total / 1e9, 1),
+                             "free": round(disk.free / 1e9, 1)}
+    except OSError:
+        pass
+    if windows:
+        health.update(session.facts(uia.top_level_count))
+        health["keep_awake"] = session.awake()
+    health.update(updater.health())
+    if len(network.pool()) > 1:
+        health["proxies"] = network.pool()
+    health.update(control.health())
+    return health
+
+
+def _linux_facts(proc: str = "/proc") -> dict:
+    out: dict = {}
+    if hasattr(os, "geteuid"):
+        out["root"] = os.geteuid() == 0
+    try:
+        with open(os.path.join(proc, "uptime"), encoding="ascii") as f:
+            out["uptime_s"] = int(float(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        info = {}
+        with open(os.path.join(proc, "meminfo"), encoding="ascii") as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                info[key] = int(value.split()[0])        # kB
+        out["memory_mb"] = {"total": info["MemTotal"] // 1024,
+                            "available": info["MemAvailable"] // 1024}
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    return out
+
+
+def _windows_facts() -> dict:
+    out: dict = {}
     elevated = is_elevated()
     if elevated is not None:
-        health["elevated"] = elevated
+        out["elevated"] = elevated
     try:
         import ctypes
         tick = ctypes.windll.kernel32.GetTickCount64
         tick.restype = ctypes.c_ulonglong  # default c_int wraps after 24.8 days
-        health["uptime_s"] = int(tick() // 1000)
+        out["uptime_s"] = int(tick() // 1000)
     except Exception:
         pass
     try:
@@ -501,21 +596,10 @@ def device_health() -> dict:
 
         status = _MemStatus(dwLength=ctypes.sizeof(_MemStatus))
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            health["memory_mb"] = {
+            out["memory_mb"] = {
                 "total": status.ullTotalPhys // (1024 * 1024),
                 "available": status.ullAvailPhys // (1024 * 1024),
             }
     except Exception:
         pass
-    try:
-        disk = shutil.disk_usage(os.path.expanduser("~"))
-        health["disk_gb"] = {"total": round(disk.total / 1e9, 1),
-                             "free": round(disk.free / 1e9, 1)}
-    except OSError:
-        pass
-    health.update(session.facts(uia.top_level_count))
-    health["keep_awake"] = session.awake()
-    health.update(updater.health())
-    if len(network.pool()) > 1:
-        health["proxies"] = network.pool()
-    return health
+    return out

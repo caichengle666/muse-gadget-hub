@@ -162,6 +162,8 @@ def unpack(zip_path: Path, staging: Path) -> list[str]:
                 if Path(name).name in KEEP:
                     continue
                 archive.extract(info, staging)
+                if os.name != "nt" and (info.external_attr >> 16) & 0o111:
+                    os.chmod(staging / name, 0o755)     # keep scripts runnable
                 names.append(Path(name).as_posix())
     except zipfile.BadZipFile:
         raise UpdateError("the downloaded file is not a zip") from None
@@ -343,7 +345,7 @@ def schedule_restart(helper: Path) -> None:
         for extra in ((0x01000000, 0) if os.name == "nt" else (0,)):
             try:
                 subprocess.Popen(args, cwd=str(helper.parent), creationflags=flags | extra,
-                                 close_fds=True, stdin=subprocess.DEVNULL,
+                                 start_new_session=os.name != "nt", close_fds=True, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 break
             except OSError:
@@ -373,8 +375,16 @@ def on_start() -> None:
         _write_state(state)
 
 
+_report_lock = threading.Lock()     # several accounts register at once
+
+
 def on_registered(send=None) -> None:
     """Connected to Muse: confirm a pending update, report the outcome once."""
+    with _report_lock:
+        _report(send)
+
+
+def _report(send) -> None:
     state = read_state()
     if not state or state.get("reported"):
         return

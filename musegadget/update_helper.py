@@ -24,7 +24,8 @@ import sys
 import time
 from pathlib import Path
 
-TASK_NAME = "MuseGadgetWin"
+TASK_NAME = "MuseGadgetWin"           # Windows autostart task
+SYSTEMD_UNIT = "muse-gadget.service"   # Linux autostart (system unit, root)
 EXIT_WAIT_S = 30
 START_WAIT_S = 60
 POLL_S = 1.0
@@ -85,24 +86,37 @@ def kill(pid: int) -> None:
         os.kill(pid, 9)
 
 
+def _quiet(argv: list[str]) -> int:
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=30,
+                              creationflags=0x08000000 if os.name == "nt" else 0).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return -1
+
+
 def task_exists() -> bool:
-    if os.name != "nt":
-        return False
-    done = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME],
-                          capture_output=True, creationflags=0x08000000)
-    return done.returncode == 0
+    if os.name == "nt":
+        return _quiet(["schtasks", "/Query", "/TN", TASK_NAME]) == 0
+    return _quiet(["systemctl", "cat", SYSTEMD_UNIT]) == 0
+
+
+def stop_daemon(pid: int) -> None:
+    """End a daemon that failed; under systemd stop the unit so it is not restarted."""
+    if os.name != "nt" and task_exists():
+        _quiet(["systemctl", "stop", SYSTEMD_UNIT])
+    kill(pid)
 
 
 def launch(state: dict) -> str:
     """Start the daemon again: through its autostart task when there is one."""
     if task_exists():
-        done = subprocess.run(["schtasks", "/Run", "/TN", TASK_NAME],
-                              capture_output=True, creationflags=0x08000000)
-        if done.returncode == 0:
+        argv = (["schtasks", "/Run", "/TN", TASK_NAME] if os.name == "nt"
+                else ["systemctl", "start", SYSTEMD_UNIT])
+        if _quiet(argv) == 0:
             return "task"
     flags = DETACHED if os.name == "nt" else 0
     subprocess.Popen(state["argv"], cwd=state["program_dir"], creationflags=flags,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     start_new_session=os.name != "nt", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True)
     return "process"
 
@@ -153,7 +167,7 @@ def run(state_file: Path, sleep=time.sleep) -> str:
         if confirmed is not None:
             return "confirmed"
     state = read(state_file)
-    kill(int(state.get("started_pid") or 0))
+    stop_daemon(int(state.get("started_pid") or 0))
     problems = restore(state)
     state.update(state="rolled_back", reported=False, started_pid=None,
                  reason=("the new version did not start" if started is None

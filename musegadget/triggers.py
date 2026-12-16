@@ -47,7 +47,7 @@ import os
 import threading
 import time
 
-from musegadget import notify, pixels, raw_input, sequence, uia, winmgr
+from musegadget import control, notify, pixels, raw_input, sequence, uia, winmgr
 from musegadget.raw_input import InputError
 
 log = logging.getLogger(__name__)
@@ -735,6 +735,7 @@ class Trigger:
         self.notify_text, self.notify_chat = notify_text, notify_chat
         self.notified = self.notify_held = 0
         self.last_notify: float | None = None
+        self.account = control.current()     # whose Muse started it
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self.loop, name=f"trigger-{self.id}", daemon=True)
@@ -816,7 +817,10 @@ class Trigger:
         if point is not None:
             record["point"] = {"x": point[0], "y": point[1]}
         ok = True
-        if self.steps:
+        held = control.claim(self.account) if self.steps else ""
+        if held:
+            record["skipped"] = held
+        elif self.steps:
             try:
                 record["actions"] = self.runner.run(self.steps, point, self.stop_event)
             except Exception as exc:
@@ -840,7 +844,7 @@ class Trigger:
         if self.notify_held:
             detail["fires_not_sent"] = self.notify_held
         sent = notify.send(notify.compose(self.notify_text, detail), self._notify_failed,
-                           self.notify_chat)
+                           self.notify_chat, self.account)
         if sent:
             self.last_notify, self.notify_held = now, 0
             self.notified += 1
@@ -861,7 +865,7 @@ class Trigger:
             notify.send(notify.compose(self.notify_text, {
                 "trigger": self.id, "when": self.when, "state": state,
                 "ended_because": reason, "error": self.error, "fires": self.fires}),
-                chat=self.notify_chat)
+                chat=self.notify_chat, account=self.account)
 
     def status(self) -> dict:
         end = self.ended if self.ended is not None else self.clock()
@@ -883,6 +887,8 @@ class Trigger:
         if self.notify_text:
             out["notified"] = self.notified
             out["notify_to"] = self.notify_chat or "main chat"
+        if self.account is not None and control.health():
+            out["account"] = self.account
         reader = getattr(self.condition, "reader", None)
         if reader is not None and getattr(reader, "backend", None):
             out["capture"] = reader.backend      # dxgi, or gdi with the reason

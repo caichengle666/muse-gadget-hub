@@ -18,7 +18,9 @@ Windows port of the Linux SDK's service.py reconnect loop: fetch the leased
 VMs with the device token, connect to the selected VM over Noise/WSS, serve
 commands until the session ends, back off exponentially on failure, rotate
 the device token before it expires. The local message socket, crash
-reporting and chat-reply following are not ported.
+reporting and chat-reply following are not ported. Windows port: one
+Service per Muse account, each with its own state folder (``directory``),
+all in one process and sharing one executor.
 """
 
 from __future__ import annotations
@@ -27,10 +29,11 @@ import asyncio
 import logging
 import socket
 import time
-from typing import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
 
-from musegadget import (__version__, config, device_guide, muse_api, network, notify,
+from musegadget import (__version__, config, control, device_guide, muse_api, network, notify,
                         server_hosts, tls, updater)
 from musegadget.executor import Executor
 from musegadget.identity import Identity
@@ -88,6 +91,9 @@ class Service:
     guide: str | None = field(default_factory=device_guide.default_guide)
     # Windows port: live state device.guide returns as capabilities (None: none).
     guide_capabilities: Callable[[], dict] | None = None
+    # Windows port: the account this service connects, and its state folder.
+    account: str = config.MAIN_ACCOUNT
+    directory: Path | None = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _last_refresh_attempt: float = float("-inf")
     _sdk_token_change_warned: bool = False
@@ -111,7 +117,7 @@ class Service:
         token_rejected = False
         quick_switches = 0      # proxy switches retried at once since the link last worked
         while not self._stop.is_set():
-            pairing = config.load_json(config.PAIRING_FILE)
+            pairing = self._pairing()
             if not pairing:
                 log.info("not paired; run winpair.py to set up")
                 await self._sleep(UNPAIRED_POLL_S)
@@ -125,7 +131,7 @@ class Service:
             self._warn_if_sdk_token_changed(pairing)
             refreshed = await self._maybe_refresh(pairing)
             if refreshed is None:
-                if config.load_json(config.PAIRING_FILE) == pairing:
+                if self._pairing() == pairing:
                     await self._sleep(TOKEN_RETRY_S)
                 continue
             pairing = refreshed
@@ -135,12 +141,12 @@ class Service:
             await asyncio.to_thread(network.rerank_if_stale)
             vms, status = await asyncio.to_thread(
                 muse_api.fetch_vms_with_status, pairing["access_token"], api)
-            if not config.pairing_is(config.pairing_owner(pairing)):
+            if not self._still(config.pairing_owner(pairing)):
                 continue
             if status == 401:
                 log.warning("device token rejected by the API; refreshing")
                 if await self._maybe_refresh(pairing, force=True) is None:
-                    if config.load_json(config.PAIRING_FILE) == pairing:
+                    if self._pairing() == pairing:
                         await self._sleep(TOKEN_RETRY_S)
                 elif token_rejected:
                     backoff.floor = AUTH_BACKOFF_MIN_S
@@ -160,13 +166,13 @@ class Service:
 
             outcome, lasted = await self._session(vm, pairing)
             if (self._owner_gone
-                    or not config.pairing_is(config.pairing_owner(pairing))) \
+                    or not self._still(config.pairing_owner(pairing))) \
                     and not self._stop.is_set():
                 continue
             if outcome is Outcome.STOPPED:
                 return
             if outcome is Outcome.UNPAIRED:
-                config.forget_owner(pairing=pairing)
+                config.forget_owner(self.directory, pairing=pairing)
                 log.warning("pairing removed; run winpair.py to set up again")
                 continue
             healthy = lasted >= HEALTHY_SESSION_S
@@ -214,7 +220,8 @@ class Service:
     def run_command(self, name: str, params: dict,
                     timeout_ms: int | None = None) -> dict:
         """Handle one command from Muse, in a worker thread."""
-        return self.executor.run(name, params, timeout_ms)
+        with control.acting_as(self.account):
+            return self.executor.run(name, params, timeout_ms)
 
     async def _session(self, vm: dict, pairing: dict) -> tuple[Outcome, float]:
         self._owner_gone = False
@@ -229,7 +236,7 @@ class Service:
             device=self.describe(),
             run_command=self.run_command,
             invoke_slots=self._invoke_slots,
-            owner_guard=lambda: config.pairing_is(owner),
+            owner_guard=lambda: self._still(owner),
             guide_capabilities=self.guide_capabilities,
         )
         log.info("connecting to %s as %s",
@@ -237,7 +244,7 @@ class Service:
         started = time.monotonic()
         self._owner = owner
         self._current = session
-        notify.attach(asyncio.get_running_loop(), session)
+        notify.attach(asyncio.get_running_loop(), session, self.account)
         stop = asyncio.Event()
         watcher = asyncio.ensure_future(self._watch_owner(session, stop))
         reporter = asyncio.ensure_future(self._after_register(session))
@@ -248,6 +255,7 @@ class Service:
             outcome = Outcome.CLOSED
         finally:
             notify.detach(session)
+            control.set_connected(self.account, False)
             self._current = None
             watcher.cancel()
             reporter.cancel()
@@ -260,6 +268,7 @@ class Service:
     async def _after_register(self, session: LinkSession) -> None:
         """Once registered: confirm or report a program update."""
         await session.registered.wait()
+        control.set_connected(self.account, True)
         try:
             await asyncio.to_thread(updater.on_registered)
         except Exception:
@@ -271,7 +280,7 @@ class Service:
             if self._stop.is_set():
                 stop.set()
                 return
-            if not config.pairing_is(self._owner):
+            if not self._still(self._owner):
                 self._owner_gone = True
                 if self._current is session:
                     self._current = None
@@ -314,19 +323,25 @@ class Service:
                 "access_token_saved_at": int(time.time()),
                 "pairing_id": config.pairing_owner(pairing),
             }
-            with config.owner_lock():
-                if config.load_json(config.PAIRING_FILE) != pairing:
+            with config.owner_lock(self.directory):
+                if self._pairing() != pairing:
                     log.warning("pairing changed while its token rotated; "
                                 "not saving the rotated one")
                     return None
-                config.save_json(config.PAIRING_FILE, rotated)
+                config.save_json(config.PAIRING_FILE, rotated, self.directory)
             log.info("device token rotated")
             return rotated
         if status == 401:
-            config.forget_owner(pairing=pairing)
+            config.forget_owner(self.directory, pairing=pairing)
             log.error("pairing revoked; run winpair.py to set up again")
             return None
         return None if force else pairing
+
+    def _pairing(self) -> dict | None:
+        return config.load_json(config.PAIRING_FILE, self.directory)
+
+    def _still(self, owner: object) -> bool:
+        return config.pairing_is(owner, self.directory)
 
     async def _sleep(self, seconds: float) -> None:
         try:

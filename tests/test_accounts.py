@@ -1,0 +1,286 @@
+"""Several Muse accounts in one daemon: folders, control of input, notify routing."""
+
+import asyncio
+import logging
+import threading
+
+import pytest
+
+import windaemon
+from musegadget import config, control, notify, triggers
+from musegadget.executor import Executor
+
+PAIRING = {"access_token": "a", "refresh_token": "r",
+           "access_token_saved_at": 1, "node_id": "gadget-abc123"}
+
+
+@pytest.fixture(autouse=True)
+def clean_control(monkeypatch):
+    control.reset()
+    now = [100.0]
+    monkeypatch.setattr(control, "clock", lambda: now[0])
+    yield now
+    control.reset()
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging():
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    yield
+    for handler in root.handlers:
+        if handler not in saved[0]:
+            handler.close()
+    root.handlers[:], root.level = saved
+
+
+def two_accounts():
+    control.register("main", primary=True)
+    control.register("work")
+
+
+def test_one_account_is_never_held():
+    control.register("main", primary=True)
+    assert control.claim("main") == "" and control.health() == {}
+
+
+def test_holder_blocks_others_until_hold_ends(clean_control):
+    two_accounts()
+    assert control.claim("work") == ""
+    clean_control[0] += 59
+    assert control.claim("work") == ""          # renews the hold
+    clean_control[0] += 30
+    assert control.health()["control"] == {"holder": "work", "left_s": 30}
+    with control.acting_as("other"):
+        assert "work has control" in control.check("input.mouse")
+        assert control.check("screen.capture") == ""     # reading is never held
+    clean_control[0] += 31
+    assert control.claim("other") == ""
+
+
+def test_primary_takes_control_at_once():
+    two_accounts()
+    assert control.claim("work") == ""
+    assert control.claim("main") == ""
+    assert "main has control" in control.claim("work")
+
+
+def test_disconnect_releases_control():
+    two_accounts()
+    control.set_connected("work", True)
+    control.claim("work")
+    control.set_connected("work", False)
+    control.register("third")
+    assert control.claim("third") == ""
+    accounts = {a["name"]: a for a in control.health()["accounts"]}
+    assert accounts["main"]["primary"] and not accounts["work"]["connected"]
+
+
+def test_executor_refuses_actions_for_the_other_account():
+    two_accounts()
+    control.claim("main")
+    with control.acting_as("work"):
+        result = Executor().run("input.mouse", {"action": "move", "x": 1, "y": 1})
+    assert not result["ok"] and "main has control" in result["error"]
+
+
+def test_trigger_skips_steps_while_another_account_holds(monkeypatch):
+    two_accounts()
+    sent = []
+    monkeypatch.setattr(triggers.notify, "send",
+                        lambda text, on_error=None, chat=None, account=None: sent.append(account) or True)
+
+    class Once:
+        rebases = False
+
+        def __init__(self):
+            self.hits = [True]
+
+        def check(self):
+            return (self.hits.pop(0) if self.hits else False), (1, 2), {}
+
+        def summary(self):
+            return {}
+
+    class Runner:
+        released, calls = [], []
+
+        def run(self, steps, match=None, stop=None):
+            self.calls.append(match)
+            return 1
+
+        def release(self):
+            return []
+
+    with control.acting_as("work"):
+        trigger = triggers.build({"when": "window", "interval_ms": 20, "duration_ms": 2000,
+                                  "max_fires": 1, "steps": [{"do": "click"}], "notify": "x"},
+                                 condition=Once())
+    control.claim("main")
+    trigger.runner = Runner()
+    trigger.start()
+    trigger.thread.join(5)
+    status = trigger.status()
+    assert "main has control" in status["last_fires"][0]["skipped"] and Runner.calls == []
+    assert status["account"] == "work" and sent == ["work"]
+
+
+class Session:
+    registered_at = 1.0
+
+    def __init__(self):
+        self.sent = []
+        self.done = threading.Event()
+
+    async def send_chat(self, message, chat=None):
+        self.sent.append(message)
+        self.done.set()
+
+
+def test_notify_goes_to_the_named_account_else_the_primary():
+    two_accounts()
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    main, work = Session(), Session()
+    notify.attach(loop, main, "main")
+    notify.attach(loop, work, "work")
+    try:
+        assert notify.send("a", account="work") and work.done.wait(2)
+        with control.acting_as("work"):
+            notify.send("b")
+        assert notify.send("c") and main.done.wait(2)
+        assert notify.send("d", account="gone") is False
+        for _ in range(50):
+            if len(work.sent) == 2:
+                break
+            threading.Event().wait(0.02)
+        assert work.sent == ["a", "b"] and main.sent == ["c"]
+    finally:
+        notify.detach(main)
+        notify.detach(work)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(2)
+        loop.close()
+
+
+def test_account_folders(state):
+    assert config.accounts() == []
+    config.save_json(config.PAIRING_FILE, PAIRING, config.account_dir("work"))
+    config.account_dir("home").mkdir(parents=True)          # not paired: skipped
+    config.save_json(config.PAIRING_FILE, PAIRING)
+    assert config.accounts() == [("main", state), ("work", state / "accounts" / "work")]
+    with pytest.raises(ValueError):
+        config.account_dir("../x")
+
+
+def test_daemon_runs_every_account_in_one_process(state, monkeypatch, tmp_path):
+    for name in ("https_proxy", "http_proxy", "HTTPS_PROXY", "HTTP_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(windaemon, "HERE", tmp_path / "no-such-dir")
+    monkeypatch.setenv(config.SDK_TOKEN_ENV, "mgst_" + "a" * 43)
+    config.save_json(config.PAIRING_FILE, PAIRING)
+    work = config.account_dir("work")
+    config.save_json(config.PAIRING_FILE, {**PAIRING, "node_id": "gadget-def456"}, work)
+    config.save_json(config.PAIRING_FILE, {"access_token": "a"}, config.account_dir("bad"))
+    made = []
+
+    class FakeService:
+        def __init__(self, **kwargs):
+            made.append(kwargs)
+
+        async def run(self):
+            pass
+
+    monkeypatch.setattr(windaemon, "Service", FakeService)
+    assert windaemon.main(["--no-token-prompt", "--primary", "work"]) == 0
+    assert [m["account"] for m in made] == ["main", "work"]
+    assert made[0]["executor"] is made[1]["executor"] and made[1]["directory"] == work
+    assert made[1]["identity"].node_id == "gadget-def456"
+    assert made[0]["sdk_token"] and made[1]["sdk_token"] is None    # env is the main account's
+    assert control.primary() == "work"
+    log_text = (state / windaemon.LOG_FILE).read_text(encoding="utf-8")
+    assert "account bad: Saved pairing lacks device tokens" in log_text
+    assert "--account bad --force" in log_text
+    assert windaemon.main(["--no-token-prompt", "--primary", "nobody"]) == 2
+
+
+def test_service_reads_its_own_folder_and_runs_as_its_account(state):
+    from musegadget.identity import Identity
+    from musegadget.service import Service
+
+    work = config.account_dir("work")
+    config.save_json(config.PAIRING_FILE, {**PAIRING, "pairing_id": "p1"}, work)
+
+    class Probe:
+        def run(self, name, params, timeout_ms):
+            return {"account": control.current()}
+
+        def specs(self, **_):
+            return {}
+
+    service = Service(identity=Identity("02:00:00:ab:c1:23"), executor=Probe(),
+                      account="work", directory=work)
+    assert service._pairing()["pairing_id"] == "p1" and service._still("p1")
+    assert not config.pairing_is("p1")              # the main folder holds nothing
+    assert service.run_command("x", {}) == {"account": "work"} and control.current() is None
+
+
+def test_code_run_calls_keep_the_account():
+    from musegadget import coderun
+
+    seen = []
+    runtime = coderun.Runtime(lambda name, params: seen.append(control.current())
+                              or {"ok": True, "payload": {}}, lambda: [])
+    with control.acting_as("work"):
+        runtime.run({"code": "call('screen.capture')"})
+    assert seen == ["work"]
+
+
+def test_primary_from_the_owners_file(state, monkeypatch, tmp_path):
+    for name in ("https_proxy", "http_proxy", "HTTPS_PROXY", "HTTP_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(windaemon, "HERE", tmp_path / "no-such-dir")
+    config.save_json(config.PAIRING_FILE, PAIRING)
+    config.save_json(config.PAIRING_FILE, {**PAIRING, "node_id": "gadget-def456"},
+                     config.account_dir("work"))
+
+    class FakeService:
+        def __init__(self, **_):
+            pass
+
+        async def run(self):
+            pass
+
+    monkeypatch.setattr(windaemon, "Service", FakeService)
+    (state / config.PRIMARY_FILE).write_text("\ufeffwork\r\n", encoding="utf-8")
+    assert windaemon.main(["--no-token-prompt"]) == 0 and control.primary() == "work"
+    control.reset()
+    assert windaemon.main(["--no-token-prompt", "--primary", "main"]) == 0
+    assert control.primary() == "main"          # the flag wins over the file
+    control.reset()
+    (state / config.PRIMARY_FILE).write_text("gone", encoding="utf-8")
+    assert windaemon.main(["--no-token-prompt"]) == 0 and control.primary() == "main"
+    assert "names gone, which is not paired" in (state / windaemon.LOG_FILE).read_text(encoding="utf-8")
+
+
+def test_primary_file_change_applies_without_restart(state, monkeypatch):
+    two_accounts()
+    monkeypatch.setattr(windaemon, "PRIMARY_POLL_S", 0.01)
+
+    async def body():
+        task = asyncio.ensure_future(windaemon._watch_primary(state, ["main", "work"]))
+        await asyncio.sleep(0.03)
+        (state / config.PRIMARY_FILE).write_text("work", encoding="utf-8")
+        await asyncio.sleep(0.05)
+        assert control.primary() == "work"
+        (state / config.PRIMARY_FILE).write_text("nobody", encoding="utf-8")
+        await asyncio.sleep(0.05)
+        assert control.primary() == "work"
+        (state / config.PRIMARY_FILE).unlink()
+        await asyncio.sleep(0.05)
+        assert control.primary() == "main"
+        task.cancel()
+
+    state.mkdir(parents=True, exist_ok=True)
+    asyncio.run(body())

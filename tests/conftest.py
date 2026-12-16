@@ -14,3 +14,10 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSEGADGET_STATE_DIR", str(directory))
     monkeypatch.delenv("MUSEGADGET_SDK_TOKEN", raising=False)
     return directory
+
+
+@pytest.fixture(autouse=True)
+def windows_commands(monkeypatch):
+    """Most tests exercise the Windows command set; Linux tests pass windows=False."""
+    from musegadget import host
+    monkeypatch.setattr(host, "WINDOWS", True)

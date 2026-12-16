@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Formal Windows pairing for musegadget over HCI-direct Bluetooth.
+"""Pair this computer (Windows or Linux) as a musegadget over HCI-direct Bluetooth.
 
-Opens the Bluetooth chip via WinUSB (Zadig), advertises
+Opens the Bluetooth chip via WinUSB (Zadig) on Windows, or the kernel's HCI
+user channel on Linux (sudo; BlueZ gets the adapter back afterwards), advertises
 MuseGadget-<BD last 6> rotating the Link setup / musegadgets UUIDs,
 serves a complete GATT database, and runs the official SDK pairing
 state machine (vendored in ./musegadget) so the Muse phone app can
 provision this PC. On success identity.json + pairing.json land in the
-state dir (%LOCALAPPDATA%\\MuseGadgetWin by default). The daemon
-executor is a later step; this program only pairs.
+state dir (%LOCALAPPDATA%\\MuseGadgetWin or /var/lib/muse-gadget by
+default). The daemon executor is a later step; this program only pairs.
 
 Example (Intel built-in Bluetooth):
     python winpair.py --vid 8087 --pid 0032 --no-reset --proxy http://PROXY_HOST:PORT
@@ -155,11 +156,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--vid", default="", help="USB vendor id hex; empty = auto-detect known adapters")
     ap.add_argument("--pid", default="", help="USB product id hex; empty = auto-detect")
+    ap.add_argument("--hci", type=int, default=-1,
+                    help="Linux: adapter index (hci0 = 0); default the first one")
     ap.add_argument("--no-reset", action="store_true",
                     help="skip HCI Reset (Intel chips keep driver-loaded firmware)")
     ap.add_argument("--state-dir", default="",
-                    help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin "
-                         "or $MUSEGADGET_STATE_DIR)")
+                    help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin, "
+                         "/var/lib/muse-gadget on Linux, or $MUSEGADGET_STATE_DIR)")
     ap.add_argument("--proxy", default="",
                     help="proxy for Muse API: http://HOST:PORT, socks5://[user:pass@]HOST:PORT or direct, "
                          "several comma separated "
@@ -167,6 +170,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=int, default=SETUP_WINDOW_S,
                     help="seconds to keep the setup window open (default 600)")
     ap.add_argument("--force", action="store_true", help="pair even if already paired")
+    ap.add_argument("--account", default="",
+                    help="pair one more Muse account with this PC under this name "
+                         "(letters, digits, - or _): its own folder accounts\\NAME in the "
+                         "state dir and its own random identity; windaemon.py runs all accounts")
     ap.add_argument("--profile", choices=["linux", "gadget"], default="",
                     help="gadget (default): BLE-gadget path -- hyphen name, rotating "
                          "UUIDs, flags 02, full ESP32 GATT incl. SMP, MTU 256. "
@@ -237,6 +244,12 @@ def main(argv: list[str] | None = None) -> int:
         # Every module (identity, config) reads the state dir from here.
         os.environ[config.STATE_DIR_ENV] = args.state_dir
     state = config.state_dir()
+    if args.account:
+        try:
+            state = config.account_dir(args.account, state)
+        except ValueError as exc:
+            log(f"--account: {exc}")
+            return 2
     state.mkdir(parents=True, exist_ok=True)
     log(f"state dir: {state}")
 
@@ -244,7 +257,8 @@ def main(argv: list[str] | None = None) -> int:
         print("Already paired (pairing.json exists). Use --force to pair again.")
         return 0
     try:
-        sdk_token = ensure_sdk_token(state, args.token_file, prompt=not args.no_token_prompt)
+        sdk_token = ensure_sdk_token(state, args.token_file, prompt=not args.no_token_prompt,
+                                     use_env=args.account in ("", config.MAIN_ACCOUNT))
     except ValueError as exc:
         print(f"SDK token problem: {exc}")
         return 2
@@ -253,6 +267,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if bridge:
         dev = TcpHciDevice(*bridge, args.bridge_token, log)
+    elif os.name != "nt" and not usb_id:
+        import hci_linux
+        found = hci_linux.adapters()
+        if args.hci < 0 and not found:
+            log("no Bluetooth adapter: pair through another machine's radio with --bridge")
+            return 2
+        dev = hci_linux.LinuxHciDevice(args.hci if args.hci >= 0 else found[0], log)
+        args.no_reset = True    # the kernel already set the chip up (firmware included)
     else:
         if usb_id:
             dev = open_device(*usb_id, log)
@@ -287,7 +309,14 @@ def main(argv: list[str] | None = None) -> int:
         bd_addr = random_addr
     log(f"profile={args.profile} adv-mode={adv_mode} adv-flags=0x{adv_flags:02X} "
         f"fw-version={fw_version} gatt-profile={gatt_profile} max-mtu={max_mtu}")
-    ident = random_identity(state) if args.random_identity else reconcile_identity(state, bd_addr)
+    if args.account and args.account != config.MAIN_ACCOUNT:
+        # The chip's address is the main account's identity: another account needs its own.
+        ident = (identity.load_or_create(state)
+                 if config.load_json(config.IDENTITY_FILE, state) else random_identity(state))
+    elif args.random_identity:
+        ident = random_identity(state)
+    else:
+        ident = reconcile_identity(state, bd_addr)
     name = ident.ble_name if linux else ident.advertised_name
     log(f"identity mac={ident.mac} node_id={ident.setup_node_id} advertised name={name}")
 
@@ -394,11 +423,15 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(1.5)     # let the phone read auth_ok
             print(f"\nPAIRED. node_id={ident.setup_node_id}")
             print(f"State saved in {state} (identity.json, pairing.json).")
-            print("Next: Muse-Gadget.bat item 5 or 2 (or python windaemon.py"
-                  + (f" --state-dir \"{state}\"" if args.state_dir else "")
-                  + ") to go online. Bluetooth is not needed any more: to get "
-                  "Windows Bluetooth back, uninstall the adapter in Device "
-                  "Manager with 'delete the driver' ticked, then reboot.")
+            if os.name == "nt":
+                print("Next: Muse-Gadget.bat item 5 or 2 (or python windaemon.py"
+                      + (f" --state-dir \"{state}\"" if args.state_dir else "")
+                      + ") to go online. Bluetooth is not needed any more: to get "
+                      "Windows Bluetooth back, uninstall the adapter in Device "
+                      "Manager with 'delete the driver' ticked, then reboot.")
+            else:
+                print("Next: ./muse-gadget.sh, item 3 (autostart) or 2, to go online. "
+                      "Bluetooth is back with BlueZ and not needed any more.")
             return 0
         print("\nSetup window closed without pairing. Check winpair.log; "
               "common causes: app not tapping the device, proxy unreachable, "

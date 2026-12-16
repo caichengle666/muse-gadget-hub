@@ -1,0 +1,143 @@
+"""Linux: the command set without a desktop, bash, health, guide, state dir, HCI user channel."""
+import os
+import socket
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from musegadget import config, device_guide, executor, host
+from musegadget.executor import Executor
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="Linux only")
+
+
+def test_linux_registers_no_desktop_commands():
+    specs = Executor(windows=False).specs(node_id="gadget-abcdef", display_name="box")
+    assert {"system.run", "file.read", "file.write", "file.list", "device.health",
+            "device.update", "code.run"} <= set(specs)
+    assert not [n for n in specs if n.split(".")[0] in ("ui", "screen", "input", "trigger",
+                                                        "routine", "browser")]
+    assert "bash" in specs["system.run"]["description"]
+    assert "Windows" not in specs["file.read"]["required"]["path"]["description"]
+
+
+def test_linux_has_no_desktop_handlers():
+    result = Executor(windows=False).run("input.mouse", {"action": "move", "x": 1, "y": 1})
+    assert result == {"ok": False, "error": "unsupported command: input.mouse"}
+
+
+def test_system_run_uses_bash(tmp_path):
+    payload = Executor(home=str(tmp_path), windows=False).run(
+        "system.run", {"command": "echo $((2+3)); pwd"})["payload"]
+    assert payload["exit_code"] == 0
+    assert payload["stdout"].split() == ["5", str(tmp_path)]
+
+
+def test_bash_argv_falls_back_to_sh(monkeypatch):
+    monkeypatch.setattr(executor.shutil, "which", lambda name: None)
+    assert executor.bash_argv("ls") == ["/bin/sh", "-c", "ls"]
+
+
+def test_linux_health(tmp_path):
+    (tmp_path / "uptime").write_text("1234.56 99.0\n")
+    (tmp_path / "meminfo").write_text("MemTotal:  8192000 kB\nMemFree: 1 kB\nMemAvailable: 4096000 kB\n")
+    facts = executor._linux_facts(str(tmp_path))
+    assert facts["uptime_s"] == 1234
+    assert facts["memory_mb"] == {"total": 8000, "available": 4000}
+    assert isinstance(facts["root"], bool)
+    health = executor.device_health(windows=False)
+    assert "session" not in health and "keep_awake" not in health
+    assert health["user"]
+
+
+def test_guide_follows_platform(monkeypatch):
+    monkeypatch.setattr(host, "WINDOWS", False)
+    guide = device_guide.default_guide()
+    assert guide.startswith("# Linux") and "bash" in guide
+    monkeypatch.setattr(host, "WINDOWS", True)
+    assert device_guide.default_guide().startswith("# Windows")
+
+
+def test_default_executor_follows_host(monkeypatch):
+    monkeypatch.setattr(host, "WINDOWS", False)
+    assert "ui.tree" not in Executor().specs()
+
+
+def test_state_dir_is_var_lib(monkeypatch):
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    assert config.default_state_dir() == Path("/var/lib/muse-gadget")
+
+
+def test_hci_user_channel_device_demuxes():
+    import hci_linux
+    from hci_transport import EP_ACL_IN, EP_EVENT_IN
+    ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    dev = hci_linux.LinuxHciDevice(0, lambda m: None, sock=ours)
+    try:
+        dev.ctrl_transfer(0x20, 0, 0, 0, b"\x03\x0c\x00")
+        dev.write(0x02, b"\x40\x00\x01\x00\xaa")
+        assert kernel.recv(64) == b"\x01\x03\x0c\x00"
+        assert kernel.recv(64) == b"\x02\x40\x00\x01\x00\xaa"
+        kernel.send(b"\x04\x0e\x04\x01\x03\x0c\x00")
+        kernel.send(b"\x02\x40\x00\x01\x00\xbb")
+        assert dev.read(EP_EVENT_IN, 256) == b"\x0e\x04\x01\x03\x0c\x00"
+        assert dev.read(EP_ACL_IN, 1024) == b"\x40\x00\x01\x00\xbb"
+        with pytest.raises(TimeoutError):
+            dev.read(EP_EVENT_IN, 256, timeout=10)
+    finally:
+        dev.close()
+        kernel.close()
+
+
+def test_hci_adapters(tmp_path):
+    import hci_linux
+    for name in ("hci1", "hci0", "other"):
+        (tmp_path / name).mkdir()
+    assert hci_linux.adapters(str(tmp_path)) == [0, 1]
+
+
+def test_pairing_needs_root(monkeypatch):
+    import hci_linux
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    with pytest.raises(SystemExit, match="sudo"):
+        hci_linux.open_user_channel(0, lambda m: None)
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_menu_script_is_lf_and_valid():
+    data = (ROOT / "muse-gadget.sh").read_bytes()
+    assert b"\r\n" not in data and data.startswith(b"#!/usr/bin/env bash")
+    assert subprocess.run(["bash", "-n", str(ROOT / "muse-gadget.sh")]).returncode == 0
+    for name in ("winpair.py", "windaemon.py", "requirements.txt"):
+        assert (ROOT / name).exists()
+
+
+def test_menu_sets_primary(tmp_path):
+    for directory in (tmp_path, tmp_path / "accounts" / "work"):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "pairing.json").write_text("{}")
+    env = {**os.environ, "MUSEGADGET_STATE_DIR": str(tmp_path)}
+    done = subprocess.run(["bash", str(ROOT / "muse-gadget.sh"), "9"], input="2\n",
+                          capture_output=True, text=True, env=env, timeout=30)
+    assert "work" in done.stdout
+    assert (tmp_path / "primary.txt").read_text().strip() == "work"
+
+
+def test_update_keeps_scripts_runnable(tmp_path):
+    import io
+    import zipfile
+    from musegadget import updater
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name in ("windaemon.py", "musegadget/__init__.py", "musegadget/update_helper.py"):
+            archive.writestr(name, "")
+        script = zipfile.ZipInfo("muse-gadget.sh")
+        script.external_attr = 0o755 << 16
+        archive.writestr(script, "#!/usr/bin/env bash\n")
+    (tmp_path / "r.zip").write_bytes(buf.getvalue())
+    updater.unpack(tmp_path / "r.zip", tmp_path / "s")
+    assert os.access(tmp_path / "s" / "muse-gadget.sh", os.X_OK)
+    assert not os.access(tmp_path / "s" / "windaemon.py", os.X_OK)

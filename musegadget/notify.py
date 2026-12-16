@@ -2,10 +2,11 @@
 
 A trigger watching the screen runs in its own thread; when it fires with
 ``notify`` set, it tells Muse without Muse having to poll ``trigger.list``.
-The service attaches its live session here; ``send`` posts on it as a chat
-message from this device (``LinkSession.send_chat``) and never blocks the
-caller. With no session (offline, reconnecting) the message is dropped and
-the caller is told so.
+Each account's service attaches its live session here; ``send`` posts on the
+named account's session (default: the account the current command runs for,
+else the primary one) as a chat message from this device
+(``LinkSession.send_chat``) and never blocks the caller. With no session
+(offline, reconnecting) the message is dropped and the caller is told so.
 """
 
 from __future__ import annotations
@@ -15,26 +16,34 @@ import json
 import logging
 import threading
 
+from musegadget import control
+
 log = logging.getLogger(__name__)
 
 MAX_CHARS = 4000
 SEND_TIMEOUT_S = 30
 
 _lock = threading.Lock()
-_target = None          # (loop, session)
+_targets: dict = {}     # account -> (loop, session)
 
 
-def attach(loop: asyncio.AbstractEventLoop, session) -> None:
-    global _target
+def attach(loop: asyncio.AbstractEventLoop, session, account: str | None = None) -> None:
     with _lock:
-        _target = (loop, session)
+        _targets[account] = (loop, session)
 
 
 def detach(session) -> None:
-    global _target
     with _lock:
-        if _target is not None and _target[1] is session:
-            _target = None
+        for account, target in list(_targets.items()):
+            if target[1] is session:
+                del _targets[account]
+
+
+def _target_for(account: str | None):
+    with _lock:
+        if account is not None:
+            return _targets.get(account)
+        return _targets.get(control.primary()) or next(iter(_targets.values()), None)
 
 
 def compose(text: str, detail: dict | None = None) -> str:
@@ -45,15 +54,16 @@ def compose(text: str, detail: dict | None = None) -> str:
     return message if len(message) <= MAX_CHARS else message[:MAX_CHARS - 1] + "…"
 
 
-def send(message: str, on_error=None, chat: str | None = None) -> bool:
+def send(message: str, on_error=None, chat: str | None = None,
+         account: str | None = None) -> bool:
     """Queue ``message`` to Muse; False when no session is attached.
 
     ``chat`` is a Muse chat session id (a side chat); None is the main chat.
+    ``account`` names whose Muse gets it (see the module docstring).
 
     ``on_error(text)`` is called (on the session's loop) if posting fails.
     """
-    with _lock:
-        target = _target
+    target = _target_for(account if account is not None else control.current())
     if target is None:
         return False
     loop, session = target

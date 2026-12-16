@@ -1,8 +1,8 @@
-pyusb
-libusb-package
+pyusb; sys_platform == "win32"
+libusb-package; sys_platform == "win32"
 cryptography
 websockets>=15
-comtypes
+comtypes; sys_platform == "win32"
 mss
 Pillow
 numpy
