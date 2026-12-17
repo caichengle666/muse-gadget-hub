@@ -1,7 +1,7 @@
 import pytest
 
 import winpair
-from musegadget import config
+from musegadget import config, provision
 from musegadget.ble_setup import Credentials, ProvisionFailed
 
 BD = "aa:bb:cc:dd:ee:ff"
@@ -48,7 +48,7 @@ def test_random_identity(state):
 
 def test_verify_and_save(state, monkeypatch):
     state.mkdir()
-    monkeypatch.setattr(winpair.muse_api, "fetch_vms_with_status",
+    monkeypatch.setattr(provision.muse_api, "fetch_vms_with_status",
                         lambda token, root: ([{"id": "vm1"}], 200))
     winpair.verify_and_save(creds(api_url="http://plain", preferred_vm_id="vm1"),
                             lambda save: save(), "gadget-ddeeff", None, state)
@@ -64,7 +64,7 @@ def test_verify_and_save(state, monkeypatch):
 ])
 def test_verify_and_save_failures(state, monkeypatch, vms, commit, status):
     state.mkdir()
-    monkeypatch.setattr(winpair.muse_api, "fetch_vms_with_status",
+    monkeypatch.setattr(provision.muse_api, "fetch_vms_with_status",
                         lambda token, root: (vms, 401 if not vms else 200))
     with pytest.raises(ProvisionFailed) as info:
         winpair.verify_and_save(creds(), commit, "gadget-ddeeff", None, state)

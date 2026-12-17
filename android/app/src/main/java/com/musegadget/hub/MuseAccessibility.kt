@@ -1,0 +1,383 @@
+package com.musegadget.hub
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.app.Notification
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** The accessibility service: reads the screen and acts on it for Muse. */
+class MuseAccessibility : AccessibilityService() {
+    val nodes = Nodes()
+    private val main = Handler(Looper.getMainLooper())
+    private val shots = Executors.newSingleThreadExecutor()
+
+    override fun onServiceConnected() {
+        instance = this
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        shots.shutdown()
+        super.onDestroy()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        event ?: return
+        val kind = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window"
+            AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> "notification"
+            else -> return
+        }
+        val o = JSONObject().put("kind", kind).put("package", event.packageName?.toString() ?: "")
+            .put("class", event.className?.toString() ?: "")
+        val text = event.text.joinToString(" ") { it?.toString() ?: "" }.trim()
+        if (text.isNotEmpty()) o.put("text", text.take(500))
+        if (kind == "notification") {
+            val n = event.parcelableData as? Notification
+            if (n == null) o.put("toast", true)
+            n?.extras?.getCharSequence(Notification.EXTRA_TITLE)?.let { o.put("title", it.toString().take(200)) }
+            n?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.let { o.put("body", it.toString().take(500)) }
+        }
+        Events.add(o)
+    }
+    override fun onInterrupt() {}
+
+    // -- windows --------------------------------------------------------------
+
+    fun windowsInfo(): JSONObject {
+        val out = JSONArray()
+        for (w in windows) {
+            val r = Rect()
+            w.getBoundsInScreen(r)
+            val o = JSONObject().put("id", w.id).put("type", windowType(w.type))
+                .put("layer", w.layer).put("active", w.isActive).put("focused", w.isFocused)
+                .put("bounds", JSONArray(listOf(r.left, r.top, r.right, r.bottom)))
+            if (Build.VERSION.SDK_INT >= 24) w.title?.let { o.put("title", it.toString()) }
+            w.root?.packageName?.let { o.put("package", it.toString()) }
+            out.put(o)
+        }
+        return JSONObject().put("windows", out)
+    }
+
+    private fun windowType(t: Int) = when (t) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "app"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "keyboard"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "system"
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "overlay"
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "divider"
+        else -> if (Build.VERSION.SDK_INT >= 29 && t == AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY) "magnifier" else "other"
+    }
+
+    // -- node actions ---------------------------------------------------------
+
+    fun act(ref: Int, action: String, text: String): JSONObject {
+        var node = nodes.get(ref)
+        val done: Boolean
+        var via = "accessibility"
+        when (action) {
+            "click", "long_click", "check" -> {
+                val id = if (action == "long_click") AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+                val wanted: (AccessibilityNodeInfo) -> Boolean =
+                    if (action == "long_click") { n -> n.isLongClickable } else { n -> n.isClickable }
+                // The text is often on a child of the clickable row: use the nearest one that can.
+                var target: AccessibilityNodeInfo? = node
+                while (target != null && !wanted(target)) target = target.parent
+                done = if (target != null && target.performAction(id)) true else {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (r.isEmpty) false else {
+                        via = "gesture"
+                        val ms = if (action == "long_click") 800L else 50L
+                        tap(r.centerX().toFloat(), r.centerY().toFloat(), ms)
+                    }
+                }
+            }
+            "set_text", "clear" -> {
+                val args = Bundle()
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    if (action == "clear") "" else text)
+                done = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            "focus" -> done = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
+                node.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+            "scroll_forward", "scroll_backward" -> {
+                var target: AccessibilityNodeInfo? = node
+                while (target != null && !target.isScrollable) target = target.parent
+                node = target ?: throw BridgeError("node $ref is not in anything that scrolls")
+                done = node.performAction(if (action == "scroll_forward") AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+            }
+            "expand" -> done = node.performAction(AccessibilityNodeInfo.ACTION_EXPAND)
+            "collapse" -> done = node.performAction(AccessibilityNodeInfo.ACTION_COLLAPSE)
+            "dismiss" -> done = node.performAction(AccessibilityNodeInfo.ACTION_DISMISS)
+            "select" -> done = node.performAction(AccessibilityNodeInfo.ACTION_SELECT)
+            "copy" -> done = node.performAction(AccessibilityNodeInfo.ACTION_COPY)
+            "paste" -> done = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            "cut" -> done = node.performAction(AccessibilityNodeInfo.ACTION_CUT)
+            "show_on_screen" -> done = node.performAction(
+                AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+            else -> throw BridgeError("unknown action $action")
+        }
+        if (!done) throw BridgeError("the app did not accept $action on node $ref")
+        return JSONObject().put("done", true).put("via", via)
+    }
+
+    // -- gestures ------------------------------------------------------------
+
+    fun gesture(strokes: JSONArray): JSONObject {
+        val builder = GestureDescription.Builder()
+        val count = strokes.length()
+        if (count == 0) throw BridgeError("no strokes")
+        if (count > GestureDescription.getMaxStrokeCount()) throw BridgeError("too many strokes")
+        for (i in 0 until count) {
+            val s = strokes.getJSONObject(i)
+            val points = s.getJSONArray("points")
+            val path = Path()
+            for (j in 0 until points.length()) {
+                val p = points.getJSONArray(j)
+                val x = p.getDouble(0).toFloat().coerceAtLeast(0f)
+                val y = p.getDouble(1).toFloat().coerceAtLeast(0f)
+                if (j == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            val duration = s.optLong("duration_ms", 50).coerceIn(1, GestureDescription.getMaxGestureDuration())
+            builder.addStroke(GestureDescription.StrokeDescription(path, s.optLong("start_ms", 0), duration))
+        }
+        if (!dispatch(builder.build())) throw BridgeError("the gesture was cancelled (another touch or the screen changed)")
+        return JSONObject().put("done", true)
+    }
+
+    private fun tap(x: Float, y: Float, ms: Long): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        return dispatch(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build())
+    }
+
+    private fun dispatch(g: GestureDescription): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        val sent = Bridged.onMain(main) {
+            dispatchGesture(g, object : GestureResultCallback() {
+                override fun onCompleted(d: GestureDescription?) { ok = true; latch.countDown() }
+                override fun onCancelled(d: GestureDescription?) { latch.countDown() }
+            }, null)
+        }
+        if (!sent) return false
+        latch.await(65, TimeUnit.SECONDS)
+        return ok
+    }
+
+    // -- keys and text ---------------------------------------------------------
+
+    private fun focusedInput(): AccessibilityNodeInfo =
+        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+            ?: throw BridgeError("no text field has focus; tap or ui.act click one first")
+
+    private fun currentText(n: AccessibilityNodeInfo): String =
+        if (Build.VERSION.SDK_INT >= 26 && n.isShowingHintText) "" else n.text?.toString() ?: ""
+
+    private fun setText(n: AccessibilityNodeInfo, text: String, cursor: Int): Boolean {
+        val args = Bundle()
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
+        val sel = Bundle()
+        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
+        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
+        n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
+        return true
+    }
+
+    /** Insert at the cursor (replacing a selection), as typing would. */
+    fun typeText(text: String): JSONObject {
+        val n = focusedInput()
+        val old = currentText(n)
+        var start = n.textSelectionStart
+        var end = n.textSelectionEnd
+        if (start < 0 || start > old.length) { start = old.length; end = old.length }
+        if (end < start || end > old.length) end = start
+        val new = old.substring(0, start) + text + old.substring(end)
+        if (!setText(n, new, start + text.length)) throw BridgeError("the field did not take the text")
+        return JSONObject().put("typed", text.length)
+    }
+
+    fun key(key: String): JSONObject {
+        val global = when (key) {
+            "back" -> GLOBAL_ACTION_BACK
+            "home" -> GLOBAL_ACTION_HOME
+            "recents" -> GLOBAL_ACTION_RECENTS
+            "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+            "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+            "power" -> GLOBAL_ACTION_POWER_DIALOG
+            "split_screen" -> if (Build.VERSION.SDK_INT >= 24) GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN else null
+            "lock" -> if (Build.VERSION.SDK_INT >= 28) GLOBAL_ACTION_LOCK_SCREEN else needs(28, key)
+            "screenshot" -> if (Build.VERSION.SDK_INT >= 28) GLOBAL_ACTION_TAKE_SCREENSHOT else needs(28, key)
+            else -> null
+        }
+        if (global != null) {
+            if (!performGlobalAction(global)) throw BridgeError("the system refused $key")
+            return JSONObject().put("done", true)
+        }
+        when (key) {
+            "enter" -> {
+                if (Build.VERSION.SDK_INT < 30) needs(30, key)
+                val n = focusedInput()
+                if (!n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
+                    throw BridgeError("the field did not take enter")
+            }
+            "backspace" -> {
+                val n = focusedInput()
+                val old = currentText(n)
+                var start = n.textSelectionStart
+                var end = n.textSelectionEnd
+                if (start < 0 || start > old.length) { start = old.length; end = old.length }
+                if (end < start || end > old.length) end = start
+                if (start == end) {
+                    if (start == 0) return JSONObject().put("done", false)
+                    start = old.offsetByCodePoints(start, -1)
+                }
+                if (!setText(n, old.substring(0, start) + old.substring(end), start))
+                    throw BridgeError("the field did not take the change")
+            }
+            else -> throw BridgeError("unknown key $key")
+        }
+        return JSONObject().put("done", true)
+    }
+
+    private fun needs(sdk: Int, what: String): Nothing =
+        throw BridgeError("$what needs Android ${Phone.release(sdk)}+")
+
+    // -- screenshots -----------------------------------------------------------
+
+    /** The whole screen now; retries while the system says it is too soon. */
+    private fun capture(what: String): Bitmap {
+        if (Build.VERSION.SDK_INT < 30) needs(30, what)
+        var bitmap: Bitmap? = null
+        var failure = ""
+        for (attempt in 0 until 4) {
+            val latch = CountDownLatch(1)
+            var code = -1
+            takeScreenshot(Display.DEFAULT_DISPLAY, shots, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                    bitmap = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                    hw?.recycle()
+                    result.hardwareBuffer.close()
+                    latch.countDown()
+                }
+                override fun onFailure(errorCode: Int) { code = errorCode; latch.countDown() }
+            })
+            latch.await(5, TimeUnit.SECONDS)
+            if (bitmap != null) break
+            failure = when (code) {
+                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "screenshots too close together"
+                ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "a secure window is on screen"
+                ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "no screenshot permission"
+                -1 -> "timed out"
+                else -> "error $code"
+            }
+            if (code != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && code != -1) break
+            Thread.sleep(400)
+        }
+        return bitmap ?: throw BridgeError("screenshot failed: $failure")
+    }
+
+    /** An area as raw BGRA bytes, shrunk to max_side px a side (trigger pixel/change). */
+    fun pixels(a: JSONObject): JSONObject {
+        val full = capture("trigger pixel/change")
+        val area = a.getJSONObject("area")
+        val left = area.getInt("x").coerceIn(0, full.width - 1)
+        val top = area.getInt("y").coerceIn(0, full.height - 1)
+        val w = area.getInt("width").coerceAtMost(full.width - left)
+        val h = area.getInt("height").coerceAtMost(full.height - top)
+        if (w <= 0 || h <= 0) throw BridgeError("the area is outside the screen")
+        var src = if (left == 0 && top == 0 && w == full.width && h == full.height) full
+        else Bitmap.createBitmap(full, left, top, w, h)
+        val side = a.optInt("max_side", maxOf(w, h)).coerceAtLeast(1)
+        if (maxOf(w, h) > side) {
+            val k = maxOf(w, h).toDouble() / side
+            src = Bitmap.createScaledBitmap(src, (w / k).toInt().coerceAtLeast(1), (h / k).toInt().coerceAtLeast(1), true)
+        }
+        val count = src.width * src.height
+        val px = IntArray(count)
+        src.getPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        val out = ByteArray(count * 4)
+        for (i in 0 until count) {
+            val c = px[i]
+            out[i * 4] = (c and 0xff).toByte()
+            out[i * 4 + 1] = ((c shr 8) and 0xff).toByte()
+            out[i * 4 + 2] = ((c shr 16) and 0xff).toByte()
+            out[i * 4 + 3] = (c ushr 24).toByte()
+        }
+        return JSONObject().put("width", src.width).put("height", src.height)
+            .put("data_b64", Base64.encodeToString(out, Base64.NO_WRAP))
+    }
+
+    fun screenshot(a: JSONObject): JSONObject {
+        val full = capture("screen.capture")
+        var left = 0
+        var top = 0
+        var source = full
+        a.optJSONObject("area")?.let { area ->
+            left = area.getInt("x").coerceIn(0, full.width - 1)
+            top = area.getInt("y").coerceIn(0, full.height - 1)
+            val w = area.getInt("width").coerceAtMost(full.width - left)
+            val h = area.getInt("height").coerceAtMost(full.height - top)
+            if (w <= 0 || h <= 0) throw BridgeError("the area is outside the screen")
+            source = Bitmap.createBitmap(full, left, top, w, h)
+        }
+        val maxWidth = a.optInt("max_width", 1280)
+        val maxBytes = a.optInt("max_bytes", 600_000)
+        var quality = a.optInt("quality", 70)
+        var width = minOf(source.width, maxWidth)
+        var jpeg: ByteArray
+        var scaled: Bitmap
+        while (true) {
+            val height = (source.height.toLong() * width / source.width).toInt().coerceAtLeast(1)
+            scaled = if (width == source.width) source else Bitmap.createScaledBitmap(source, width, height, true)
+            val buf = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, buf)
+            jpeg = buf.toByteArray()
+            if (jpeg.size <= maxBytes || (width <= 320 && quality <= 30)) break
+            if (quality > 40) quality -= 15 else width = (width * 0.8).toInt().coerceAtLeast(320)
+        }
+        return JSONObject().put("format", "jpeg").put("bytes", jpeg.size)
+            .put("width", scaled.width).put("height", scaled.height)
+            .put("scale", scaled.width.toDouble() / source.width).put("quality", quality)
+            .put("origin", JSONObject().put("x", left).put("y", top))
+            .put("source_width", source.width).put("source_height", source.height)
+            .put("data_b64", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+    }
+
+    companion object {
+        @Volatile
+        var instance: MuseAccessibility? = null
+    }
+}
+
+/** Runs a block on the main thread and waits for it (Android wants some calls there). */
+object Bridged {
+    fun onMain(handler: Handler, block: () -> Boolean): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        val latch = CountDownLatch(1)
+        var result = false
+        handler.post { try { result = block() } finally { latch.countDown() } }
+        latch.await(5, TimeUnit.SECONDS)
+        return result
+    }
+}

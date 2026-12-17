@@ -217,10 +217,8 @@ def test_window_element_and_text_conditions():
     assert len(triggers.texts(many)) == triggers.MAX_FIRE_CHARS // 100
 
 
-def test_start_needs_windows_and_caps_running(monkeypatch):
-    with pytest.raises(InputError, match="Windows"):
-        triggers.start({"when": "window", "window": "a"})
-    monkeypatch.setattr(triggers.raw_input, "_require_windows", lambda: None)
+def test_start_caps_running(monkeypatch):
+    monkeypatch.setattr(triggers, "make_condition", lambda params: Script([False]))
     busy = {f"x{i}": type("T", (), {"state": "running"})() for i in range(triggers.MAX_RUNNING)}
     monkeypatch.setattr(triggers, "_triggers", busy)
     with pytest.raises(TriggerError, match="already running"):

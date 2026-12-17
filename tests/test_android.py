@@ -1,0 +1,290 @@
+"""Android: the command set, the bridge, the commands' checks, pairing and accounts."""
+import base64
+
+import pytest
+
+from musegadget import config, device_guide, droid, droidapp, droidcmds, executor, host
+from musegadget.droid import DroidError
+from musegadget.executor import Executor
+
+TOKEN = "mgst_" + "A" * 43
+
+
+class FakeBridge:
+    def __init__(self, answers=None):
+        self.calls = []
+        self.answers = answers or {}
+
+    def __call__(self, op, args):
+        self.calls.append((op, args))
+        answer = self.answers.get(op, {"ok": True})
+        return answer(args) if callable(answer) else answer
+
+
+@pytest.fixture
+def bridge(monkeypatch):
+    fake = FakeBridge()
+    droid.use(fake)
+    yield fake
+    droid.use(None)
+
+
+@pytest.fixture
+def android(monkeypatch):
+    monkeypatch.setattr(host, "WINDOWS", False)
+    monkeypatch.setattr(host, "ANDROID", True)
+
+
+def test_android_command_set_fits_registration():
+    specs = Executor(windows=False, android=True).specs(node_id="gadget-abcdef", display_name="phone")
+    assert {"ui.windows", "ui.tree", "ui.find", "ui.act", "ui.wait", "screen.capture",
+            "input.touch", "input.keyboard", "app.list", "app.start", "clipboard.get",
+            "clipboard.set", "system.run", "file.read", "device.health", "code.run",
+            "trigger.start", "trigger.list", "trigger.stop"} <= set(specs)
+    assert not {"device.update", "input.mouse", "input.sequence", "browser.start"} & set(specs)
+    assert "notification" in specs["trigger.start"]["description"]
+    assert "no root" in specs["system.run"]["description"]
+
+
+def test_android_guide(android):
+    guide = device_guide.default_guide()
+    assert guide.startswith("# Android phone gadget")
+    assert len(guide.encode()) <= device_guide.MAX_BYTES
+    assert host.name() == "android"
+
+
+def test_bridge_errors_and_absence(bridge):
+    bridge.answers["tree"] = {"error": "accessibility service is off"}
+    with pytest.raises(DroidError, match="accessibility service is off"):
+        droid.call("tree")
+    droid.use(None)
+    with pytest.raises(DroidError, match="not running inside the Android app"):
+        droid.call("ping")
+    assert droid.available() is False
+
+
+def test_bridge_drops_none_args(bridge):
+    droid.call("find", text="OK", window=None)
+    assert bridge.calls == [("find", {"text": "OK"})]
+
+
+def test_executor_runs_android_commands(bridge):
+    bridge.answers["apps"] = {"apps": [{"package": "com.tencent.mm", "label": "微信"}]}
+    result = Executor(windows=False, android=True).run("app.list", {"query": "微信"})
+    assert result["ok"] and result["payload"]["apps"][0]["label"] == "微信"
+    assert "duration_ms" in result["payload"]
+    bridge.answers["windows"] = {"error": "accessibility service is off"}
+    failed = Executor(windows=False, android=True).run("ui.windows", {})
+    assert failed == {"ok": False, "error": "accessibility service is off"}
+
+
+def test_health_carries_phone_info(bridge):
+    bridge.answers["info"] = {"android": "14", "model": "Pixel 8"}
+    health = executor.device_health(windows=False, android=True)
+    assert health["phone"]["model"] == "Pixel 8"
+    assert "root" not in health and "update" not in str(sorted(health))
+
+
+@pytest.mark.parametrize("params, message", [
+    ({}, "give x/y or ref"),
+    ({"x": 1}, "give both x and y"),
+    ({"x": 1, "y": 2, "ref": 3}, "not both"),
+    ({"action": "pinch", "x": 1, "y": 2}, "action must be"),
+    ({"action": "swipe", "x": 1, "y": 2}, "needs end_x"),
+])
+def test_touch_checks(bridge, params, message):
+    with pytest.raises(DroidError, match=message):
+        droidcmds.touch(params)
+    assert not bridge.calls
+
+
+def test_touch_scales_image_coordinates(bridge):
+    droidcmds.touch({"x": 100, "y": 50, "scale": 0.5, "origin_x": 10, "origin_y": 20})
+    op, args = bridge.calls[0]
+    assert op == "gesture" and args["strokes"][0]["points"] == [[210, 120]]
+
+
+def test_touch_gestures(bridge):
+    droidcmds.touch({"action": "drag", "x": 1, "y": 2, "end_x": 30, "end_y": 40})
+    drag = bridge.calls[-1][1]["strokes"]
+    assert drag[0]["points"] == [[1, 2], [1, 2], [30, 40]] and drag[0]["duration_ms"] == 1500
+    droidcmds.touch({"action": "double", "x": 5, "y": 6})
+    double = bridge.calls[-1][1]["strokes"]
+    assert len(double) == 2 and double[1]["start_ms"] > double[0]["duration_ms"]
+    bridge.answers["center"] = {"x": 70, "y": 80}
+    out = droidcmds.touch({"ref": 4, "action": "long"})
+    assert out["x"] == 70 and bridge.calls[-1][1]["strokes"][0]["duration_ms"] == 800
+
+
+def test_keyboard(bridge):
+    with pytest.raises(DroidError, match="give text or keys"):
+        droidcmds.keyboard({})
+    with pytest.raises(DroidError, match="keys must be"):
+        droidcmds.keyboard({"keys": "ctrl+c"})
+    droidcmds.keyboard({"keys": "Delete"})
+    droidcmds.keyboard({"text": "你好"})
+    assert bridge.calls == [("key", {"key": "backspace"}), ("type", {"text": "你好"})]
+
+
+def test_find_needs_a_criterion(bridge):
+    with pytest.raises(DroidError, match="give text, desc, id or class_name"):
+        droidcmds.find({"package": "com.x"})
+    droidcmds.find({"text": "发送", "max": 99999})
+    assert bridge.calls[0][1] == {"text": "发送", "max": droidcmds.MAX_NODES}
+
+
+def test_act_checks(bridge):
+    with pytest.raises(DroidError, match="action must be"):
+        droidcmds.act({"ref": 1, "action": "explode"})
+    with pytest.raises(DroidError, match="set_text needs text"):
+        droidcmds.act({"ref": 1, "action": "set_text"})
+    droidcmds.act({"ref": 1, "action": "set_text", "text": "hi"})
+    assert bridge.calls[-1] == ("act", {"ref": 1, "action": "set_text", "text": "hi"})
+
+
+def test_wait_polls_until_found_or_timeout(bridge):
+    seen = iter([[], [], [{"ref": 9}]])
+    bridge.answers["find"] = lambda args: {"nodes": next(seen)}
+    clock = iter(range(100))
+    out = droidcmds.wait({"text": "OK"}, clock=lambda: next(clock), sleep=lambda s: None)
+    assert out["met"] and out["checks"] == 3 and out["node"] == {"ref": 9}
+    bridge.answers["find"] = {"nodes": [{"ref": 1}]}
+    clock = iter(range(0, 100000, 1000))
+    out = droidcmds.wait({"text": "OK", "gone": True, "timeout_ms": 2000},
+                         clock=lambda: next(clock) / 1000, sleep=lambda s: None)
+    assert out["met"] is False
+
+
+def test_capture_area_and_save(bridge, tmp_path):
+    jpeg = b"\xff\xd8fake"
+    bridge.answers["screenshot"] = lambda args: {"data_b64": base64.b64encode(jpeg).decode(),
+                                                 "width": 10, "height": 10, "area": args.get("area")}
+    with pytest.raises(DroidError, match="an area needs"):
+        droidcmds.capture({"x": 5})
+    out = droidcmds.capture({"x": 1, "y": 2, "width": 30, "height": 40,
+                             "save_path": str(tmp_path / "s.jpg")})
+    assert (tmp_path / "s.jpg").read_bytes() == jpeg and "data_b64" not in out
+    assert bridge.calls[-1][1]["area"] == {"x": 1, "y": 2, "width": 30, "height": 40}
+
+
+def test_app_and_clipboard_checks(bridge):
+    with pytest.raises(DroidError):
+        droidcmds.app_start({})
+    with pytest.raises(DroidError):
+        droidcmds.clipboard_set({"text": 5})
+    droidcmds.app_start({"uri": "https://example.com"})
+    assert bridge.calls[-1] == ("launch", {"uri": "https://example.com"})
+
+
+# --- pairing and accounts ---------------------------------------------------------
+
+def test_accounts_tokens_and_forget(state):
+    state.mkdir()
+    droidapp.setup(str(state))
+    assert droidapp.accounts() == [{"name": "main", "paired": False, "node_id": "", "sdk_token": False}]
+    assert "error" in droidapp.save_token("", "nope")
+    assert droidapp.save_token("", TOKEN) == {"saved": True}
+    assert droidapp.save_token("work", TOKEN) == {"saved": True}
+    names = [(a["name"], a["sdk_token"]) for a in droidapp.accounts()]
+    assert names == [("main", True), ("work", True)]
+    config.save_json(config.PAIRING_FILE, {"access_token": "a"}, state)
+    assert droidapp.forget("") == {"forgotten": True}
+    assert config.load_json(config.PAIRING_FILE, state) is None
+
+
+def test_pair_start_needs_token_and_runs_setup(state, bridge):
+    state.mkdir()
+    droidapp.setup(str(state))
+    assert "no SDK token" in droidapp.pair_start()["error"]
+    droidapp.save_token("", TOKEN)
+    ready = droidapp.pair_start()
+    try:
+        assert ready["name"].startswith("MuseGadget-") and ready["node_id"].endswith(ready["serial"].lower())
+        assert droidapp.pair_status()["phase"] == "waiting"
+        droidapp.pair_mtu(185)
+        assert droidapp._current()[1].mtu() == 185
+        answers = droidapp.pair_mg_control(bytes([10]))
+        assert base64.b64decode(answers[1])[0] == 16
+        assert droidapp.pair_mg_control(bytes([3])) == []
+        assert droidapp.pair_confirm() is False      # nothing to confirm yet
+    finally:
+        droidapp.pair_stop()
+    assert droidapp.pair_status() == {"phase": "idle"}
+    config.save_json(config.PAIRING_FILE, {"access_token": "a"}, state)
+    assert droidapp.pair_start() == {"error": "already paired"}
+
+
+def test_transport_sends_through_bridge(bridge):
+    transport = droidapp._Transport()
+    transport.send_packets([b"\x01\x02"])
+    transport.disconnect(0.3)
+    assert bridge.calls == [("ble_notify", {"packets": ["AQI="]}),
+                            ("ble_disconnect", {"delay_ms": 300})]
+
+
+def test_run_needs_a_pairing(state):
+    state.mkdir()
+    droidapp.setup(str(state))
+    assert droidapp.run("phone") == {"error": "not paired"}
+    assert droidapp.running() is False
+
+
+def test_run_works_on_a_thread_without_a_loop(state, monkeypatch):
+    """The app calls run() from its service thread, which has no current event loop."""
+    import asyncio
+    import threading
+    from musegadget import service
+
+    class FakeService:
+        def __init__(self, **kwargs):
+            self.done = asyncio.Event()
+
+        async def run(self):
+            await self.done.wait()
+
+        def stop(self):
+            self.done.set()
+
+    monkeypatch.setattr(service, "Service", FakeService)
+    monkeypatch.setattr(config, "pairing_problem", lambda data: None)
+    monkeypatch.setattr(droidapp.identity, "load_or_create", lambda d: None)
+    state.mkdir()
+    (state / config.PAIRING_FILE).write_text("{}")
+    droidapp.setup(str(state))
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(droidapp.run("phone")))
+    worker.start()
+    for _ in range(200):
+        if droidapp.running():
+            break
+        worker.join(0.01)
+    droidapp.stop()
+    worker.join(5)
+    assert result == {"stopped": True}
+
+
+def _self_signed_pem() -> str:
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Root")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(1)
+            .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    return cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def test_android_roots_load_from_pem_files(tmp_path):
+    import ssl
+    from musegadget import tls
+    (tmp_path / "a1b2c3d4.0").write_text("Certificate:\n  text dump\n" + _self_signed_pem())
+    (tmp_path / "junk").write_text("nothing")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    assert tls._load_android_roots(context, (str(tmp_path), "/missing")) == 1
+    assert context.cert_store_stats()["x509_ca"] == 1

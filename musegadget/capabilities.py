@@ -24,6 +24,14 @@ _SMTO_ABORTIFHUNG = 0x2
 
 def read() -> dict:
     out: dict = {"local_time": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+    from musegadget import host
+    if host.ANDROID:
+        from musegadget import droid
+        try:
+            out.update(droid.call("state"))     # screen on/locked, app in front, permissions
+        except Exception as exc:
+            log.debug("capabilities: %s", exc)
+        return out
     if os.name != "nt":
         return out
     from musegadget import executor, ocr, session, triggers

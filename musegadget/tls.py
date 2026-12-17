@@ -21,7 +21,10 @@ OpenSSL's default paths / certifi-free system verification in CPython).
 
 from __future__ import annotations
 
+import os
 import ssl
+
+ANDROID_CA_DIRS = ("/system/etc/security/cacerts", "/apex/com.android.conscrypt/cacerts")
 
 
 class TrustStoreError(Exception):
@@ -29,4 +32,29 @@ class TrustStoreError(Exception):
 
 
 def client_context() -> ssl.SSLContext:
-    return ssl.create_default_context()
+    context = ssl.create_default_context()
+    if not context.cert_store_stats().get("x509_ca"):
+        _load_android_roots(context)    # an Android app: OpenSSL has no default store there
+    return context
+
+
+def _load_android_roots(context: ssl.SSLContext, dirs=ANDROID_CA_DIRS) -> int:
+    """The phone's own CA certificates (PEM files, one per root)."""
+    pem = []
+    for folder in dirs:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            try:
+                with open(os.path.join(folder, name), encoding="ascii", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            start = text.find("-----BEGIN CERTIFICATE-----")
+            if start >= 0:
+                pem.append(text[start:])
+    if pem:
+        context.load_verify_locations(cadata="\n".join(pem))
+    return len(pem)

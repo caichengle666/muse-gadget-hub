@@ -1,4 +1,4 @@
-# Copyright (c) muse-gadget-windows contributors
+# Copyright (c) muse-gadget-hub contributors
 # Licensed under the Apache License, Version 2.0.
 """First-run SDK token wizard.
 

@@ -1,6 +1,8 @@
 """Event triggers (process, file, clipboard, window) and background input."""
 
+import os
 import struct
+import sys
 import threading
 import time
 
@@ -204,3 +206,54 @@ def test_event_triggers_fire_on_every_event_and_wait_for_them():
     trigger.thread.join(2)
     assert trigger.fires == 3 and watch.closed       # edge does not swallow back-to-back events
     assert trigger.last_fires[-1]["changes"][0]["path"].endswith("3.txt")
+
+
+# --- Linux: /proc and inotify ----------------------------------------------
+
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux only")
+
+
+def _settle(watch, rounds=5):
+    out = []
+    for _ in range(rounds):
+        out += watch.drain(0.1)
+    return out
+
+
+@linux_only
+def test_proc_snapshot_sees_this_process():
+    assert os.getpid() in events.proc_snapshot()
+
+
+@linux_only
+def test_inotify_rename_and_new_folders(tmp_path):
+    w = events.InotifyWatch(str(tmp_path), True)
+    try:
+        (tmp_path / "sub").mkdir()
+        _settle(w)
+        (tmp_path / "sub" / "a.txt").write_text("x")
+        os.rename(tmp_path / "sub", tmp_path / "moved")
+        (tmp_path / "moved" / "b.txt").write_text("y")
+        got = _settle(w)
+        assert ("renamed_from", "sub") in got and ("renamed_to", "moved") in got
+        assert ("added", os.path.join("moved", "b.txt")) in got
+        # a renamed folder does not re-report what was already in it
+        assert ("added", os.path.join("moved", "a.txt")) not in got
+    finally:
+        w.close()
+
+
+@linux_only
+def test_inotify_folder_moved_out_is_forgotten(tmp_path):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir(); outside.mkdir()
+    w = events.InotifyWatch(str(root), True)
+    try:
+        (root / "sub").mkdir()
+        _settle(w)
+        os.rename(root / "sub", outside / "sub")
+        assert ("removed", "sub") in _settle(w)
+        (outside / "sub" / "c.txt").write_text("z")
+        assert _settle(w) == []
+    finally:
+        w.close()

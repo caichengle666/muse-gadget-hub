@@ -43,9 +43,9 @@ class Response(io.BytesIO):
         self.close()
 
 
-def fake_get(zip_bytes: bytes, tag="v0.2.0", digest=True):
+def fake_get(zip_bytes: bytes, tag="v0.2.0", digest=True, asset=updater.ASSET):
     release = {"tag_name": tag, "name": tag, "body": "改进", "published_at": "2026-12-15",
-               "assets": [{"name": updater.ASSET, "browser_download_url": "https://dl/zip",
+               "assets": [{"name": asset, "browser_download_url": "https://dl/zip",
                            "size": len(zip_bytes),
                            "digest": ("sha256:" + hashlib.sha256(zip_bytes).hexdigest())
                            if digest else None}]}
@@ -70,6 +70,12 @@ def test_check_only_changes_nothing(state_dir, monkeypatch):
     assert out == {"current": "0.1.0", "latest": "v0.2.0", "newer": True,
                    "published": "2026-12-15", "notes": "改进"}
     assert not state_dir.exists()
+
+
+def test_old_asset_name_still_found(state_dir, monkeypatch):
+    monkeypatch.setattr(updater, "__version__", "0.1.0")
+    get = fake_get(make_zip(RELEASE_FILES), asset="muse-gadget-windows.zip")
+    assert updater.update({"check_only": True}, get=get)["newer"] is True
 
 
 def test_not_newer_is_left_alone(state_dir, monkeypatch):

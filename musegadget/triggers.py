@@ -7,6 +7,8 @@ holds (the same steps ``input.sequence`` takes), and a background thread
 checks it every few milliseconds until it has fired ``max_fires`` times,
 ``duration_ms`` runs out, or ``trigger.stop`` ends it. Muse stays the
 brain: it reads ``trigger.list`` and starts, stops or replaces triggers.
+``keep=true`` saves a trigger so it runs with no time limit, across
+restarts (see ``kept``).
 
 Conditions (``when``):
 
@@ -47,8 +49,9 @@ import os
 import threading
 import time
 
-from musegadget import control, notify, pixels, raw_input, sequence, uia, winmgr
+from musegadget import control, host, kept, notify, pixels, raw_input, sequence, uia, winmgr
 from musegadget.raw_input import InputError
+from musegadget.xsession import XError
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +91,8 @@ SPECS = {
             "events: process (name starts; gone = ends), file (path changes), clipboard "
             "(changes), foreground / shown (a window comes to front / appears). steps = input.sequence steps; ones without x/y act on the "
             "matched point; no steps = just record. Runs in the background until "
-            "max_fires, duration_ms or trigger.stop; wait=true returns when done."
+            "max_fires, duration_ms or trigger.stop; wait=true returns when done; "
+            "keep=true has no time limit and starts again with the daemon."
         ),
         "required": {
             "when": {"type": "string", "description": "pixel/change/element/window/text/image/process/file/clipboard/foreground/shown."},
@@ -129,6 +133,7 @@ SPECS = {
             "max_fires": {"type": "integer", "description": "Stop after this many fires. Default: no limit."},
             "duration_ms": {"type": "integer", "description": "Stop after this long. Default 60000, max 3600000."},
             "wait": {"type": "boolean", "description": "Return only when it ends (max 600000 ms). Default false."},
+            "keep": {"type": "boolean", "description": "No time limit (duration_ms ignored); saved on the PC and started again with the daemon and after a reboot until trigger.stop or max_fires. Retried every 30 s to 10 min while it cannot start."},
             "scale": {"type": "number", "description": "screen.capture scale, if x/y/width/height are image pixels."},
             "origin_x": {"type": "integer", "description": "screen.capture origin.x."},
             "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
@@ -150,6 +155,43 @@ SPECS = {
             "all": {"type": "boolean", "description": "Stop every running trigger."},
         },
     },
+}
+
+
+_LINUX_ONLY_ON_WINDOWS = ("name", "automation_id", "control_type", "inside_class",
+                          "language", "zoom", "rotate", "vertical")
+_LINUX_WHEN = "pixel/change/window/image/process/file/clipboard/foreground/shown"
+LINUX_SPECS = {
+    "trigger.start": {
+        **SPECS["trigger.start"],
+        "description": (
+            "Watch this computer and react the moment a condition holds (ms "
+            "reactions, no round trip). when = pixel (x, y, color; no color = any "
+            "change), change (area x/y/width/height or window), window (window), "
+            "image (a template picture in an area); events: process (name starts; "
+            "gone = ends), file (path changes), clipboard (changes), foreground / "
+            "shown (a window comes to front / appears). Screen and window "
+            "conditions and steps need the X11 desktop; process and file work "
+            "without one. steps = input.sequence steps; ones without x/y act on "
+            "the matched point; no steps = just record. Runs in the background "
+            "until max_fires, duration_ms or trigger.stop; wait=true returns when "
+            "done; keep=true has no time limit and starts again with the daemon."
+        ),
+        "required": {"when": {"type": "string", "description": _LINUX_WHEN + "."}},
+        "optional": {
+            **{k: v for k, v in SPECS["trigger.start"]["optional"].items()
+               if k not in _LINUX_ONLY_ON_WINDOWS},
+            "window": {"type": "string", "description": "Title substring or window id: the window to wait for, or whose area to watch; foreground/shown: only this window."},
+            "exe": {"type": "string", "description": "process: program name (substring or wildcard); foreground/shown: only windows of this program."},
+            "class_name": {"type": "string", "description": "foreground/shown: window class substring."},
+            "text": {"type": "string", "description": "clipboard: what the new content must contain."},
+            "gone": {"type": "boolean", "description": "Fire on the opposite: color not matching, window/image gone, process ended."},
+            "interval_ms": {"type": "integer", "description": "Time between checks. Default 5 pixel, 30 change, 100 window/image/clipboard/foreground/shown, 200 file, 250 process."},
+            "keep": {"type": "boolean", "description": "No time limit (duration_ms ignored); saved on the computer and started again with the daemon and after a reboot until trigger.stop or max_fires. Retried every 30 s to 10 min while it cannot start."},
+        },
+    },
+    "trigger.list": SPECS["trigger.list"],
+    "trigger.stop": SPECS["trigger.stop"],
 }
 
 
@@ -204,8 +246,8 @@ def area_of(params: dict, find_window=None) -> dict | None:
         return {"left": left, "top": top, "width": width, "height": height}
     if params.get("window"):
         try:
-            window = (find_window or winmgr.find_window)({"title": params["window"]})
-        except winmgr.WindowError as exc:
+            window = (find_window or _find_window)({"title": params["window"]})
+        except (winmgr.WindowError, XError) as exc:
             raise TriggerError(str(exc)) from None
         if window.get("state") == "minimized":
             raise TriggerError("window is minimized; ui.window restore it first")
@@ -213,6 +255,27 @@ def area_of(params: dict, find_window=None) -> dict | None:
         return {"left": box["left"], "top": box["top"],
                 "width": box["right"] - box["left"], "height": box["bottom"] - box["top"]}
     return None
+
+
+def _find_window(params: dict) -> dict:
+    if host.WINDOWS:
+        return winmgr.find_window(params)
+    from musegadget import xwatch
+    return xwatch.find_window(params)
+
+
+def _area_reader(left: int, top: int, width: int, height: int):
+    """Reads one screen area as BGRA: DXGI/GDI on Windows, X11 on Linux."""
+    if host.WINDOWS:
+        return pixels.AreaReader(left, top, width, height)
+    from musegadget import xwatch
+    return xwatch.AreaReader(left, top, width, height)
+
+
+def _windows_only(when: str) -> None:
+    if not host.WINDOWS:
+        raise TriggerError(f"{when} needs Windows ({'UI Automation' if when == 'element' else 'Windows OCR'}); "
+                           "on Linux use pixel, change, image or window")
 
 
 def center(rect: dict) -> tuple[int, int]:
@@ -254,7 +317,7 @@ class Pixel:
     def __init__(self, params: dict, read=None) -> None:
         self.point = _point(params)
         # The watch loop reads through DXGI or a cached DC, made on its own thread.
-        self.reader = None if read else pixels.AreaReader(*self.point, 1, 1)
+        self.reader = None if read else _area_reader(*self.point, 1, 1)
         self.read = read or (lambda x, y: pixels.pixel_at(self.reader.read(), 1, 0, 0))
         self.tolerance = _number(params, "tolerance", 0, 255, DEFAULT_TOLERANCE["pixel"])
         self.gone = bool(params.get("gone"))
@@ -313,7 +376,7 @@ class Change:
         if self.grab:
             return self.grab(a["left"], a["top"], a["width"], a["height"])
         if self.reader is None:
-            self.reader = pixels.AreaReader(a["left"], a["top"], a["width"], a["height"])
+            self.reader = _area_reader(a["left"], a["top"], a["width"], a["height"])
         return self.reader.read()
 
     def close(self) -> None:
@@ -341,6 +404,8 @@ class Element:
     rebases = False
 
     def __init__(self, params: dict, find=None) -> None:
+        if find is None:
+            _windows_only("element")
         keys = ("name", "automation_id", "control_type", "class_name")
         self.criteria = {k: params[k] for k in keys + ("window", "inside_class") if params.get(k)}
         if not any(k in self.criteria for k in keys):
@@ -379,14 +444,19 @@ class Window:
             raise TriggerError("window needs window (title substring or hwnd)")
         self.title = str(params["window"])
         self.gone = bool(params.get("gone"))
+        if find is None and not host.WINDOWS:
+            from musegadget import xwatch
+            find = xwatch.WindowFinder()
+            self.close = find.close
         self.find = find or winmgr.find_windows
 
     def check(self):
         found = self.find(self.title)
         if not found:
             return self.gone, None, {}
-        box = found[0]["rect"]
-        point = ((box["left"] + box["right"]) // 2, (box["top"] + box["bottom"]) // 2)
+        box = found[0]["rect"]       # None: minimized (Linux lists those too)
+        point = None if box is None else ((box["left"] + box["right"]) // 2,
+                                          (box["top"] + box["bottom"]) // 2)
         return not self.gone, point, {"title": found[0].get("title", ""), "hwnd": found[0].get("hwnd")}
 
     def summary(self) -> dict:
@@ -397,6 +467,8 @@ class Text:
     rebases = False
 
     def __init__(self, params: dict, read=None, find_window=None) -> None:
+        if read is None:
+            _windows_only("text")
         needle = params.get("text")
         if not isinstance(needle, str) or not needle.strip():
             raise TriggerError("text needs text (what OCR must find)")
@@ -453,7 +525,7 @@ class Image:
         try:
             if template is None:
                 picture, self.label, _saved = imagefind.template_from(
-                    {k: params.get(k) for k in ("template", "template_rect")})
+                    {k: params.get(k) for k in ("template", "template_rect")}, _picture_grab())
                 template = imagefind.gray(picture)
             imagefind.check_template(template)
             self.threshold = imagefind.threshold_param(params.get("threshold"))
@@ -472,6 +544,9 @@ class Image:
 
     @staticmethod
     def _screen() -> dict:
+        if not host.WINDOWS:
+            from musegadget import xwatch
+            return xwatch.screen_rect()
         rect = raw_input._virtual_rect()
         return {"left": rect["left"], "top": rect["top"],
                 "width": rect["width"], "height": rect["height"]}
@@ -483,7 +558,7 @@ class Image:
             data = self.grab(a["left"], a["top"], a["width"], a["height"])
         else:
             if self.reader is None:
-                self.reader = pixels.AreaReader(a["left"], a["top"], a["width"], a["height"])
+                self.reader = _area_reader(a["left"], a["top"], a["width"], a["height"])
             data = self.reader.read()
         return imagefind.gray_bgra(data, a["width"], a["height"])
 
@@ -505,6 +580,14 @@ class Image:
         h, w = self.template.shape
         return {"template": {"name": self.label, "width": w, "height": h},
                 "threshold": self.threshold, "area": self.area}
+
+
+def _picture_grab():
+    """How image cuts template_rect from the screen (None: imagefind's own)."""
+    if host.WINDOWS:
+        return None
+    from musegadget import xwatch
+    return xwatch.grab_picture
 
 
 class _Event:
@@ -573,7 +656,7 @@ class File(_Event):
         self.wanted = events.file_filter(path, self.pattern, set(kinds) if kinds else None, only)
         self.kinds = kinds
         try:
-            self.watch = watch or events.FileWatch(path, self.recursive)
+            self.watch = watch or events.file_watch(path, self.recursive)
         except events.EventError as exc:
             raise TriggerError(str(exc)) from None
 
@@ -617,6 +700,10 @@ class Clipboard(_Event):
         self._no_gone(params, "clipboard")
         self.needle = params.get("text") or None
         try:
+            if watch is None and not host.WINDOWS:
+                from musegadget import xwatch
+                watch = xwatch.ClipboardWatch()
+                self.close = watch.close
             self.watch = watch or events.ClipboardWatch()
         except events.EventError as exc:
             raise TriggerError(str(exc)) from None
@@ -641,6 +728,10 @@ class WindowEvent(_Event):
         self.title = str(params["window"]) if params.get("window") else None
         self.exe = params.get("exe") or None
         self.class_name = params.get("class_name") or None
+        if hub is None and not host.WINDOWS:
+            from musegadget import xwatch
+            hub = xwatch.WindowEvents()
+            describe = describe or hub.describe
         self.describe = describe or winmgr.describe
         self.hub = hub or events.HUB
         try:
@@ -696,6 +787,9 @@ def texts(lines: list[dict]) -> list[str]:
 
 
 def make_condition(params: dict):
+    if host.ANDROID:
+        from musegadget import droidtrig
+        return droidtrig.make_condition(params)
     when = str(params.get("when") or "").lower()
     if when not in CONDITIONS:
         raise TriggerError(f"when must be one of {', '.join(CONDITIONS)}")
@@ -705,7 +799,7 @@ def make_condition(params: dict):
         return {"pixel": Pixel, "change": Change, "element": Element, "window": Window,
                 "text": Text, "image": Image, "process": Process, "file": File,
                 "clipboard": Clipboard}[when](params)
-    except pixels.PixelError as exc:
+    except (pixels.PixelError, XError) as exc:
         raise TriggerError(str(exc)) from None
 
 
@@ -718,11 +812,11 @@ class Trigger:
                  interval_s: float, fire: str, cooldown_s: float,
                  max_fires: int | None, duration_s: float, runner=None,
                  notify_text: str | None = None, notify_chat: str | None = None,
-                 clock=time.perf_counter) -> None:
+                 kept_: bool = False, clock=time.perf_counter) -> None:
         self.id, self.when, self.condition, self.steps = trigger_id, when, condition, steps
         self.interval_s, self.fire, self.cooldown_s = interval_s, fire, cooldown_s
         self.max_fires, self.duration_s = max_fires, duration_s
-        self.runner = runner or sequence.Runner()
+        self.runner = runner or sequence.make_runner()
         self.clock = clock
         self.stop_event = threading.Event()
         self.state, self.reason, self.error = "running", None, None
@@ -736,6 +830,8 @@ class Trigger:
         self.notified = self.notify_held = 0
         self.last_notify: float | None = None
         self.account = control.current()     # whose Muse started it
+        self.kept = kept_
+        self.announce_failure = True
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self.loop, name=f"trigger-{self.id}", daemon=True)
@@ -763,7 +859,7 @@ class Trigger:
                 self._end("done", "ended")
 
     def _watch(self) -> None:
-        deadline = self.started + self.duration_s
+        deadline = self.started + self.duration_s if self.duration_s else float("inf")
         armed, last_fire = True, None
         check_errors = action_errors = 0
         while not self.stop_event.is_set():
@@ -849,6 +945,7 @@ class Trigger:
             self.last_notify, self.notify_held = now, 0
             self.notified += 1
         else:
+            self.notify_held += 1       # mentioned in the next one that goes out
             self.error = "notify: not connected to Muse"
         return sent
 
@@ -861,11 +958,13 @@ class Trigger:
         self.state, self.reason, self.ended = state, reason, self.clock()
         if error:
             self.error = error
-        if state == "failed" and self.notify_text:
+        if state == "failed" and self.notify_text and self.announce_failure:
             notify.send(notify.compose(self.notify_text, {
                 "trigger": self.id, "when": self.when, "state": state,
                 "ended_because": reason, "error": self.error, "fires": self.fires}),
                 chat=self.notify_chat, account=self.account)
+        if self.kept:
+            kept.ended(self)
 
     def status(self) -> dict:
         end = self.ended if self.ended is not None else self.clock()
@@ -882,6 +981,8 @@ class Trigger:
             out["ended_because"] = self.reason
         if self.error:      # the latest one, even if later checks went fine
             out["last_error"] = self.error
+        if self.kept:
+            out["kept"] = True
         if self.runner.released:
             out["released"] = self.runner.released
         if self.notify_text:
@@ -924,12 +1025,23 @@ def _prune() -> None:
         del _triggers[old.id]
 
 
-def build(params: dict, condition=None) -> Trigger:
+def build(params: dict, condition=None, trigger_id: str | None = None) -> Trigger:
     """Check every parameter and make the trigger (not yet started)."""
     when = str(params.get("when") or "").lower()
     condition = condition or make_condition(params)
-    steps = None
-    if params.get("steps") not in (None, "", "[]", []):
+    steps = runner = None
+    defaults, lowest = DEFAULT_INTERVAL_MS, MIN_INTERVAL_MS
+    if host.ANDROID:
+        from musegadget import droidtrig
+        defaults, lowest = droidtrig.DEFAULT_INTERVAL_MS, droidtrig.MIN_INTERVAL_MS
+        runner = droidtrig.Runner()
+        if params.get("steps") not in (None, "", "[]", []):
+            steps = droidtrig.parse_steps(params["steps"], params.get("scale"),
+                                          params.get("origin_x") or 0, params.get("origin_y") or 0)
+    elif params.get("steps") not in (None, "", "[]", []):
+        if not host.WINDOWS and not _x_desktop():
+            raise TriggerError("steps need a desktop (X11), and this computer has none; "
+                               "leave steps out and use notify")
         try:
             steps = sequence.parse_steps(params["steps"], params.get("scale"),
                                          params.get("origin_x") or 0, params.get("origin_y") or 0,
@@ -939,17 +1051,22 @@ def build(params: dict, condition=None) -> Trigger:
     fire = str(params.get("fire") or "edge").lower()
     if fire not in ("edge", "level"):
         raise TriggerError("fire must be edge or level")
-    interval = _number(params, "interval_ms", MIN_INTERVAL_MS[when], 60_000, DEFAULT_INTERVAL_MS[when])
+    interval = _number(params, "interval_ms", lowest[when], 60_000, defaults[when])
     cooldown = _number(params, "cooldown_ms", 0, MAX_DURATION_MS, 100 if fire == "level" else 0)
     max_fires = _number(params, "max_fires", 1, 1_000_000, None)
     if getattr(condition, "events", False):
         condition.wait_s = interval / 1000
-    duration = _number(params, "duration_ms", 100, MAX_DURATION_MS, DEFAULT_DURATION_MS)
+    keep = bool(params.get("keep"))
+    if keep and params.get("wait"):
+        raise TriggerError("keep=true runs until trigger.stop; leave wait off")
+    duration = 0 if keep else _number(params, "duration_ms", 100, MAX_DURATION_MS,
+                                      DEFAULT_DURATION_MS)
     if params.get("wait") and duration > MAX_WAIT_MS:
         raise TriggerError(f"wait=true allows duration_ms up to {MAX_WAIT_MS}; "
                            "leave wait off and read trigger.list instead")
-    with _lock:
-        trigger_id = f"t{next(_ids)}"
+    if trigger_id is None:
+        with _lock:
+            trigger_id = kept.next_id() if keep else f"t{next(_ids)}"
     notify_text = params.get("notify")
     if notify_text is not None and (not isinstance(notify_text, str) or not notify_text.strip()):
         raise TriggerError("notify must be the text to send")
@@ -961,26 +1078,69 @@ def build(params: dict, condition=None) -> Trigger:
             raise TriggerError("notify_chat needs notify")
     return Trigger(trigger_id, when, condition, steps, interval_s=interval / 1000, fire=fire,
                    cooldown_s=cooldown / 1000, max_fires=max_fires, duration_s=duration / 1000,
-                   notify_text=notify_text or None,
-                   notify_chat=notify_chat.strip() if notify_chat else None)
+                   runner=runner, notify_text=notify_text or None,
+                   notify_chat=notify_chat.strip() if notify_chat else None, kept_=keep)
 
 
-def start(params: dict) -> dict:
-    raw_input._require_windows()
-    trigger = build(params)
+def _x_desktop() -> bool:
+    from musegadget import xsession
+    return xsession.desktop()
+
+
+def _launch(trigger: Trigger) -> None:
     with _lock:
         running = sum(t.state == "running" for t in _triggers.values())
         if running >= MAX_RUNNING:
+            sequence.close_steps(trigger.steps)
+            close = getattr(trigger.condition, "close", None)
+            if close:
+                close()
             raise TriggerError(f"{running} triggers already running (max {MAX_RUNNING}); "
                                "trigger.stop one first")
         _prune()
         _triggers[trigger.id] = trigger
     trigger.start()
+
+
+def _saved_params(trigger: Trigger, params: dict) -> dict:
+    """What a kept trigger starts again from; a picture cut now is kept as a file."""
+    saved = {k: v for k, v in params.items() if k not in ("wait", "save_as")}
+    if saved.get("template_rect") is not None:
+        from PIL import Image as Picture
+        path = kept.picture_path(trigger.id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Picture.fromarray(trigger.condition.template.clip(0, 255).astype("uint8")).save(path)
+        saved.pop("template_rect")
+        saved["template"] = str(path)
+    return saved
+
+
+def start(params: dict) -> dict:
+    trigger = build(params)
+    if trigger.kept:        # saved first: it may end before start() returns
+        kept.remember(trigger.id, _saved_params(trigger, params), trigger.account)
+    try:
+        _launch(trigger)
+    except TriggerError:
+        if trigger.kept:
+            kept.forget(trigger.id)
+        raise
     if params.get("wait"):
         trigger.thread.join(trigger.duration_s + 5)
     else:
         trigger.stop_event.wait(0.05)    # a bad first check shows up in the reply
     return trigger.status()
+
+
+def start_kept(entry: dict, quiet: bool = False) -> Trigger:
+    """Start a saved trigger again under its own id (kept.restore and retries)."""
+    with _lock:
+        if entry["id"] in _triggers and _triggers[entry["id"]].state == "running":
+            return _triggers[entry["id"]]
+    trigger = build({**entry["params"], "keep": True}, trigger_id=entry["id"])
+    trigger.announce_failure = not quiet
+    _launch(trigger)
+    return trigger
 
 
 def list_triggers(params: dict) -> dict:
@@ -990,33 +1150,44 @@ def list_triggers(params: dict) -> dict:
         found = [t for t in found if t.id == params["id"]]
         if not found:
             raise TriggerError(f"no trigger {params['id']!r}")
-    return {"triggers": [t.status() for t in found],
-            "running": sum(t.state == "running" for t in found)}
+    out = {"triggers": [t.status() for t in found],
+           "running": sum(t.state == "running" for t in found)}
+    pending = [w for w in kept.waiting() if not params.get("id") or w["id"] == params["id"]]
+    if pending:
+        out["waiting"] = pending
+    return out
 
 
-def stop(params: dict) -> dict:
+def stop(params: dict, reason: str = "trigger.stop") -> dict:
     with _lock:
         found = list(_triggers.values())
+    dropped = []
     if params.get("all"):
         found = [t for t in found if t.state == "running"]
+        if reason == "trigger.stop":
+            dropped = [kept.drop(tid) for tid in kept.waiting_ids()]
     elif params.get("id"):
         found = [t for t in found if t.id == params["id"]]
         if not found:
-            raise TriggerError(f"no trigger {params['id']!r}")
+            held = kept.drop(params["id"])
+            if held is None:
+                raise TriggerError(f"no trigger {params['id']!r}")
+            dropped = [held]
     else:
         raise TriggerError("give id, or all=true")
     for trigger in found:
+        trigger._end("stopped", reason)     # before the thread sees the stop
         trigger.stop_event.set()
-        trigger._end("stopped", "trigger.stop")
     for trigger in found:
         if trigger.thread is not None:
             trigger.thread.join(2)
-    return {"stopped": [t.status() for t in found]}
+    return {"stopped": [t.status() for t in found] + [d for d in dropped if d]}
 
 
 def stop_all() -> None:
-    """Daemon shutdown: end every trigger (they would die with the process anyway)."""
-    stop({"all": True})
+    """Daemon shutdown: end every trigger; kept ones start again next time."""
+    kept.close()
+    stop({"all": True}, reason="shutdown")
 
 
 OPERATIONS = {"trigger.start": start, "trigger.list": list_triggers, "trigger.stop": stop}

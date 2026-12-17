@@ -36,7 +36,7 @@ from __future__ import annotations
 import threading
 import time
 
-from musegadget import raw_input, refs, uia, winmgr
+from musegadget import host, raw_input, refs, uia, winmgr
 from musegadget.raw_input import InputError
 
 MAX_STEPS = 100
@@ -192,6 +192,14 @@ def close_steps(steps: list[dict] | None) -> None:
 
 
 def uia_keys(combo, where: str) -> list[int]:
+    """Virtual-key codes on Windows, keysyms on Linux, in press order."""
+    if not host.WINDOWS:
+        from musegadget import xinput
+        from musegadget.xsession import XError
+        try:
+            return xinput.parse_combo(combo)
+        except XError as exc:
+            raise InputError(f"{where}: {exc}") from None
     try:
         return uia.parse_key_combo(combo)
     except uia.UiaError as exc:
@@ -205,6 +213,8 @@ def _pointer(step, kind, scale, origin_x, origin_y, allow_match, where) -> dict:
     has_x, has_y = step.get("x") is not None, step.get("y") is not None
     if has_x != has_y:
         raise InputError(f"{where}: give both x and y")
+    if (step.get("ref") is not None or step.get("to_ref") is not None) and not host.WINDOWS:
+        raise InputError(f"{where}: ref needs Windows UI Automation; give x/y")
     if step.get("ref") is not None:
         if has_x:
             raise InputError(f"{where}: give x/y or ref, not both")
@@ -435,17 +445,26 @@ class Runner:
         return released
 
 
+def make_runner() -> Runner:
+    """The runner for this computer: SendInput on Windows, XTEST on Linux."""
+    if host.WINDOWS:
+        return Runner()
+    from musegadget import xsteps
+    return xsteps.XRunner()
+
+
 def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> dict:
     """Run the steps. A step that stops the run (its window not in front,
     its ref gone, its expect not met) is reported, not raised, so Muse sees
     what already ran: completed=false, stopped_at, error and the timeline
     so far. With observe, ``observed`` says what changed on screen."""
     from musegadget import observe
-    raw_input._require_windows()
     scale, ox, oy = params.get("scale"), params.get("origin_x") or 0, params.get("origin_y") or 0
+    if params.get("observe") and not host.WINDOWS:
+        raise InputError("observe needs Windows; use screen.capture after the steps")
     options = observe.parse(params.get("observe"), scale, ox, oy)
     steps = parse_steps(params.get("steps"), scale, ox, oy)
-    runner = runner or Runner()
+    runner = runner or make_runner()
     result = {"steps": len(steps), "completed": True}
     try:
         if options and observer is None:

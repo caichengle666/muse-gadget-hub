@@ -32,9 +32,10 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, background, host, browser, coderun, control, device_guide, fileops, imagefind,
+from musegadget import (__version__, background, host, browser, coderun, control, device_guide, droid, droidcmds, droidtrig, fileops, imagefind,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
-                        uia_actions, updater, winmgr, xinput, xscreen, xsession, xwindows)
+                        uia_actions, updater, winmgr, xinput, xscreen, xsession, xsteps,
+                        xwindows)
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
 from musegadget.guard import Guard
 from musegadget.link_client import (
@@ -181,7 +182,7 @@ _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routi
                     imagefind, triggers, background, browser)
 _COMMON_MODULES = (updater, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
-_X_MODULES = (xwindows, xscreen, xinput)
+_X_MODULES = (xwindows, xscreen, xinput, xsteps)
 
 LINUX_SPECS = {
     "system.run": {
@@ -212,25 +213,53 @@ for _module in _DESKTOP_MODULES:
 for _module in _COMMON_MODULES:
     WINDOWS_SPECS.update(_module.SPECS)
     LINUX_SPECS.update(_module.SPECS)
+LINUX_SPECS.update(triggers.LINUX_SPECS)     # process/file need no desktop
 
 
 LINUX_DESKTOP_SPECS = dict(LINUX_SPECS)
 for _module in _X_MODULES:
     LINUX_DESKTOP_SPECS.update(_module.SPECS)
 
+# An Android phone (the app embeds this daemon): no program updates (the
+# APK updates itself), no root shell.
+ANDROID_SPECS = {
+    "system.run": {
+        **LINUX_SPECS["system.run"],
+        "description": (
+            "Run a shell command in the phone app's own sandbox (sh -c, no root) and "
+            "return its stdout, stderr and exit code. Output over 96 KiB per stream is truncated."
+        ),
+        "required": {"command": {"type": "string", "description": "sh command line to run."}},
+    },
+    **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
+    "device.health": {
+        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions.",
+        "required": {},
+        "optional": {},
+    },
+    **coderun.SPECS,
+    **droidcmds.SPECS,
+    **droidtrig.SPECS,
+}
+_ANDROID_MODULES = (coderun, droidcmds, triggers)
 
-def command_specs(windows: bool, desktop: bool = False) -> dict:
+
+def command_specs(windows: bool, desktop: bool = False, android: bool = False) -> dict:
     """The built-in commands this platform registers."""
     if windows:
         return WINDOWS_SPECS
+    if android:
+        return ANDROID_SPECS
     return LINUX_DESKTOP_SPECS if desktop else LINUX_SPECS
 
 
-def handlers(windows: bool, desktop: bool = False) -> dict:
+def handlers(windows: bool, desktop: bool = False, android: bool = False) -> dict:
     if windows:
         modules = _DESKTOP_MODULES + _COMMON_MODULES
+    elif android:
+        modules = _ANDROID_MODULES
     else:
-        modules = _COMMON_MODULES + (_X_MODULES if desktop else ())
+        modules = _COMMON_MODULES + (triggers,) + (_X_MODULES if desktop else ())
     return {name: handler for module in modules
             for name, handler in getattr(module, "OPERATIONS", {}).items()}
 
@@ -239,7 +268,7 @@ def handlers(windows: bool, desktop: bool = False) -> dict:
 _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
                 background.BackgroundError, browser.BrowserError, updater.UpdateError,
-                coderun.CodeError, xsession.XError)
+                coderun.CodeError, xsession.XError, droid.DroidError)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
 
@@ -268,7 +297,7 @@ def error(message: str) -> dict:
 
 def bash_argv(command: str) -> list[str]:
     """The argv system.run executes on Linux: bash (sh when there is none)."""
-    shell = shutil.which("bash") or "/bin/sh"
+    shell = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
     return [shell, "-c", command]
 
 
@@ -289,13 +318,15 @@ class Executor:
     def __init__(self, home: str | None = None,
                  drop_ins: "list[DropInCommand] | tuple" = (),
                  guard: Guard | None = None, windows: bool | None = None,
-                 desktop: bool | None = None) -> None:
+                 desktop: bool | None = None, android: bool | None = None) -> None:
         self.home = home or os.path.expanduser("~")
         self.guard = guard
         self.windows = host.WINDOWS if windows is None else windows
-        self.desktop = (not self.windows and xsession.desktop()) if desktop is None else desktop
-        self.builtins = command_specs(self.windows, self.desktop)
-        self._handlers = handlers(self.windows, self.desktop)
+        self.android = (host.ANDROID and not self.windows) if android is None else android
+        self.desktop = (not self.windows and not self.android and xsession.desktop()) \
+            if desktop is None else desktop
+        self.builtins = command_specs(self.windows, self.desktop, self.android)
+        self._handlers = handlers(self.windows, self.desktop, self.android)
         # The session answers device.guide itself, so a drop-in by that name would never run.
         self._drop_ins = {c.name: c for c in drop_ins
                           if c.name not in self.builtins and c.name != device_guide.COMMAND}
@@ -345,7 +376,7 @@ class Executor:
             elif command in _FILE_OPS:
                 result = self.file_op(command.split(".")[1], params)
             elif command == "device.health":
-                result = ok(device_health(self.windows))
+                result = ok(device_health(self.windows, self.android))
             elif command == "code.run":
                 try:
                     result = ok(self.code.run(dict(params)))
@@ -539,7 +570,7 @@ def is_elevated() -> bool | None:
         return None
 
 
-def device_health(windows: bool | None = None) -> dict:
+def device_health(windows: bool | None = None, android: bool = False) -> dict:
     windows = host.WINDOWS if windows is None else windows
     health: dict = {
         "version": __version__,
@@ -549,6 +580,8 @@ def device_health(windows: bool | None = None) -> dict:
                  or os.path.basename(os.path.expanduser("~"))),
     }
     health.update(_windows_facts() if windows else _linux_facts())
+    if android:
+        health.pop("root", None)
     try:
         disk = shutil.disk_usage(os.path.expanduser("~"))
         health["disk_gb"] = {"total": round(disk.total / 1e9, 1),
@@ -558,9 +591,15 @@ def device_health(windows: bool | None = None) -> dict:
     if windows:
         health.update(session.facts(uia.top_level_count))
         health["keep_awake"] = session.awake()
+    elif android:
+        try:
+            health["phone"] = droid.call("info")
+        except droid.DroidError as exc:
+            health["phone_error"] = str(exc)
     else:
         health.update(xsession.facts())
-    health.update(updater.health())
+    if not android:
+        health.update(updater.health())
     if len(network.pool()) > 1:
         health["proxies"] = network.pool()
     health.update(control.health())

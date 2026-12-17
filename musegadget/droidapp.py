@@ -1,0 +1,310 @@
+"""What the Android app calls in Python: pairing and the daemon.
+
+The app (Kotlin) owns Bluetooth and the screen; Python owns the Muse
+protocols. Pairing: ``pair_start`` makes the identity and the setup
+controller and returns the name to advertise; the app's GATT server
+feeds ``pair_write`` / ``pair_mg_control`` / ``pair_disconnect`` and
+sends what Python asks through the bridge (``ble_notify``,
+``ble_disconnect``). The daemon: ``run`` blocks on the app's service
+thread until ``stop``; every paired account connects at once, as on a PC.
+
+Everything here takes and returns plain str/int/bool/list/dict values,
+so Chaquopy passes them across unchanged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import logging.handlers
+import os
+import threading
+from pathlib import Path
+
+from musegadget import (__version__, capabilities, config, control, droid, identity, network,
+                        provision)
+from musegadget.ble_setup import SetupController
+from musegadget.pairing import POLICY_BUTTON, PairingSession
+
+log = logging.getLogger(__name__)
+
+LOG_FILE = "muse-gadget.log"
+FIRMWARE = "1.0.0"          # what ESP32 gadgets report (winpair's gadget profile)
+BLE_MTU_DEFAULT = 23
+
+_lock = threading.Lock()
+_pair: dict = {}            # the one pairing in progress
+_run: dict = {}             # the daemon: loop and services
+
+
+def setup(state_dir: str, proxy: str = "") -> dict:
+    """Once at app start: state dir, log file, proxy pool."""
+    os.environ[config.STATE_DIR_ENV] = state_dir
+    state = Path(state_dir)
+    state.mkdir(parents=True, exist_ok=True)
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        handlers.append(logging.handlers.RotatingFileHandler(
+            state / LOG_FILE, maxBytes=1 << 20, backupCount=2, encoding="utf-8"))
+    except OSError:
+        pass
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(name)s: %(message)s",
+                        datefmt="%H:%M:%S", handlers=handlers, force=True)
+    try:
+        network.apply_proxy(proxy, state)
+    except network.ProxyError as exc:
+        return {"error": str(exc)}
+    return {"version": __version__, "state_dir": state_dir, "log": str(state / LOG_FILE)}
+
+
+def _account_dir(account: str) -> Path:
+    return config.account_dir(account or config.MAIN_ACCOUNT, config.state_dir())
+
+
+def accounts() -> list:
+    """Every account folder: name, paired, node id, whether it has an SDK token."""
+    root = config.state_dir()
+    names = [config.MAIN_ACCOUNT]
+    folder = root / config.ACCOUNTS_DIR
+    if folder.is_dir():
+        names += sorted(p.name for p in folder.iterdir() if p.is_dir())
+    out = []
+    for name in names:
+        directory = config.account_dir(name, root)
+        pairing = config.load_json(config.PAIRING_FILE, directory)
+        try:
+            token = bool(config.sdk_token(directory, use_env=False))
+        except ValueError:
+            token = False
+        out.append({"name": name, "paired": bool(pairing) and config.pairing_problem(pairing) is None,
+                    "node_id": (pairing or {}).get("node_id", ""), "sdk_token": token})
+    return out
+
+
+def save_token(account: str, token: str) -> dict:
+    """Save the Muse SDK token (mgst_...) for an account."""
+    from token_wizard import save_token as save, valid_token
+    token = (token or "").strip()
+    if not valid_token(token):
+        return {"error": "not a 48-character mgst_ SDK token"}
+    try:
+        save(_account_dir(account), token)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    return {"saved": True}
+
+
+def forget(account: str) -> dict:
+    """Remove an account's pairing (it pairs again as a new device)."""
+    directory = _account_dir(account)
+    for name in (config.PAIRING_FILE, config.IDENTITY_FILE):
+        try:
+            (directory / name).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return {"error": str(exc)}
+    return {"forgotten": True}
+
+
+# ---------------------------------------------------------------------------
+# Pairing
+# ---------------------------------------------------------------------------
+
+class _Transport:
+    """ble_setup's transport, over the app's GATT server."""
+
+    def __init__(self) -> None:
+        self.mtu_value = BLE_MTU_DEFAULT
+
+    def send_packets(self, packets: list[bytes]) -> None:
+        droid.call("ble_notify", packets=[base64.b64encode(p).decode("ascii") for p in packets])
+
+    def mtu(self) -> int:
+        return self.mtu_value
+
+    def disconnect(self, delay: float) -> None:
+        droid.call("ble_disconnect", delay_ms=int(delay * 1000))
+
+
+def pair_start(account: str = "", force: bool = False) -> dict:
+    """Get a pairing ready: {name, node_id, serial, firmware} for the app to advertise."""
+    with _lock:
+        if _pair:
+            _pair["controller"].stop()
+            _pair.clear()
+        try:
+            directory = _account_dir(account)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        directory.mkdir(parents=True, exist_ok=True)
+        if config.load_json(config.PAIRING_FILE, directory) and not force:
+            return {"error": "already paired"}
+        try:
+            sdk_token = config.sdk_token(directory, use_env=False)
+        except ValueError as exc:
+            return {"error": f"SDK token: {exc}"}
+        if not sdk_token:
+            return {"error": "no SDK token: save the mgst_ token first"}
+        if force:
+            forget(account)
+        ident = (identity.load_or_create(directory)
+                 if config.load_json(config.IDENTITY_FILE, directory)
+                 else provision.random_identity(directory))
+        transport = _Transport()
+        state = {"phase": "waiting", "message": ""}
+        session = PairingSession(node_id=ident.setup_node_id, device_id=ident.device_id,
+                                 mac=ident.mac, firmware_version=FIRMWARE,
+                                 sdk_token=sdk_token, policy=POLICY_BUTTON)
+
+        def done() -> None:
+            state["phase"] = "paired"
+
+        def confirm() -> None:
+            state["phase"] = "confirm"
+
+        controller = SetupController(
+            pairing=session, identity=ident, version=FIRMWARE, transport=transport,
+            network=provision.Network(),
+            provision=lambda creds, commit: _provision(creds, commit, ident, sdk_token,
+                                                       directory, state),
+            on_complete=done, gadget=True, on_confirm_required=confirm)
+        controller.start()
+        _pair.update(controller=controller, transport=transport, state=state,
+                     account=account or config.MAIN_ACCOUNT)
+        log.info("pairing ready: %s (%s)", ident.advertised_name, ident.setup_node_id)
+        return {"name": ident.advertised_name, "node_id": ident.setup_node_id,
+                "serial": ident.suffix.upper(), "firmware": FIRMWARE}
+
+
+def _provision(creds, commit, ident, sdk_token, directory, state) -> None:
+    state["phase"] = "provisioning"
+    try:
+        provision.verify_and_save(creds, commit, ident.setup_node_id, sdk_token, directory)
+    except Exception as exc:
+        state.update(phase="failed", message=str(getattr(exc, "status", exc)))
+        raise
+
+
+def _current():
+    with _lock:
+        return _pair.get("controller"), _pair.get("transport")
+
+
+def pair_write(data: bytes) -> None:
+    controller, _ = _current()
+    if controller is not None:
+        controller.on_write(bytes(data))
+
+
+def pair_mtu(mtu: int) -> None:
+    _, transport = _current()
+    if transport is not None:
+        transport.mtu_value = int(mtu)
+
+
+def pair_disconnect() -> None:
+    controller, _ = _current()
+    if controller is not None:
+        controller.on_disconnect()
+
+
+def pair_confirm() -> bool:
+    """The owner tapped Confirm in the app (the gadget's physical press)."""
+    controller, _ = _current()
+    return bool(controller and controller.confirm_press())
+
+
+def pair_mg_control(data: bytes) -> list:
+    """Answers to a musegadgets control write (base64 notifications), as winpair does."""
+    data = bytes(data)
+    if data[:1] != bytes([10]):         # mg_command_request_status
+        return []
+    answers = [bytes([8, 0]),                                  # change_data_type: unknown
+               bytes([16, 1, 2, 9, 10, 63, 65, 30]),           # supported_features
+               bytes([16, 0xFE, 30, 8, 9, 11, 18, 19, 20])]    # device_action sub-features
+    return [base64.b64encode(a).decode("ascii") for a in answers]
+
+
+def pair_status() -> dict:
+    with _lock:
+        if not _pair:
+            return {"phase": "idle"}
+        return dict(_pair["state"], account=_pair["account"])
+
+
+def pair_stop() -> None:
+    with _lock:
+        if _pair:
+            _pair["controller"].stop()
+            _pair.clear()
+
+
+# ---------------------------------------------------------------------------
+# The daemon
+# ---------------------------------------------------------------------------
+
+def run(display_name: str) -> dict:
+    """Connect every paired account until ``stop``; blocks (the app's service thread)."""
+    from musegadget import commands, guard, kept, triggers
+    from musegadget.executor import Executor
+    from musegadget.service import Service
+
+    state = config.state_dir()
+    paired = [(name, d) for name, d in config.accounts(state)
+              if config.pairing_problem(config.load_json(config.PAIRING_FILE, d)) is None]
+    if not paired:
+        return {"error": "not paired"}
+    names = [name for name, _ in paired]
+    primary = config.primary_account(state)
+    primary = primary if primary in names else names[0]
+    executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
+                        guard=guard.load(state), windows=False, android=True)
+    services = []
+    for name, directory in paired:
+        control.register(name, primary=name == primary)
+        try:
+            token = config.sdk_token(directory, use_env=False)
+        except ValueError:
+            token = None
+        services.append(Service(identity=identity.load_or_create(directory), executor=executor,
+                                sdk_token=token, display_name=display_name,
+                                guide_capabilities=capabilities.read, account=name,
+                                directory=directory))
+    log.info("musegadget (android) %s: %s", __version__, ", ".join(names))
+    loop = asyncio.new_event_loop()
+    with _lock:
+        _run.update(loop=loop, services=services)
+    kept.restore()              # trigger.start keep=true ones from last time
+    try:
+        loop.run_until_complete(_run_all(services))
+    finally:
+        triggers.stop_all()
+        with _lock:
+            _run.clear()
+        loop.close()
+    return {"stopped": True}
+
+
+async def _run_all(services: list) -> None:
+    # gather() must be created inside the loop: the service thread has no current loop.
+    await asyncio.gather(*(s.run() for s in services))
+
+
+def stop() -> None:
+    with _lock:
+        loop, services = _run.get("loop"), list(_run.get("services") or ())
+    if loop is not None:
+        for service in services:
+            loop.call_soon_threadsafe(service.stop)
+
+
+def running() -> bool:
+    with _lock:
+        return bool(_run)
+
+
+def status() -> dict:
+    """For the app's screen: running, accounts and who holds the controls."""
+    return {"running": running(), "accounts": accounts(), "control": control.health()}

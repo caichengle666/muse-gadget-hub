@@ -81,6 +81,8 @@ a task done is up to you.
 - `system.run` is bash: anything without its own command (packages,
   services, network, scripts).
 - `file.*` reads, writes and lists files in place.
+- `trigger.*` watches the computer (a process starting or ending, a
+  folder changing) and tells you when it happens, with no round trip.
 - `code.run` runs Python in the daemon that can `call` any command,
   with loops and waits on the computer itself.
 - `device.health`: version, uptime, memory, disk, whether it runs as
@@ -107,6 +109,9 @@ done is up to you.
 - Desktop: `ui.windows` / `ui.window` list and arrange windows;
   `screen.capture` sees the screen; `input.mouse` / `input.keyboard`
   act on it like a person (text in any language).
+- `input.sequence` and `trigger.*` run steps on the computer itself,
+  with millisecond timing and no round trip to you; triggers also wait
+  for screen, window, clipboard, process and file changes.
 - `code.run` runs Python in the daemon that can `call` any command,
   with loops and waits on the computer itself.
 - `device.health`: version, uptime, memory, disk, root, and the X
@@ -123,10 +128,42 @@ started in the background with its output in a file.
 """
 
 
+ANDROID_GUIDE = """# Android phone gadget
+
+An Android phone, driven through its accessibility service. How to get
+a task done is up to you; prefer commands, then accessibility nodes,
+then the screen.
+
+- `app.list` / `app.start` find and open apps, links and intents.
+- `ui.windows`, `ui.tree`, `ui.find`, `ui.wait` read what is on screen
+  as nodes with refs; `ui.act` clicks, edits, scrolls them.
+- `screen.capture` sees the screen; `input.touch` taps, long-presses,
+  swipes and drags; `input.keyboard` types text (any language) or
+  presses back, home, recents, enter and other system keys.
+- `clipboard.get` / `clipboard.set`.
+- `trigger.*` watches the phone (a node or window appearing, a pixel
+  or area changing, an app coming to front, a notification, a file)
+  and runs taps and keys at once, with no round trip to you.
+- `system.run` is the app's own shell (no root); `file.*` reads,
+  writes and lists files the app can reach; `code.run` runs Python in
+  the app that can `call` any command, with loops and waits.
+- `device.health`: version, Android, battery, screen, permissions.
+- Commands outside these families are the owner's own.
+- Results carry `duration_ms`.
+
+Limits: screen commands need the screen on and unlocked and the
+accessibility service on; `screen.capture` needs Android 11+; secure
+screens (payments, passwords) capture black and may refuse input; the
+owner's guard may refuse a command, with its reason.
+"""
+
+
 def default_guide() -> str:
     """This platform's own guide (upstream reads data/guide.md)."""
     if host.WINDOWS:
         return check(WINDOWS_GUIDE)
+    if host.ANDROID:
+        return check(ANDROID_GUIDE)
     from musegadget import xsession
     return check(LINUX_DESKTOP_GUIDE if xsession.desktop() else LINUX_GUIDE)
 

@@ -103,9 +103,13 @@ def test_stop_event_ends_between_actions():
     assert runner.run(parse_steps([{"do": "key", "keys": "a", "repeat": 5}]), stop=stop) == 0
 
 
-def test_sequence_needs_windows():
-    with pytest.raises(InputError, match="Windows"):
-        sequence.run_sequence({"steps": [{"do": "key", "keys": "a"}]})
+def test_runner_per_platform(monkeypatch):
+    assert type(sequence.make_runner()) is sequence.Runner
+    monkeypatch.setattr(sequence.host, "WINDOWS", False)
+    from musegadget import xsteps
+    assert isinstance(sequence.make_runner(), xsteps.XRunner)
+    with pytest.raises(InputError, match="observe needs Windows"):
+        sequence.run_sequence({"steps": [{"do": "wait", "ms": 1}], "observe": {"settle_ms": 100}})
 
 
 def test_move_by_step_never_jumps_to_the_match():

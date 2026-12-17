@@ -1,4 +1,4 @@
-# muse-gadget-windows
+# muse-gadget-hub
 
 把 Windows 电脑变成 Muse 的小工具设备：蓝牙配对一次，之后 Muse 通过网络直接在这台电脑上执行 PowerShell 命令、读写文件，和官方 Linux 版 musegadget 一样。
 
@@ -71,7 +71,7 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 - `device.update {check_only?, version?, force?}` 从 GitHub 正式发布的版本更新自己：下载 zip（核对大小和 sha256），先在另一个 Python 里加载一遍，依赖有变就自动装，备份后替换文件，然后重启（自启任务在就用任务拉起，不在就直接启动），断线约半分钟。新版 2 分钟内没连上 Muse，自动恢复备份并启动旧版。不论成败，重连后都会在 Muse 聊天里发一条消息说明；`device.health` 的 `last_update` 也显示。proxy.txt、自定义命令、令牌、模板和流程不动。`check_only=true` 只看有没有新版和更新说明
 - `routine.save {name, steps, description?}` 把一串步骤（同 `input.sequence`，建议带 `expect`）存在电脑上；步骤文字里的 `{{名字}}` 是占位符。`routine.run {name, vars?, observe?}` 在电脑上直接回放，不用问 Muse，返回同 `input.sequence`，外加运行次数；某个 expect 不满足就停下，说明画面变了。`routine.list` 列出已存的（运行次数、上次是否完成），`routine.delete` 删除
 - `code.run {code, timeout_ms?, reset?}` 在守护进程里跑一段 Python（不是沙箱）：`call(命令, 参数...)` 像 Muse 一样调用任意命令（同样过拦截规则），出错抛 `CommandFailed`；`sleep(秒)` 等待；变量在多次调用之间保留，`reset=true` 清空。返回 `print` 的输出 `stdout`、最后一行表达式的值 `value`、`completed`；超过 `timeout_ms`（默认 60 秒，最长 600 秒）在下一行 Python 处停下，失败时松开还按着的修饰键。循环、判断、等待这类要多次来回的事一次做完
-- `trigger.start {when, ..., steps?}` 在电脑上盯着屏幕，条件一满足就在毫秒级执行动作，不用等云端往返：`pixel`（某点变成某颜色，不给颜色就是变了）、`change`（区域画面变化，默认平均差超过 20 才算；开始时和每次触发的动作做完后，等画面静止 0.25 秒再取基准（一直在动最多等 1 秒），动作自己造成、还在渲染的变化不会再触发）、`element`（控件出现）、`window`（窗口出现）、`text`（OCR 读到文字，也认 `rotate`/`vertical`）、`image`（模板图片出现，参数同 `screen.find_image`，默认每 100 毫秒查一次，读屏走 DXGI）；`gone=true` 反过来触发。事件类条件报告两次检查之间发生的所有事，不会漏，每件事都触发（受 `cooldown_ms` 限制）：`process`（按 `exe` 名称，子串或通配符，有进程启动；`gone=true` 是结束）、`file`（`path` 文件夹或单个文件有新增/删除/修改/改名，可加 `recursive`、`pattern`、`events`；系统通知，一次变化太多时报 `overflow`）、`clipboard`（剪贴板变了，带上文字、文件列表或是否图片；`text` 只在包含它时触发）、`foreground`/`shown`（有窗口到前台/新出现，系统事件钩子，可按 `window`、`exe`、`class_name` 过滤，动作作用在窗口中心）。带 `notify`（一段文字）时，每次触发都会以这台设备的名义在 Muse 主聊天里发一条消息（`notify_chat` 给对话 id 就发到那个侧边聊天，`trigger.list` 的 `notify_to` 显示发往哪里），附上触发详情（最多每 5 秒一条，中间没发出去的次数会在下一条里注明），触发器出错停止时也会发；没连上 Muse 时发不出去，`last_error` 会说明。默认每次变成满足时触发一次（`fire=edge`），`fire=level` 满足期间持续触发；不写 x/y 的动作作用在匹配位置。后台运行到 `max_fires`、`duration_ms`（默认 60 秒，最长 1 小时）或 `trigger.stop`；`wait=true` 等结束再返回。`trigger.list` 看检查次数、触发次数、每次检查耗时和最近几次触发（`text` 触发会带上区域里所有识别到的行）；`pixel`/`change` 优先用 DXGI 桌面复制读屏（画面没变时几乎零开销），不可用时自动退回 GDI，`capture` / `capture_note` 字段说明用的哪种及原因；设环境变量 `MUSE_GADGET_CAPTURE=gdi` 可强制 GDI；最多同时 8 个
+- `trigger.start {when, ..., steps?}` 在电脑上盯着屏幕，条件一满足就在毫秒级执行动作，不用等云端往返：`pixel`（某点变成某颜色，不给颜色就是变了）、`change`（区域画面变化，默认平均差超过 20 才算；开始时和每次触发的动作做完后，等画面静止 0.25 秒再取基准（一直在动最多等 1 秒），动作自己造成、还在渲染的变化不会再触发）、`element`（控件出现）、`window`（窗口出现）、`text`（OCR 读到文字，也认 `rotate`/`vertical`）、`image`（模板图片出现，参数同 `screen.find_image`，默认每 100 毫秒查一次，读屏走 DXGI）；`gone=true` 反过来触发。事件类条件报告两次检查之间发生的所有事，不会漏，每件事都触发（受 `cooldown_ms` 限制）：`process`（按 `exe` 名称，子串或通配符，有进程启动；`gone=true` 是结束）、`file`（`path` 文件夹或单个文件有新增/删除/修改/改名，可加 `recursive`、`pattern`、`events`；系统通知，一次变化太多时报 `overflow`）、`clipboard`（剪贴板变了，带上文字、文件列表或是否图片；`text` 只在包含它时触发）、`foreground`/`shown`（有窗口到前台/新出现，系统事件钩子，可按 `window`、`exe`、`class_name` 过滤，动作作用在窗口中心）。带 `notify`（一段文字）时，每次触发都会以这台设备的名义在 Muse 主聊天里发一条消息（`notify_chat` 给对话 id 就发到那个侧边聊天，`trigger.list` 的 `notify_to` 显示发往哪里），附上触发详情（最多每 5 秒一条，中间没发出去的次数会在下一条里注明），触发器出错停止时也会发；没连上 Muse 时发不出去，`last_error` 会说明。默认每次变成满足时触发一次（`fire=edge`），`fire=level` 满足期间持续触发；不写 x/y 的动作作用在匹配位置。后台运行到 `max_fires`、`duration_ms`（默认 60 秒，最长 1 小时）或 `trigger.stop`；`wait=true` 等结束再返回。`trigger.list` 看检查次数、触发次数、每次检查耗时和最近几次触发（`text` 触发会带上区域里所有识别到的行）；`pixel`/`change` 优先用 DXGI 桌面复制读屏（画面没变时几乎零开销），不可用时自动退回 GDI，`capture` / `capture_note` 字段说明用的哪种及原因；设环境变量 `MUSE_GADGET_CAPTURE=gdi` 可强制 GDI。`keep=true` 不限时长，保存在电脑上，守护进程启动时（包括开机自启后）自动接着盯，直到 `trigger.stop` 或到 `max_fires`；暂时启动不了（窗口还没开、锁屏）就每隔 30 秒到 10 分钟重试一次，这期间 `trigger.list` 的 `waiting` 里能看到它；最多同时 8 个
 - `browser.*` 用调试协议（CDP）直接操作 Chrome/Edge 网页，不走无障碍接口。`browser.start` 两种接法：默认用单独的配置目录（状态目录里的 browser-profiles，可多个，登录状态会保留）带调试端口启动浏览器，端口上已有浏览器就直接用（Chrome 136 起默认配置目录不允许开调试端口，所以用单独目录）；`attach=true` 接管你正在用的 Chrome/Edge（你自己的配置和登录状态）：先在浏览器里打开 chrome://inspect/#remote-debugging（Edge 是 edge://inspect/#remote-debugging）开启远程调试（Chrome 144 起），守护进程读浏览器用户数据目录里的 DevToolsActivePort 连上去，浏览器会弹「Allow remote debugging?」，要在 60 秒内点允许，连接期间顶部显示「受自动化软件控制」。守护进程只保持一条连接，所有 browser.* 命令共用，只在浏览器关闭或撤销后的下一条命令才重连（重连又要点一次允许）；之后的命令都用 browser.start 接上的那个浏览器。`browser.tabs` 列出（当前看的标签页排第一）/打开/关闭/切换标签页；`browser.eval` 在页面里执行 JavaScript 并返回结果（Promise 会等）；`browser.navigate` 打开网址或后退/前进/刷新，等到新页面加载完；`browser.input` 发可信的鼠标键盘事件（click/double/right/hover/type/keys/scroll），浏览器在后台、被挡住都能用，按选择器（CSS、`//` XPath、`text=` 按文字）找元素时会等它出现、滚到中间、位置稳定，被别的元素挡住就报出挡住的是谁（`force=true` 照点），输入后读回核对，点击打开了新页面或弹框会在返回里说明；`browser.screenshot` 截标签页（后台也行）；页面弹出 alert/confirm/prompt 时其他命令会报告，用 `browser.dialog` 回答。只连本机 127.0.0.1，不走系统代理，不允许网页连调试端口
 - `device.health` 查看主机名、系统版本、内存、磁盘，守护进程是否以管理员身份运行（`elevated`，为 true 才能操作管理员窗口），会话（`session`：本机控制台 console / 系统远程桌面 rdp / 其他，是否断开、是否锁屏，截图黑屏或输入无效时 `note` 说明原因），DPI 缩放（`dpi`），无障碍接口看到的顶层窗口数（`uia`），以及是否在防止息屏（`keep_awake`）
 - `device.guide` 除了说明文字，还现场附带 `capabilities`：本地时间、是否管理员、会话状态、各显示器的位置和缩放、前台窗口、前台窗口的输入语言和输入法是否打开/是否中文模式、已装的 OCR 语言、正在运行的触发器数。每次调用现读，读不到的项不写
@@ -133,6 +133,15 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 - 状态目录 `/var/lib/muse-gadget`（只有 root 能读，`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。
 - 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（`--hci 1` 选第二块蓝牙），再 `sudo .venv/bin/python windaemon.py`。
 
+## 安卓手机
+
+把一台安卓手机（7.0 以上，免 root）变成 Muse 能控制的设备：读屏幕控件、点击、滑动、输入、截图（11 以上）、打开 App、剪贴板、`file.*`、`code.run`、触发器（控件、窗口、像素、区域变化、切到前台、来通知、文件），多账号和代理同电脑版。
+
+- 安装：从 Release 下载 `muse-gadget-android.apk` 装上。以后新版直接覆盖安装。
+- 打开 App 按顺序：1 权限（开启无障碍服务「Muse Gadget」，电池设为不受限制，可选所有文件访问、通知）；2 填 SDK 令牌并保存（加第二个账号时先填账号名）；3 开始配对，用另一台手机的 Muse App 添加设备，点出现的 MuseGadget-xxxxxx；4 点「启动」。之后开机自动上线。
+- 配对需要手机有真蓝牙（模拟器、云手机配不了）。
+- 无障碍服务被系统关掉时，读界面和点击会失败，重新打开即可。
+
 ## VPS / 没蓝牙的机器
 
 推荐 USB 蓝牙适配器透传到 VPS（如云电脑软件的 USB 重定向），在 VPS 里 Zadig 换 WinUSB 后按上面直接配对。
@@ -164,7 +173,7 @@ Apache-2.0。`musegadget/` 移植自 facebookincubator/muse-gadget-sdk，见 LIC
 
 ---
 
-# muse-gadget-windows (English)
+# muse-gadget-hub (English)
 
 Turn a Windows PC into a Muse gadget: pair once over Bluetooth, then
 Muse runs PowerShell commands and file operations on it over the
@@ -296,7 +305,10 @@ PowerShell). `device.guide` describes them to Muse.
   within milliseconds when it holds (edge or level, `max_fires`,
   `duration_ms`, `wait`); up to 8 at once; `notify` sends Muse a chat
   message from this device on each fire (at most every 5 s) and if it fails,
-  to the main chat or to the side chat `notify_chat` names
+  to the main chat or to the side chat `notify_chat` names; `keep=true` has
+  no time limit, is saved on the PC and starts again with the daemon (and after
+  a reboot) until `trigger.stop` or `max_fires`; while it cannot start it is
+  retried every 30 s up to 10 min and `trigger.list` shows it under `waiting`
 - UI Automation: `ui.windows`, `ui.window` (focus, minimize,
   maximize, restore, close, move, topmost), `ui.tree` / `ui.find`
   (fetched in one cached UIA call; each element has a short `ref` and
@@ -356,6 +368,15 @@ The same package; the program tells the system apart by itself. On Linux `system
 - Runs as root like the official gadget; the menu raises itself with sudo: `bash muse-gadget.sh` — 1 pair (the adapter is borrowed from BlueZ through the kernel's HCI user channel and handed back after, no driver swap), 2 run in the foreground, 3 autostart (systemd system service, runs at boot without a login), 4 remove it, 5 toggle the daemon, 6 log, 7 drop-in folder, 8 pair another account, 9 primary account. The first run makes `.venv` in the program folder.
 - State dir `/var/lib/muse-gadget` (root only; `MUSEGADGET_STATE_DIR` moves it), log `windaemon.log` there.
 - Without the menu: `sudo .venv/bin/python winpair.py --random-addr` (`--hci 1` for a second adapter), then `sudo .venv/bin/python windaemon.py`.
+
+## Android phone
+
+Turns an Android phone (7.0+, no root) into a device Muse controls: read the UI, tap, swipe, type, screenshots (11+), open apps, clipboard, `file.*`, `code.run`, triggers (element, window, pixel, change, foreground, notification, file); several accounts and the proxy pool as on the PC.
+
+- Install `muse-gadget-android.apk` from the Release; later versions install over it.
+- In the app, in order: 1 permissions (turn on the "Muse Gadget" accessibility service, battery unrestricted, optional all-files access and notifications); 2 save the SDK token (fill an account name first for an extra account); 3 start pairing and add the device from the Muse app on another phone; 4 tap Start. It comes back online after a reboot.
+- Pairing needs real Bluetooth (emulators and cloud phones cannot pair).
+- If the system turns the accessibility service off, UI reading and taps fail until it is turned back on.
 
 ## VPS / no Bluetooth
 

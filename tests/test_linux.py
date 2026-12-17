@@ -16,8 +16,12 @@ def test_linux_registers_no_desktop_commands():
     specs = Executor(windows=False, desktop=False).specs(node_id="gadget-abcdef", display_name="box")
     assert {"system.run", "file.read", "file.write", "file.list", "device.health",
             "device.update", "code.run"} <= set(specs)
-    assert not [n for n in specs if n.split(".")[0] in ("ui", "screen", "input", "trigger",
+    assert not [n for n in specs if n.split(".")[0] in ("ui", "screen", "input",
                                                         "routine", "browser")]
+    # process/file triggers need no desktop; no Windows-only condition is offered.
+    assert {"trigger.start", "trigger.list", "trigger.stop"} <= set(specs)
+    start = specs["trigger.start"]
+    assert "element" not in start["description"] and "automation_id" not in start["optional"]
     assert "bash" in specs["system.run"]["description"]
     assert "Windows" not in specs["file.read"]["required"]["path"]["description"]
 
@@ -54,8 +58,9 @@ def test_linux_health(tmp_path):
 def test_linux_desktop_registers_x_commands():
     specs = Executor(windows=False, desktop=True).specs(node_id="gadget-abcdef", display_name="box")
     assert {"ui.windows", "ui.window", "screen.capture", "input.mouse", "input.keyboard",
-            "system.run", "code.run"} <= set(specs)
-    assert not [n for n in specs if n.split(".")[0] in ("trigger", "routine", "browser")]
+            "input.sequence", "trigger.start", "system.run", "code.run"} <= set(specs)
+    assert not [n for n in specs if n.split(".")[0] in ("routine", "browser")]
+    assert "observe" not in specs["input.sequence"]["optional"]
     assert "ui.tree" not in specs and "SendInput" not in specs["input.mouse"]["description"]
 
 

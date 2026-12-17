@@ -36,8 +36,9 @@ from musegadget import __version__, config, network
 
 log = logging.getLogger(__name__)
 
-REPO = os.environ.get("MUSE_GADGET_UPDATE_REPO", "caichengle666/muse-gadget-windows")
-ASSET = "muse-gadget-windows.zip"
+REPO = os.environ.get("MUSE_GADGET_UPDATE_REPO", "caichengle666/muse-gadget-hub")
+ASSET = "muse-gadget-hub.zip"
+ASSETS = (ASSET, "muse-gadget-windows.zip")  # old name, kept for releases made before the rename
 API = "https://api.github.com/repos/{repo}/releases/{which}"
 STATE_FILE = "update.json"
 WORK_DIR = "update"
@@ -93,7 +94,7 @@ def version_tuple(text: str) -> tuple[int, ...]:
 
 def _get(url: str, accept: str = "application/vnd.github+json"):
     request = urllib.request.Request(url, headers={
-        "Accept": accept, "User-Agent": f"muse-gadget-windows/{__version__}"})
+        "Accept": accept, "User-Agent": f"muse-gadget-hub/{__version__}"})
     return network.opener().open(request, timeout=HTTP_TIMEOUT_S)
 
 
@@ -108,7 +109,8 @@ def fetch_release(version: str | None = None, get=_get) -> dict:
         raise UpdateError(f"GitHub answered {exc.code} for {REPO}") from None
     except (OSError, ValueError) as exc:
         raise UpdateError(f"could not reach GitHub: {exc}") from None
-    asset = next((a for a in release.get("assets") or [] if a.get("name") == ASSET), None)
+    by_name = {a.get("name"): a for a in release.get("assets") or []}
+    asset = next((by_name[n] for n in ASSETS if n in by_name), None)
     if asset is None:
         raise UpdateError(f"release {release.get('tag_name')} has no {ASSET}")
     return {"tag": release.get("tag_name") or "", "name": release.get("name") or "",

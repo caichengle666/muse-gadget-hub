@@ -32,7 +32,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from musegadget import (__version__, capabilities, commands, config, control, host,  # noqa: E402
+from musegadget import (__version__, capabilities, commands, config, control, host, kept,  # noqa: E402
                         guard, identity, network, session, triggers, updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
@@ -154,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     # idle lock after it) blacks out captures and blocks input. Set to 0 to allow.
     if session.keep_awake_wanted() and session.keep_awake():
         log.info("keeping the display awake (%s=0 to allow sleep)", session.KEEP_AWAKE_ENV)
+    kept.restore()              # trigger.start keep=true ones from last time
     try:
         asyncio.run(_run_all(services, None if args.primary else (state, names)))
     except KeyboardInterrupt:

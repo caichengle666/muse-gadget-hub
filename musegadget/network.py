@@ -298,7 +298,9 @@ class _TunnelHTTPSHandler(urllib.request.HTTPSHandler):
 
 def opener(context: ssl.SSLContext | None = None, *handlers) -> urllib.request.OpenerDirector:
     """urllib's opener for the proxy in use. Build a new one after ``generation()`` changes."""
-    context = context or ssl.create_default_context()
+    if context is None:
+        from musegadget import tls
+        context = tls.client_context()
     url = current()
     if url.startswith("https://"):
         proxies = urllib.request.ProxyHandler({"https": url})

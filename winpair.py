@@ -30,8 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gatt import MG_CONTROL_UUID, build_database          # noqa: E402
 from hci_transport import HciTransport, TcpHciDevice, open_device, open_device_auto  # noqa: E402
 from token_wizard import ensure_sdk_token       # noqa: E402
-from musegadget import __version__, config, identity, muse_api, network  # noqa: E402
-from musegadget.ble_setup import Credentials, ProvisionFailed, SetupController  # noqa: E402
+from musegadget import __version__, config, identity, network, provision  # noqa: E402
+from musegadget.ble_setup import SetupController  # noqa: E402
 from musegadget.pairing import PairingSession             # noqa: E402
 
 SETUP_WINDOW_S = 600
@@ -86,56 +86,17 @@ def reconcile_identity(state: Path, bd_addr: str) -> identity.Identity:
 
 
 def random_identity(state: Path) -> identity.Identity:
-    """Fresh random identity, like official Linux musegadget.
-
-    identity.py: the identity is a random locally administered MAC, not
-    read from a network interface; name suffix and node id derive from
-    it, unrelated to the Bluetooth BD address. A paired state aborts:
-    its tokens were issued for the existing node id.
-    """
-    if config.load_json(config.PAIRING_FILE, state):
-        raise SystemExit(
-            f"state dir {state} already holds a pairing; --random-identity "
-            "would orphan its tokens. Move the state dir aside to pair as "
-            "a new device.")
-    mac = identity.generate_mac()
-    config.save_json(config.IDENTITY_FILE, {"mac": mac}, state)
-    log(f"random identity {mac} (official Linux style, unrelated to BD address)")
-    return identity.load_or_create(state)
+    """Fresh random identity, like official Linux musegadget (unrelated to
+    the Bluetooth BD address); a paired state aborts."""
+    try:
+        ident = provision.random_identity(state)
+    except provision.AlreadyPaired as exc:
+        raise SystemExit(str(exc)) from None
+    log(f"random identity {ident.mac} (official Linux style, unrelated to BD address)")
+    return ident
 
 
-def verify_and_save(credentials: Credentials, commit, node_id: str,
-                    sdk_token: str | None, state: Path) -> None:
-    """pair.py's _verify_and_save, writing into the Windows state dir."""
-    api_url = credentials.api_url if credentials.api_url.startswith("https://") else ""
-    api_url_v2 = credentials.api_url_v2 if credentials.api_url_v2.startswith("https://") else ""
-    vms, status = muse_api.fetch_vms_with_status(
-        credentials.access_token, muse_api.api_root(api_url_v2))
-    if not vms:
-        log(f"device token check failed (HTTP {status}, {len(vms)} VMs)")
-        raise ProvisionFailed("auth_failed")
-    record = {
-        "access_token": credentials.access_token,
-        "refresh_token": credentials.refresh_token,
-        "token_type": "device",
-        "username": credentials.username,
-        "api_url": api_url,
-        "api_url_v2": api_url_v2,
-        "noise_host": credentials.noise_host,
-        "access_token_saved_at": int(time.time()),
-        "sdk_token_hint": config.sdk_token_hint(sdk_token),
-        "node_id": node_id,
-    }
-    if credentials.preferred_vm_id:
-        record["preferred_vm_id"] = credentials.preferred_vm_id
-
-    def save() -> bool:
-        config.save_pairing(record, state)
-        return True
-
-    if not commit(save):
-        raise ProvisionFailed("error_storage")
-    log(f"pairing saved for {node_id} ({len(vms)} VM(s) verified)")
+verify_and_save = provision.verify_and_save
 
 
 def parse_host_port(text: str) -> tuple[str, int] | None:
@@ -145,11 +106,6 @@ def parse_host_port(text: str) -> tuple[str, int] | None:
     if not host or not port.isdigit() or not 0 < int(port) < 65536:
         return None
     return host, int(port)
-
-
-class _Network:
-    is_online = staticmethod(network.is_online)
-    current_connection_entry = staticmethod(network.current_connection_entry)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -378,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         identity=ident,
         version=fw_version,
         transport=transport,
-        network=_Network(),
+        network=provision.Network(),
         provision=lambda creds, commit: verify_and_save(
             creds, commit, ident.setup_node_id, sdk_token, state),
         on_complete=completed.set,

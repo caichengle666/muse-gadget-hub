@@ -146,6 +146,21 @@ def connect():
         raise XError("could not open the X desktop: " + "; ".join(errors)[:400])
 
 
+def open_private():
+    """A connection of the caller's own, to the same desktop: a trigger
+    checks every few ms, and must neither wait behind a command nor make
+    one wait. The caller closes it."""
+    with _lock:
+        connect()
+        display = _where["display"]
+    try:
+        from Xlib import display as xdisplay
+        return xdisplay.Display(display)
+    except Exception as exc:  # Xlib raises several unrelated types
+        drop()
+        raise XError(f"could not open the X desktop {display}: {exc}") from None
+
+
 def drop() -> None:
     """Forget the connection after an error, so the next command finds it again."""
     global _conn
