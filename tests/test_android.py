@@ -1,5 +1,6 @@
 """Android: the command set, the bridge, the commands' checks, pairing and accounts."""
 import base64
+import json
 
 import pytest
 
@@ -190,6 +191,21 @@ def test_accounts_tokens_and_forget(state):
     config.save_json(config.PAIRING_FILE, {"access_token": "a"}, state)
     assert droidapp.forget("") == {"forgotten": True}
     assert config.load_json(config.PAIRING_FILE, state) is None
+
+
+def test_import_file_takes_token_and_pairing(state):
+    state.mkdir()
+    droidapp.setup(str(state))
+    record = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1,
+              "node_id": "gadget-928b24", "pairing_id": "p1"}
+    assert "error" in droidapp.import_file("", "hello")
+    assert "error" in droidapp.import_file("", json.dumps({"access_token": "a"}))
+    assert droidapp.import_file("", "\ufeff" + TOKEN + "\r\n") == {"imported": "token"}
+    assert droidapp.import_file("", json.dumps(record)) == {"imported": "pairing", "node_id": "gadget-928b24"}
+    assert config.load_json(config.PAIRING_FILE, state) == record
+    assert droidapp.import_file("", json.dumps(record))["imported"] == "pairing"   # the same one again
+    assert droidapp.import_file("", json.dumps({**record, "pairing_id": "p2"})) == {"error": "already paired"}
+    assert droidapp.accounts()[0]["sdk_token"] is True
 
 
 def test_pair_start_needs_token_and_runs_setup(state, bridge):

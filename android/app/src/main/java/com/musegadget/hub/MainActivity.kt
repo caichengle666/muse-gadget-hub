@@ -29,6 +29,7 @@ import java.io.File
 
 /** One screen: status and go online, permissions, the SDK token, pairing, the log. */
 class MainActivity : Activity() {
+    private companion object { const val IMPORT_REQUEST = 7 }
     private val main = Handler(Looper.getMainLooper())
     private val ui = Ui(this)
     private lateinit var pill: TextView
@@ -110,7 +111,16 @@ class MainActivity : Activity() {
         pairButtons.addView(ui.secondary("停止") { stopPairing("已停止") },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.6f).apply { marginStart = ui.dp(10) })
         ui.add(pair, pairButtons, 12)
+        ui.add(pair, ui.secondary("导入电脑上的配对文件") {
+            // pairing.json and sdk_token from the PC's state folder; several at once.
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }, IMPORT_REQUEST)
+        }, 10)
+        ui.add(pair, ui.text("电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget），选 pairing.json 和 sdk_token。" +
+            "导入后电脑那边要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
         ui.add(pair, ui.flat("忘记这个账号的配对", Palette.BAD) {
+
             Py.call("forget", account.text.toString().trim())
             toast("已忘记，可以重新配对")
         }, 6)
@@ -390,6 +400,44 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startPairing()
+    }
+
+    @Deprecated("Activity result API needs AndroidX; this app has none")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != IMPORT_REQUEST || resultCode != RESULT_OK || data == null) return
+        val uris = data.clipData?.let { c -> (0 until c.itemCount).map { c.getItemAt(it).uri } } ?: listOfNotNull(data.data)
+        val acct = account.text.toString().trim()
+        var gotPairing = false; var gotToken = false
+        val problems = mutableListOf<String>()
+        for (uri in uris) {
+            val r = try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readNBytesCompat(65536) } ?: ByteArray(0)
+                Py.call("import_file", acct, String(bytes, Charsets.UTF_8))
+            } catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
+            when (r.optString("imported")) {
+                "pairing" -> gotPairing = true
+                "token" -> gotToken = true
+                else -> problems += when (val e = r.optString("error")) {
+                    "already paired" -> "这个账号已有别的配对，先点“忘记这个账号的配对”"
+                    "not a pairing.json or SDK token file" -> "有文件不是 pairing.json 或 sdk_token"
+                    else -> e
+                }
+            }
+        }
+        val done = listOfNotNull("配对".takeIf { gotPairing }, "令牌".takeIf { gotToken }).joinToString("和")
+        toast((if (done.isNotEmpty()) "已导入$done。" else "") + problems.distinct().joinToString("；"))
+        if (gotPairing || gotToken) {
+            if (Prefs.wantRunning(this)) DaemonService.stop(this)
+            main.postDelayed({ DaemonService.start(this); refresh() }, 1500)
+        }
+        refresh()
+    }
+
+    private fun java.io.InputStream.readNBytesCompat(max: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192)
+        while (out.size() < max) { val n = read(buf, 0, minOf(buf.size, max - out.size())); if (n < 0) break; out.write(buf, 0, n) }
+        return out.toByteArray()
     }
 
     override fun onDestroy() {

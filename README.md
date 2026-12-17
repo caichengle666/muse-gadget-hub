@@ -141,7 +141,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 - 安装：从 Release 下载 `muse-gadget-android.apk` 装上。以后新版直接覆盖安装。
 - 打开 App 按顺序：1 权限（开启无障碍服务「Muse Gadget」，电池设为不受限制，可选所有文件访问、通知）；2 填 SDK 令牌并保存（加第二个账号时先填账号名）；3 开始配对，用另一台手机的 Muse App 添加设备，点出现的 MuseGadget-xxxxxx；4 点「启动」。之后开机自动上线。
-- 配对需要手机有真蓝牙（模拟器、云手机配不了）。
+- 配对需要手机有真蓝牙（模拟器、云手机配不了）。没蓝牙或想搬过来：在配对卡片点「导入电脑上的配对文件」，选电脑状态目录里的 `pairing.json` 和 `sdk_token`，导入后自动上线。同一份配对只能一台在线，电脑那边要停掉。
 - 无障碍服务被系统关掉时，读界面和点击会失败，重新打开即可。
 
 ## VPS / 没蓝牙的机器
@@ -383,7 +383,7 @@ Turns an Android phone (7.0+, no root) into a device Muse controls: read the UI,
 
 - Install `muse-gadget-android.apk` from the Release; later versions install over it.
 - In the app, in order: 1 permissions (turn on the "Muse Gadget" accessibility service, battery unrestricted, optional all-files access and notifications); 2 save the SDK token (fill an account name first for an extra account); 3 start pairing and add the device from the Muse app on another phone; 4 tap Start. It comes back online after a reboot.
-- Pairing needs real Bluetooth (emulators and cloud phones cannot pair).
+- Pairing needs real Bluetooth (emulators and cloud phones cannot pair). To move a pairing over instead, tap "import pairing files" and pick `pairing.json` and `sdk_token` from the PC's state folder; it goes online after import. One pairing runs on one device at a time, so stop the PC.
 - If the system turns the accessibility service off, UI reading and taps fail until it is turned back on.
 
 ## VPS / no Bluetooth

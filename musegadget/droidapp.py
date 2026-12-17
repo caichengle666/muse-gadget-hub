@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import logging.handlers
 import os
@@ -93,6 +94,33 @@ def save_token(account: str, token: str) -> dict:
     except (OSError, ValueError) as exc:
         return {"error": str(exc)}
     return {"saved": True}
+
+
+def import_file(account: str, text: str) -> dict:
+    """Take one file copied from another device: an SDK token or a pairing.json.
+    A pairing moves with its owner, so it stops working where it came from."""
+    from token_wizard import save_token as save, valid_token
+    text = (text or "").lstrip("\ufeff").strip()
+    directory = _account_dir(account)
+    try:
+        if valid_token(text):
+            save(directory, text)
+            return {"imported": "token"}
+        try:
+            record = json.loads(text)
+        except ValueError:
+            record = None
+        if config.pairing_problem(record) is not None:
+            return {"error": "not a pairing.json or SDK token file"}
+        with config.owner_lock(directory):
+            saved = config.load_json(config.PAIRING_FILE, directory)
+            if (config.pairing_problem(saved) is None
+                    and config.pairing_owner(saved) != config.pairing_owner(record)):
+                return {"error": "already paired"}
+            config.save_json(config.PAIRING_FILE, record, directory)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    return {"imported": "pairing", "node_id": record["node_id"]}
 
 
 def forget(account: str) -> dict:
