@@ -261,6 +261,8 @@ def run(display_name: str) -> dict:
     primary = primary if primary in names else names[0]
     executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
                         guard=guard.load(state), windows=False, android=True)
+    names = config.device_names(state)
+    names.setdefault("display_name", display_name)
     services = []
     for name, directory in paired:
         control.register(name, primary=name == primary)
@@ -269,7 +271,7 @@ def run(display_name: str) -> dict:
         except ValueError:
             token = None
         services.append(Service(identity=identity.load_or_create(directory), executor=executor,
-                                sdk_token=token, display_name=display_name,
+                                sdk_token=token, **names,
                                 guide_capabilities=capabilities.read, account=name,
                                 directory=directory))
     log.info("musegadget (android) %s: %s", __version__, ", ".join(names))
@@ -303,6 +305,23 @@ def stop() -> None:
 def running() -> bool:
     with _lock:
         return bool(_run)
+
+
+def device() -> dict:
+    """The names Muse shows for this phone: the owner's, and the defaults."""
+    from musegadget.link_client import DEFAULT_MODEL_ID, DEFAULT_MODEL_NAME
+    return {"saved": config.device_names(), "model_id": DEFAULT_MODEL_ID, "model_name": DEFAULT_MODEL_NAME}
+
+
+def save_device(display_name: str = "", model_id: str = "", model_name: str = "") -> dict:
+    """Save the owner's names (empty = default); they apply the next time it goes online."""
+    try:
+        names = config.check_device({"display_name": display_name, "model_id": model_id,
+                                     "model_name": model_name})
+        config.save_json(config.DEVICE_FILE, names)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    return {"saved": names}
 
 
 def status() -> dict:

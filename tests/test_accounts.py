@@ -284,3 +284,18 @@ def test_primary_file_change_applies_without_restart(state, monkeypatch):
 
     state.mkdir(parents=True, exist_ok=True)
     asyncio.run(body())
+
+
+def test_device_names_saved_checked_and_defaulted(tmp_path):
+    assert config.device_names(tmp_path) == {}
+    names = config.check_device({"display_name": " 客厅手机 ", "model_id": "my-phone", "model_name": "",
+                                 "other": "x"})
+    assert names == {"display_name": "客厅手机", "model_id": "my-phone"}
+    config.save_json(config.DEVICE_FILE, names, tmp_path)
+    assert config.device_names(tmp_path) == names
+    for bad in ({"model_id": "My Phone"}, {"model_name": "手机"}, {"display_name": "x" * 65},
+                {"display_name": "a\nb"}):
+        with pytest.raises(ValueError):
+            config.check_device(bad)
+    config.save_json(config.DEVICE_FILE, {"model_id": "Bad Id"}, tmp_path)
+    assert config.device_names(tmp_path) == {}

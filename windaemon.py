@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
                          "to this script, then $https_proxy)")
     ap.add_argument("--name", default="",
                     help="display name registered with Muse "
-                         "(default: computer name)")
+                         "(default: display_name in device.json, then the computer name)")
     ap.add_argument("--state-dir", default="",
                     help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin, "
                          "/var/lib/muse-gadget on Linux, or $MUSEGADGET_STATE_DIR)")
@@ -134,6 +134,10 @@ def main(argv: list[str] | None = None) -> int:
              "PowerShell" if host.WINDOWS else "bash")
     executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
                         guard=guard.load(state))
+    names = config.device_names(state)
+    if args.name:
+        names["display_name"] = args.name
+    names.setdefault("display_name", socket.gethostname())
     services = []
     for name, directory in paired:
         sdk_token = _sdk_token(name, directory, args)
@@ -145,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             identity=ident,
             executor=executor,
             sdk_token=sdk_token,
-            display_name=args.name or socket.gethostname(),
+            **names,
             guide_capabilities=capabilities.read,
             account=name,
             directory=directory,

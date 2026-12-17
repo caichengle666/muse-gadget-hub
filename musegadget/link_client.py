@@ -48,7 +48,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Sequence
 from urllib.parse import quote
 
-from musegadget import device_guide, network, tls
+from musegadget import device_guide, host, network, tls
 from musegadget.muse_api import MAX_REDIRECTS, same_origin, user_agent
 from musegadget.noise import Header, NoiseTransport, NoiseXXInitiator
 from musegadget.streaming import MAX_BUFFER_BYTES, MAX_BUFFER_CHUNKS, StreamingRequest
@@ -86,8 +86,11 @@ REQUEST_CHUNK_BYTES = 16 * 1024
 MAX_INLINE_REQUEST_BYTES = 64 * 1024
 # Matches JavaScript's encodeURIComponent, as the firmware does.
 _URI_COMPONENT_SAFE = "-_.!~*'()"
-DEFAULT_MODEL_ID = "muse-gadget-windows"
-DEFAULT_MODEL_NAME = "Windows PC"
+# This platform's model, unless the owner names it in device.json.
+DEFAULT_MODEL_ID, DEFAULT_MODEL_NAME = (
+    ("muse-gadget-windows", "Windows PC") if host.WINDOWS
+    else ("muse-gadget-android", "Android phone") if host.ANDROID
+    else ("muse-gadget-linux", "Linux PC"))
 MAX_MODEL_NAME_BYTES = 128
 _MODEL_ID = re.compile(r"[a-z0-9-]{1,64}")
 # Printable ASCII without " or \, so link.register never escapes it.

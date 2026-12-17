@@ -84,7 +84,7 @@ class DaemonService : Service() {
         else @Suppress("DEPRECATION") Notification.Builder(this)
         val notification = builder.setContentTitle("Muse Gadget 在线")
             .setContentText("你的 Muse 可以操作这台手机")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_muse)
             .setContentIntent(open).setOngoing(true).build()
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)

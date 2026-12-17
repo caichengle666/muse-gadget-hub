@@ -1,6 +1,6 @@
 ﻿<#
   Muse Gadget Windows 菜单：配对、启动、开机自启、停止、日志、保持远程桌面活动。
-  由 Muse-Gadget.bat 调用；Muse-Gadget.ps1 <1-10> 直接执行某一项。
+  由 Muse-Gadget.bat 调用；Muse-Gadget.ps1 <1-13> 直接执行某一项。
   本文件须为 UTF-8 带 BOM（Windows PowerShell 5.1 才能正确读中文）。
 #>
 param([string]$Item = "")
@@ -140,6 +140,34 @@ function Connect-Console {
     if ($LASTEXITCODE -ne 0) { Write-Host "tscon 失败（代码 $LASTEXITCODE），需要以管理员运行。" -ForegroundColor Red }
 }
 
+# Only the names Muse shows (device.json); the computer's own name is not touched.
+function Set-DeviceNames {
+    $file = Join-Path $StateDir "device.json"
+    $now = @{}
+    if (Test-Path $file) {
+        try { (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties |
+              ForEach-Object { $now[$_.Name] = [string]$_.Value } } catch {}
+    }
+    Write-Host "只改 Muse 里显示的名字，不改电脑系统的名字。直接回车 = 不变，输入 - = 恢复默认。"
+    $fields = @(
+        @("display_name", "显示名称（中文可以，最多 64 字）", $env:COMPUTERNAME, '^[^\x00-\x1f]{1,64}$'),
+        @("model_id", "型号 ID（小写字母、数字、-）", "muse-gadget-windows", '^[a-z0-9-]{1,64}$'),
+        @("model_name", "型号名称（只能英文，不能有引号和反斜杠）", "Windows PC", '^[ !#-\[\]-~]{1,128}$'))
+    foreach ($f in $fields) {
+        $shown = if ($now[$f[0]]) { $now[$f[0]] } else { "$($f[2])（默认）" }
+        $v = (Read-Host "$($f[1])，现在是 $shown").Trim()
+        if ($v -eq "-") { $now.Remove($f[0]) }
+        elseif ($v) {
+            if ($v -cnotmatch $f[3]) { Write-Host "格式不对，没保存。" -ForegroundColor Red; return }
+            $now[$f[0]] = $v
+        }
+    }
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    [IO.File]::WriteAllText($file, ($now | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
+    $hint = if (Test-Running) { "选 7 停止再选 7 开启后生效。" } else { "下次启动生效。" }
+    Write-Host "已保存。$hint" -ForegroundColor Green
+}
+
 function Invoke-Item([string]$Number) {
     switch ($Number) {
         "1" {
@@ -218,6 +246,7 @@ function Invoke-Item([string]$Number) {
             Set-Content -LiteralPath $file -Value $names[$n - 1] -Encoding UTF8
             Write-Host "主账号改成 $($names[$n - 1])，守护进程在运行的话几秒内生效，不用重启。" -ForegroundColor Green
         }
+        "13" { Set-DeviceNames }
         default { Write-Host "没有这个选项。" }
     }
 }
@@ -247,6 +276,7 @@ while ($true) {
     Write-Host " 10  打开自定义命令文件夹"
     Write-Host " 11  再配对一个 Muse 账号（多账号控制这台电脑）"
     Write-Host " 12  设定主账号（多账号时，它随时能拿到控制权）"
+    Write-Host " 13  改 Muse 里显示的设备名称（不改系统机器名）"
     Write-Host "  0  退出"
     Write-Host ""
     $pick = (Read-Host "请输入数字后回车").Trim()

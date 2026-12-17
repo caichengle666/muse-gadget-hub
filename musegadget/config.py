@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -42,6 +43,7 @@ OWNED_MARK_FILE = ".musegadget-state"
 # More Muse accounts on this PC: one folder each under <state>/accounts.
 ACCOUNTS_DIR = "accounts"
 MAIN_ACCOUNT = "main"
+DEVICE_FILE = "device.json"      # the owner's names for this device, shared by every account
 PRIMARY_FILE = "primary.txt"     # the owner's choice of primary account, one name
 _ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 CUSTOM_SERVER_HOSTS_ENV = "MUSEGADGET_CUSTOM_SERVER_HOSTS"
@@ -285,3 +287,29 @@ def forget_owner(directory: Path | None = None, *, pairing: dict | None = None) 
                     entry.unlink()
         delete_json(PAIRING_FILE, directory)
     return True
+
+
+DEVICE_KEYS = ("display_name", "model_id", "model_name")
+MAX_DISPLAY_NAME = 64
+
+
+def check_device(names: dict) -> dict:
+    """The owner's device names, trimmed; ValueError for one Muse would refuse.
+    Empty values are dropped (the platform default applies)."""
+    from musegadget.link_client import DEFAULT_MODEL_ID, DEFAULT_MODEL_NAME, check_model
+    out = {k: v.strip() for k, v in names.items()
+           if k in DEVICE_KEYS and isinstance(v, str) and v.strip()}
+    name = out.get("display_name", "")
+    if len(name) > MAX_DISPLAY_NAME or any(ord(ch) < 32 for ch in name):
+        raise ValueError(f"display_name must be 1 to {MAX_DISPLAY_NAME} characters without control characters")
+    check_model(out.get("model_id", DEFAULT_MODEL_ID), out.get("model_name", DEFAULT_MODEL_NAME), None)
+    return out
+
+
+def device_names(root: Path | None = None) -> dict:
+    """device.json's names as Service keyword arguments; {} when missing or invalid."""
+    try:
+        return check_device(load_json(DEVICE_FILE, root) or {})
+    except ValueError as exc:
+        logging.getLogger(__name__).warning("%s ignored: %s", DEVICE_FILE, exc)
+        return {}

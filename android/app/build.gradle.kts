@@ -16,7 +16,8 @@ android {
         minSdk = 24
         targetSdk = 35
         versionName = pkgVersion
-        versionCode = pkgVersion.split(".").fold(0) { acc, part -> acc * 100 + part.toInt() }
+        // Two spare digits (0.2.3 -> 20300) so a rebuild can always be installed over an older one.
+        versionCode = pkgVersion.split(".").fold(0) { acc, part -> acc * 100 + part.toInt() } * 100
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     // Release signing key from ~/.gradle/gradle.properties (or -P): museKeystore,

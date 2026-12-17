@@ -50,6 +50,8 @@ python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:
 ```
 或用 `Muse-Gadget.bat` 菜单：2 启动、3 以管理员启动、4/5 安装普通/管理员开机自启（5 推荐，弹一次 UAC，之后可控制管理员窗口）、6 卸载自启、7 开关守护（在跑就停，没跑就后台启动，装了自启按自启权限开）、8 看最近日志、9 断开系统远程桌面但保持桌面活动。启动或装自启前会先停掉已在运行的守护，避免两个抢同一身份。也可 `Muse-Gadget.bat 5` 直接执行某一项（菜单本体在 `Muse-Gadget.ps1`，bat 只负责启动它）。看到 `registered with the Muse` 设备上线。配对后不用蓝牙，驱动可恢复：设备管理器卸载蓝牙设备、勾选删除驱动、重启，Windows 自动装回原驱动。
 
+Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"display_name": "书房电脑", "model_id": "my-pc", "model_name": "Study PC"}`，重启生效。`display_name` 最多 64 字（`--name` 优先，默认电脑名）；`model_id` 只能小写字母、数字和 `-`；`model_name` 只能英文字符。不写的用默认值（Windows PC / Linux PC / Android phone）。Windows 菜单 13 可以直接改（不改系统机器名），安卓在 App 里改。
+
 ## 命令
 
 设计原则：只提供通用能力，怎么用由 Muse 自己判断。启动程序、进程、剪贴板、文件管理等用 `system.run` 的 PowerShell 就能做，不另做专用命令。说明里只告诉 Muse 三条路的优先级：命令（`system.run`/`file.*`）> 无障碍（`ui.*`）> 截图（`screen.ocr`、像素、坐标），怎么选由它自己判断。`device.guide` 和各命令说明只写有什么、优先级和限制，不写内部机制和用法建议；重试、找回、校验、节奏这些健壮性做在代码里，结果直接体现在返回值上。Muse 随时可以调用 `device.guide` 查看下面这些。
@@ -240,6 +242,12 @@ in the background, at the autostart task's privilege if installed), 8 recent log
 `Muse-Gadget.bat 5` runs an item directly. Bluetooth is not needed after pairing;
 restore the original driver via Device Manager (uninstall device,
 delete driver, reboot).
+
+Names Muse shows: `device.json` in the state folder, e.g.
+`{"display_name": "Study PC", "model_id": "my-pc", "model_name": "Study PC"}`, read at start.
+`display_name` up to 64 characters (`--name` wins; default the computer name); `model_id`
+lowercase letters, digits and `-`; `model_name` printable ASCII. Missing keys keep the
+defaults (Windows PC / Linux PC / Android phone). On Windows, menu item 13 edits them (the computer's own name is untouched); on Android, the app.
 
 ## Commands
 

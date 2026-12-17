@@ -288,3 +288,12 @@ def test_android_roots_load_from_pem_files(tmp_path):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     assert tls._load_android_roots(context, (str(tmp_path), "/missing")) == 1
     assert context.cert_store_stats()["x509_ca"] == 1
+
+
+def test_device_names(state):
+    droidapp.setup(str(state))
+    assert droidapp.device()["saved"] == {}
+    assert "error" in droidapp.save_device(model_name="手机")
+    assert droidapp.save_device("我的手机", "", "Pixel 8") == {"saved": {"display_name": "我的手机",
+                                                                       "model_name": "Pixel 8"}}
+    assert droidapp.device()["saved"]["model_name"] == "Pixel 8"

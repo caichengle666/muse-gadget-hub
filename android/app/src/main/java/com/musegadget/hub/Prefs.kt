@@ -9,6 +9,12 @@ object Prefs {
     fun proxy(c: Context): String = prefs(c).getString("proxy", "") ?: ""
     fun setProxy(c: Context, v: String) = prefs(c).edit().putString("proxy", v).apply()
 
+    /** Look: accent index into Palette.accents, and dark / light / system. */
+    fun accent(c: Context): Int = prefs(c).getInt("accent", 0)
+    fun setAccent(c: Context, v: Int) = prefs(c).edit().putInt("accent", v).apply()
+    fun mode(c: Context): String = prefs(c).getString("mode", "dark") ?: "dark"
+    fun setMode(c: Context, v: String) = prefs(c).edit().putString("mode", v).apply()
+
     /** The daemon should run (started by the owner; kept across reboots). */
     fun wantRunning(c: Context): Boolean = prefs(c).getBoolean("run", false)
     fun setWantRunning(c: Context, v: Boolean) = prefs(c).edit().putBoolean("run", v).apply()
