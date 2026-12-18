@@ -33,6 +33,7 @@ _account: contextvars.ContextVar = contextvars.ContextVar("musegadget_account", 
 _lock = threading.Lock()
 _publish_lock = threading.Lock()   # one snapshot written at a time, in the order taken
 _connected: dict[str, bool] = {}
+_labels: dict[str, str] = {}      # the owner's display names (labels.json); names stay ids
 _primary: str | None = None
 _holder: str | None = None
 _until = 0.0
@@ -41,10 +42,12 @@ _status_sink = None
 clock = time.monotonic
 
 
-def register(name: str, primary: bool = False) -> None:
+def register(name: str, primary: bool = False, label: str = "") -> None:
     global _primary
     with _lock:
         _connected.setdefault(name, False)
+        if label and label != name:
+            _labels[name] = label
         _recent.setdefault(name, deque(maxlen=3))
         if primary:
             _primary = name
@@ -56,6 +59,7 @@ def reset() -> None:
     with _lock:
         _connected.clear()
         _recent.clear()
+        _labels.clear()
         _primary = _holder = None
         _until = 0.0
         _status_sink = None
@@ -72,6 +76,27 @@ def set_primary(name: str) -> None:
             log.info("primary account is now %s", name)
             _primary = name
     _publish()
+
+
+def set_labels(labels: dict) -> None:
+    """The owner renamed accounts (labels.json changed): show the new names."""
+    with _lock:
+        new = {n: l for n, l in labels.items() if n in _connected and l and l != n}
+        if new == _labels:
+            return
+        _labels.clear()
+        _labels.update(new)
+    _publish()
+
+
+def label(name: str | None) -> str:
+    """What the owner calls account ``name``."""
+    with _lock:
+        return _shown(name)
+
+
+def _shown(name: str | None) -> str:
+    return _labels.get(name, name) if name else ""
 
 
 def set_connected(name: str, connected: bool) -> None:
@@ -127,7 +152,7 @@ def claim(account: str | None) -> str:
             return ""
         now = clock()
         if (_holder not in (None, account) and now < _until and account != _primary):
-            return (f"refused: account {_holder} has control of the mouse and keyboard "
+            return (f"refused: account {_shown(_holder)} has control of the mouse and keyboard "
                     f"for {math.ceil(_until - now)} more s")
         if _holder not in (None, account) and now < _until:
             log.info("account %s took control from %s", account, _holder)
@@ -159,7 +184,7 @@ def _snapshot() -> dict:
     left = _until - clock()
     holder = _holder if _holder is not None and left > 0 else None
     return {
-        "accounts": [{"name": n, "connected": c, "primary": n == _primary,
+        "accounts": [{"name": n, "label": _labels.get(n, n), "connected": c, "primary": n == _primary,
                       "recent_commands": list(_recent.get(n, ())) }
                      for n, c in _connected.items()],
         "control": {"holder": holder, "left_s": math.ceil(left)} if holder else None,

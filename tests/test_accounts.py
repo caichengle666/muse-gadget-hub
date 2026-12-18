@@ -422,3 +422,42 @@ def test_control_status_write_does_not_fsync(tmp_path, monkeypatch):
     monkeypatch.setattr(windaemon.os, "fsync", lambda fd: pytest.fail("fsync per command"))
     windaemon._write_control_status(tmp_path, {"accounts": [], "control": None})
     assert config.load_json("control-status.json", tmp_path)["control"] is None
+
+
+def test_account_labels_rename_what_is_shown_not_the_account(tmp_path):
+    from musegadget import transfer
+    assert config.account_label("main", tmp_path) == "main"
+    config.set_account_label("main", "  书房电脑 ", tmp_path)
+    assert config.account_labels(tmp_path) == {"main": "书房电脑"}
+    assert config.account_dir("main", tmp_path) == tmp_path      # still the state dir
+    assert transfer.label("main", "", tmp_path) == {"account": "main", "label": "main"}
+    assert config.account_labels(tmp_path) == {}
+    with pytest.raises(ValueError):
+        config.set_account_label("main", "x" * 33, tmp_path)
+    with pytest.raises(ValueError):
+        config.set_account_label("../evil", "a", tmp_path)
+    (tmp_path / config.LABELS_FILE).write_text('{"main": "ok", "bad/name": "x", "work": 3}', encoding="utf-8")
+    assert config.account_labels(tmp_path) == {"main": "ok"}
+
+
+def test_deleting_an_account_drops_its_label(tmp_path):
+    from musegadget import transfer
+    work = tmp_path / config.ACCOUNTS_DIR / "work"
+    work.mkdir(parents=True)
+    (work / config.PAIRING_FILE).write_text("{}", encoding="utf-8")
+    config.set_account_label("work", "工作号", tmp_path)
+    assert transfer.delete("work", tmp_path) == {"deleted": "work"}
+    assert config.account_labels(tmp_path) == {}
+
+
+def test_labels_show_in_status_and_refusals():
+    control.reset()
+    control.register("main", primary=True, label="书房")
+    control.register("work")
+    accounts = {a["name"]: a for a in control.status()["accounts"]}
+    assert accounts["main"]["label"] == "书房" and accounts["work"]["label"] == "work"
+    control.set_labels({"main": "书房", "work": "工作号"})   # labels.json is the whole truth
+    assert control.label("work") == "工作号" and control.label("main") == "书房"
+    assert control.claim("main") == ""
+    assert control.claim("work").startswith("refused: account 书房 has control")
+    control.reset()

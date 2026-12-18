@@ -113,7 +113,22 @@ def delete(name: str, root: Path | None = None) -> dict:
             (root / config.PRIMARY_FILE).unlink()
     except OSError:
         pass
+    if name in config.account_labels(root):     # a new account by this name starts unlabeled
+        try:
+            config.set_account_label(name, "", root)
+        except (OSError, ValueError):
+            pass
     return {"deleted": name}
+
+
+def label(name: str, text: str, root: Path | None = None) -> dict:
+    """Rename how an account is shown (empty: its own name again)."""
+    root = root or config.state_dir()
+    try:
+        labels = config.set_account_label(name, text, root)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    return {"account": name, "label": labels.get(name, name)}
 
 
 def _write(path: Path, text: str) -> None:
@@ -134,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
     exp.add_argument("--out", required=True)
     sub.add_parser("forget", help="remove this account's pairing")
     sub.add_parser("delete", help="remove this account from this device")
+    lab = sub.add_parser("label", help="set how this account is shown (empty: its name)")
+    lab.add_argument("--text", default="")
     args = ap.parse_args(argv)
     try:
         directory = config.account_dir(args.account)
@@ -142,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if args.cmd == "delete":
             result = delete(args.account)
+        elif args.cmd == "label":
+            result = label(args.account, args.text)
         elif args.cmd == "import":
             results = []
             for name in args.files:

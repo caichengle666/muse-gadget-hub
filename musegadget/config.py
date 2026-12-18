@@ -45,6 +45,10 @@ ACCOUNTS_DIR = "accounts"
 MAIN_ACCOUNT = "main"
 DEVICE_FILE = "device.json"      # the owner's names for this device, shared by every account
 PRIMARY_FILE = "primary.txt"     # the owner's choice of primary account, one name
+# The owner's display names for accounts, {account: label}. Only what is shown
+# changes; the account keeps its name (main stays the state dir itself).
+LABELS_FILE = "labels.json"
+MAX_LABEL = 32
 _ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 CUSTOM_SERVER_HOSTS_ENV = "MUSEGADGET_CUSTOM_SERVER_HOSTS"
 # mgst_ plus 43 canonical base64url characters, as issued by gadgets.muse.ai.
@@ -100,6 +104,57 @@ def primary_account(root: Path | None = None) -> str:
     except OSError:
         return ""
     return name if name == MAIN_ACCOUNT or _ACCOUNT_RE.fullmatch(name) else ""
+
+
+def check_label(label: str) -> str:
+    """An account label, trimmed; ValueError for one too long or with control characters."""
+    label = (label or "").strip()
+    if len(label) > MAX_LABEL or any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
+        raise ValueError(f"a label is at most {MAX_LABEL} characters without control characters")
+    return label
+
+
+def account_labels(root: Path | None = None) -> dict:
+    """labels.json in the state dir: {account: label}; bad entries are skipped."""
+    try:
+        data = json.loads(((root or state_dir()) / LABELS_FILE).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    if isinstance(data, dict):
+        for name, label in data.items():
+            if not isinstance(name, str) or not isinstance(label, str):
+                continue
+            if name != MAIN_ACCOUNT and not _ACCOUNT_RE.fullmatch(name):
+                continue
+            try:
+                label = check_label(label)
+            except ValueError:
+                continue
+            if label:
+                out[name] = label
+    return out
+
+
+def account_label(name: str, root: Path | None = None) -> str:
+    """What the owner calls account ``name``: its label, else the name itself."""
+    return account_labels(root).get(name) or name
+
+
+def set_account_label(name: str, label: str, root: Path | None = None) -> dict:
+    """Give account ``name`` a label (empty: back to its name); the labels after."""
+    root = root or state_dir()
+    if name != MAIN_ACCOUNT and not _ACCOUNT_RE.fullmatch(name or ""):
+        raise ValueError("an account name is 1-32 letters, digits, - or _")
+    label = check_label(label)
+    labels = account_labels(root)
+    if label and label != name:
+        labels[name] = label
+    else:
+        labels.pop(name, None)
+    with owner_lock(root):
+        save_json(LABELS_FILE, labels, root)
+    return labels
 
 
 def sdk_token(directory: Path | None = None, use_env: bool = True) -> str | None:

@@ -149,12 +149,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.name:
         device_names["display_name"] = args.name
     device_names.setdefault("display_name", socket.gethostname())
+    labels = config.account_labels(state)
     services = []
     for name, directory in paired:
         sdk_token = _sdk_token(name, directory, args)
         ident = identity.load_or_create(directory)
-        control.register(name, primary=name == primary)
-        log.info("account %s: node_id=%s%s", name, ident.node_id,
+        control.register(name, primary=name == primary, label=labels.get(name, ""))
+        log.info("account %s%s: node_id=%s%s", name,
+                 f" ({labels[name]})" if name in labels else "", ident.node_id,
                  " (primary)" if name == primary and len(paired) > 1 else "")
         services.append(Service(
             identity=ident,
@@ -260,6 +262,8 @@ async def _watch_control_status(state: Path, daemon_started_at: float | None = N
     proxy_probe_task = None
     while True:
         try:
+            # A rename in the control center (labels.json) shows within 2 s, no restart.
+            control.set_labels(await asyncio.to_thread(config.account_labels, state))
             control.publish()   # through the sink: ordered with the writes on each change
             now = time.monotonic()
             if (daemon_started_at is not None and network.current() and now >= next_proxy_probe

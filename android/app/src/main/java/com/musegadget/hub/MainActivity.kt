@@ -485,7 +485,7 @@ class MainActivity : Activity() {
             val onlineNow = runtime?.optBoolean("connected") == true
             line.addView(ui.dot(if (onlineNow) Palette.OK else if (paired && hasToken) Palette.WARN else Palette.SUB),
                 LinearLayout.LayoutParams(ui.dp(7), ui.dp(7)).apply { marginEnd = ui.dp(10) })
-            line.addView(ui.text(a.getString("name"), 14f, Palette.ON_HEAD, true),
+            line.addView(ui.text(a.optString("label").ifEmpty { a.getString("name") }, 14f, Palette.ON_HEAD, true),
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             val labels = mutableListOf(if (onlineNow) "在线" else "离线",
                 if (runtime?.optBoolean("primary") == true) "主账号" else null,
