@@ -102,7 +102,7 @@ def test_tree_gives_refs_skips_loops_and_stops_at_limit(monkeypatch, table):
     assert table.get(tree["tree"]["children"][0]["ref"])["window"] == 77
     root.children = [El(str(i), (2, i)) for i in range(5)]
     small = uia.ui_tree({"limit": 3})
-    assert small["nodes"] == 3 and small["truncated"]
+    assert small["node_count"] == 3 and "nodes" not in small and small["truncated"]
 
 
 def test_children_fall_back_to_the_walker(monkeypatch):
