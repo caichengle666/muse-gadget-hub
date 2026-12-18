@@ -81,3 +81,27 @@ def test_broadcom_patch_is_loaded_then_the_chip_reset(monkeypatch, tmp_path):
     transport, sent = _fake(monkeypatch, 2)                  # not a Broadcom chip: ignored
     transport.start(patch=patch)
     assert hci_transport.BCM_DOWNLOAD_MINIDRIVER not in sent
+
+
+def test_bt4_controller_answering_0x0c_to_disable_stays_on_legacy(monkeypatch):
+    """BCM20702 05ac:828d (2026-12-18): legacy disable -> 0x0C, extended commands
+    unknown (0x01). Advertising must go on with the legacy commands."""
+    sent = []
+
+    def cmd(self, opcode, params=b"", timeout=5.0):
+        sent.append(opcode)
+        if opcode == hci_transport.HCI_LE_SET_ADV_ENABLE and params == b"\x00":
+            return b"\x0c"
+        if opcode in (hci_transport.HCI_LE_SET_EXT_ADV_ENABLE, hci_transport.HCI_LE_REMOVE_ADV_SET,
+                      hci_transport.HCI_LE_SET_EXT_ADV_PARAMS):
+            return b"\x01"
+        return b"\x00"
+
+    monkeypatch.setattr(HciTransport, "cmd", cmd)
+    transport = HciTransport(SimpleNamespace(), lambda m: None)
+    transport.advertise("MuseGadget-E37C28", random_addr="c8:63:df:8a:7f:54")
+    assert hci_transport.HCI_LE_SET_EXT_ADV_PARAMS not in sent
+    assert hci_transport.HCI_LE_SET_ADV_PARAMS in sent and sent[-1] == hci_transport.HCI_LE_SET_ADV_ENABLE
+    sent.clear()
+    transport.advertise("MuseGadget-E37C28")                   # a re-advertise skips the probe
+    assert hci_transport.HCI_LE_SET_EXT_ADV_ENABLE not in sent

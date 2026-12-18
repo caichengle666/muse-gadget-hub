@@ -288,6 +288,7 @@ class HciTransport:
         self._adv_mode, self._adv_flags = "rotate", 0x02
         self._ext_adv = False        # this run advertises with the extended commands
         self._ext_mode = False       # the controller refused a legacy command with 0x0C
+        self._no_ext = False         # the controller does not know the extended commands (BT 4.x)
         self._readvertise = False    # a disconnect ended advertising (non-rotate modes)
 
     # -- HCI commands ------------------------------------------------------
@@ -457,12 +458,21 @@ class HciTransport:
         """
         legacy = self._quiet_cmd("LE Set Adv Enable (disable legacy)",
                                  HCI_LE_SET_ADV_ENABLE, b"\x00")
-        if legacy == 0x0C:
+        if legacy == 0x0C and not self._no_ext:
             self._ext_mode = True
         if not (self._ext_adv or self._ext_mode):
             return
-        self._quiet_cmd("LE Set Ext Adv Enable (disable set 0)",
-                        HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(False))
+        ext = self._quiet_cmd("LE Set Ext Adv Enable (disable set 0)",
+                              HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(False))
+        if ext == 0x01:
+            # A BT 4.x controller (Broadcom BCM20702 05ac:828d, 2026-12-18) answers a
+            # legacy disable with 0x0C when nothing is advertising; without the
+            # extended commands it cannot be in extended mode: stay with legacy.
+            self._no_ext = True
+            self._ext_mode = self._ext_adv = False
+            self.log("controller has no extended advertising (BT 4.x); "
+                     "the 0x0C above only meant nothing was advertising: using legacy advertising")
+            return
         self._quiet_cmd("LE Remove Advertising Set (set 0)", HCI_LE_REMOVE_ADV_SET, b"\x00")
 
     def advertise(self, name: str, mode: str = "rotate", flags: int = 0x02,
@@ -470,6 +480,9 @@ class HciTransport:
         self._adv_mode, self._adv_flags = mode, flags
         self._ext_adv = ext_adv or self._ext_mode
         self._disable_all_advertising()
+        if self._no_ext and ext_adv:
+            self.log("--ext-adv ignored: this controller has no extended advertising")
+            ext_adv = False
         if self._ext_mode and not ext_adv:
             ext_adv = self._ext_adv = True
             self.log("controller is in extended advertising mode (legacy disallowed); "
@@ -508,7 +521,19 @@ class HciTransport:
                              what="LE Set Ext Adv Enable")
         else:
             params = struct.pack("<HHB", 0x00A0, 0x00A0, 0x00) + bytes([own_type, 0x00]) + b"\x00" * 6 + b"\x07\x00"
-            self.cmd_checked(HCI_LE_SET_ADV_PARAMS, params, what="LE Set Adv Params")
+            try:
+                self.cmd_checked(HCI_LE_SET_ADV_PARAMS, params, what="LE Set Adv Params")
+            except RuntimeError as exc:
+                if "0x0C" not in str(exc):
+                    raise
+                self.log("adv params 0x0C (advertising still on?); disabling and retrying once")
+                self._quiet_cmd("LE Set Adv Enable (disable legacy)", HCI_LE_SET_ADV_ENABLE, b"\x00")
+                time.sleep(0.1)
+                try:
+                    self.cmd_checked(HCI_LE_SET_ADV_PARAMS, params, what="LE Set Adv Params (retry)")
+                except RuntimeError as again:
+                    raise RuntimeError(f"{again}: the controller keeps refusing to set up advertising; "
+                                       "pair again with HCI Reset forced (--reset)") from again
             self.cmd_checked(HCI_LE_SET_ADV_DATA,
                              bytes([len(adv)]) + adv.ljust(31, b"\x00"),
                              what=f"LE Set Adv Data ({adv.hex()})")
