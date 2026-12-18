@@ -115,8 +115,18 @@ def set_note(account: str, text: str) -> dict:
 
 
 def forget(account: str) -> dict:
-    """Remove an account's pairing (it pairs again as a new device)."""
-    return transfer.forget(_account_dir(account))
+    """Remove an account's pairing (it pairs again as a new device); when it was
+    the primary, the next account takes over."""
+    root = config.state_dir()
+    name = account or config.MAIN_ACCOUNT
+    order = [n for n, _ in config.accounts(root)]
+    was_primary = config.effective_primary(order, root) == name
+    result = transfer.forget(_account_dir(account))
+    if "error" not in result:
+        heir = transfer.hand_over_primary(name, order, was_primary, root)
+        if heir:
+            result["primary"] = heir
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -274,9 +284,11 @@ def run(display_name: str) -> dict:
                         guard=guard.load(state), windows=False, android=True)
     names = config.device_names(state)
     names.setdefault("display_name", display_name)
+    notes = config.account_notes(state)
     services = []
     for name, directory in paired:
-        control.register(name, primary=name == primary)
+        control.register(name, primary=name == primary, note=notes.get(name, ""),
+                         muse_name=config.muse_name(directory))
         try:
             token = config.sdk_token(directory, use_env=False)
         except ValueError:
@@ -291,7 +303,7 @@ def run(display_name: str) -> dict:
         _run.update(loop=loop, services=services)
     kept.restore()              # trigger.start keep=true ones from last time
     try:
-        loop.run_until_complete(_run_all(services))
+        loop.run_until_complete(_run_all(services, state, accounts_on))
     finally:
         triggers.stop_all()
         with _lock:
@@ -300,9 +312,17 @@ def run(display_name: str) -> dict:
     return {"stopped": True}
 
 
-async def _run_all(services: list) -> None:
+async def _run_all(services: list, state: Path | None = None, names: list | None = None) -> None:
     # gather() must be created inside the loop: the service thread has no current loop.
-    await asyncio.gather(*(s.run() for s in services))
+    # Notes, primary.txt and deleted accounts apply while running, as on a PC.
+    watcher = (asyncio.ensure_future(control.watch_accounts(state, names))
+               if state is not None and names else None)
+    try:
+        await asyncio.gather(*(s.run() for s in services))
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
 
 
 def stop() -> None:

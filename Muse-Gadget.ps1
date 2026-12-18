@@ -134,6 +134,14 @@ function Format-Account($Account) {
     return $text
 }
 
+# "小弟1 · 书房那台": for status displays, where the id stays out of sight.
+function Format-AccountShort($Account) {
+    $label = [string]$Account.label
+    if (-not $label) { $label = [string]$Account.name }
+    if ($Account.note) { $label += " · $($Account.note)" }
+    return $label
+}
+
 function Start-Tray {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -354,7 +362,7 @@ function Start-Tray {
             [void]$accountPanel.Controls.Add($empty)
         }
         foreach ($account in $displayAccounts) {
-            $accountName = if ($account.name) { Format-Account $account } else { "Muse 账号" }
+            $accountName = if ($account.name) { Format-AccountShort $account } else { "Muse 账号" }
             $cardWidth = [Math]::Max(300, ($accountPanel.ClientSize.Width - 20))
             $accountCard = & $makeCard 0 0 $cardWidth 74 13
             $accountCard.Margin = [System.Windows.Forms.Padding]::new(0, 0, 0, 8)
@@ -511,7 +519,7 @@ function Start-Tray {
             $stale.Enabled = $false
             [void]$menu.Items.Add($stale)
             foreach ($view in @(Get-AccountView)) {
-                $unknown = [System.Windows.Forms.ToolStripMenuItem]::new("$(Format-Account $view) · 状态未知")
+                $unknown = [System.Windows.Forms.ToolStripMenuItem]::new("$(Format-AccountShort $view) · 状态未知")
                 $unknown.Enabled = $false
                 [void]$menu.Items.Add($unknown)
             }
@@ -521,7 +529,7 @@ function Start-Tray {
                 if ($account.connected) { $flags += "在线" } else { $flags += "离线" }
                 if ($account.primary) { $flags += "主账号" }
                 if ($snapshot.control -and $snapshot.control.holder -eq $account.name) { $flags += "控制中" }
-                $entry = [System.Windows.Forms.ToolStripMenuItem]::new("$(Format-Account $account) · $($flags -join ' · ')")
+                $entry = [System.Windows.Forms.ToolStripMenuItem]::new("$(Format-AccountShort $account) · $($flags -join ' · ')")
                 $entry.Enabled = $false
                 [void]$menu.Items.Add($entry)
                 $recent = @($account.recent_commands)

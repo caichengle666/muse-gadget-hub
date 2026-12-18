@@ -108,6 +108,29 @@ def primary_account(root: Path | None = None) -> str:
     return name if name == MAIN_ACCOUNT or _ACCOUNT_RE.fullmatch(name) else ""
 
 
+def next_account(order: list, removed: str, remaining: list) -> str:
+    """The account after ``removed`` in ``order`` that is still in ``remaining``,
+    wrapping round to the start; empty when none is left. Deleting the primary
+    account hands the primary role to it."""
+    left = [n for n in order if n in remaining and n != removed]
+    if not left:
+        return ""
+    if removed not in order:
+        return left[0]
+    start = order.index(removed)
+    for n in order[start + 1:] + order[:start]:
+        if n in left:
+            return n
+    return left[0]
+
+
+def effective_primary(names: list, root: Path | None = None) -> str:
+    """The primary account as the daemon picks it: primary.txt when it names one
+    of ``names``, else the first."""
+    chosen = primary_account(root)
+    return chosen if chosen in names else (names[0] if names else "")
+
+
 def check_note(note: str) -> str:
     """An account note, trimmed; ValueError for one too long or with control characters."""
     note = (note or "").strip()

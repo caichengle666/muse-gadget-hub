@@ -59,7 +59,7 @@ show_status() {
     if [ -f "$STATE/pairing.json" ]; then echo "  配对：    已配对"; else echo "  配对：    未配对"; fi
     local id shown note
     while IFS=$'\t' read -r id shown note; do
-        [ -n "$id" ] && echo "  账号：    $(format_account "$id" "$shown" "$note")"
+        [ -n "$id" ] && echo "  账号：    ${shown:-$id}${note:+ · $note}"
     done < <(account_lines)
     if unit_installed; then
         echo "  开机自启：已安装（$(systemctl is-enabled "$UNIT" 2>/dev/null || echo 未启用)）"

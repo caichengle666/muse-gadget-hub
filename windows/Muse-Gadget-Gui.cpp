@@ -1068,7 +1068,7 @@ int BuildAccounts(HDC dc, int width) {
             if (dc) RoundRectFill(dc, Rc(cx, cy + 18, 4, cardH - 36), c, c, 2, 0);
             Text(dc, a.Shown(), Rc(cx + 22, cy + 18, cardW - 130, 28), C_TEXT, 18, true);
             Badge(dc, Rc(cx + cardW - 20 - 84, cy + 20, 84, 26), state, c);
-            const std::wstring kind = std::wstring(a.primary ? L"主账号" : L"辅助账号") + (a.Shown() == a.name ? L"" : L"（" + a.name + L"）");
+            const std::wstring kind = a.primary ? L"主账号" : L"辅助账号";  // the id stays out of sight; pickers show it
             std::wstring role = a.primary ? kind + L" · 可随时取得键鼠控制权" : kind;
             if (!g_state.controller.empty() && g_state.controller == a.name) role = kind + L" · 正在控制键鼠";
             Text(dc, role, Rc(cx + 22, cy + (a.note.empty() ? 54 : 48), cardW - 44, 20), C_ACCENT, 13, true);
@@ -2710,7 +2710,19 @@ std::wstring RemoveAccountFiles(const std::wstring& account) {
         if (!RemoveTree(dir)) return L"文件夹无法完全删除（错误 " + std::to_wstring(GetLastError()) + L"）";
     }
     std::wstring primary = Trim(ReadText(g_stateDir + L"\\primary.txt"));
+    if (!primary.empty() && primary[0] == 0xFEFF) primary.erase(0, 1);
     if (primary == account) DeleteFileW((g_stateDir + L"\\primary.txt").c_str());
+    return L"";
+}
+// The account after `removed` in `order` that is still in `remaining`, wrapping round (config.next_account).
+std::wstring NextAccount(const std::vector<std::wstring>& order, const std::wstring& removed, const std::vector<std::wstring>& remaining) {
+    auto left = [&](const std::wstring& n) { return n != removed && std::find(remaining.begin(), remaining.end(), n) != remaining.end(); };
+    const auto at = std::find(order.begin(), order.end(), removed);
+    if (at != order.end()) {
+        const size_t start = static_cast<size_t>(at - order.begin());
+        for (size_t k = 1; k < order.size(); ++k) { const std::wstring& n = order[(start + k) % order.size()]; if (left(n)) return n; }
+    }
+    for (const auto& n : order) if (left(n)) return n;
     return L"";
 }
 void DeleteAccount() {
@@ -2718,22 +2730,33 @@ void DeleteAccount() {
     DialogState ds; ds.title = L"删除账号"; ds.okLabel = L"删除";
     ds.intro = L"从这台电脑移除一个 Muse 账号：删除它的配对和 SDK token，这台电脑不再为它上线。Muse App 里的设备记录不会自动消失，需要在该账号的 App 里手动移除设备。以后想恢复，可以重新配对或导入之前导出的配对。";
     Field combo; combo.kind = FIELD_COMBO; combo.label = L"要删除的账号";
-    std::vector<std::wstring> ids;
-    for (const auto& a : g_state.accounts) { combo.options.push_back(a.Choice()); ids.push_back(a.name); }
+    std::vector<std::wstring> ids, shownNames; std::wstring primaryId;
+    for (const auto& a : g_state.accounts) {
+        combo.options.push_back(a.Choice()); ids.push_back(a.name); shownNames.push_back(a.Shown());
+        if (a.primary && primaryId.empty()) primaryId = a.name;
+    }
+    if (primaryId.empty() && !ids.empty()) primaryId = ids.front();
     combo.selected = static_cast<int>(combo.options.size()) - 1;
-    Field note; note.kind = FIELD_NOTE; note.label = L"删除 main（主账号）只清除它的配对和 token，设备名称、日志和其他账号都保留。删除前想换设备用，可以先“导出配对”。";
-    Field restart; restart.kind = FIELD_CHECK; restart.checked = true; restart.label = L"删除后在后台重启守护进程，让改动立即生效";
+    Field note; note.kind = FIELD_NOTE; note.label = L"删除主账号时，主账号会自动交给列表里的下一个账号，不用重新设置。设备名称、日志、备注和其他账号都保留。想换设备用，可以先“导出配对”。";
+    Field restart; restart.kind = FIELD_CHECK; restart.checked = false; restart.label = L"删除后重启守护进程（一般不需要，删除几秒内自动生效）";
     ds.fields = {combo, note};
     if (g_state.running) ds.fields.push_back(restart);
-    std::wstring account, shown;
-    ds.onOk = [&account, &shown, &ids](DialogState& d) -> std::wstring {
+    std::wstring account, shown, heir;
+    ds.onOk = [&account, &shown, &ids, &primaryId, &heir](DialogState& d) -> std::wstring {
         const Field& f = d.fields[0];
         if (f.selected < 0 || f.selected >= static_cast<int>(ids.size())) return L"请选择一个账号。";
         account = ids[static_cast<size_t>(f.selected)]; shown = f.options[static_cast<size_t>(f.selected)];
         const std::wstring question = L"确定从这台电脑删除账号 " + shown + L" 吗？\n\n它的配对和 SDK token 会被删除，无法撤销（除非之前导出过配对）。";
         if (MessageBoxW(d.hwnd, question.c_str(), L"删除账号", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return L"已取消。";
         const std::wstring error = RemoveAccountFiles(account);
-        if (error.empty()) { SaveAccountNote(account, L""); return L""; }  // a later account by this id starts without one
+        if (error.empty()) {
+            SaveAccountNote(account, L"");  // a later account by this id starts without one
+            if (account == primaryId) {     // the primary role moves on; a running daemon follows within seconds
+                heir = NextAccount(ids, account, PairedNames());
+                if (!heir.empty()) WriteUtf8File(g_stateDir + L"\\primary.txt", heir + L"\n");
+            }
+            return L"";
+        }
         return g_state.running ? L"删除失败（" + error + L"）：文件可能正被守护进程占用，请先在设备总览停止守护进程再删除。"
                                : L"删除失败：" + error;
     };
@@ -2747,7 +2770,10 @@ void DeleteAccount() {
         LayoutMain();
         return;
     }
-    SetNotice(L"已删除账号 " + shown + (apply ? L"，正在重启守护进程。" : L"。别忘了在 Muse App 里移除这台设备。"), NOTICE_SUCCESS, 15000);
+    std::wstring heirShown = heir;
+    for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == heir) heirShown = shownNames[i];
+    const std::wstring handover = heir.empty() ? L"" : L"，主账号已切换到 " + heirShown;
+    SetNotice(L"已删除账号 " + shown + handover + (apply ? L"，正在重启守护进程。" : L"。别忘了在 Muse App 里移除这台设备。"), NOTICE_SUCCESS, 15000);
     if (apply) RestartDaemon(false);
 }
 
@@ -2966,7 +2992,7 @@ void ShowTrayMenu() {
     const StatusInfo status = CurrentStatus();
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status.title.c_str());
     for (const auto& account : g_state.accounts) {
-        std::wstring row = account.Choice() + L" · " + (!g_state.snapshotFresh ? L"状态未知" : (account.connected ? L"在线" : L"离线"));
+        std::wstring row = account.Shown() + (account.note.empty() ? L"" : L" · " + account.note) + L" · " + (!g_state.snapshotFresh ? L"状态未知" : (account.connected ? L"在线" : L"离线"));
         if (account.primary) row += L" · 主账号";
         if (!g_state.controller.empty() && g_state.controller == account.name) row += L" · 控制中";
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, row.c_str());

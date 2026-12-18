@@ -356,7 +356,59 @@ def test_primary_file_change_applies_without_restart(state, monkeypatch):
         task.cancel()
 
     state.mkdir(parents=True, exist_ok=True)
+    for directory in (state, state / config.ACCOUNTS_DIR / "work"):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / config.PAIRING_FILE).write_text("{}", encoding="utf-8")
     asyncio.run(body())
+
+
+def test_next_account_after_a_deleted_one_wraps_round():
+    order = ["main", "a", "b"]
+    assert config.next_account(order, "main", ["a", "b"]) == "a"
+    assert config.next_account(order, "a", ["main", "b"]) == "b"
+    assert config.next_account(order, "b", ["main", "a"]) == "main"
+    assert config.next_account(order, "b", []) == ""
+
+
+def _paired_accounts(root, names):
+    for name in names:
+        directory = config.account_dir(name, root)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / config.PAIRING_FILE).write_text("{}", encoding="utf-8")
+
+
+def test_deleting_the_primary_hands_it_to_the_next_account(tmp_path):
+    from musegadget import transfer
+    _paired_accounts(tmp_path, ["main", "a", "b"])
+    assert transfer.delete("main", tmp_path) == {"deleted": "main", "primary": "a"}
+    assert config.primary_account(tmp_path) == "a"
+    assert transfer.delete("b", tmp_path) == {"deleted": "b"}      # not the primary: unchanged
+    assert config.primary_account(tmp_path) == "a"
+    _paired_accounts(tmp_path, ["main"])
+    assert transfer.delete("a", tmp_path) == {"deleted": "a", "primary": "main"}   # wraps round
+
+
+def test_daemon_drops_a_deleted_account_and_moves_primary_on(state, monkeypatch):
+    control.reset()
+    for name in ("main", "a", "b"):
+        control.register(name, primary=name == "main")
+    _paired_accounts(state, ["main", "a", "b"])
+    monkeypatch.setattr(windaemon, "PRIMARY_POLL_S", 0.01)
+
+    async def body():
+        task = asyncio.ensure_future(windaemon._watch_primary(state, ["main", "a", "b"]))
+        await asyncio.sleep(0.03)
+        (state / config.PRIMARY_FILE).unlink(missing_ok=True)
+        (state / config.PAIRING_FILE).unlink()
+        await asyncio.sleep(0.05)
+        assert control.primary() == "a"
+        assert [x["name"] for x in control.status()["accounts"]] == ["a", "b"]
+        control.set_connected("main", False)        # its session ending late must not bring it back
+        assert [x["name"] for x in control.status()["accounts"]] == ["a", "b"]
+        task.cancel()
+
+    asyncio.run(body())
+    control.reset()
 
 
 def test_device_names_saved_checked_and_defaulted(tmp_path):

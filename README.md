@@ -54,7 +54,9 @@ Windows 10/11 x64 双击 `Muse-Gadget.bat` 会打开原生 C++/Win32 控制中�
 
 Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"display_name": "书房电脑", "model_id": "my-pc", "model_name": "Study PC"}`，重启生效。`display_name` 最多 64 字（`--name` 优先，默认电脑名）；`model_id` 只能小写字母、数字和 `-`；`model_name` 只能英文字符。不写的用默认值（Windows PC / Linux PC / Android phone）。Windows 菜单 13 可以直接改（不改系统机器名），安卓在 App 里改。
 
-账号名字和备注：各平台（Windows 控制中心与托盘、数字菜单、Linux 菜单、安卓 App）统一规则显示账号。名字 = 该账号对应的 Muse 名字（守护进程上线后从 Muse 读到，存在账号目录的 `muse.json`），读不到时显示账号 ID（`main` 或添加时起的名字）；多个账号 Muse 名字相同就按顺序加 1、2、3，如 `小弟1`、`小弟2`。备注是自己写的说明，显示在名字旁边（`小弟1 · 书房那台`），存在状态目录的 `notes.json`，最多 32 字：控制中心“账号管理 > 账号备注”、Windows 菜单 14、Linux 菜单 10、安卓“账号与令牌”卡片，或命令行 `python -m musegadget.transfer --account main note --text 书房那台`（留空删除）。账号 ID 本身不变，`primary.txt`、导入导出和 `--account` 仍然用 ID。
+账号名字和备注：各平台（Windows 控制中心与托盘、数字菜单、Linux 菜单、安卓 App）统一规则显示账号。名字 = 该账号对应的 Muse 名字（守护进程上线后从 Muse 读到，存在账号目录的 `muse.json`），读不到时显示账号 ID（`main` 或添加时起的名字）；多个账号 Muse 名字相同就按顺序加 1、2、3，如 `小弟1`、`小弟2`。备注是自己写的说明，显示在名字旁边（`小弟1 · 书房那台`），存在状态目录的 `notes.json`，最多 32 字：控制中心“账号管理 > 账号备注”、Windows 菜单 14、Linux 菜单 10、安卓“账号与令牌”卡片，或命令行 `python -m musegadget.transfer --account main note --text 书房那台`（留空删除）。账号 ID 本身不变，`primary.txt`、导入导出和 `--account` 仍然用 ID。界面上不显示 ID，只在下拉框和菜单的选择列表里带上（如 `小弟1（main）`）。
+
+删除主账号：主账号自动交给列表里的下一个账号（顺序是 main 在前、其余按名字排；删的是最后一个就回到第一个），写入 `primary.txt`。守护进程运行中删除也不用重启，几秒内该账号下线并从状态里消失，新主账号生效。控制中心、`python -m musegadget.transfer --account X delete` 和安卓“忘记这个账号的配对”都按这个规则。
 
 ## 命令
 

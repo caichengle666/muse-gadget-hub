@@ -57,7 +57,7 @@ def test_delete_accounts(tmp_path, monkeypatch, capsys):
 
     assert transfer.main(["--account", "work", "delete"]) == 0
     assert not work.exists()
-    assert not (tmp_path / config.PRIMARY_FILE).exists()        # primary named it
+    assert config.primary_account(tmp_path) == "main"           # the primary role moved on
     assert transfer.main(["--account", "work", "delete"]) == 1   # already gone
 
     assert transfer.main(["delete"]) == 0                         # main: credentials only

@@ -87,6 +87,8 @@ def delete(name: str, root: Path | None = None) -> dict:
         directory = config.account_dir(name, root)
     except ValueError as exc:
         return {"error": str(exc)}
+    order = [n for n, _ in config.accounts(root)]
+    was_primary = config.effective_primary(order, root) == name
     if name == config.MAIN_ACCOUNT:
         result = forget(directory)
         if "error" in result:
@@ -108,17 +110,31 @@ def delete(name: str, root: Path | None = None) -> dict:
             shutil.rmtree(target)
         except OSError as exc:
             return {"error": str(exc)}
-    try:
-        if config.primary_account(root) == name:
-            (root / config.PRIMARY_FILE).unlink()
-    except OSError:
-        pass
+    result = {"deleted": name}
+    heir = hand_over_primary(name, order, was_primary, root)
+    if heir:
+        result["primary"] = heir
     if name in config.account_notes(root):     # a new account by this name starts without one
         try:
             config.set_account_note(name, "", root)
         except (OSError, ValueError):
             pass
-    return {"deleted": name}
+    return result
+
+
+def hand_over_primary(name: str, order: list, was_primary: bool, root: Path) -> str:
+    """After ``name`` lost its pairing: when it was the primary, the next account
+    in ``order`` becomes primary (primary.txt), so nothing has to be chosen again;
+    a running daemon follows within seconds. The new primary, or empty."""
+    try:
+        heir = config.next_account(order, name, [n for n, _ in config.accounts(root)]) if was_primary else ""
+        if heir:
+            (root / config.PRIMARY_FILE).write_text(heir + "\n", encoding="utf-8")
+        elif config.primary_account(root) == name:
+            (root / config.PRIMARY_FILE).unlink()
+        return heir
+    except OSError:
+        return ""
 
 
 def note(name: str, text: str, root: Path | None = None) -> dict:

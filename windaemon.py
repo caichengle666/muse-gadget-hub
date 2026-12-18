@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         log.info("keeping the display awake (%s=0 to allow sleep)", session.KEEP_AWAKE_ENV)
     kept.restore()              # trigger.start keep=true ones from last time
     try:
-        asyncio.run(_run_all(services, None if args.primary else (state, names),
+        asyncio.run(_run_all(services, (state, names), follow_file=not args.primary,
                              status_state=state,
                              daemon_started_at=daemon_started_at))
     except KeyboardInterrupt:
@@ -262,8 +262,6 @@ async def _watch_control_status(state: Path, daemon_started_at: float | None = N
     proxy_probe_task = None
     while True:
         try:
-            # A note edited in the control center (notes.json) shows within 2 s, no restart.
-            control.set_notes(await asyncio.to_thread(config.account_notes, state))
             control.publish()   # through the sink: ordered with the writes on each change
             now = time.monotonic()
             if (daemon_started_at is not None and network.current() and now >= next_proxy_probe
@@ -287,11 +285,13 @@ def _log_proxy_probe_failure(task: asyncio.Task) -> None:
 
 async def _run_all(services: list, watch: tuple | None = None,
                    status_state: Path | None = None,
-                   daemon_started_at: float | None = None) -> None:
+                   daemon_started_at: float | None = None,
+                   follow_file: bool = True) -> None:
     """Every account's service; with ``watch`` (state dir, account names) and
-    several accounts, a change to primary.txt applies at once, no restart."""
-    watcher = (asyncio.ensure_future(_watch_primary(*watch))
-               if watch is not None and len(watch[1]) > 1 else None)
+    several accounts, a change to primary.txt (unless ``follow_file`` is off: the
+    --primary flag) or an account deleted applies at once, no restart."""
+    watcher = (asyncio.ensure_future(_watch_primary(*watch, follow_file=follow_file))
+               if watch is not None else None)
     status_watcher = (asyncio.ensure_future(_watch_control_status(status_state, daemon_started_at))
                       if status_state is not None else None)
     try:
@@ -305,19 +305,9 @@ async def _run_all(services: list, watch: tuple | None = None,
             await asyncio.gather(status_watcher, return_exceptions=True)
 
 
-async def _watch_primary(state: Path, names: list) -> None:
-    seen = config.primary_account(state)
-    while True:
-        await asyncio.sleep(PRIMARY_POLL_S)
-        chosen = await asyncio.to_thread(config.primary_account, state)
-        if chosen == seen:
-            continue
-        seen = chosen
-        if chosen and chosen not in names:
-            log.warning("%s names %s, which is not paired; primary stays %s",
-                        config.PRIMARY_FILE, chosen, control.primary())
-            continue
-        control.set_primary(chosen or names[0])
+async def _watch_primary(state: Path, names: list, follow_file: bool = True) -> None:
+    """See control.watch_accounts (shared with the Android app)."""
+    await control.watch_accounts(state, names, follow_file=follow_file, poll_s=PRIMARY_POLL_S)
 
 
 if __name__ == "__main__":

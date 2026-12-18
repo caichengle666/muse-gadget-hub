@@ -12,6 +12,7 @@ service sets per command, so code.run and routine.run calls inherit it.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import logging
@@ -122,9 +123,28 @@ def _shown(name: str | None) -> str:
     return _shown_cache.get(name, name) if name else ""
 
 
+def unregister(name: str) -> None:
+    """The account was deleted on this device: drop it from the status and from
+    the control checks (its service no longer connects)."""
+    global _holder, _primary
+    with _lock:
+        if name not in _connected:
+            return
+        for table in (_connected, _recent, _notes, _muse):
+            table.pop(name, None)
+        if _holder == name:
+            _holder = None
+        if _primary == name:
+            _primary = None
+        _refresh_shown()
+    _publish()
+
+
 def set_connected(name: str, connected: bool) -> None:
     global _holder
     with _lock:
+        if name not in _connected:
+            return              # never registered, or deleted meanwhile
         _connected[name] = connected
         if not connected and _holder == name:
             _holder = None      # an account that went away holds nothing
@@ -240,3 +260,50 @@ def _publish() -> None:
                 sink(snapshot)
             except Exception:
                 log.debug("could not publish local account status", exc_info=True)
+
+
+def _still_paired(state, names: list) -> list:
+    """The accounts among ``names`` whose pairing file is still there."""
+    from musegadget import config
+    out = []
+    for name in names:
+        try:
+            if (config.account_dir(name, state) / config.PAIRING_FILE).is_file():
+                out.append(name)
+        except ValueError:
+            pass
+    return out
+
+
+async def watch_accounts(state, names: list, follow_file: bool = True, poll_s: float = 2.0) -> None:
+    """Apply the owner's changes while the daemon runs, every ``poll_s``: notes.json;
+    primary.txt (unless ``follow_file`` is off: a --primary flag); and an account
+    deleted on this device leaves the status and the control checks, and when it
+    was the primary the next account in order takes over (config.next_account,
+    the same rule the delete itself writes to primary.txt). Every platform runs it."""
+    from musegadget import config
+    seen = config.primary_account(state)
+    live = list(names)
+    while True:
+        await asyncio.sleep(poll_s)
+        set_notes(await asyncio.to_thread(config.account_notes, state))
+        paired = await asyncio.to_thread(_still_paired, state, live)
+        for gone in [n for n in live if n not in paired]:
+            heir = config.next_account(live, gone, paired) if primary() == gone else ""
+            log.info("account %s was deleted; it no longer connects", gone)
+            unregister(gone)
+            if heir:
+                log.info("primary account %s was deleted; %s is primary now", gone, heir)
+                set_primary(heir)
+        live = paired
+        if not live or not follow_file:
+            continue
+        chosen = await asyncio.to_thread(config.primary_account, state)
+        if chosen == seen:
+            continue
+        seen = chosen
+        if chosen and chosen not in live:
+            log.warning("%s names %s, which is not paired; primary stays %s",
+                        config.PRIMARY_FILE, chosen, primary())
+            continue
+        set_primary(chosen or live[0])
