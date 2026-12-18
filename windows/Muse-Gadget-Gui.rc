@@ -1,0 +1,31 @@
+// Resources for Muse-Gadget-Gui.exe: application icon, manifest and version info.
+// The icon is rendered from the Android launcher icon (android/app/src/main/res/drawable).
+#include <windows.h>
+
+1 ICON "muse-gadget.ico"
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "Muse-Gadget-Gui.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,2,4,0
+PRODUCTVERSION 0,2,4,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404B0"
+    BEGIN
+      VALUE "CompanyName", "muse-gadget-hub"
+      VALUE "FileDescription", "Muse Gadget Hub"
+      VALUE "FileVersion", "0.2.4"
+      VALUE "InternalName", "Muse-Gadget-Gui"
+      VALUE "OriginalFilename", "Muse-Gadget-Gui.exe"
+      VALUE "ProductName", "Muse Gadget Hub"
+      VALUE "ProductVersion", "0.2.4"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END

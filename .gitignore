@@ -8,3 +8,5 @@ identity.json
 dist/
 *.zip
 .pytest_cache/
+*.res
+/Muse-Gadget-Gui.exe
