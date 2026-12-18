@@ -228,3 +228,21 @@ def test_missing_language_falls_back_to_an_installed_one(monkeypatch):
     monkeypatch.setattr(ocr, "_engines", {})
     with pytest.raises(ocr.OcrError, match="no OCR language pack installed"):
         ocr._engine("en-US")
+
+
+def test_find_falls_back_to_near_misses():
+    """OCR read 接囗 for 接口 (2026-12-18): find returns it as a near miss."""
+    raw = [[("网络", (0, 0, 40, 20)), ("接囗", (40, 0, 40, 20))],
+           [("设置", (0, 40, 40, 20))],
+           [("Pr0xy", (0, 80, 50, 20)), ("settings", (50, 80, 80, 20))]]
+    lines = ocr.build_lines(raw, 1.0, {"left": 0, "top": 0})
+    hit = ocr.select(lines, "接口", words=False, max_lines=10)
+    assert hit["fuzzy"] and hit["count"] == 1 and "near misses" in hit["note"]
+    line = hit["lines"][0]
+    assert line["read_as"] == "接囗" and line["edits"] == 0 and line["fuzzy"]
+    assert line["match"]["center"] == {"x": 60, "y": 10}
+    assert ocr.select(lines, "Proxy settngs", words=False, max_lines=10)["lines"][0]["edits"] == 1
+    assert ocr.select(lines, "接口", words=False, max_lines=10, fuzzy=False)["count"] == 0
+    assert ocr.select(lines, "打印机", words=False, max_lines=10)["count"] == 0   # nothing close
+    exact = ocr.select(lines, "设置", words=False, max_lines=10)
+    assert "fuzzy" not in exact and exact["count"] == 1

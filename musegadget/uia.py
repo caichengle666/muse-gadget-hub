@@ -1169,6 +1169,8 @@ def ui_tree(params: dict) -> dict:
     count = [0]
     skipped = [0]
     truncated = [False]
+    cuts: list = []             # (element entry, children left unread) where the limit hit
+    at_depth = [0]              # elements at the depth limit (their children not read)
     seen: set = set()
     ref = ref_of(params)
 
@@ -1177,10 +1179,15 @@ def ui_tree(params: dict) -> dict:
         if props["runtime_id"]:
             seen.add(props["runtime_id"])
         children = []
+        left = 0
+        if level >= depth:
+            at_depth[0] += 1
         if level < depth:
-            for child, cached in _children(element):
+            kids = _children(element)
+            for index, (child, cached) in enumerate(kids):
                 if count[0] >= limit:
                     truncated[0] = True
+                    left = len(kids) - index
                     break
                 try:
                     child_props = read(child, cached)
@@ -1193,7 +1200,11 @@ def ui_tree(params: dict) -> dict:
                     continue
                 if include_offscreen or not child_props["offscreen"]:
                     children.append(build(child, child_props, level + 1, window))
-        return describe(props, children, remember(props, window))
+        entry = describe(props, children, remember(props, window))
+        if left:
+            entry["children_not_read"] = left
+            cuts.append((entry, left))
+        return entry
 
     def finish(tree):
         if raw:
@@ -1236,6 +1247,19 @@ def ui_tree(params: dict) -> dict:
             out["popups"] = popups
     # node_count: how many elements tree holds (it was "nodes", which read like a list).
     out.update({"tree": tree, "node_count": count[0], "truncated": truncated[0]})
+    if truncated[0]:
+        out["not_read"] = {
+            "at_least": sum(n for _, n in cuts),
+            "under": [{"ref": e.get("ref"), "name": e.get("name", ""),
+                       "control_type": e.get("control_type", ""), "children_not_read": n}
+                      for e, n in cuts[:10]],
+        }
+        out["hint"] = (f"stopped at limit={limit} nodes: continue under one of not_read.under with "
+                       "ui.tree ref=..., narrow with name/control_type, lower depth, or raise limit "
+                       f"(max {MAX_TREE_NODES}); ui.find searches every depth without a limit")
+    elif at_depth[0] and depth < MAX_TREE_DEPTH:
+        out["depth_reached"] = (f"{at_depth[0]} elements sit at depth {depth}; any children they have were "
+                                "not read (raise depth, or ui.tree ref=... on one)")
     if skipped[0]:
         out["pruned"] = skipped[0]
     return out

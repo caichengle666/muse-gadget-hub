@@ -186,3 +186,18 @@ def test_sequence_and_trigger_steps_are_arrays():
     assert specs["input.sequence"]["required"]["steps"]["type"] == "array"
     assert specs["trigger.start"]["optional"]["steps"]["type"] == "array"
     assert "notify" in specs["trigger.start"]["optional"]
+
+
+def test_system_run_code_page_on_chinese_windows():
+    """hostname 猪毛pc came back as mojibake under UTF-8 (2026-12-18): on a CJK
+    code page PowerShell writes, and native output is decoded, in that code page."""
+    assert executor.output_code_page("auto", 936) == 936
+    assert executor.output_code_page("auto", 437) is None          # Western Windows: UTF-8
+    assert executor.output_code_page("utf8", 936) is None
+    assert executor.output_code_page("oem", 437) == 437
+    argv = executor.powershell_argv("hostname", 936)
+    assert "GetEncoding(936)" in argv[-1] and "UTF8" not in argv[-1]
+    gbk = "猪毛pc\n".encode("gbk") + "✓ ok\n".encode("utf-8")
+    assert executor.decode_output(gbk, 936) == "猪毛pc\n✓ ok\n"
+    out, cut = clip_output("猪毛pc\r\n".encode("gbk"), code_page=936)
+    assert out == "猪毛pc\n" and not cut

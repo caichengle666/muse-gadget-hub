@@ -73,17 +73,25 @@ WINDOWS_SPECS = {
                     "description": "Working directory. Default: the user's home."},
             "timeout_ms": {"type": "integer",
                            "description": "Kill the command after this long. Default 120000, max 600000."},
+            "encoding": {"type": "string", "description": (
+                "How output is passed back: auto (default; the system code page on Chinese/"
+                "Japanese/Korean Windows, where programs like hostname, ipconfig, ping write in it, "
+                "else UTF-8), utf8 (PowerShell text outside that code page, e.g. emoji), oem.")},
         },
         "timeout_ms": MAX_TIMEOUT_S * 1000 + 5000,
     },
     "file.read": {
-        "description": "Read up to 64 KiB of a file, base64-encoded. Call again with next_offset until eof.",
+        "description": ("Read up to 64 KiB of a file, base64-encoded. Call again with next_offset until eof. "
+                        "A picture (a saved screenshot): image=true returns it whole as one JPEG, "
+                        "scaled to fit, like screen.capture."),
         "required": {
             "path": {"type": "string", "description": "Absolute Windows path, e.g. C:\\Users\\name\\file.txt."},
         },
         "optional": {
             "offset": {"type": "integer", "description": "Byte offset. Default 0."},
             "limit": {"type": "integer", "description": "Max bytes, up to 65536."},
+            "image": {"type": "boolean", "description": "Return the picture file as one scaled JPEG."},
+            "max_width": {"type": "integer", "description": "image=true: widest picture in px. Default 1280."},
         },
     },
     "file.write": {
@@ -310,11 +318,41 @@ def bash_argv(command: str) -> list[str]:
     return [shell, "-c", command]
 
 
-def powershell_argv(command: str) -> list[str]:
-    """The argv system.run executes: PowerShell, no profile, UTF-8 output."""
+# OEM code pages of double-byte locales: native programs (hostname, ipconfig, ping, net)
+# write in them whatever the console says, and PowerShell decodes their output with
+# [Console]::OutputEncoding, so a UTF-8 setting turns their Chinese into mojibake.
+CJK_CODE_PAGES = {932, 936, 949, 950}
+ENCODINGS = ("auto", "utf8", "oem")
+
+
+def oem_code_page() -> int | None:
+    """This PC's OEM code page (936 on Simplified Chinese Windows); None off Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetOEMCP())
+    except Exception:
+        return None
+
+
+def output_code_page(encoding: str, oem: int | None) -> int | None:
+    """The code page system.run asks PowerShell to write in; None for UTF-8."""
+    if encoding == "utf8" or not oem:
+        return None
+    if encoding == "oem" or oem in CJK_CODE_PAGES:
+        return oem
+    return None
+
+
+def powershell_argv(command: str, code_page: int | None = None) -> list[str]:
+    """The argv system.run executes: PowerShell, no profile, UTF-8 output (or the
+    given code page, which native programs' output is then decoded with too)."""
+    enc = (f"[System.Text.Encoding]::GetEncoding({int(code_page)})" if code_page
+           else "[System.Text.Encoding]::UTF8")
     script = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-        "$OutputEncoding=[System.Text.Encoding]::UTF8;"
+        f"[Console]::OutputEncoding={enc};"
+        f"$OutputEncoding={enc};"
         + command
     )
     return ["powershell", "-NoProfile", "-NonInteractive",
@@ -456,22 +494,33 @@ class Executor:
         cwd = params.get("cwd") or self.home
         if not os.path.isdir(cwd):
             return error(f"cwd is not a directory: {cwd}")
+        encoding = str(params.get("encoding") or "auto").lower().replace("-", "")
+        if encoding not in ENCODINGS:
+            return error(f"encoding must be one of {', '.join(ENCODINGS)}")
         shell = "PowerShell" if self.windows else "bash"
         log.info("system.run via %s (timeout %ss)", shell, timeout_s)
-        argv = powershell_argv(command) if self.windows else bash_argv(command)
+        oem = oem_code_page() if self.windows else None
+        code_page = output_code_page(encoding, oem) if self.windows else None
+        argv = powershell_argv(command, code_page) if self.windows else bash_argv(command)
         try:
             stdout, stderr, exit_code, timed_out = run_child(argv, cwd, timeout_s)
         except OSError as exc:
             return error(f"could not start {shell}: {exc}")
-        out, out_cut = clip_output(stdout or b"")
-        err, err_cut = clip_output(stderr or b"")
-        return ok({
+        out, out_cut = clip_output(stdout or b"", code_page=code_page or oem)
+        err, err_cut = clip_output(stderr or b"", code_page=code_page or oem)
+        result = {
             "stdout": out,
             "stderr": err,
             "exit_code": exit_code,
             "timed_out": timed_out,
             "truncated": out_cut or err_cut,
-        })
+        }
+        if self.windows:
+            result["encoding"] = f"cp{code_page}" if code_page else "utf-8"
+            if "\ufffd" in out + err:
+                result["note"] = ("some output could not be decoded (a program wrote in another "
+                                  "code page); try encoding=" + ("utf8" if code_page else "oem"))
+        return ok(result)
 
     def run_drop_in(self, command: DropInCommand, params: dict) -> dict:
         try:
@@ -555,9 +604,28 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def clip_output(data: bytes, budget: int = MAX_OUTPUT_BYTES) -> tuple[str, bool]:
+def decode_output(data: bytes, code_page: int | None = None) -> str:
+    """Command output as text: UTF-8 line by line, and a line that is not valid UTF-8
+    in ``code_page`` (a native program that ignored the console's encoding)."""
+    if code_page is None:
+        return data.decode("utf-8", errors="replace")
+    codec = f"cp{int(code_page)}"
+    out = []
+    for line in data.split(b"\n"):
+        try:
+            out.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            try:
+                out.append(line.decode(codec, errors="replace"))
+            except LookupError:
+                out.append(line.decode("utf-8", errors="replace"))
+    return "\n".join(out)
+
+
+def clip_output(data: bytes, budget: int = MAX_OUTPUT_BYTES,
+                code_page: int | None = None) -> tuple[str, bool]:
     """Decode command output, cut so its JSON-escaped form fits ``budget``."""
-    text = data.replace(b"\r\n", b"\n").decode("utf-8", errors="replace")
+    text = decode_output(data.replace(b"\r\n", b"\n"), code_page)
     if len(json.dumps(text)) <= budget:
         return text, False
     low, high = 0, min(len(text), budget)

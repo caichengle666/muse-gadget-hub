@@ -109,8 +109,33 @@ def _no_hard_links(exc: OSError) -> bool:
             or getattr(exc, "winerror", None) in _NO_HARD_LINKS_WINERROR)
 
 
+def read_image(path: str, max_width=None) -> dict:
+    """A picture file as one JPEG that fits a reply, like screen.capture: no
+    64 KiB chunks to stitch back together."""
+    from musegadget import screen
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise FileOpError(f"image=true needs Pillow ({exc})") from None
+    try:
+        with Image.open(path) as picture:
+            picture.load()
+            width, height = picture.size
+            max_w = max(64, min(int(max_width or screen.DEFAULT_MAX_WIDTH), screen.MAX_MAX_WIDTH))
+            jpeg, w, h, scale, quality = screen.encode_jpeg_capped(
+                picture, max_w, screen.DEFAULT_QUALITY, screen.DEFAULT_MAX_BYTES)
+    except (OSError, ValueError) as exc:
+        raise FileOpError(f"not a picture Pillow can open: {exc}") from None
+    return {"path": path, "size": os.path.getsize(path), "format": "jpeg",
+            "width": w, "height": h, "original": {"width": width, "height": height},
+            "scale": round(scale, 4), "quality": quality,
+            "data_b64": base64.b64encode(jpeg).decode("ascii")}
+
+
 def read(request: dict) -> dict:
     path = _require_absolute(request.get("path"))
+    if request.get("image"):
+        return read_image(path, request.get("max_width"))
     offset = int(request.get("offset") or 0)
     limit = min(int(request.get("limit") or MAX_CHUNK_BYTES), MAX_CHUNK_BYTES)
     if offset < 0 or limit <= 0:

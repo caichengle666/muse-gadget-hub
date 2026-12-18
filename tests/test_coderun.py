@@ -103,3 +103,12 @@ def test_call_passes_a_commands_own_command_parameter():
     rt, calls = runtime()
     out = rt.run({"code": "call('system.run', command='dir', params='x')['echo']"})
     assert out["value"] == {"command": "dir", "params": "x"} and calls[0][0] == "system.run"
+
+
+def test_runs_say_which_variables_carry_over():
+    rt, _ = runtime()
+    first = rt.run({"code": "a = 1\nimport os"})
+    assert first["kept"] == ["a", "os"] and "carried_over" not in first
+    second = rt.run({"code": "b = a + 1", "keep": False})
+    assert second["carried_over"] == ["a", "os"] and second["kept"] == []
+    assert "error" in rt.run({"code": "a"})

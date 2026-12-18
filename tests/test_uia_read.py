@@ -103,6 +103,12 @@ def test_tree_gives_refs_skips_loops_and_stops_at_limit(monkeypatch, table):
     root.children = [El(str(i), (2, i)) for i in range(5)]
     small = uia.ui_tree({"limit": 3})
     assert small["node_count"] == 3 and "nodes" not in small and small["truncated"]
+    # How much was left and where to continue (2026-12-18).
+    assert small["not_read"]["at_least"] == 3
+    assert small["not_read"]["under"][0]["ref"] == small["tree"]["ref"]
+    assert small["tree"]["children_not_read"] == 3 and "ref=" in small["hint"]
+    deep = uia.ui_tree({"depth": 1})
+    assert not deep["truncated"] and "depth 1" in deep["depth_reached"]
 
 
 def test_children_fall_back_to_the_walker(monkeypatch):

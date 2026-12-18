@@ -31,7 +31,8 @@ SPECS = {
         "description": (
             "Run Python on the PC inside this daemon, not sandboxed. call(command, **params) runs "
             "any device command (ui.find, input.sequence, screen.ocr, ...) and returns its payload, "
-            "raising CommandFailed on error; sleep(seconds) waits. Variables persist across runs. "
+            "raising CommandFailed on error; sleep(seconds) waits. Variables persist across runs: "
+            "carried_over lists the ones this run started with, kept the ones the next run will see. "
             "Returns stdout (print), value (a final bare expression) and completed; a failed run "
             "has error and the stdout so far."
         ),
@@ -41,6 +42,7 @@ SPECS = {
         "optional": {
             "timeout_ms": {"type": "integer", "description": "Stop the run after this long. Default 60000, max 600000."},
             "reset": {"type": "boolean", "description": "Forget all variables first."},
+            "keep": {"type": "boolean", "description": "false: forget this run's variables afterwards. Default true."},
         },
         "timeout_ms": MAX_TIMEOUT_MS + 30_000,
     },
@@ -67,9 +69,16 @@ class Runtime:
         self._names: dict = {}
         self.reset()
 
+    BUILTIN_NAMES = frozenset({"__name__", "__builtins__", "CommandFailed", "json", "time",
+                               "print", "call", "sleep"})
+
     def reset(self) -> None:
         self._names = {"__name__": "__gadget__", "CommandFailed": CommandFailed,
                        "json": json, "time": time}
+
+    def user_names(self) -> list[str]:
+        """The variables (and imports) a snippet left behind."""
+        return sorted(n for n in self._names if n not in self.BUILTIN_NAMES and not n.startswith("__"))
 
     def run(self, params: dict) -> dict:
         code = params.get("code")
@@ -88,7 +97,17 @@ class Runtime:
         try:
             if params.get("reset"):
                 self.reset()
-            return self._run(body, last, timeout_ms / 1000)
+            before = self.user_names()
+            result = self._run(body, last, timeout_ms / 1000)
+            if before:
+                result["carried_over"] = before
+            if params.get("keep", True) is False:
+                self.reset()
+            kept = self.user_names()
+            result["kept"] = kept[:50]
+            if len(kept) > 50:
+                result["kept_more"] = len(kept) - 50
+            return result
         finally:
             self._lock.release()
 

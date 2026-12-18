@@ -53,7 +53,10 @@ SPECS = {
         "required": {},
         "optional": {
             **_AREA,
-            "find": {"type": "string", "description": "Only lines containing this text (case- and space-insensitive)."},
+            "find": {"type": "string", "description": (
+                "Only lines containing this text (case- and space-insensitive). With no exact hit, "
+                "near misses come back (fuzzy, read_as, edits): OCR misreads like 接囗 for 接口.")},
+            "fuzzy": {"type": "boolean", "description": "false: exact matches only. Default true."},
             "language": {"type": "string", "description": "BCP-47 tag such as zh-Hans-CN or en-US. Default: the user's languages."},
             "words": {"type": "boolean", "description": "Also return each word's rect. Default false."},
             "zoom": {"type": "number", "description": "Enlarge before reading, 0.5-4. Default 2 for areas up to 1 Mpx, else 1."},
@@ -127,6 +130,59 @@ def locate(words: list[dict], needle: str) -> dict | None:
     return union(hit)
 
 
+# Characters OCR mixes up; folded alike only for the near-miss search.
+CONFUSABLE = str.maketrans({"囗": "口", "〇": "0", "o": "0", "O": "0", "l": "1", "I": "1",
+                            "|": "1", "丨": "1", "—": "-", "–": "-", "：": ":", "，": ",",
+                            "。": ".", "（": "(", "）": ")"})
+
+
+def _fold(text: str) -> str:
+    return _squash(text).translate(CONFUSABLE)
+
+
+def _distance(a: str, b: str) -> int:
+    """Levenshtein distance (short strings: an OCR line against a needle)."""
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        previous = current
+    return previous[-1]
+
+
+def max_edits(needle: str) -> int:
+    """How many characters a near miss may get wrong: 1 up to 6 characters, then a quarter."""
+    return max(1, len(_squash(needle)) // 4) if len(_squash(needle)) > 1 else 0
+
+
+def locate_near(words: list[dict], needle: str) -> tuple[dict, str, int] | None:
+    """The closest spelling of ``needle`` in these words when no exact one is there:
+    (rect, the text OCR read, edits). Confusable characters (囗/口, O/0, l/1) cost nothing."""
+    target = _fold(needle)
+    limit = max_edits(needle)
+    if not target or not limit:
+        return None
+    spans, joined, raw = [], "", ""
+    for word in words:
+        piece = _squash(word["text"])
+        spans.append((len(joined), len(joined) + len(piece)))
+        joined += piece.translate(CONFUSABLE)
+        raw += piece
+    best = None
+    n = len(target)
+    for size in range(max(1, n - limit), n + limit + 1):
+        for start in range(0, max(0, len(joined) - size) + 1):
+            d = _distance(joined[start:start + size], target)
+            if d <= limit and (best is None or d < best[0]):
+                best = (d, start, start + size)
+    if best is None:
+        return None
+    d, start, end = best
+    hit = [w["rect"] for w, (a, b) in zip(words, spans) if a < end and b > start]
+    return union(hit), raw[start:end], d
+
+
 def union(rects: list[dict]) -> dict:
     left = min(r["left"] for r in rects)
     top = min(r["top"] for r in rects)
@@ -188,8 +244,11 @@ def build_lines(raw_lines: list[list[tuple[str, tuple]]], factor: float, origin:
     return lines
 
 
-def select(lines: list[dict], find: str | None, words: bool, max_lines: int) -> dict:
-    """The reply: lines (filtered by ``find``), each with or without its words."""
+def select(lines: list[dict], find: str | None, words: bool, max_lines: int,
+           fuzzy: bool = True) -> dict:
+    """The reply: lines (filtered by ``find``), each with or without its words. When
+    no line holds ``find`` exactly, the near misses (OCR misread a character or two)
+    come back instead, closest first, each marked fuzzy with what OCR read."""
     out = []
     for line in lines:
         entry = {k: v for k, v in line.items() if k != "words"}
@@ -201,7 +260,26 @@ def select(lines: list[dict], find: str | None, words: bool, max_lines: int) -> 
         if words:
             entry["words"] = line["words"]
         out.append(entry)
-    return {"lines": out[:max_lines], "count": len(out), "truncated": len(out) > max_lines}
+    result = {"lines": out[:max_lines], "count": len(out), "truncated": len(out) > max_lines}
+    if find and not out and fuzzy:
+        near = []
+        for line in lines:
+            found = locate_near(line["words"], find)
+            if found is None:
+                continue
+            rect, read_as, edits = found
+            entry = {k: v for k, v in line.items() if k != "words"}
+            entry.update({"match": with_center(rect), "fuzzy": True, "read_as": read_as, "edits": edits})
+            if words:
+                entry["words"] = line["words"]
+            near.append(entry)
+        near.sort(key=lambda e: e["edits"])
+        if near:
+            result = {"lines": near[:max_lines], "count": len(near), "truncated": len(near) > max_lines,
+                      "fuzzy": True,
+                      "note": f"no exact {find!r}; these are near misses (read_as is what OCR saw), "
+                              "check one before acting"}
+    return result
 
 
 def add_refs(lines: list[dict], find: str | None, table=None) -> None:
@@ -210,7 +288,7 @@ def add_refs(lines: list[dict], find: str | None, table=None) -> None:
     table = table or refs.TABLE
     for line in lines:
         if find:
-            line["ref"] = table.add_text(find, line["match"]["rect"])
+            line["ref"] = table.add_text(line.get("read_as") or find, line["match"]["rect"])
         else:
             line["ref"] = table.add_text(line["text"], line["rect"])
 
@@ -435,7 +513,8 @@ def ocr(params: dict) -> dict:
     max_lines = max(1, min(int(params.get("max_lines") or DEFAULT_LINES), MAX_LINES))
     timing: dict = {}
     lines, rect, used = read_area(params, timing)
-    result = select(lines, find, bool(params.get("words")), max_lines)
+    result = select(lines, find, bool(params.get("words")), max_lines,
+                    fuzzy=params.get("fuzzy", True) is not False)
     add_refs(result["lines"], find)
     result["language"] = used
     note = fallback_note(params.get("language") or None, used)
