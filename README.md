@@ -64,7 +64,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 - `system.run {command, cwd?, timeout_ms?}` 执行 PowerShell
 - `file.read` / `file.write` / `file.list` 读写文件、列目录：`file.write` 可以直接传 `text`（存成 UTF-8），二进制用 `data_b64`；时间是带时区的本地时间
-- `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?, grid?}` 截图，默认存在设备状态目录的 captures 文件夹（保留最新 20 张），只返回 `saved` 路径、`bytes`、尺寸和 `scale/origin/source_width/source_height`，要看图用 `file.read image=true`，`inline=true` 直接返回 base64 JPEG（三个平台一样）；`save_path` 存到指定路径；图上默认画编号格子（行 A–Z、列 1 起，`grid=false` 关掉，存文件时不画），格子大小按这块屏幕的分辨率和系统缩放自动算（整屏约一个按钮大，截小区域格子更细），返回 `grid.cell` 是图上每格多少像素；安卓、Linux 也一样；`marks=true` 把前台窗口（或 `window`）里能操作的控件框出来、标上编号（就是 `ui.act` 用的 `ref`），返回 `marks` 列出编号、名字和类型；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
+- `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?, grid?}` 截图，默认只放在守护进程内存里、不落盘，返回 `image_id`、`bytes`、尺寸和 `scale/origin/source_width/source_height`；要看图用 `screen.capture image_id=...` 取回 base64，取完即释放（`keep=true` 保留）；内存里最多留最新 8 张、每张最多 10 分钟，重启即清空；`inline=true` 直接返回 base64 JPEG（三个平台一样）；明确传 `save_path` 才写文件；图上默认画编号格子（行 A–Z、列 1 起，`grid=false` 关掉，存文件时不画），格子大小按这块屏幕的分辨率和系统缩放自动算（整屏约一个按钮大，截小区域格子更细），返回 `grid.cell` 是图上每格多少像素；安卓、Linux 也一样；`marks=true` 把前台窗口（或 `window`）里能操作的控件框出来、标上编号（就是 `ui.act` 用的 `ref`），返回 `marks` 列出编号、名字和类型；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
 - `screen.ocr {window?|x,y,width,height?, find?, language?, words?}` 用 Windows 自带 OCR 读屏幕文字，返回每行的编号 `ref`、文字、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；小字可缩小区域或用 `zoom`（0.5–4，默认小区域 2 倍）放大后再识别。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它（依赖 winrt 包，菜单启动时会自动尝试安装，装不上不影响其他功能；系统需有对应 OCR 语言包；指定的语言没装时改用已装的语言识别（也认英文字母和数字），返回 `note` 说明怎么装）
 - `screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, 区域?}` 以图找图：在屏幕上按原始分辨率找一小块图片（先缩小粗找、再原尺寸精确定位，按亮度比较，换了颜色的同形状也能找到），返回每处的编号 `ref`、矩形、中心点和相似度 `score`（0–1，默认 0.85 以上才算），最像的在前。模板可以是现在从屏幕上截的一块（`template_rect`，加 `save_as` 存下来以后用名字调）、存过的名字，或电脑上的图片文件路径；`list=true` 列出存过的模板（存在状态目录的 templates 里）。纯色模板会被拒绝（那种用像素触发）
 - `input.post {action, window?, x?, y? | ref?, text?, keys?, notches?}` 后台输入：给窗口投递窗口消息，不把它调到前台、不动真鼠标键盘，你同时用电脑也不冲突。鼠标动作（click/double/right/middle/move/down/up/scroll）发给坐标下最深的子窗口（先移过去再按），文字和按键发给该窗口当前有焦点的控件；带 `ref` 不给 `window` 时用找到那个控件的窗口。默认前后各画一次窗口比较，返回 `window_changed` 说明窗口有没有变化。读真实键盘鼠标状态的程序（多数游戏、部分自绘控件）不认；Ctrl/Shift 组合键多数程序不认（返回 `note`）
@@ -290,10 +290,12 @@ PowerShell). `device.guide` describes them to Muse.
 - `system.run` PowerShell
 - `file.read` / `file.write` (`text` or `data_b64`) / `file.list`
 - `screen.capture` (desktop, monitor, window or area; by default the
-  JPEG is saved in the state folder's captures folder (newest 20 kept)
-  and only `saved`, `bytes` and the size come back, `file.read
-  image=true` shows it, `inline=true` returns the base64 picture, the
-  same on all three platforms; `save_path` saves to a given path; a labelled grid (rows A-Z, columns from 1)
+  JPEG stays in the daemon's memory, never on disk, and `image_id`,
+  `bytes` and the size come back; `screen.capture image_id=...` returns
+  it as base64 and frees it (`keep=true` holds it); the newest 8 are held
+  for 10 minutes at most and a restart drops them; `inline=true` returns
+  the picture at once, the same on all three platforms; only `save_path`
+  writes a file; a labelled grid (rows A-Z, columns from 1)
   is drawn unless `grid=false` or saving, sized from the screen's own
   resolution and scaling, finer on a small area, with `grid.cell` its
   size in image px, on Android and Linux too; `marks` boxes and numbers

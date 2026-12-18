@@ -304,52 +304,111 @@ def _grab_background(params: dict):
     return image, rect, "printwindow" + (" (black)" if note else ""), None
 
 
-KEEP_CAPTURES = 20
 # Shared by every platform's screen.capture (Windows, Linux desktop, Android).
-SAVED_DOC = ("By default the JPEG is saved on the device and only its path (saved), bytes, "
-             "size and grid come back; inline=true returns the picture itself as base64 "
-             "(capped to fit one control message), or file.read image=true shows a saved one later. ")
+KEEP_IMAGES = 8             # captures held in memory; the oldest goes first
+IMAGE_TTL_S = 600           # and none outlives this
+SAVED_DOC = ("By default the JPEG stays in the daemon's memory (never written to disk) and "
+             "only image_id, bytes, size and grid come back; screen.capture image_id=... "
+             "returns that picture as data_b64 and frees it (keep=true holds it). The newest "
+             f"{KEEP_IMAGES} are held for {IMAGE_TTL_S // 60} minutes at most, and a restart "
+             "drops them. inline=true returns the picture at once; save_path writes a file. ")
 INLINE_SPEC = {"type": "boolean", "description": (
-    "true: return the picture as data_b64. Default false: save it in the state dir's "
-    "captures folder (the newest 20 are kept) and return saved (its path), size and grid.")}
+    "true: return the picture as data_b64 now. Default false: hold it in memory and return image_id.")}
+IMAGE_ID_SPEC = {"type": "string", "description": (
+    "Return this held capture as data_b64 (with its size, scale and origin) instead of "
+    "taking a new one; it is freed afterwards unless keep=true.")}
+KEEP_SPEC = {"type": "boolean", "description": "With image_id: keep holding the picture after returning it."}
 
 
-def auto_saves(params: dict) -> bool:
+class ImageStore:
+    """Recent captures in memory: temporary data, never a file to remember to delete."""
+
+    def __init__(self, keep: int = KEEP_IMAGES, ttl: float = IMAGE_TTL_S, clock=None) -> None:
+        import collections
+        import threading
+        import time
+        self.keep, self.ttl, self._clock = keep, ttl, clock or time.monotonic
+        self._items: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self._next = 0
+
+    def _expire(self) -> None:
+        now = self._clock()
+        for key in [k for k, (_j, _m, t) in self._items.items() if now - t > self.ttl]:
+            del self._items[key]
+
+    def put(self, jpeg: bytes, meta: dict) -> str:
+        with self._lock:
+            self._expire()
+            self._next += 1
+            key = f"cap-{self._next}"
+            self._items[key] = (jpeg, dict(meta), self._clock())
+            while len(self._items) > self.keep:
+                self._items.popitem(last=False)
+            return key
+
+    def take(self, key: str, keep: bool = False) -> tuple[bytes, dict]:
+        with self._lock:
+            self._expire()
+            item = self._items.get(str(key))
+            if item is None:
+                held = ", ".join(self._items) or "none"
+                raise ScreenError(f"no held capture {key!r} (freed after use, after "
+                                  f"{self.ttl // 60:.0f} minutes, beyond the newest {self.keep}, "
+                                  f"or by a restart); held now: {held}")
+            if not keep:
+                del self._items[str(key)]
+            return item[0], item[1]
+
+    def ids(self) -> list[str]:
+        with self._lock:
+            self._expire()
+            return list(self._items)
+
+
+IMAGES = ImageStore()
+
+
+def auto_holds(params: dict) -> bool:
     return params.get("inline") is not True and not params.get("save_path")
 
 
 def with_grid_default(params: dict) -> dict:
-    """A saved capture keeps its grid unless turned off (save_path alone turns it off)."""
-    return {**params, "grid": params.get("grid", True)} if auto_saves(params) else params
+    """A held capture keeps its grid unless turned off (save_path alone turns it off)."""
+    return {**params, "grid": params.get("grid", True)} if auto_holds(params) else params
+
+
+_META = ("format", "width", "height", "scale", "origin", "source_width", "source_height",
+         "monitor", "grid", "marks")
 
 
 def deliver(result: dict, jpeg: bytes, params: dict) -> dict:
-    """Put the JPEG in the result: saved on the device (default) or as data_b64."""
-    if params.get("save_path") or auto_saves(params):
-        result["saved"] = save_jpeg(params.get("save_path") or capture_path(), jpeg)
+    """Put the JPEG in the result: held in memory (default), written to save_path, or data_b64."""
+    if params.get("save_path"):
+        result["saved"] = save_jpeg(params["save_path"], jpeg)
         result["bytes"] = len(jpeg)
+    elif auto_holds(params):
+        result["image_id"] = IMAGES.put(jpeg, {k: result[k] for k in _META if k in result})
+        result["bytes"] = len(jpeg)
+        result["held_s"] = IMAGE_TTL_S
     else:
         result["data_b64"] = base64.b64encode(jpeg).decode("ascii")
     return result
 
 
-def capture_path(folder=None, now=None, keep: int = KEEP_CAPTURES) -> str:
-    """A fresh file in the state dir's captures folder, keeping the newest ``keep``."""
-    import datetime
-    from musegadget import config
-    folder = folder or os.path.join(str(config.state_dir()), "captures")
-    os.makedirs(folder, exist_ok=True)
-    old = sorted(f for f in os.listdir(folder) if f.startswith("capture-") and f.endswith(".jpg"))
-    for name in old[:max(0, len(old) - keep + 1)]:
-        try:
-            os.remove(os.path.join(folder, name))
-        except OSError:
-            pass
-    stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S-%f")[:-3]
-    return os.path.join(folder, f"capture-{stamp}.jpg")
+def recall(params: dict) -> dict:
+    """screen.capture image_id=...: the held picture as data_b64, then freed unless keep."""
+    jpeg, meta = IMAGES.take(params["image_id"], keep=bool(params.get("keep")))
+    out = {"image_id": str(params["image_id"]), **meta, "bytes": len(jpeg),
+           "data_b64": base64.b64encode(jpeg).decode("ascii")}
+    if params.get("keep"):
+        out["kept"] = True
+    return out
 
 
 def capture(params: dict) -> dict:
+    if params.get("image_id"):
+        return recall(params)
     params = with_grid_default(params)
     _monitor, max_width, quality, max_bytes = clamp_params(params)
     image, rect, backend, monitor = grab_image(params)

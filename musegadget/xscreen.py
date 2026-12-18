@@ -33,6 +33,8 @@ SPECS = {
             "grid": grid.SPEC,
             "save_path": {"type": "string", "description": "Save the JPEG on the computer at this absolute path and return the path instead of the image."},
             "inline": screen.INLINE_SPEC,
+            "image_id": screen.IMAGE_ID_SPEC,
+            "keep": screen.KEEP_SPEC,
         },
     },
 }
@@ -129,6 +131,11 @@ def target(d, params: dict) -> tuple[dict, int]:
 
 
 def capture(params: dict) -> dict:
+    if params.get("image_id"):
+        try:
+            return screen.recall(params)
+        except screen.ScreenError as exc:
+            raise XError(str(exc)) from None
     params = screen.with_grid_default(params)
     _monitor, max_width, quality, max_bytes = screen.clamp_params(params)
 

@@ -272,23 +272,29 @@ def test_unchanged_pixels_are_not_recognized_twice(monkeypatch):
     assert len(runs) == 3
 
 
-def test_capture_path_keeps_the_newest(tmp_path):
-    import datetime
-    for i in range(25):
-        path = ocr.screen.capture_path(str(tmp_path), datetime.datetime(2026, 12, 18, 22, 0, i))
-        open(path, "wb").close()
-    files = sorted(p.name for p in tmp_path.iterdir())
-    assert len(files) == 20 and files[-1] == "capture-20261218-220024-000.jpg"
-
-
-def test_capture_saves_by_default_and_inline_returns_the_picture(monkeypatch, tmp_path):
+def test_capture_is_held_in_memory_and_fetched_by_id(monkeypatch, tmp_path):
     from PIL import Image
     screen = ocr.screen
     rect = {"left": 0, "top": 0, "width": 200, "height": 100}
     monkeypatch.setattr(screen, "grab_image",
                         lambda p: (Image.new("RGB", (200, 100), "white"), rect, "gdi", 0))
-    monkeypatch.setattr(screen, "capture_path", lambda: str(tmp_path / "capture-1.jpg"))
+    monkeypatch.chdir(tmp_path)
     out = screen.capture({})
-    assert "data_b64" not in out and out["saved"].endswith("capture-1.jpg") and out["bytes"] > 0
-    assert (tmp_path / "capture-1.jpg").stat().st_size == out["bytes"]
+    assert "data_b64" not in out and "saved" not in out and out["image_id"].startswith("cap-")
+    assert list(tmp_path.iterdir()) == []                               # nothing on disk
+    kept = screen.capture({"image_id": out["image_id"], "keep": True})
+    assert kept["data_b64"] and kept["width"] == out["width"] and kept["kept"]
+    assert screen.capture({"image_id": out["image_id"]})["data_b64"]    # fetched, then freed
+    with pytest.raises(screen.ScreenError, match="no held capture"):
+        screen.capture({"image_id": out["image_id"]})
     assert screen.capture({"inline": True})["data_b64"]
+    assert screen.capture({"save_path": str(tmp_path / "a.jpg")})["saved"].endswith("a.jpg")
+
+
+def test_image_store_keeps_the_newest_and_expires():
+    now = [0.0]
+    store = ocr.screen.ImageStore(keep=2, ttl=60, clock=lambda: now[0])
+    a, b, c = (store.put(b"x", {}) for _ in range(3))
+    assert store.ids() == [b, c]
+    now[0] = 61
+    assert store.ids() == []

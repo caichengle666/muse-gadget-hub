@@ -106,6 +106,8 @@ SPECS = {
             "grid": grid.SPEC,
             "save_path": {"type": "string", "description": "Save the JPEG on the phone at this absolute path and return the path instead."},
             "inline": screen.INLINE_SPEC,
+            "image_id": screen.IMAGE_ID_SPEC,
+            "keep": screen.KEEP_SPEC,
         },
     },
     "input.touch": {
@@ -267,6 +269,11 @@ def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
 
 
 def capture(params: dict) -> dict:
+    if params.get("image_id"):
+        try:
+            return screen.recall(params)
+        except screen.ScreenError as exc:
+            raise DroidError(str(exc)) from None
     params = screen.with_grid_default(params)
     try:
         _monitor, max_width, quality, max_bytes = screen.clamp_params(params)

@@ -148,6 +148,8 @@ WINDOWS_SPECS = {
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "save_path": {"type": "string", "description": "Save the JPEG on the PC at this absolute path and return the path instead of the image."},
             "inline": screen.INLINE_SPEC,
+            "image_id": screen.IMAGE_ID_SPEC,
+            "keep": screen.KEEP_SPEC,
             "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
             "grid": grid.SPEC,
             "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},
