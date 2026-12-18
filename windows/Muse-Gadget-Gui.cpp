@@ -31,6 +31,7 @@
 #include <objidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <winreg.h>
 #include <wingdi.h>
 #include <gdiplus.h>
@@ -97,7 +98,7 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
-    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -1021,6 +1022,8 @@ int BuildAccounts(HDC dc, int width) {
     else tools.push_back({ACT_PAIR_EXTRA, L"添加账号", STYLE_PRIMARY, true});
     if (count >= 2) tools.push_back({ACT_PRIMARY, L"设置主账号", STYLE_NORMAL, true});
     tools.push_back({ACT_DEVICE_NAME, L"修改设备名称", STYLE_NORMAL, true});
+    tools.push_back({ACT_IMPORT_PAIRING, L"导入配对", STYLE_NORMAL, true});
+    if (count > 0) tools.push_back({ACT_EXPORT_PAIRING, L"导出配对", STYLE_NORMAL, true});
     y += FlowButtons(dc, x, y, w, tools, C_BG) + 18;
 
     if (count == 0) {
@@ -1064,7 +1067,7 @@ int BuildAccounts(HDC dc, int width) {
             y += static_cast<int>((count + cols - 1) / cols) * (cardH + gap);
         }
     }
-    TextL(dc, L"acc.hint", L"", L"主账号修改后几秒内生效；新增账号后控制中心会自动重启守护进程让它上线。", Rc(x, y + 2, w, 40), C_HINT, 12, false,
+    TextL(dc, L"acc.hint", L"", L"主账号修改后几秒内生效；新增或导入账号后控制中心会自动重启守护进程让它上线。导出的配对可以在另一台电脑或安卓 App 里导入，换设备不用重新配对。", Rc(x, y + 2, w, 40), C_HINT, 12, false,
           DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
     return y + 48;
 }
@@ -2477,6 +2480,203 @@ void PairAccount(bool extra) {
     else SetNotice(L"配对成功。启动守护进程后账号即可上线。", NOTICE_SUCCESS, 15000);
 }
 
+// --- Import / export pairing ----------------------------------------------------------------
+// The same files as the Android app (pairing.json and sdk_token), through
+// musegadget/transfer.py so both sides apply one set of rules (validation, owner check,
+// ACL-restricted state files).
+bool RunPythonJson(const std::wstring& args, Json& result, std::wstring& raw) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE outRead = nullptr, outWrite = nullptr;
+    if (!CreatePipe(&outRead, &outWrite, &sa, 0)) return false;
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    si.hStdOutput = outWrite; si.hStdError = outWrite;
+    PROCESS_INFORMATION pi{}; std::wstring cmd = L"python.exe -m musegadget.transfer " + args;
+    HCURSOR previous = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_appDir.c_str(), &si, &pi);
+    CloseHandle(outWrite);
+    if (!ok) { CloseHandle(outRead); SetCursor(previous); return false; }
+    std::string bytes; char buffer[4096]; DWORD n = 0;
+    while (ReadFile(outRead, buffer, sizeof(buffer), &n, nullptr) && n) bytes.append(buffer, n);
+    WaitForSingleObject(pi.hProcess, 60000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(outRead);
+    SetCursor(previous);
+    const int chars = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    raw.assign(static_cast<size_t>(std::max(0, chars)), L'\0');
+    if (chars > 0) MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), raw.data(), chars);
+    // The result is the last line that is a JSON object (warnings may come before it).
+    size_t end = raw.find_last_not_of(L" \r\n\t");
+    if (end == std::wstring::npos) return false;
+    size_t start = raw.rfind(L'\n', end); start = start == std::wstring::npos ? 0 : start + 1;
+    JsonParser parser(raw.substr(start, end - start + 1));
+    return parser.parse(result) && result.kind == Json::Object;
+}
+std::wstring TransferError(const std::wstring& error) {
+    if (error.find(L"already paired") != std::wstring::npos) return L"这个账号已经配对了另一台 Muse 设备记录，不能覆盖。请导入到新账号，或先在这个账号上重新配对。";
+    if (error.find(L"not a pairing.json or SDK token") != std::wstring::npos) return L"不是 pairing.json 或 SDK token 文件。";
+    if (error.find(L"no valid pairing") != std::wstring::npos) return L"这个账号还没有有效的配对。";
+    if (error.find(L"no saved SDK token") != std::wstring::npos) return L"这个账号没有保存 SDK token。";
+    return error;
+}
+std::wstring PythonMissingText() {
+    return L"没找到 Python 或项目文件。请确认已安装 Python 3.10 以上（勾选 Add python.exe to PATH），并在程序目录运行。";
+}
+std::wstring AccountDir(const std::wstring& name) { return name == L"main" ? g_stateDir : g_stateDir + L"\\accounts\\" + name; }
+
+void ExportPairing() {
+    if (g_state.accounts.empty()) { SetNotice(L"还没有可以导出的账号。", NOTICE_INFO); return; }
+    DialogState ds; ds.title = L"导出配对"; ds.okLabel = L"选择保存位置…";
+    ds.intro = L"导出的文件可以在另一台电脑或安卓手机上“导入配对”，不用重新配对。文件里有这个账号的登录凭据，请像密码一样保管，不要发给别人。";
+    Field combo; combo.kind = FIELD_COMBO; combo.label = L"账号";
+    for (size_t i = 0; i < g_state.accounts.size(); ++i) { combo.options.push_back(g_state.accounts[i].name); if (g_state.accounts[i].primary) combo.selected = static_cast<int>(i); }
+    Field pairing; pairing.kind = FIELD_CHECK; pairing.checked = true; pairing.label = L"配对文件 pairing.json";
+    Field token; token.kind = FIELD_CHECK; token.checked = true; token.label = L"SDK token（新设备以后添加账号、重新配对时用）";
+    Field stop; stop.kind = FIELD_CHECK; stop.checked = false; stop.label = L"导出后让这台电脑停用这个账号（同一份配对不能两台设备同时在线）";
+    ds.fields = {combo, pairing, token, stop};
+    ds.onOk = [](DialogState& d) -> std::wstring {
+        if (d.fields[0].selected < 0 || d.fields[0].selected >= static_cast<int>(d.fields[0].options.size())) return L"请选择一个账号。";
+        if (!d.fields[1].checked && !d.fields[2].checked) return L"至少选择一个要导出的文件。";
+        const std::wstring dir = AccountDir(d.fields[0].options[static_cast<size_t>(d.fields[0].selected)]);
+        if (d.fields[1].checked && !Exists(dir + L"\\pairing.json")) return L"这个账号还没有配对文件。";
+        if (d.fields[2].checked && !Exists(dir + L"\\sdk_token")) return L"这个账号没有保存 SDK token，请取消勾选。";
+        return L"";
+    };
+    if (!RunDialog(ds)) return;
+    const std::wstring account = ds.fields[0].options[static_cast<size_t>(ds.fields[0].selected)];
+    const bool wantPairing = ds.fields[1].checked, wantToken = ds.fields[2].checked, stopHere = ds.fields[3].checked;
+
+    std::wstring folder;
+    {
+        IFileOpenDialog* picker = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) { SetNotice(L"无法打开文件夹选择窗口。", NOTICE_ERROR); return; }
+        DWORD options = 0; picker->GetOptions(&options); picker->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        picker->SetTitle(L"选择导出到哪个文件夹（建议 U 盘或私密位置）");
+        if (SUCCEEDED(picker->Show(g_hwnd))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(picker->GetResult(&item))) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) { folder = path; CoTaskMemFree(path); }
+                item->Release();
+            }
+        }
+        picker->Release();
+    }
+    if (folder.empty()) return;
+    const std::wstring suffix = account == L"main" ? L"" : L"-" + account;
+    std::vector<std::pair<std::wstring, std::wstring>> jobs;  // kind, path
+    if (wantPairing) jobs.push_back({L"pairing", folder + L"\\pairing" + suffix + L".json"});
+    if (wantToken) jobs.push_back({L"token", folder + L"\\sdk_token" + suffix + L".txt"});
+    for (const auto& job : jobs) {
+        if (Exists(job.second) && MessageBoxW(g_hwnd, (L"已存在：\n" + job.second + L"\n\n覆盖它吗？").c_str(), L"导出配对", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+    }
+    std::wstring written;
+    for (const auto& job : jobs) {
+        Json result; std::wstring raw;
+        if (!RunPythonJson(L"--account " + QuoteArg(account) + L" export --kind " + job.first + L" --out " + QuoteArg(job.second), result, raw)) {
+            MessageBoxW(g_hwnd, (PythonMissingText() + L"\n\n" + raw.substr(0, 600)).c_str(), L"导出配对", MB_ICONERROR | MB_OK); return;
+        }
+        if (const Json* error = result.get(L"error")) { MessageBoxW(g_hwnd, (L"导出失败：" + TransferError(JsonString(error))).c_str(), L"导出配对", MB_ICONERROR | MB_OK); return; }
+        written += L"\n" + job.second;
+    }
+    if (stopHere) {
+        Json result; std::wstring raw;
+        if (!RunPythonJson(L"--account " + QuoteArg(account) + L" forget", result, raw) || result.get(L"error")) {
+            MessageBoxW(g_hwnd, (L"文件已导出，但没能在本机停用这个账号：" + TransferError(JsonString(result.get(L"error"), raw.substr(0, 300)))).c_str(), L"导出配对", MB_ICONWARNING | MB_OK);
+        } else {
+            SetNotice(L"已导出并在本机停用账号 " + account + L"，正在重启守护进程。", NOTICE_SUCCESS, 15000);
+            RestartDaemon(false); RequestRefresh(); return;
+        }
+    }
+    SetNotice(L"已导出账号 " + account + L"。在新设备导入后，记得在这台电脑停用它。", NOTICE_SUCCESS, 15000);
+    ShellExecuteW(g_hwnd, L"open", L"explorer.exe", QuoteArg(folder).c_str(), nullptr, SW_SHOWNORMAL);
+    (void)written;
+}
+
+void ImportPairing() {
+    std::vector<std::wstring> files;
+    {
+        IFileOpenDialog* picker = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) { SetNotice(L"无法打开文件选择窗口。", NOTICE_ERROR); return; }
+        DWORD options = 0; picker->GetOptions(&options); picker->SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        const COMDLG_FILTERSPEC filters[] = {{L"配对文件 (pairing.json、sdk_token)", L"*.json;sdk_token*;*.txt"}, {L"所有文件", L"*.*"}};
+        picker->SetFileTypes(2, filters);
+        picker->SetTitle(L"选择要导入的 pairing.json 和 sdk_token（可多选）");
+        if (SUCCEEDED(picker->Show(g_hwnd))) {
+            IShellItemArray* items = nullptr;
+            if (SUCCEEDED(picker->GetResults(&items))) {
+                DWORD count = 0; items->GetCount(&count);
+                for (DWORD i = 0; i < count; ++i) {
+                    IShellItem* item = nullptr;
+                    if (FAILED(items->GetItemAt(i, &item))) continue;
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) { files.emplace_back(path); CoTaskMemFree(path); }
+                    item->Release();
+                }
+                items->Release();
+            }
+        }
+        picker->Release();
+    }
+    if (files.empty()) return;
+
+    const bool hasMain = std::any_of(g_state.accounts.begin(), g_state.accounts.end(), [](const Account& a) { return a.name == L"main"; });
+    DialogState ds; ds.title = L"导入配对"; ds.okLabel = L"导入";
+    std::wstring list; for (const auto& f : files) list += L"\n•  " + f.substr(f.find_last_of(L"\\/") + 1);
+    ds.intro = L"把从另一台电脑或安卓手机导出的配对导入到这台电脑，不用重新配对。导入后请在原设备上停用这个账号。" + list;
+    Field target; target.kind = FIELD_COMBO; target.label = L"导入到";
+    if (!hasMain) target.options.push_back(L"main（主账号）");
+    for (const auto& a : g_state.accounts) target.options.push_back(a.name);
+    target.options.push_back(L"新账号…");
+    target.selected = hasMain ? static_cast<int>(target.options.size()) - 1 : 0;
+    Field name; name.kind = FIELD_TEXT; name.label = L"新账号名称（选“新账号…”时填写：字母、数字、- 或 _）"; name.hint = L"例如 work";
+    Field start; start.kind = FIELD_CHECK; start.checked = true;
+    start.label = g_state.running ? L"导入后在后台重启守护进程，让账号立即上线" : L"导入后在后台启动守护进程";
+    ds.fields = {target, name, start};
+    std::wstring account; bool importedPairing = false, importedToken = false;
+    ds.onOk = [&files, &account, &importedPairing, &importedToken](DialogState& d) -> std::wstring {
+        const Field& t = d.fields[0];
+        if (t.selected < 0 || t.selected >= static_cast<int>(t.options.size())) return L"请选择导入到哪个账号。";
+        const std::wstring choice = t.options[static_cast<size_t>(t.selected)];
+        if (choice == L"新账号…") {
+            account = Trim(d.fields[1].value);
+            if (!ValidAccountName(account)) return L"账号名称只能用 1–32 个字母、数字、- 或 _，且不能叫 main。";
+            for (const auto& a : g_state.accounts) if (a.name == account) return L"已经有叫 " + account + L" 的账号了，请直接在列表里选它。";
+        } else {
+            account = choice == L"main（主账号）" ? std::wstring(L"main") : choice;
+        }
+        std::wstring args = L"--account " + QuoteArg(account) + L" import";
+        for (const auto& f : files) args += L" " + QuoteArg(f);
+        Json result; std::wstring raw;
+        if (!RunPythonJson(args, result, raw)) return PythonMissingText();
+        std::wstring problems;
+        if (const Json* results = result.get(L"results"); results && results->kind == Json::Array) {
+            for (const Json& r : results->array) {
+                const std::wstring file = JsonString(r.get(L"file")), kind = JsonString(r.get(L"imported"));
+                if (kind == L"pairing") importedPairing = true;
+                if (kind == L"token") importedToken = true;
+                if (const Json* error = r.get(L"error")) problems += L"\n" + file.substr(file.find_last_of(L"\\/") + 1) + L"：" + TransferError(JsonString(error));
+            }
+        }
+        if (!problems.empty()) {
+            std::wstring done = importedPairing || importedToken ? std::wstring(L"已导入：") + (importedPairing ? L"配对 " : L"") + (importedToken ? L"token" : L"") + L"\n" : L"";
+            return done + L"没有导入：" + problems;
+        }
+        return L"";
+    };
+    const bool accepted = RunDialog(ds);
+    if (!accepted && !importedPairing && !importedToken) return;
+    RequestRefresh(true);
+    if (importedPairing) {
+        if (ds.fields[2].checked) {
+            SetNotice(L"已导入账号 " + account + L"，正在后台启动守护进程。", NOTICE_SUCCESS);
+            if (g_state.running) RestartDaemon(); else g_pairStartPending = true;  // starts once the new account shows up
+        }
+        else SetNotice(L"已导入账号 " + account + L"。启动守护进程后即可上线。", NOTICE_SUCCESS, 15000);
+    } else if (importedToken) {
+        SetNotice(L"已保存账号 " + account + L" 的 SDK token。还需要导入 pairing.json 或重新配对才能上线。", NOTICE_INFO, 15000);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Dispatch and state handling
 // ---------------------------------------------------------------------------------------------
@@ -2507,6 +2707,8 @@ void Dispatch(Action action) {
             break;
         }
         case ACT_RESTORE_BT: RestoreBluetoothDriver(); break;
+        case ACT_IMPORT_PAIRING: ImportPairing(); break;
+        case ACT_EXPORT_PAIRING: ExportPairing(); break;
         case ACT_AUTOSTART: if (RunScript(action, {L"4"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_AUTOSTART_ADMIN: if (RunScript(action, {L"5"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_REMOVE_AUTOSTART:
@@ -2776,6 +2978,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
     g_settingsFile = g_stateDir + L"\\ui-theme.ini";
     g_commandsDir = GetEnv(L"MUSEGADGET_COMMANDS_DIR"); if (g_commandsDir.empty()) g_commandsDir = g_stateDir + L"\\commands";
     LoadSettings();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file/folder pickers
     // Child Python processes stream UTF-8 output without buffering (pairing progress).
     SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
     SetEnvironmentVariableW(L"PYTHONUNBUFFERED", L"1");

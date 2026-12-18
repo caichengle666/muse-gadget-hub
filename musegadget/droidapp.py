@@ -24,7 +24,7 @@ import threading
 from pathlib import Path
 
 from musegadget import (__version__, capabilities, config, control, droid, identity, network,
-                        provision)
+                        provision, transfer)
 from musegadget.ble_setup import SetupController
 from musegadget.pairing import POLICY_BUTTON, PairingSession
 
@@ -99,61 +99,17 @@ def save_token(account: str, token: str) -> dict:
 def import_file(account: str, text: str) -> dict:
     """Take one file copied from another device: an SDK token or a pairing.json.
     A pairing moves with its owner, so it stops working where it came from."""
-    from token_wizard import save_token as save, valid_token
-    text = (text or "").lstrip("\ufeff").strip()
-    directory = _account_dir(account)
-    try:
-        if valid_token(text):
-            save(directory, text)
-            return {"imported": "token"}
-        try:
-            record = json.loads(text)
-        except ValueError:
-            record = None
-        if config.pairing_problem(record) is not None:
-            return {"error": "not a pairing.json or SDK token file"}
-        with config.owner_lock(directory):
-            saved = config.load_json(config.PAIRING_FILE, directory)
-            if (config.pairing_problem(saved) is None
-                    and config.pairing_owner(saved) != config.pairing_owner(record)):
-                return {"error": "already paired"}
-            config.save_json(config.PAIRING_FILE, record, directory)
-    except (OSError, ValueError) as exc:
-        return {"error": str(exc)}
-    return {"imported": "pairing", "node_id": record["node_id"]}
+    return transfer.import_text(_account_dir(account), text)
 
 
 def export_file(account: str, kind: str) -> dict:
     """Export one credential file for the current account; never log its contents."""
-    directory = _account_dir(account)
-    if kind == "pairing":
-        record = config.load_json(config.PAIRING_FILE, directory)
-        if config.pairing_problem(record) is not None:
-            return {"error": "this account has no valid pairing"}
-        return {"filename": "pairing.json", "mime": "application/json",
-                "text": json.dumps(record, ensure_ascii=False, indent=2) + "\n"}
-    if kind == "token":
-        try:
-            token = config.sdk_token(directory, use_env=False)
-        except ValueError as exc:
-            return {"error": str(exc)}
-        if not token:
-            return {"error": "this account has no saved SDK token"}
-        return {"filename": "sdk_token", "mime": "text/plain", "text": token + "\n"}
-    return {"error": "kind must be pairing or token"}
+    return transfer.export_text(_account_dir(account), kind)
 
 
 def forget(account: str) -> dict:
     """Remove an account's pairing (it pairs again as a new device)."""
-    directory = _account_dir(account)
-    for name in (config.PAIRING_FILE, config.IDENTITY_FILE):
-        try:
-            (directory / name).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            return {"error": str(exc)}
-    return {"forgotten": True}
+    return transfer.forget(_account_dir(account))
 
 
 # ---------------------------------------------------------------------------

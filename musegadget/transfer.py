@@ -1,0 +1,129 @@
+"""Move a Muse account between devices: export and import its pairing.json
+and SDK token. The Android app (droidapp) and the Windows control center
+(``python -m musegadget.transfer``) share these rules.
+
+A pairing moves with its owner: once imported elsewhere, the copy here must
+stop (forget) or the two devices fight over one Muse device record.
+identity.json is not part of it: its MAC only matters while pairing (the
+advertised name and the new node id); a paired device runs on the node id
+stored in pairing.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from musegadget import config
+
+
+def import_text(directory: Path, text: str) -> dict:
+    """Take one file copied from another device: an SDK token or a pairing.json."""
+    from token_wizard import save_token as save, valid_token
+    text = (text or "").lstrip("\ufeff").strip()
+    try:
+        if valid_token(text):
+            save(directory, text)
+            return {"imported": "token"}
+        try:
+            record = json.loads(text)
+        except ValueError:
+            record = None
+        if config.pairing_problem(record) is not None:
+            return {"error": "not a pairing.json or SDK token file"}
+        with config.owner_lock(directory):
+            saved = config.load_json(config.PAIRING_FILE, directory)
+            if (config.pairing_problem(saved) is None
+                    and config.pairing_owner(saved) != config.pairing_owner(record)):
+                return {"error": "already paired"}
+            config.save_json(config.PAIRING_FILE, record, directory)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc)}
+    return {"imported": "pairing", "node_id": record["node_id"]}
+
+
+def export_text(directory: Path, kind: str) -> dict:
+    """One credential file of an account; its contents are never logged."""
+    if kind == "pairing":
+        record = config.load_json(config.PAIRING_FILE, directory)
+        if config.pairing_problem(record) is not None:
+            return {"error": "this account has no valid pairing"}
+        return {"filename": "pairing.json", "mime": "application/json",
+                "text": json.dumps(record, ensure_ascii=False, indent=2) + "\n"}
+    if kind == "token":
+        try:
+            token = config.sdk_token(directory, use_env=False)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if not token:
+            return {"error": "this account has no saved SDK token"}
+        return {"filename": "sdk_token", "mime": "text/plain", "text": token + "\n"}
+    return {"error": "kind must be pairing or token"}
+
+
+def forget(directory: Path) -> dict:
+    """Remove an account's pairing (it pairs again as a new device)."""
+    for name in (config.PAIRING_FILE, config.IDENTITY_FILE):
+        try:
+            (directory / name).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return {"error": str(exc)}
+    return {"forgotten": True}
+
+
+def _write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    tmp.replace(path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI for the Windows control center. Prints one JSON object; exit 1 on error."""
+    ap = argparse.ArgumentParser(prog="python -m musegadget.transfer")
+    ap.add_argument("--account", default=config.MAIN_ACCOUNT)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    imp = sub.add_parser("import", help="import pairing.json / sdk_token files")
+    imp.add_argument("files", nargs="+")
+    exp = sub.add_parser("export", help="write one credential file")
+    exp.add_argument("--kind", choices=("pairing", "token"), required=True)
+    exp.add_argument("--out", required=True)
+    sub.add_parser("forget", help="remove this account's pairing")
+    args = ap.parse_args(argv)
+    try:
+        directory = config.account_dir(args.account)
+    except ValueError as exc:
+        result: dict = {"error": str(exc)}
+    else:
+        if args.cmd == "import":
+            results = []
+            for name in args.files:
+                try:
+                    text = Path(name).read_text(encoding="utf-8-sig")
+                except (OSError, UnicodeDecodeError) as exc:
+                    results.append({"file": name, "error": f"cannot read: {exc}"})
+                    continue
+                results.append({"file": name, **import_text(directory, text)})
+            result = {"results": results}
+            if any("error" in r for r in results):
+                result["error"] = "; ".join(f"{Path(r['file']).name}: {r['error']}"
+                                            for r in results if "error" in r)
+        elif args.cmd == "export":
+            result = export_text(directory, args.kind)
+            if "error" not in result:
+                try:
+                    _write(Path(args.out), result.pop("text"))
+                    result["written"] = args.out
+                except OSError as exc:
+                    result = {"error": str(exc)}
+        else:
+            result = forget(directory)
+    print(json.dumps(result, ensure_ascii=False))
+    return 1 if "error" in result else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
