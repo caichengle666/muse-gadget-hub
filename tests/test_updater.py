@@ -1,5 +1,6 @@
 import hashlib
 import io
+import time
 import json
 import subprocess
 import zipfile
@@ -688,3 +689,75 @@ def test_installed_rc_sees_the_final_release_as_newer(state_dir, monkeypatch):
     monkeypatch.setattr(updater, "__version__", "0.2.0rc1")
     assert updater.update({"check_only": True},
                           get=fake_get(make_zip(RELEASE_FILES)))["newer"] is True
+
+
+def _http_error(url, code, headers, body=b"{}"):
+    import email.message
+    import urllib.error
+    msg = email.message.Message()
+    for k, v in headers.items():
+        msg[k] = v
+    return urllib.error.HTTPError(url, code, "x", msg, io.BytesIO(body))
+
+
+def test_rate_limited_api_falls_back_to_github_com():
+    """A forced update failed with a bare 403 (rate limit, 2026-12-18)."""
+    seen = []
+
+    class Final(Response):
+        def geturl(self):
+            return f"https://github.com/{updater.REPO}/releases/tag/v0.2.6"
+
+    def get(url, accept=None, method=None):
+        seen.append((url, method))
+        if "api.github.com" in url:
+            raise _http_error(url, 403, {"X-RateLimit-Remaining": "0",
+                                         "X-RateLimit-Reset": str(int(time.time()) + 1800)})
+        if url.endswith("/releases/latest"):
+            return Final(b"<html>")
+        if url.endswith("muse-gadget-linux.zip"):
+            raise _http_error(url, 404, {})
+        return Response(b"")
+    release = updater.fetch_release(get=get, assets=updater.platform_assets(False))
+    assert release["tag"] == "v0.2.6" and release["asset"] == "muse-gadget-windows.zip"
+    assert release["url"].endswith("/releases/download/v0.2.6/muse-gadget-windows.zip")
+    assert release["size"] == 0 and "rate-limited" in release["via"]
+
+
+def test_403_messages_tell_rate_limit_from_refusal():
+    def limited(url, accept=None, method=None):
+        if "api.github.com" in url:
+            raise _http_error(url, 403, {"X-RateLimit-Remaining": "0",
+                                         "X-RateLimit-Reset": str(int(time.time()) + 1800)})
+        raise OSError("offline")
+    with pytest.raises(UpdateError, match=r"rate limit.*about 30 min"):
+        updater.fetch_release(get=limited)
+
+    def refused(url, accept=None, method=None):
+        raise _http_error(url, 403, {}, b'{"message": "Repository access blocked"}')
+    with pytest.raises(UpdateError, match=r"Repository access blocked.*not a rate limit"):
+        updater.fetch_release(get=refused)
+
+    calls = []
+    def brief(url, accept=None, method=None):           # lifts in 5 s: waited out once
+        calls.append(url)
+        if len(calls) == 1:
+            raise _http_error(url, 429, {"Retry-After": "5"})
+        return fake_get(b"zip")(url)
+    slept = []
+    assert updater.fetch_release(get=brief, sleep=slept.append)["tag"] == "v0.2.0" and slept == [6]
+
+
+def test_token_only_goes_to_the_api(monkeypatch):
+    sent = []
+
+    class Opener:
+        def open(self, request, timeout=None):
+            sent.append((request.full_url, request.get_header("Authorization")))
+            return Response(b"{}")
+    monkeypatch.setattr(updater.network, "opener", lambda: Opener())
+    monkeypatch.setenv("MUSEGADGET_GITHUB_TOKEN", "t0k")
+    updater._get("https://api.github.com/repos/x/y/releases/latest")
+    updater._get("https://github.com/x/y/releases/download/v1/a.zip")
+    assert sent == [("https://api.github.com/repos/x/y/releases/latest", "Bearer t0k"),
+                    ("https://github.com/x/y/releases/download/v1/a.zip", None)]

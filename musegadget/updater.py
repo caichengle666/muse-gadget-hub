@@ -141,23 +141,113 @@ def version_tuple(text: str) -> tuple[int, ...]:
     return (*release, _PRE_RANK.get(kind, _PRE_RANK["rc"]), int(number.group(0)) if number else 0)
 
 
-def _get(url: str, accept: str = "application/vnd.github+json"):
-    request = urllib.request.Request(url, headers={
-        "Accept": accept, "User-Agent": f"muse-gadget-hub/{__version__}"})
+TOKEN_FILE = "github_token"     # optional, in the state dir: raises the API limit to 5000/h
+RATE_RETRY_MAX_S = 30           # a rate limit that lifts this soon is waited out once
+
+
+def github_token() -> str:
+    """A GitHub token for API calls, when the owner gave one: $MUSEGADGET_GITHUB_TOKEN,
+    $GITHUB_TOKEN, or the github_token file in the state dir. Never needed: without it
+    the API allows 60 calls an hour from one address, and downloads are not counted."""
+    for name in ("MUSEGADGET_GITHUB_TOKEN", "GITHUB_TOKEN"):
+        if os.environ.get(name, "").strip():
+            return os.environ[name].strip()
+    try:
+        return (config.state_dir() / TOKEN_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _get(url: str, accept: str = "application/vnd.github+json", method: str | None = None):
+    headers = {"Accept": accept, "User-Agent": f"muse-gadget-hub/{__version__}"}
+    token = github_token()
+    if token and urllib.parse.urlsplit(url).hostname == "api.github.com":
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers, method=method)
     return network.opener().open(request, timeout=HTTP_TIMEOUT_S)
 
 
-def fetch_release(version: str | None = None, get=_get, assets: tuple = ASSETS) -> dict:
+def rate_limit(exc: urllib.error.HTTPError, now: float | None = None) -> float | None:
+    """Seconds until GitHub lifts a rate limit this 403/429 reports; None when it is
+    not a rate limit (no permission, blocked)."""
+    if exc.code not in (403, 429):
+        return None
+    headers = exc.headers or {}
+    now = time.time() if now is None else now
+    retry = headers.get("Retry-After")
+    if retry and str(retry).strip().isdigit():
+        return float(retry)
+    if headers.get("X-RateLimit-Remaining") == "0":
+        reset = headers.get("X-RateLimit-Reset")
+        return max(0.0, float(reset) - now) if reset and str(reset).isdigit() else 3600.0
+    return 60.0 if exc.code == 429 else None
+
+
+def _without_api(version: str | None, get, assets: tuple) -> dict:
+    """The release found through github.com itself, which the API rate limit does not
+    cover: the latest tag from the /releases/latest redirect, the asset by its
+    download URL. No size or sha256 then; unpack still checks the zip."""
+    tag = version
+    if not tag:
+        with get(f"https://github.com/{REPO}/releases/latest", accept="text/html") as response:
+            final = response.geturl()
+        found = re.search(r"/releases/tag/([^/?#]+)", final or "")
+        if not found:
+            raise UpdateError("could not tell the latest release from github.com")
+        tag = urllib.parse.unquote(found.group(1))
+    for name in assets:
+        url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+        try:
+            with get(url, accept="application/octet-stream", method="HEAD"):
+                pass
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise
+        return {"tag": tag, "name": tag, "asset": name, "notes": "", "published": None,
+                "url": url, "size": 0, "digest": "", "via": "github.com (API rate-limited)"}
+    raise UpdateError(f"release {tag} has none of {', '.join(assets)}")
+
+
+def fetch_release(version: str | None = None, get=_get, assets: tuple = ASSETS,
+                  sleep=time.sleep) -> dict:
     which = f"tags/{version}" if version else "latest"
-    try:
-        with get(API.format(repo=REPO, which=which)) as response:
-            release = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise UpdateError(f"no release {version or '(none published)'} in {REPO}") from None
-        raise UpdateError(f"GitHub answered {exc.code} for {REPO}") from None
-    except (OSError, ValueError) as exc:
-        raise UpdateError(f"could not reach GitHub: {exc}") from None
+    release = None
+    for attempt in (1, 2):
+        try:
+            with get(API.format(repo=REPO, which=which)) as response:
+                release = json.loads(response.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise UpdateError(f"no release {version or '(none published)'} in {REPO}") from None
+            wait = rate_limit(exc)
+            if wait is None:
+                detail = ""
+                try:
+                    detail = json.loads(exc.read().decode("utf-8")).get("message", "")
+                except Exception:
+                    pass
+                raise UpdateError(f"GitHub refused ({exc.code}{': ' + detail if detail else ''}); "
+                                  "not a rate limit: check the repository is public and any "
+                                  "github_token is valid") from None
+            if attempt == 1 and wait <= RATE_RETRY_MAX_S:
+                log.info("GitHub API rate-limited; retrying in %.0f s", wait)
+                sleep(wait + 1)
+                continue
+            try:
+                return _without_api(version, get, assets)
+            except UpdateError:
+                raise
+            except (OSError, ValueError) as fallback:
+                minutes = max(1, round(wait / 60))
+                raise UpdateError(
+                    f"GitHub API rate limit reached for this address (60 calls an hour without a "
+                    f"token); it lifts in about {minutes} min. Put a GitHub token in "
+                    f"{TOKEN_FILE} in the state dir to raise it. (github.com fallback: {fallback})"
+                ) from None
+        except (OSError, ValueError) as exc:
+            raise UpdateError(f"could not reach GitHub: {exc}") from None
     by_name = {a.get("name"): a for a in release.get("assets") or []}
     asset = next((by_name[n] for n in assets if n in by_name), None)
     if asset is None:
