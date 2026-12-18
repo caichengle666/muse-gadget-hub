@@ -2130,6 +2130,19 @@ bool Sha256File(const std::wstring& path, std::string& hex) {
     CloseHandle(file);
     return ok;
 }
+// Zadig goes next to Muse-Gadget-Gui.exe, where the release zip puts it. When that folder is
+// read-only (e.g. under Program Files) it falls back to the state directory.
+bool DirectoryWritable(const std::wstring& dir) {
+    const std::wstring probe = dir + L"\\.muse-write-test";
+    HANDLE file = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file); return true;
+}
+std::wstring ZadigDownloadTarget() {
+    if (DirectoryWritable(g_appDir)) return g_appDir + L"\\zadig.exe";
+    const std::wstring dir = g_stateDir + L"\\zadig"; CreateDirectoryW(g_stateDir.c_str(), nullptr); CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\zadig.exe";
+}
 struct DownloadJob { HWND dialog; std::wstring target; };
 DWORD WINAPI DownloadZadigThread(LPVOID param) {
     std::unique_ptr<DownloadJob> job(static_cast<DownloadJob*>(param));
@@ -2198,8 +2211,7 @@ bool PrepareAdapter(BtAdapter& chosen) {
     ds.onExtra = [&](DialogState& d) {
         SetDialogError(d, L"");
         if (zadig.empty()) {
-            const std::wstring dir = g_stateDir + L"\\zadig"; CreateDirectoryW(g_stateDir.c_str(), nullptr); CreateDirectoryW(dir.c_str(), nullptr);
-            auto* job = new DownloadJob{d.hwnd, dir + L"\\zadig.exe"};
+            auto* job = new DownloadJob{d.hwnd, ZadigDownloadTarget()};
             HANDLE thread = CreateThread(nullptr, 0, DownloadZadigThread, job, 0, nullptr);
             if (!thread) { delete job; SetDialogError(d, L"无法开始下载。"); return; }
             CloseHandle(thread); downloading = true;
@@ -2212,9 +2224,9 @@ bool PrepareAdapter(BtAdapter& chosen) {
     ds.onEvent = [&](DialogState& d, WPARAM code, LPARAM ok) {
         if (code != 1) return;
         downloading = false;
-        if (ok) { zadig = FindZadig(); SetDialogStatus(d, L"Zadig 已下载。"); }
+        if (ok) { zadig = FindZadig(); SetDialogStatus(d, L"Zadig 已下载到 " + zadig); }
         else {
-            SetDialogError(d, L"下载失败或校验不通过。可以手动从 zadig.akeo.ie 下载 zadig.exe 放到程序目录。");
+            SetDialogError(d, L"下载失败或校验不通过。可以手动从 zadig.akeo.ie 下载 zadig.exe，放到 " + g_appDir + L"。");
             ShellExecuteW(d.hwnd, L"open", kZadigPage, nullptr, nullptr, SW_SHOWNORMAL);
         }
         refresh(d);
