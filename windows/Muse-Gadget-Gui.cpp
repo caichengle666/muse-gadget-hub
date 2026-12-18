@@ -10,6 +10,11 @@
 //     reader names stay stable across pages.
 //   - Shapes are drawn with GDI+ (anti-aliased); text uses GDI ClearType on opaque buffers.
 //   - Per-monitor DPI v2 (manifest plus runtime fallback), WM_DPICHANGED rebuilds fonts.
+//   - Painted values (status, proxy, PID, accounts, commands, paths) are mirrored into STATIC
+//     controls with an empty window region, so UI Automation reads them as Text elements at the
+//     exact place they are drawn, without the controls ever painting.
+//   - Configuration (pairing, primary account, device names, proxy) runs in in-window forms;
+//     pairing streams winpair.py output into the form and the daemon is (re)started afterwards.
 
 #ifndef UNICODE
 #define UNICODE
@@ -31,6 +36,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <functional>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -46,16 +52,17 @@ namespace {
 // ---------------------------------------------------------------------------------------------
 constexpr wchar_t kClassName[] = L"MuseGadgetHub.NativeWindow";
 constexpr wchar_t kContentClassName[] = L"MuseGadgetHub.Content";
+constexpr wchar_t kDialogClassName[] = L"MuseGadgetHub.Dialog";
 constexpr wchar_t kMutexName[] = L"Local\\MuseGadgetHub.Gui.SingleInstance";
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kStateMessage = WM_APP + 2;   // lParam: AppState* (owned by receiver)
 constexpr UINT kJobMessage = WM_APP + 3;     // lParam: JobResult* (owned by receiver)
 constexpr UINT kShowMessage = WM_APP + 4;    // sent by a second instance
+constexpr UINT kDialogOutput = WM_APP + 10;  // lParam: std::wstring* (owned by receiver)
+constexpr UINT kDialogFinished = WM_APP + 11; // wParam: exit code, lParam: success
 constexpr UINT_PTR kTickTimer = 1;
 constexpr UINT kTrayId = 1;
 constexpr int kControlBase = 2000;
-constexpr int kStatusControlId = 1900;
-constexpr int kStatusTimeControlId = 1901;
 constexpr int kWindowMinW = 940, kWindowMinH = 680;
 constexpr int kHeaderH = 60, kSidebarW = 208, kStatusBarH = 32;
 constexpr ULONGLONG kPendingTimeoutMs = 30000;
@@ -83,10 +90,14 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
+    ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
+    ACT_DLG_CHECK_0 = 210,
 };
-enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT };
+enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT, STYLE_CHECK };
+enum FieldKind { FIELD_TEXT, FIELD_PASSWORD, FIELD_MULTILINE, FIELD_COMBO, FIELD_CHECK, FIELD_NOTE, FIELD_LOG };
 enum NoticeKind { NOTICE_INFO, NOTICE_SUCCESS, NOTICE_WARNING, NOTICE_ERROR };
 
 // ---------------------------------------------------------------------------------------------
@@ -269,13 +280,33 @@ struct Control {
     RECT rect{};
     bool placed = false, enabled = true, selected = false, hot = false;
 };
-struct PendingOp { Action action = ACT_NONE; bool startTarget = false; ULONGLONG since = 0; };
+struct PendingOp { Action action = ACT_NONE; bool startTarget = false; ULONGLONG since = 0; double sinceUnix = 0; };
+struct Label { HWND hwnd = nullptr, parent = nullptr; RECT rect{}; std::wstring text; bool placed = false; int id = 0; };
+struct Field {
+    FieldKind kind = FIELD_TEXT;
+    std::wstring label, value, hint;
+    std::vector<std::wstring> options;
+    int selected = 0;
+    bool checked = false;
+    HWND hwnd = nullptr, labelHwnd = nullptr;
+    RECT rect{};
+};
+struct DialogState {
+    HWND hwnd = nullptr, introHwnd = nullptr, statusHwnd = nullptr, errorHwnd = nullptr;
+    std::wstring title, intro, okLabel = L"确定", cancelLabel = L"取消", extraLabel;
+    bool okEnabled = true, extraEnabled = true, keepOpenOnOk = false, done = false, accepted = false;
+    std::vector<Field> fields;
+    std::function<std::wstring(DialogState&)> onOk;
+    std::function<void(DialogState&)> onExtra, onShown;
+    std::function<bool(DialogState&)> onCancel;
+    std::function<void(DialogState&, const std::wstring&)> onOutput;
+    std::function<void(DialogState&, DWORD, bool)> onFinished;
+};
 struct JobResult { Action action = ACT_NONE; bool launched = false; DWORD exitCode = 0; };
 struct Notice { std::wstring text; NoticeKind kind = NOTICE_INFO; ULONGLONG expires = 0; };
 
 HINSTANCE g_instance = nullptr;
 HWND g_hwnd = nullptr, g_content = nullptr;
-HWND g_statusControl = nullptr, g_statusTimeControl = nullptr;
 HICON g_iconLarge = nullptr, g_iconSmall = nullptr;
 WNDPROC g_buttonProc = nullptr;
 UINT g_taskbarCreated = 0;
@@ -284,13 +315,16 @@ std::wstring g_appDir, g_psScript, g_stateDir, g_logFile, g_actionLogFile, g_com
 AppState g_state;
 Page g_page = PAGE_HOME;
 int g_dpi = 96, g_scrollPx = 0, g_contentHeightDip = 0;
-bool g_inLayout = false, g_closeHintShown = false, g_consoleHintShown = false;
+bool g_inLayout = false, g_closeHintShown = false;
 std::map<int, Control> g_controls;
+std::map<std::wstring, Label> g_labels;
+int g_nextLabelId = 3000;
+DialogState* g_dialog = nullptr;
+bool g_pairStartPending = false;
 std::map<int, HFONT> g_fonts;
 std::vector<PendingOp> g_pending;
 std::map<int, bool> g_busy;
 Notice g_notice;
-size_t g_pairBaseline = static_cast<size_t>(-1);
 
 HANDLE g_workerThread = nullptr, g_quitEvent = nullptr, g_refreshEvent = nullptr;
 std::atomic<bool> g_windowVisible{true}, g_taskCacheInvalid{false}, g_fastPoll{false};
@@ -665,9 +699,14 @@ std::wstring StatusTimeText() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Child controls
+// Child controls and accessible labels
 // ---------------------------------------------------------------------------------------------
 HWND g_layoutParent = nullptr;
+std::vector<int> g_navOrder, g_contentOrder;
+bool RectVisibleIn(HWND parent, const RECT& rc) {
+    RECT client{}, overlap{}; GetClientRect(parent, &client);
+    return IntersectRect(&overlap, &client, &rc) != FALSE;
+}
 // Layout pass only (dc == nullptr): record where an action's button goes on this page.
 void Place(HDC dc, Action action, RECT rc, const std::wstring& label, ButtonStyle style, COLORREF surface,
            bool enabled = true, bool selected = false, const std::wstring& accessible = L"") {
@@ -676,6 +715,35 @@ void Place(HDC dc, Action action, RECT rc, const std::wstring& label, ButtonStyl
     c.action = action; c.parent = g_layoutParent; c.placed = true; c.rect = rc; c.label = label; c.style = style;
     c.surface = surface; c.enabled = enabled && !g_busy.count(static_cast<int>(action)); c.selected = selected;
     c.accessible = accessible.empty() ? label : accessible;
+    if (g_layoutParent == g_content) g_contentOrder.push_back(static_cast<int>(action));
+    else if (g_layoutParent == g_hwnd) g_navOrder.push_back(static_cast<int>(action));
+}
+// Layout pass only: expose painted text to UI Automation. The STATIC gets an empty window
+// region, so it never paints or takes clicks, while its rectangle and text stay in the tree
+// as a Text element exactly over the painted words.
+void PlaceLabel(HDC dc, const std::wstring& key, RECT rc, const std::wstring& text) {
+    if (dc || text.empty()) return;
+    Label& l = g_labels[key]; l.parent = g_layoutParent; l.rect = rc; l.text = text; l.placed = true;
+}
+void ApplyLabels(HWND parent) {
+    for (auto& [key, l] : g_labels) {
+        if (l.parent != parent) continue;
+        const bool show = l.placed && RectVisibleIn(parent, l.rect);
+        if (!show) { if (l.hwnd && IsWindowVisible(l.hwnd)) ShowWindow(l.hwnd, SW_HIDE); continue; }
+        if (!l.hwnd) {
+            l.id = g_nextLabelId++;
+            l.hwnd = CreateWindowExW(0, L"STATIC", l.text.c_str(), WS_CHILD | SS_LEFT | SS_NOPREFIX,
+                l.rect.left, l.rect.top, l.rect.right - l.rect.left, l.rect.bottom - l.rect.top, parent,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(l.id)), g_instance, nullptr);
+            if (!l.hwnd) continue;
+            SetWindowRgn(l.hwnd, CreateRectRgn(0, 0, 0, 0), FALSE);
+        }
+        wchar_t current[512]{}; GetWindowTextW(l.hwnd, current, 512);
+        if (l.text != current) SetWindowTextW(l.hwnd, l.text.c_str());
+        RECT now{}; GetWindowRect(l.hwnd, &now); MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&now), 2);
+        if (!EqualRect(&now, &l.rect)) MoveWindow(l.hwnd, l.rect.left, l.rect.top, l.rect.right - l.rect.left, l.rect.bottom - l.rect.top, FALSE);
+        if (!IsWindowVisible(l.hwnd)) ShowWindow(l.hwnd, SW_SHOWNA);
+    }
 }
 void EnsureVisible(RECT rc);
 LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -691,19 +759,22 @@ LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 break;
             case WM_MOUSELEAVE: c.hot = false; InvalidateRect(hwnd, nullptr, FALSE); break;
             case WM_ERASEBKGND: return 1;
-            case WM_MOUSEWHEEL: return SendMessageW(g_content, msg, wp, lp);
+            case WM_MOUSEWHEEL: if (c.parent == g_content || c.parent == g_hwnd) return SendMessageW(g_content, msg, wp, lp); break;
             case WM_SETFOCUS: if (c.parent == g_content) EnsureVisible(c.rect); break;
             default: break;
         }
     }
     return CallWindowProcW(g_buttonProc, hwnd, msg, wp, lp);
 }
+// Creates, moves, shows and hides the buttons of one parent. Content buttons scrolled fully out
+// of view are hidden, so UI Automation never reports a clickable button outside the window.
 void ApplyControls(HWND parent) {
     HDWP batch = BeginDeferWindowPos(static_cast<int>(g_controls.size()));
     HWND focus = GetFocus(); bool focusLost = false;
     for (auto& [id, c] : g_controls) {
         if (c.parent != parent) continue;
-        if (!c.placed) {
+        const bool show = c.placed && (parent != g_content || RectVisibleIn(parent, c.rect));
+        if (!show) {
             if (c.hwnd && IsWindowVisible(c.hwnd)) {
                 if (focus == c.hwnd) focusLost = true;
                 if (batch) batch = DeferWindowPos(batch, c.hwnd, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -727,9 +798,14 @@ void ApplyControls(HWND parent) {
         InvalidateRect(c.hwnd, nullptr, FALSE);
     }
     if (batch) EndDeferWindowPos(batch);
-    if (focusLost) {
+    if (focusLost && (parent == g_content || parent == g_hwnd)) {
         const Action nav = g_page == PAGE_HOME ? ACT_NAV_HOME : g_page == PAGE_ACCOUNTS ? ACT_NAV_ACCOUNTS : ACT_NAV_SETTINGS;
         auto it = g_controls.find(nav); if (it != g_controls.end() && it->second.hwnd) SetFocus(it->second.hwnd);
+    }
+}
+void ForgetControls(HWND parent) {
+    for (auto it = g_controls.begin(); it != g_controls.end();) {
+        if (it->second.parent == parent) it = g_controls.erase(it); else ++it;
     }
 }
 
@@ -739,10 +815,40 @@ void ApplyControls(HWND parent) {
 // ---------------------------------------------------------------------------------------------
 RECT Rc(int x, int y, int w, int h) { return RECT{D(x), D(y) - g_scrollPx, D(x + w), D(y + h) - g_scrollPx}; }
 constexpr int kPad = 28;
+// Draws text and exposes it to UI Automation under the same rectangle.
+void TextL(HDC dc, const std::wstring& key, const std::wstring& accessible, const std::wstring& text, RECT rc, COLORREF color, int size,
+           bool bold = false, UINT flags = kLine) {
+    Text(dc, text, rc, color, size, bold, flags);
+    PlaceLabel(dc, key, rc, accessible.empty() ? text : accessible);
+}
+std::wstring FileSizeText(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return L"不存在";
+    const unsigned long long size = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    wchar_t buffer[32]{};
+    if (size < 1024) std::swprintf(buffer, 32, L"%llu B", size);
+    else if (size < 1024 * 1024) std::swprintf(buffer, 32, L"%.1f KB", size / 1024.0);
+    else std::swprintf(buffer, 32, L"%.1f MB", size / (1024.0 * 1024.0));
+    return buffer;
+}
+std::vector<std::wstring> ProxyLines() {
+    std::vector<std::wstring> lines; std::wstring text = ReadText(g_appDir + L"\\proxy.txt"), line;
+    auto flush = [&]() {
+        size_t comment = line.find(L" #"); if (comment != std::wstring::npos) line.resize(comment);
+        while (!line.empty() && iswspace(line.back())) line.pop_back();
+        size_t start = 0; while (start < line.size() && iswspace(line[start])) ++start;
+        if (start < line.size() && line[start] != L'#') lines.push_back(line.substr(start));
+        line.clear();
+    };
+    for (wchar_t c : text) { if (c == L'\n') flush(); else if (c != L'\r' && c != 0xFEFF) line.push_back(c); }
+    flush();
+    return lines;
+}
 
 int BuildHeading(HDC dc, int width, const std::wstring& title, const std::wstring& subtitle) {
     Text(dc, title, Rc(kPad, 22, width - kPad * 2, 34), C_TEXT, 24, true);
     Text(dc, subtitle, Rc(kPad, 58, width - kPad * 2, 22), C_SUB, 13);
+    PlaceLabel(dc, L"page.heading", Rc(kPad, 22, width - kPad * 2, 58), title + L"：" + subtitle);
     return 96;
 }
 struct FlowItem { Action action; std::wstring label; ButtonStyle style; bool enabled = true; };
@@ -764,7 +870,7 @@ int BuildHome(HDC dc, int width) {
     const AccentPalette& accent = kAccents[g_accentIndex];
     const StatusInfo status = CurrentStatus();
 
-    // Hero: one place for the daemon's state and the main action.
+    // Hero: one place for the daemon's state and the main actions.
     const int heroH = 168;
     RECT hero = Rc(x, y, w, heroH);
     RoundRectGradient(dc, hero, accent.headA, accent.headB, 16);
@@ -773,18 +879,30 @@ int BuildHome(HDC dc, int width) {
         Ring(dc, hero.right - D(120), hero.top + D(60), D(230), RGB(255, 255, 255), static_cast<float>(D(1)), 16);
     }
     const PendingOp* pending = FindPending(ACT_TOGGLE);
+    const PendingOp* restarting = FindPending(ACT_RESTART);
+    const bool busy = pending || restarting || g_busy.count(ACT_TOGGLE) || g_busy.count(ACT_RESTART);
     const bool hasAccounts = !g_state.accounts.empty();
     std::wstring toggleLabel = pending ? (pending->startTarget ? L"启动中…" : L"停止中…") : (g_state.running ? L"停止守护进程" : L"启动守护进程");
-    const int refreshW = 96, toggleW = 140, buttonsX = x + w - 24 - refreshW - 10 - toggleW;
-    Place(dc, ACT_TOGGLE, Rc(buttonsX, y + 24, toggleW, 40), toggleLabel, g_state.running && !pending ? STYLE_ON_HERO_DANGER : STYLE_ON_HERO,
-          accent.headA, !pending && g_state.valid && (g_state.running || hasAccounts));
-    Place(dc, ACT_REFRESH, Rc(buttonsX + toggleW + 10, y + 24, refreshW, 40), L"刷新", STYLE_ON_HERO, accent.headB);
+    const int refreshW = 84, restartW = 84, toggleW = 136;
+    const bool showRestart = g_state.running || restarting;
+    const int buttonsW = toggleW + 10 + refreshW + (showRestart ? restartW + 10 : 0);
+    const int buttonsX = x + w - 24 - buttonsW;
+    int bx = buttonsX;
+    Place(dc, ACT_TOGGLE, Rc(bx, y + 24, toggleW, 40), toggleLabel, g_state.running && !pending ? STYLE_ON_HERO_DANGER : STYLE_ON_HERO,
+          accent.headA, !busy && g_state.valid && (g_state.running || hasAccounts));
+    bx += toggleW + 10;
+    if (showRestart) {
+        Place(dc, ACT_RESTART, Rc(bx, y + 24, restartW, 40), restarting ? L"重启中…" : L"重启", STYLE_ON_HERO, accent.headA, !busy,
+              restarting ? L"重启中…" : L"重启守护进程");
+        bx += restartW + 10;
+    }
+    Place(dc, ACT_REFRESH, Rc(bx, y + 24, refreshW, 40), L"刷新", STYLE_ON_HERO, accent.headB, true, false, L"刷新状态");
     const COLORREF dot = status.color == C_GREEN ? RGB(74, 222, 128) : status.color == C_AMBER ? RGB(251, 191, 36) : RGB(203, 213, 225);
     if (dc) { Circle(dc, D(x + 30), D(y + 44) - g_scrollPx, D(18), dot, 60); Circle(dc, D(x + 30), D(y + 44) - g_scrollPx, D(10), dot); }
-    Text(dc, status.title, Rc(x + 50, y + 26, buttonsX - x - 62, 34), RGB(255, 255, 255), 20, true);
+    TextL(dc, L"home.status", L"守护进程状态：" + status.title, status.title, Rc(x + 50, y + 26, buttonsX - x - 62, 34), RGB(255, 255, 255), 20, true);
     std::wstring detail = hasAccounts ? std::to_wstring(g_state.accounts.size()) + L" 个已配对账号" : L"还没有配对的账号";
     if (!g_state.controller.empty()) detail += L"  ·  键鼠控制者 " + g_state.controller + L"（剩余 " + std::to_wstring(g_state.controlLeft) + L" 秒）";
-    Text(dc, detail, Rc(x + 50, y + 62, buttonsX - x - 62, 22), Blend(RGB(255, 255, 255), accent.headA, 215), 13);
+    TextL(dc, L"home.detail", L"", detail, Rc(x + 50, y + 62, buttonsX - x - 62, 22), Blend(RGB(255, 255, 255), accent.headA, 215), 13);
     if (dc) FillRect(dc, Rc(x + 24, y + 100, w - 48, 1), Blend(RGB(255, 255, 255), accent.headA, 50));
 
     std::wstring proxy = !g_state.diagnosticsFresh ? L"未同步" : ProxyLabel(g_state.proxy);
@@ -803,6 +921,7 @@ int BuildHome(HDC dc, int width) {
         const int cx = x + 24 + i * colW;
         Text(dc, labels[i], Rc(cx, y + 114, colW - 16, 18), Blend(RGB(255, 255, 255), accent.headA, 170), 12);
         Text(dc, values[i], Rc(cx, y + 134, colW - 16, 22), RGB(255, 255, 255), 14, true);
+        PlaceLabel(dc, L"home.cell" + std::to_wstring(i), Rc(cx, y + 114, colW - 16, 42), labels[i] + L" " + values[i]);
     }
     y += heroH + 16;
 
@@ -812,40 +931,44 @@ int BuildHome(HDC dc, int width) {
     const int cardH = std::max(220, 76 + rows * rowH + 16);
     RECT left = Rc(x, y, leftW, cardH), right = Rc(x + leftW + gap, y, rightW, cardH);
     Card(dc, left); Card(dc, right);
-    Text(dc, L"账号", Rc(x + 20, y + 18, leftW - 40, 24), C_TEXT, 16, true);
+    TextL(dc, L"home.accTitle", L"账号：配对角色与实时连接", L"账号", Rc(x + 20, y + 18, leftW - 40, 24), C_TEXT, 16, true);
     Text(dc, L"配对角色与实时连接", Rc(x + 20, y + 44, leftW - 40, 20), C_SUB, 12);
-    Text(dc, L"最近命令", Rc(x + leftW + gap + 20, y + 18, rightW - 40, 24), C_TEXT, 16, true);
+    TextL(dc, L"home.cmdTitle", L"最近命令：每个账号最近一次执行结果", L"最近命令", Rc(x + leftW + gap + 20, y + 18, rightW - 40, 24), C_TEXT, 16, true);
     Text(dc, L"每个账号最近一次执行结果", Rc(x + leftW + gap + 20, y + 44, rightW - 40, 20), C_SUB, 12);
     int rowY = y + 80;
     if (!hasAccounts) {
-        Text(dc, L"配对后，这里会显示每个账号的在线状态。", Rc(x + 20, rowY, leftW - 40, 22), C_SUB, 13);
+        TextL(dc, L"home.accEmpty", L"", L"配对后，这里会显示每个账号的在线状态。", Rc(x + 20, rowY, leftW - 40, 22), C_SUB, 13);
         Place(dc, ACT_GOTO_ACCOUNTS, Rc(x + 20, rowY + 34, 128, 38), L"去配对账号", STYLE_PRIMARY, C_CARD);
     } else {
         for (size_t i = 0; i < g_state.accounts.size(); ++i) {
             const Account& a = g_state.accounts[i]; const int ry = rowY + static_cast<int>(i) * rowH;
             const COLORREF c = !g_state.snapshotFresh ? C_HINT : (a.connected ? C_GREEN : C_RED);
+            const std::wstring state = !g_state.snapshotFresh ? L"未知" : (a.connected ? L"在线" : L"离线");
             if (i > 0 && dc) FillRect(dc, Rc(x + 20, ry - 8, leftW - 40, 1), C_LINE);
             if (dc) Circle(dc, D(x + 26), D(ry + 18) - g_scrollPx, D(10), c);
             Text(dc, a.name, Rc(x + 42, ry, leftW - 150, 22), C_TEXT, 14, true);
             std::wstring role = a.primary ? L"主账号" : L"辅助账号";
             if (!g_state.controller.empty() && g_state.controller == a.name) role += L"  ·  正在控制键鼠";
             Text(dc, role, Rc(x + 42, ry + 22, leftW - 150, 18), C_SUB, 12);
-            Badge(dc, Rc(x + leftW - 20 - 72, ry + 6, 72, 26), !g_state.snapshotFresh ? L"未知" : (a.connected ? L"在线" : L"离线"), c);
+            Badge(dc, Rc(x + leftW - 20 - 72, ry + 6, 72, 26), state, c);
+            PlaceLabel(dc, L"home.acc" + std::to_wstring(i), Rc(x + 20, ry, leftW - 40, 40), L"账号 " + a.name + L"，" + role + L"，" + state);
         }
     }
-    bool anyCommand = false; int cy = rowY;
+    bool anyCommand = false; int cy = rowY, cmdIndex = 0;
     for (const auto& a : g_state.accounts) {
         if (a.command.empty()) continue;
         if (anyCommand && dc) FillRect(dc, Rc(x + leftW + gap + 20, cy - 8, rightW - 40, 1), C_LINE);
         anyCommand = true;
         const COLORREF c = a.lastOk ? C_GREEN : C_RED;
+        const std::wstring result = std::wstring(a.lastOk ? L"成功" : L"失败") + L"  ·  " + std::to_wstring(a.durationMs) + L" ms";
         if (dc) Circle(dc, D(x + leftW + gap + 26), D(cy + 11) - g_scrollPx, D(8), c);
         Text(dc, a.command, Rc(x + leftW + gap + 40, cy, rightW - 60, 22), C_TEXT, 14, true);
-        Text(dc, a.name + L"  ·  " + (a.lastOk ? L"成功" : L"失败") + L"  ·  " + std::to_wstring(a.durationMs) + L" ms",
-             Rc(x + leftW + gap + 40, cy + 22, rightW - 60, 18), C_SUB, 12);
+        Text(dc, a.name + L"  ·  " + result, Rc(x + leftW + gap + 40, cy + 22, rightW - 60, 18), C_SUB, 12);
+        PlaceLabel(dc, L"home.cmd" + std::to_wstring(cmdIndex++), Rc(x + leftW + gap + 20, cy, rightW - 40, 40),
+                   L"最近命令 " + a.command + L"，账号 " + a.name + L"，" + (a.lastOk ? L"成功" : L"失败") + L"，" + std::to_wstring(a.durationMs) + L" 毫秒");
         cy += rowH; if (cy > y + cardH - 40) break;
     }
-    if (!anyCommand) Text(dc, L"暂无命令记录", Rc(x + leftW + gap + 20, rowY, rightW - 40, 22), C_SUB, 13);
+    if (!anyCommand) TextL(dc, L"home.cmdEmpty", L"", L"暂无命令记录", Rc(x + leftW + gap + 20, rowY, rightW - 40, 22), C_SUB, 13);
     return y + cardH + 28;
 }
 
@@ -857,15 +980,15 @@ int BuildAccounts(HDC dc, int width) {
     if (!g_state.HasMain()) tools.push_back({ACT_PAIR_MAIN, L"配对主账号", STYLE_PRIMARY, true});
     else tools.push_back({ACT_PAIR_EXTRA, L"添加账号", STYLE_PRIMARY, true});
     if (count >= 2) tools.push_back({ACT_PRIMARY, L"设置主账号", STYLE_NORMAL, true});
-    if (count >= 1) tools.push_back({ACT_DEVICE_NAME, L"修改设备名称", STYLE_NORMAL, true});
+    tools.push_back({ACT_DEVICE_NAME, L"修改设备名称", STYLE_NORMAL, true});
     y += FlowButtons(dc, x, y, w, tools, C_BG) + 18;
 
     if (count == 0) {
         const int h = 176; Card(dc, Rc(x, y, w, h));
-        Text(dc, L"先配对一个 Muse 账号", Rc(x + 24, y + 26, w - 48, 32), C_TEXT, 20, true);
-        Text(dc, L"配对时会打开命令行窗口：粘贴 SDK token，然后在手机 Muse App 里添加设备。需要先用 Zadig 把蓝牙适配器切到 WinUSB。",
-             Rc(x + 24, y + 70, w - 48, 48), C_SUB, 13, false, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-        Text(dc, L"配对完成后，选“启动守护进程”或在设置里安装登录自启。", Rc(x + 24, y + 128, w - 48, 22), C_ACCENT, 13, true);
+        TextL(dc, L"acc.emptyTitle", L"", L"先配对一个 Muse 账号", Rc(x + 24, y + 26, w - 48, 32), C_TEXT, 20, true);
+        TextL(dc, L"acc.emptyText", L"", L"配对在这里完成：填入 SDK token，然后在手机 Muse App 里添加设备。需要先用 Zadig 把蓝牙适配器切到 WinUSB。",
+              Rc(x + 24, y + 70, w - 48, 48), C_SUB, 13, false, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        TextL(dc, L"acc.emptyHint", L"", L"配对完成后会自动在后台启动守护进程。", Rc(x + 24, y + 128, w - 48, 22), C_ACCENT, 13, true);
         y += h + 16;
     } else {
         const int cols = w >= 720 ? 2 : 1, gap = 16, cardW = (w - gap * (cols - 1)) / cols, cardH = 150;
@@ -873,33 +996,40 @@ int BuildAccounts(HDC dc, int width) {
             const Account& a = g_state.accounts[i];
             const int cx = x + static_cast<int>(i % cols) * (cardW + gap), cy = y + static_cast<int>(i / cols) * (cardH + gap);
             const COLORREF c = !g_state.snapshotFresh ? C_HINT : (a.connected ? C_GREEN : C_RED);
+            const std::wstring state = !g_state.snapshotFresh ? L"状态未知" : (a.connected ? L"在线" : L"离线");
             Card(dc, Rc(cx, cy, cardW, cardH));
             if (dc) RoundRectFill(dc, Rc(cx, cy + 18, 4, cardH - 36), c, c, 2, 0);
             Text(dc, a.name, Rc(cx + 22, cy + 18, cardW - 130, 28), C_TEXT, 18, true);
-            Badge(dc, Rc(cx + cardW - 20 - 84, cy + 20, 84, 26), !g_state.snapshotFresh ? L"状态未知" : (a.connected ? L"在线" : L"离线"), c);
+            Badge(dc, Rc(cx + cardW - 20 - 84, cy + 20, 84, 26), state, c);
             std::wstring role = a.primary ? L"主账号 · 可随时取得键鼠控制权" : L"辅助账号";
             if (!g_state.controller.empty() && g_state.controller == a.name) role = (a.primary ? L"主账号" : L"辅助账号") + std::wstring(L" · 正在控制键鼠");
             Text(dc, role, Rc(cx + 22, cy + 54, cardW - 44, 20), C_ACCENT, 13, true);
             if (dc) FillRect(dc, Rc(cx + 22, cy + 86, cardW - 44, 1), C_LINE);
             Text(dc, L"最近命令", Rc(cx + 22, cy + 96, 80, 20), C_HINT, 12);
             Text(dc, a.command.empty() ? L"暂无" : a.command, Rc(cx + 100, cy + 96, cardW - 122, 20), C_TEXT, 13, true);
-            Text(dc, a.command.empty() ? L"收到命令后显示执行结果" : (a.lastOk ? L"执行成功" : L"执行失败") + std::wstring(L" · ") + std::to_wstring(a.durationMs) + L" ms",
-                 Rc(cx + 100, cy + 118, cardW - 122, 18), a.command.empty() ? C_HINT : (a.lastOk ? C_GREEN : C_RED), 12);
+            const std::wstring result = a.command.empty() ? L"收到命令后显示执行结果"
+                : (a.lastOk ? L"执行成功" : L"执行失败") + std::wstring(L" · ") + std::to_wstring(a.durationMs) + L" ms";
+            Text(dc, result, Rc(cx + 100, cy + 118, cardW - 122, 18), a.command.empty() ? C_HINT : (a.lastOk ? C_GREEN : C_RED), 12);
+            PlaceLabel(dc, L"acc.card" + std::to_wstring(i), Rc(cx + 16, cy + 14, cardW - 32, cardH - 28),
+                       L"账号 " + a.name + L"，" + state + L"，" + role + L"，最近命令 " + (a.command.empty() ? L"暂无" : a.command + L"，" + result));
         }
         y += static_cast<int>((count + cols - 1) / cols) * (cardH + gap);
     }
-    Text(dc, L"主账号修改后几秒内生效；新增的账号需要重启守护进程后才会上线。", Rc(x, y + 2, w, 40), C_HINT, 12, false, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    TextL(dc, L"acc.hint", L"", L"主账号修改后几秒内生效；新增账号后控制中心会自动重启守护进程让它上线。", Rc(x, y + 2, w, 40), C_HINT, 12, false,
+          DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
     return y + 48;
 }
 
 int BuildSettings(HDC dc, int width) {
-    int y = BuildHeading(dc, width, L"设置", L"外观、启动方式、日志与高级选项");
+    int y = BuildHeading(dc, width, L"设置", L"外观、启动方式、网络代理、日志与高级选项");
     const int w = width - kPad * 2, x = kPad, gap = 16;
 
     // Appearance
     {
         const int h = 150; Card(dc, Rc(x, y, w, h));
-        Text(dc, L"外观", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        static const wchar_t* modeNames[3] = {L"深色", L"浅色", L"跟随系统"};
+        TextL(dc, L"set.appearance", std::wstring(L"外观：主题色 ") + kAccents[g_accentIndex].name + L"，背景 " + modeNames[g_themeMode],
+              L"外观", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
         Text(dc, L"主题色", Rc(x + 22, y + 52, 120, 20), C_SUB, 12);
         const int cell = 42;
         for (int i = 0; i < kAccentCount; ++i) {
@@ -912,12 +1042,11 @@ int BuildSettings(HDC dc, int width) {
         const int modeX = x + 22 + kAccentCount * cell + 20;
         if (dc) FillRect(dc, Rc(modeX - 14, y + 56, 1, 76), C_LINE);
         Text(dc, L"背景", Rc(modeX, y + 52, 120, 20), C_SUB, 12);
-        const wchar_t* labels[3] = {L"深色", L"浅色", L"跟随系统"};
         const int modeW = std::max(64, (x + w - 22 - modeX - 12) / 3);
         for (int i = 0; i < 3; ++i) {
             const bool selected = g_themeMode == i;
-            Place(dc, static_cast<Action>(ACT_MODE_DARK + i), Rc(modeX + i * (modeW + 6), y + 78, modeW, 34), labels[i], STYLE_SEGMENT, C_CARD, true, selected,
-                  std::wstring(L"背景 ") + labels[i] + (selected ? L"（已选）" : L""));
+            Place(dc, static_cast<Action>(ACT_MODE_DARK + i), Rc(modeX + i * (modeW + 6), y + 78, modeW, 34), modeNames[i], STYLE_SEGMENT, C_CARD, true, selected,
+                  std::wstring(L"背景 ") + modeNames[i] + (selected ? L"（已选）" : L""));
         }
         y += h + gap;
     }
@@ -942,31 +1071,45 @@ int BuildSettings(HDC dc, int width) {
         }, C_CARD);
         const int bottom = buttons2Y + h2 + 22;
         Card(dc, Rc(x, top, w, bottom - top));
-        Text(dc, L"启动方式", Rc(x + 22, top + 18, w - 44, 24), C_TEXT, 16, true);
-        Text(dc, taskLine, Rc(x + 22, top + 50, w - 44, 20), g_state.taskExists ? C_GREEN : C_SUB, 13, true);
+        TextL(dc, L"set.startTitle", L"", L"启动方式", Rc(x + 22, top + 18, w - 44, 24), C_TEXT, 16, true);
+        TextL(dc, L"set.task", L"", taskLine, Rc(x + 22, top + 50, w - 44, 20), g_state.taskExists ? C_GREEN : C_SUB, 13, true);
         if (dc) FillRect(dc, Rc(x + 22, sepY, w - 44, 1), C_LINE);
         Text(dc, L"前台诊断", Rc(x + 22, sepY + 14, w - 44, 20), C_TEXT, 14, true);
         Text(dc, L"在命令行窗口里运行守护进程，便于查看实时输出；关闭窗口即停止。已在运行时需先停止。", Rc(x + 22, sepY + 38, w - 44, 20), C_SUB, 12);
-        const int inner = bottom;
-        y = inner + gap;
+        PlaceLabel(dc, L"set.foreground", Rc(x + 22, sepY + 14, w - 44, 44), L"前台诊断：在命令行窗口里运行守护进程，便于查看实时输出；关闭窗口即停止。已在运行时需先停止。");
+        y = bottom + gap;
+    }
+    // Proxy
+    {
+        const std::vector<std::wstring> lines = ProxyLines();
+        std::wstring summary = lines.empty() ? L"未设置：直连，或使用系统环境变量里的代理" : ProxyLabel(lines.front());
+        if (lines.size() > 1) summary += L" 等 " + std::to_wstring(lines.size()) + L" 条（自动选最快）";
+        const int h = 132; Card(dc, Rc(x, y, w, h));
+        TextL(dc, L"set.proxyTitle", L"", L"网络代理", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        TextL(dc, L"set.proxy", L"代理配置 proxy.txt：" + summary, summary, Rc(x + 22, y + 50, w - 44, 20), lines.empty() ? C_SUB : C_TEXT, 13, true);
+        Place(dc, ACT_EDIT_PROXY, Rc(x + 22, y + 80, 120, 36), L"编辑代理", STYLE_NORMAL, C_CARD);
+        y += h + gap;
     }
     // Logs and files
     {
-        const int top = y; int inner = top + 18;
-        const std::pair<const wchar_t*, std::wstring> paths[3] = {{L"状态目录", g_stateDir}, {L"运行日志", g_logFile}, {L"命令目录", g_commandsDir}};
-        inner += 32;
-        inner += 3 * 24 + 12;
-        inner += FlowButtons(dc, x + 22, inner, w - 44, {
-            {ACT_LOGS, L"打开运行日志", STYLE_NORMAL, true}, {ACT_ACTION_LOG, L"打开操作日志", STYLE_NORMAL, true},
+        const int top = y;
+        const std::pair<const wchar_t*, std::wstring> paths[3] = {{L"运行日志", g_logFile}, {L"操作日志", g_actionLogFile}, {L"命令目录", g_commandsDir}};
+        const int buttonsY = top + 50 + 3 * 24 + 12;
+        const int bh = FlowButtons(dc, x + 22, buttonsY, w - 44, {
+            {ACT_LOGS, L"打开运行日志", STYLE_NORMAL, true}, {ACT_CLEAR_LOGS, L"清除运行日志", STYLE_NORMAL, true},
+            {ACT_ACTION_LOG, L"打开操作日志", STYLE_NORMAL, true}, {ACT_CLEAR_ACTION_LOG, L"清除操作日志", STYLE_NORMAL, true},
             {ACT_STATE_DIR, L"打开状态目录", STYLE_NORMAL, true}, {ACT_COMMANDS, L"自定义命令文件夹", STYLE_NORMAL, true},
-        }, C_CARD) + 20;
-        Card(dc, Rc(x, top, w, inner - top));
-        Text(dc, L"日志与文件", Rc(x + 22, top + 18, w - 44, 24), C_TEXT, 16, true);
+        }, C_CARD);
+        const int bottom = buttonsY + bh + 20;
+        Card(dc, Rc(x, top, w, bottom - top));
+        TextL(dc, L"set.logsTitle", L"", L"日志与文件", Rc(x + 22, top + 18, w - 44, 24), C_TEXT, 16, true);
         for (int i = 0; i < 3; ++i) {
+            const std::wstring size = i < 2 ? L"  （" + FileSizeText(paths[i].second) + L"）" : L"";
             Text(dc, paths[i].first, Rc(x + 22, top + 50 + i * 24, 80, 20), C_HINT, 12);
-            Text(dc, paths[i].second, Rc(x + 104, top + 50 + i * 24, w - 126, 20), C_SUB, 12, false, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+            Text(dc, paths[i].second + size, Rc(x + 104, top + 50 + i * 24, w - 126, 20), C_SUB, 12, false, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+            PlaceLabel(dc, L"set.path" + std::to_wstring(i), Rc(x + 22, top + 50 + i * 24, w - 44, 20), std::wstring(paths[i].first) + L" " + paths[i].second + size);
         }
-        y = inner + gap;
+        y = bottom + gap;
     }
     // Advanced
     {
@@ -978,13 +1121,15 @@ int BuildSettings(HDC dc, int width) {
         };
         const int rowH = 64, h = 18 + 32 + 3 * rowH + 8;
         Card(dc, Rc(x, y, w, h));
-        Text(dc, L"高级", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        TextL(dc, L"set.advTitle", L"", L"高级", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
         for (int i = 0; i < 3; ++i) {
             const int ry = y + 50 + i * rowH;
             if (dc) FillRect(dc, Rc(x + 22, ry, w - 44, 1), C_LINE);
             Text(dc, rows[i].title, Rc(x + 22, ry + 12, w - 200, 22), C_TEXT, 14, true);
             Text(dc, rows[i].desc, Rc(x + 22, ry + 34, w - 200, 20), C_SUB, 12);
-            Place(dc, rows[i].action, Rc(x + w - 22 - 112, ry + 14, 112, 36), rows[i].button, STYLE_NORMAL, C_CARD);
+            PlaceLabel(dc, L"set.adv" + std::to_wstring(i), Rc(x + 22, ry + 12, w - 200, 42), std::wstring(rows[i].title) + L"：" + rows[i].desc);
+            Place(dc, rows[i].action, Rc(x + w - 22 - 112, ry + 14, 112, 36), rows[i].button, STYLE_NORMAL, C_CARD, true, false,
+                  std::wstring(rows[i].button) + L"（" + rows[i].title + L"）");
         }
         y += h + 28;
     }
@@ -1002,23 +1147,17 @@ int BuildPage(HDC dc, int widthDip) {
 // ---------------------------------------------------------------------------------------------
 // Layout
 // ---------------------------------------------------------------------------------------------
-void SetStatic(HWND& control, int id, RECT rc, const std::wstring& text) {
-    if (!control) control = CreateWindowExW(0, L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOPREFIX,
-        rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, g_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance, nullptr);
-    if (!control) return;
-    wchar_t current[256]{}; GetWindowTextW(control, current, 256);
-    if (text != current) { SetWindowTextW(control, text.c_str()); InvalidateRect(control, nullptr, FALSE); }
-    RECT now{}; GetWindowRect(control, &now); MapWindowPoints(nullptr, g_hwnd, reinterpret_cast<POINT*>(&now), 2);
-    if (!EqualRect(&now, &rc)) MoveWindow(control, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, TRUE);
-}
 RECT SidebarStatusCard(int clientH) { return RECT{D(14), clientH - D(14 + 84), D(kSidebarW - 14), clientH - D(14)}; }
+RECT StatusBarRect() { RECT client{}; GetClientRect(g_hwnd, &client); return RECT{D(kSidebarW), client.bottom - D(kStatusBarH), client.right, client.bottom}; }
 void LayoutContent() {
     if (!g_content || g_inLayout) return;
     g_inLayout = true;
     for (int pass = 0; pass < 3; ++pass) {
         RECT client{}; GetClientRect(g_content, &client);
         const int widthDip = std::max(560, ToDip(client.right)), viewPx = client.bottom;
-        for (auto& [id, c] : g_controls) if (c.parent == g_content || c.parent == nullptr) c.placed = false;
+        for (auto& [id, c] : g_controls) if (c.parent == g_content) c.placed = false;
+        for (auto& [key, l] : g_labels) if (l.parent == g_content) l.placed = false;
+        g_contentOrder.clear();
         g_layoutParent = g_content;
         g_contentHeightDip = BuildPage(nullptr, widthDip);
         const int maxScroll = std::max(0, D(g_contentHeightDip) - viewPx);
@@ -1031,13 +1170,33 @@ void LayoutContent() {
         break;
     }
     ApplyControls(g_content);
+    ApplyLabels(g_content);
     g_inLayout = false;
     InvalidateRect(g_content, nullptr, FALSE);
+}
+// Labels of the main window: header, sidebar status and status bar.
+void UpdateMainLabels() {
+    if (!g_hwnd) return;
+    RECT client{}; GetClientRect(g_hwnd, &client);
+    HWND saved = g_layoutParent; g_layoutParent = g_hwnd;
+    const std::wstring machine = g_state.hostname.empty() ? MachineName() : g_state.hostname;
+    PlaceLabel(nullptr, L"main.header", RECT{D(400), 0, client.right - D(24), D(kHeaderH)},
+               L"电脑 " + machine + (g_state.version.empty() ? L"" : L"，版本 v" + g_state.version));
+    const RECT card = SidebarStatusCard(client.bottom);
+    PlaceLabel(nullptr, L"main.status", RECT{card.left + D(34), card.top + D(14), card.right - D(12), card.top + D(40)}, CurrentStatus().title);
+    PlaceLabel(nullptr, L"main.time", RECT{card.left + D(16), card.top + D(46), card.right - D(12), card.top + D(70)}, StatusTimeText());
+    const RECT bar = StatusBarRect();
+    g_labels[L"main.notice"].placed = false;
+    if (!g_notice.text.empty()) PlaceLabel(nullptr, L"main.notice", RECT{bar.left + D(32), bar.top, bar.right - D(200), bar.bottom}, L"提示：" + g_notice.text);
+    g_labels[L"main.notice"].parent = g_hwnd;
+    g_layoutParent = saved;
+    ApplyLabels(g_hwnd);
 }
 void LayoutMain() {
     if (!g_hwnd) return;
     RECT client{}; GetClientRect(g_hwnd, &client);
     for (auto& [id, c] : g_controls) if (c.parent == g_hwnd) c.placed = false;
+    g_navOrder.clear();
     g_layoutParent = g_hwnd;
     const struct { Action action; Page page; const wchar_t* label; } nav[3] = {
         {ACT_NAV_HOME, PAGE_HOME, L"设备总览"}, {ACT_NAV_ACCOUNTS, PAGE_ACCOUNTS, L"账号管理"}, {ACT_NAV_SETTINGS, PAGE_SETTINGS, L"设置"}};
@@ -1047,9 +1206,7 @@ void LayoutMain() {
               std::wstring(nav[i].label) + (g_page == nav[i].page ? L"（当前页）" : L""));
     }
     ApplyControls(g_hwnd);
-    const RECT card = SidebarStatusCard(client.bottom);
-    SetStatic(g_statusControl, kStatusControlId, RECT{card.left + D(34), card.top + D(14), card.right - D(12), card.top + D(40)}, CurrentStatus().title);
-    SetStatic(g_statusTimeControl, kStatusTimeControlId, RECT{card.left + D(16), card.top + D(46), card.right - D(12), card.top + D(70)}, StatusTimeText());
+    UpdateMainLabels();
     if (g_content) {
         RECT rc{D(kSidebarW), D(kHeaderH), client.right, client.bottom - D(kStatusBarH)};
         RECT now{}; GetWindowRect(g_content, &now); MapWindowPoints(nullptr, g_hwnd, reinterpret_cast<POINT*>(&now), 2);
@@ -1064,13 +1221,29 @@ void ScrollTo(int px) {
     if (clamped == g_scrollPx) return;
     g_scrollPx = clamped; LayoutContent();
 }
-
 // Keyboard focus moved to a button that is scrolled out of view: bring it in.
 void EnsureVisible(RECT rc) {
     RECT client{}; GetClientRect(g_content, &client);
     const int margin = D(16);
     if (rc.top < margin) ScrollTo(g_scrollPx + rc.top - margin);
     else if (rc.bottom > client.bottom - margin) ScrollTo(g_scrollPx + rc.bottom - client.bottom + margin);
+}
+// Tab order over every button of the window, including content buttons scrolled out of view
+// (they are hidden, so the dialog manager would skip them).
+bool MoveFocus(bool backwards) {
+    std::vector<int> order = g_navOrder; order.insert(order.end(), g_contentOrder.begin(), g_contentOrder.end());
+    if (order.empty()) return false;
+    const HWND focus = GetFocus(); int current = -1;
+    for (size_t i = 0; i < order.size(); ++i) { auto it = g_controls.find(order[i]); if (it != g_controls.end() && it->second.hwnd == focus) current = static_cast<int>(i); }
+    const int n = static_cast<int>(order.size());
+    for (int step = 1; step <= n; ++step) {
+        const int index = current < 0 ? (backwards ? n - step : step - 1) : ((current + (backwards ? -step : step)) % n + n) % n;
+        auto it = g_controls.find(order[index]);
+        if (it == g_controls.end() || !it->second.enabled || !it->second.placed) continue;
+        if (it->second.parent == g_content) EnsureVisible(it->second.rect);
+        if (it->second.hwnd && IsWindowVisible(it->second.hwnd)) { SetFocus(it->second.hwnd); return true; }
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1091,6 +1264,8 @@ void PaintMain(HDC dc, int width, int height) {
     const RECT card = SidebarStatusCard(height);
     RoundRectFill(dc, card, C_CARD, C_LINE, 12);
     Circle(dc, card.left + D(22), card.top + D(27), D(10), CurrentStatus().color);
+    Text(dc, CurrentStatus().title, RECT{card.left + D(34), card.top + D(14), card.right - D(12), card.top + D(40)}, C_TEXT, 13, true);
+    Text(dc, StatusTimeText(), RECT{card.left + D(16), card.top + D(46), card.right - D(12), card.top + D(70)}, C_SUB, 12);
     // Status bar
     RECT bar{D(kSidebarW), height - D(kStatusBarH), width, height};
     FillRect(dc, bar, C_CARD); FillRect(dc, RECT{bar.left, bar.top, bar.right, bar.top + D(1)}, C_LINE);
@@ -1149,6 +1324,26 @@ void PaintButton(HDC dc, RECT rc, const Control& c, UINT state) {
             }
             return;
         }
+        case STYLE_CHECK: {
+            const int box = D(20), top = (rc.top + rc.bottom - box) / 2;
+            RECT b{rc.left + D(1), top, rc.left + D(1) + box, top + box};
+            if (c.selected) RoundRectFill(dc, b, C_PRIMARY, C_PRIMARY, 5, 0);
+            else RoundRectFill(dc, b, C_CARD, hot ? C_ACCENT : C_HINT, 5);
+            if (c.selected) {
+                Gp gp(dc); Gdiplus::Pen pen(Gdiplus::Color(255, 255, 255, 255), static_cast<float>(D(2)));
+                pen.SetStartCap(Gdiplus::LineCapRound); pen.SetEndCap(Gdiplus::LineCapRound); pen.SetLineJoin(Gdiplus::LineJoinRound);
+                const float u = box / 20.0f;
+                Gdiplus::PointF pts[3] = {{b.left + 5 * u, b.top + 10.5f * u}, {b.left + 8.5f * u, b.top + 14 * u}, {b.left + 15 * u, b.top + 6.5f * u}};
+                gp.g.DrawLines(&pen, pts, 3);
+            }
+            Text(dc, c.label, RECT{rc.left + box + D(12), rc.top, rc.right, rc.bottom}, C_TEXT, 13);
+            if (focused) {
+                Gp gp(dc); Gdiplus::Pen pen(GpColor(C_ACCENT), static_cast<float>(D(2)));
+                Gdiplus::GraphicsPath path; RoundPath(path, Gdiplus::RectF(b.left - 2.0f * D(1), b.top - 2.0f * D(1), box + 4.0f * D(1), box + 4.0f * D(1)), static_cast<float>(D(6)));
+                gp.g.DrawPath(&pen, &path);
+            }
+            return;
+        }
         case STYLE_PRIMARY:
             fill = disabled ? Blend(C_PRIMARY, C_CARD, 90) : (pressed ? Blend(C_PRIMARY, RGB(0, 0, 0), 210) : (hot ? Blend(C_PRIMARY, RGB(255, 255, 255), 225) : C_PRIMARY));
             borderAlpha = 0; text = disabled ? Blend(RGB(255, 255, 255), C_CARD, 170) : RGB(255, 255, 255);
@@ -1187,17 +1382,6 @@ void PaintButton(HDC dc, RECT rc, const Control& c, UINT state) {
 }
 bool HandleDrawItem(const DRAWITEMSTRUCT* item) {
     if (!item) return false;
-    if (item->CtlType == ODT_STATIC && (item->CtlID == kStatusControlId || item->CtlID == kStatusTimeControlId)) {
-        const RECT rc = item->rcItem; HDC mem = CreateCompatibleDC(item->hDC);
-        HBITMAP bmp = CreateCompatibleBitmap(item->hDC, std::max(1L, rc.right - rc.left), std::max(1L, rc.bottom - rc.top)); HGDIOBJ old = SelectObject(mem, bmp);
-        RECT local{0, 0, rc.right - rc.left, rc.bottom - rc.top}; FillRect(mem, local, C_CARD);
-        wchar_t label[256]{}; GetWindowTextW(item->hwndItem, label, 256);
-        if (item->CtlID == kStatusControlId) Text(mem, label, local, C_TEXT, 13, true);
-        else Text(mem, label, local, C_SUB, 12);
-        BitBlt(item->hDC, rc.left, rc.top, local.right, local.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
-        return true;
-    }
     if (item->CtlType == ODT_BUTTON && item->CtlID >= static_cast<UINT>(kControlBase)) {
         auto it = g_controls.find(static_cast<int>(item->CtlID) - kControlBase);
         if (it == g_controls.end()) return false;
@@ -1262,16 +1446,27 @@ void TrayBalloon(const std::wstring& title, const std::wstring& text) {
 // ---------------------------------------------------------------------------------------------
 void SetNotice(const std::wstring& text, NoticeKind kind, ULONGLONG lifetimeMs = 10000) {
     g_notice = Notice{text, kind, GetTickCount64() + lifetimeMs};
-    if (g_hwnd) { RECT client{}; GetClientRect(g_hwnd, &client); RECT bar{D(kSidebarW), client.bottom - D(kStatusBarH), client.right, client.bottom}; InvalidateRect(g_hwnd, &bar, FALSE); }
+    if (g_hwnd) { RECT bar = StatusBarRect(); InvalidateRect(g_hwnd, &bar, FALSE); UpdateMainLabels(); }
 }
-struct JobStart { Action action; std::wstring command; DWORD flags; bool hidden; };
+// Reads the daemon pid from its diagnostics file; used between "stop" and "start" of a restart.
+bool DaemonLooksStopped() {
+    Json diagnostics;
+    if (!ParseJsonFile(g_stateDir + L"\\daemon-status.json", diagnostics) || diagnostics.kind != Json::Object) return true;
+    return !PidIsPython(static_cast<int>(JsonNumber(diagnostics.get(L"pid"), 0)));
+}
+struct JobStart { Action action; std::vector<std::wstring> commands; DWORD flags; bool hidden; };
 DWORD WINAPI JobThread(LPVOID param) {
     std::unique_ptr<JobStart> job(static_cast<JobStart*>(param));
     auto* result = new JobResult{job->action, false, 0};
-    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
-    if (job->hidden) { si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE; }
-    std::wstring cmd = job->command;
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, job->flags, nullptr, g_appDir.c_str(), &si, &pi)) {
+    for (size_t i = 0; i < job->commands.size(); ++i) {
+        if (i > 0 && job->action == ACT_RESTART) {
+            // Wait for the old daemon to exit (an elevated stop may still be waiting on UAC).
+            for (int t = 0; t < 50 && !DaemonLooksStopped(); ++t) Sleep(400);
+        }
+        STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+        if (job->hidden) { si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE; }
+        std::wstring cmd = job->commands[i];
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, job->flags, nullptr, g_appDir.c_str(), &si, &pi)) { result->launched = false; break; }
         result->launched = true;
         WaitForSingleObject(pi.hProcess, INFINITE);
         GetExitCodeProcess(pi.hProcess, &result->exitCode);
@@ -1280,19 +1475,16 @@ DWORD WINAPI JobThread(LPVOID param) {
     if (!PostMessageW(g_hwnd, kJobMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
     return 0;
 }
-// item: Muse-Gadget.ps1 argument. console: show a console window (keyboard input or live output).
-bool RunScript(Action action, const std::wstring& item, bool console, bool keepOpen = false) {
-    if (!Exists(g_psScript)) {
-        SetNotice(L"找不到 Muse-Gadget.ps1，请确认它和本程序在同一目录。", NOTICE_ERROR); return false;
-    }
-    if (console && !keepOpen && !g_consoleHintShown) {
-        g_consoleHintShown = true;
-        if (MessageBoxW(g_hwnd, L"这一步需要在命令行窗口里输入，将打开一个临时 PowerShell 窗口。\n完成后关闭该窗口即可，状态会自动刷新。",
-                        L"Muse Gadget Hub", MB_ICONINFORMATION | MB_OKCANCEL) != IDOK) return false;
-    }
+std::wstring ScriptCommand(const std::wstring& item, bool keepOpen) {
     std::wstring cmd = QuoteArg(PowerShellPath()) + L" -NoLogo -NoProfile -ExecutionPolicy Bypass" + (keepOpen ? L" -NoExit" : L"") + L" -File " + QuoteArg(g_psScript);
     if (!item.empty()) cmd += L" " + QuoteArg(item);
-    auto* job = new JobStart{action, cmd, static_cast<DWORD>(console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW), !console};
+    return cmd;
+}
+// items: Muse-Gadget.ps1 arguments run one after another. console: show a console window.
+bool RunScript(Action action, const std::vector<std::wstring>& items, bool console, bool keepOpen = false) {
+    if (!Exists(g_psScript)) { SetNotice(L"找不到 Muse-Gadget.ps1，请确认它和本程序在同一目录。", NOTICE_ERROR); return false; }
+    auto* job = new JobStart{action, {}, static_cast<DWORD>(console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW), !console};
+    for (const auto& item : items) job->commands.push_back(ScriptCommand(item, keepOpen));
     g_busy[static_cast<int>(action)] = true;
     HANDLE thread = CreateThread(nullptr, 0, JobThread, job, 0, nullptr);
     if (!thread) { delete job; g_busy.erase(static_cast<int>(action)); SetNotice(L"无法启动后台任务。", NOTICE_ERROR); return false; }
@@ -1302,12 +1494,13 @@ bool RunScript(Action action, const std::wstring& item, bool console, bool keepO
 }
 void AddPending(Action action, bool startTarget) {
     g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [action](const PendingOp& p) { return p.action == action; }), g_pending.end());
-    g_pending.push_back(PendingOp{action, startTarget, GetTickCount64()});
+    g_pending.push_back(PendingOp{action, startTarget, GetTickCount64(), UnixNowSeconds()});
     g_fastPoll = true;
 }
 const wchar_t* ActionName(Action action) {
     switch (action) {
         case ACT_TOGGLE: return L"启停守护进程";
+        case ACT_RESTART: return L"重启守护进程";
         case ACT_AUTOSTART: return L"安装登录自启";
         case ACT_AUTOSTART_ADMIN: return L"以管理员安装登录自启";
         case ACT_REMOVE_AUTOSTART: return L"卸载登录自启";
@@ -1315,17 +1508,42 @@ const wchar_t* ActionName(Action action) {
         default: return L"操作";
     }
 }
+bool DaemonBusy() { return FindPending(ACT_TOGGLE) || FindPending(ACT_RESTART) || g_busy.count(ACT_TOGGLE) || g_busy.count(ACT_RESTART); }
+void StartDaemon() {
+    if (DaemonBusy()) return;
+    if (g_state.accounts.empty()) { SetNotice(L"还没有配对的账号，请先在账号管理里配对。", NOTICE_WARNING); return; }
+    if (RunScript(ACT_TOGGLE, {L"daemon-start"}, false)) AddPending(ACT_TOGGLE, true);
+    LayoutMain();
+}
+// Applies a configuration change: restart when running, start when stopped (if asked).
+void RestartDaemon(bool startIfStopped = true) {
+    if (DaemonBusy()) return;
+    if (!g_state.running) { if (startIfStopped) StartDaemon(); return; }
+    if (RunScript(ACT_RESTART, {L"daemon-stop", L"daemon-start"}, false)) AddPending(ACT_RESTART, true);
+    LayoutMain();
+}
 void ToggleDaemon() {
-    if (FindPending(ACT_TOGGLE) || g_busy.count(ACT_TOGGLE)) return;
+    if (DaemonBusy()) return;
     if (g_state.running) {
         if (MessageBoxW(g_hwnd, L"停止守护进程会中断这台电脑与 Muse 的连接和远程控制。\n\n仍要停止吗？",
                         L"确认停止守护进程", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
-        if (RunScript(ACT_TOGGLE, L"daemon-stop", false)) AddPending(ACT_TOGGLE, false);
+        if (RunScript(ACT_TOGGLE, {L"daemon-stop"}, false)) AddPending(ACT_TOGGLE, false);
+        LayoutMain();
     } else {
-        if (g_state.accounts.empty()) { SetNotice(L"还没有配对的账号，请先在账号管理里配对。", NOTICE_WARNING); return; }
-        if (RunScript(ACT_TOGGLE, L"daemon-start", false)) AddPending(ACT_TOGGLE, true);
+        StartDaemon();
     }
-    LayoutMain();
+}
+bool WriteUtf8File(const std::wstring& path, const std::wstring& text) {
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    std::string utf8(static_cast<size_t>(std::max(0, bytes)), '\0');
+    if (bytes > 0) WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), utf8.data(), bytes, nullptr, nullptr);
+    const std::wstring temporary = path + L".tmp";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0; const bool ok = WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr) && written == utf8.size();
+    CloseHandle(file);
+    if (!ok) { DeleteFileW(temporary.c_str()); return false; }
+    return MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 void OpenTextFile(const std::wstring& path, const std::wstring& placeholder, const wchar_t* title) {
     CreateDirectoryW(g_stateDir.c_str(), nullptr);
@@ -1344,6 +1562,21 @@ void OpenTextFile(const std::wstring& path, const std::wstring& placeholder, con
     if (result <= 32) result = reinterpret_cast<INT_PTR>(ShellExecuteW(g_hwnd, L"open", path.c_str(), nullptr, g_stateDir.c_str(), SW_SHOWNORMAL));
     if (result <= 32) SetNotice(L"无法打开文件：" + path, NOTICE_ERROR);
 }
+// Empties a log in place. The daemon keeps windaemon.log open in append mode, so truncating
+// (instead of deleting) lets it keep writing to the same file. Rotated copies are removed.
+void ClearLog(const std::wstring& path, const std::vector<std::wstring>& rotated, const wchar_t* name) {
+    std::wstring question = std::wstring(L"清空") + name + L"？\n\n" + path + L"\n\n已有的记录会被删除，之后的新记录照常写入。";
+    if (MessageBoxW(g_hwnd, question.c_str(), (std::wstring(L"清除") + name).c_str(), MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+    bool ok = true;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER zero{}; ok = SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) && SetEndOfFile(file);
+        CloseHandle(file);
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) ok = false;
+    for (const auto& extra : rotated) if (Exists(extra) && !DeleteFileW(extra.c_str())) ok = false;
+    SetNotice(ok ? std::wstring(name) + L"已清除。" : std::wstring(name) + L"没有完全清除：文件可能被其他程序占用。", ok ? NOTICE_SUCCESS : NOTICE_WARNING);
+    LayoutContent();
+}
 void OpenFolder(const std::wstring& path) {
     CreateDirectoryW(path.c_str(), nullptr);
     if (reinterpret_cast<INT_PTR>(ShellExecuteW(g_hwnd, L"open", L"explorer.exe", QuoteArg(path).c_str(), g_appDir.c_str(), SW_SHOWNORMAL)) <= 32)
@@ -1351,6 +1584,7 @@ void OpenFolder(const std::wstring& path) {
 }
 void ShowPanel() {
     if (!g_hwnd) return;
+    if (g_dialog && g_dialog->hwnd) { SetForegroundWindow(g_dialog->hwnd); return; }
     if (IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE); else ShowWindow(g_hwnd, SW_SHOW);
     SetForegroundWindow(g_hwnd);
     g_windowVisible = true; RequestRefresh();
@@ -1367,6 +1601,543 @@ void SelectPage(Page page) {
     g_page = page; g_scrollPx = 0;
     LayoutMain();
 }
+
+// ---------------------------------------------------------------------------------------------
+// In-window forms: configuration that used to need a console window
+// ---------------------------------------------------------------------------------------------
+constexpr int kDialogW = 540, kDialogPad = 24;
+constexpr int kDialogIntroId = 3990, kDialogErrorId = 3991, kDialogLogId = 3992, kDialogStatusId = 3993, kDialogLabelBase = 4000, kDialogFieldBase = 4100;
+HBRUSH g_dialogBgBrush = nullptr, g_dialogCardBrush = nullptr;
+
+int MeasureWrapped(const std::wstring& text, int widthPx, int size) {
+    if (text.empty()) return 0;
+    HDC dc = GetDC(nullptr); HGDIOBJ old = SelectObject(dc, Font(size));
+    RECT rc{0, 0, widthPx, 0}; DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, old); ReleaseDC(nullptr, dc);
+    return rc.bottom;
+}
+int FieldControlHeight(const Field& f) {
+    switch (f.kind) {
+        case FIELD_MULTILINE: return 120;
+        case FIELD_LOG: return 260;
+        case FIELD_CHECK: return 30;
+        case FIELD_NOTE: return 0;
+        default: return 36;
+    }
+}
+void SetCue(HWND edit, const std::wstring& cue) { if (!cue.empty()) SendMessageW(edit, 0x1501 /* EM_SETCUEBANNER */, TRUE, reinterpret_cast<LPARAM>(cue.c_str())); }
+std::wstring WindowText(HWND hwnd) {
+    const int length = GetWindowTextLengthW(hwnd); std::wstring text(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
+    GetWindowTextW(hwnd, text.data(), length + 1); text.resize(static_cast<size_t>(std::max(0, length))); return text;
+}
+void PlaceDialogButtons(DialogState& ds) {
+    RECT client{}; GetClientRect(ds.hwnd, &client);
+    HWND saved = g_layoutParent; g_layoutParent = ds.hwnd;
+    for (auto& [id, c] : g_controls) if (c.parent == ds.hwnd) c.placed = false;
+    const int by = ToDip(client.bottom) - kDialogPad - 38;
+    int right = kDialogW - kDialogPad;
+    const int cancelW = std::max(96, ToDip(TextWidthPx(nullptr, ds.cancelLabel, 13, true)) + 36);
+    Place(nullptr, ACT_DLG_CANCEL, RECT{D(right - cancelW), D(by), D(right), D(by + 38)}, ds.cancelLabel, STYLE_NORMAL, C_BG);
+    right -= cancelW + 10;
+    if (!ds.okLabel.empty()) {
+        const int okW = std::max(96, ToDip(TextWidthPx(nullptr, ds.okLabel, 13, true)) + 36);
+        Place(nullptr, ACT_DLG_OK, RECT{D(right - okW), D(by), D(right), D(by + 38)}, ds.okLabel, STYLE_PRIMARY, C_BG, ds.okEnabled);
+    }
+    if (!ds.extraLabel.empty()) {
+        const int w = std::max(96, ToDip(TextWidthPx(nullptr, ds.extraLabel, 13, true)) + 36);
+        Place(nullptr, ACT_DLG_EXTRA, RECT{D(kDialogPad), D(by), D(kDialogPad + w), D(by + 38)}, ds.extraLabel, STYLE_PRIMARY, C_BG, ds.extraEnabled);
+    }
+    for (size_t i = 0; i < ds.fields.size(); ++i) {
+        Field& f = ds.fields[i]; if (f.kind != FIELD_CHECK) continue;
+        Place(nullptr, static_cast<Action>(ACT_DLG_CHECK_0 + static_cast<int>(i)), f.rect, f.label, STYLE_CHECK, C_BG, true, f.checked,
+              f.label + (f.checked ? L"（已勾选）" : L"（未勾选）"));
+    }
+    g_layoutParent = saved;
+    ApplyControls(ds.hwnd);
+}
+// Lays out (and on the first call creates) the dialog's controls. Returns the client height in DIPs.
+int LayoutDialog(DialogState& ds, bool create) {
+    const int innerW = kDialogW - kDialogPad * 2;
+    int y = kDialogPad;
+    auto make = [&](const wchar_t* cls, const std::wstring& text, DWORD style, int id, RECT rc) {
+        HWND h = CreateWindowExW(0, cls, text.c_str(), WS_CHILD | WS_VISIBLE | style, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                                 ds.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), g_instance, nullptr);
+        if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(Font(13)), FALSE);
+        return h;
+    };
+    if (!ds.intro.empty()) {
+        const int h = ToDip(MeasureWrapped(ds.intro, D(innerW), 13)) + 4;
+        if (create) ds.introHwnd = make(L"STATIC", ds.intro, SS_LEFT | SS_NOPREFIX, kDialogIntroId, RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + h)});
+        y += h + 16;
+    }
+    for (size_t i = 0; i < ds.fields.size(); ++i) {
+        Field& f = ds.fields[i];
+        if (f.kind == FIELD_NOTE) {
+            const int h = ToDip(MeasureWrapped(f.label, D(innerW), 12)) + 4;
+            if (create) f.labelHwnd = make(L"STATIC", f.label, SS_LEFT | SS_NOPREFIX, kDialogLabelBase + static_cast<int>(i), RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + h)});
+            y += h + 14; continue;
+        }
+        if (f.kind == FIELD_CHECK) {
+            f.rect = RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 30)};
+            y += 30 + 14; continue;
+        }
+        if (!f.label.empty()) {
+            if (create) f.labelHwnd = make(L"STATIC", f.label, SS_LEFT | SS_NOPREFIX, kDialogLabelBase + static_cast<int>(i), RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 20)});
+            y += 24;
+        }
+        const int h = FieldControlHeight(f);
+        f.rect = RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + h)};
+        if (create) {
+            const int id = kDialogFieldBase + static_cast<int>(i);
+            if (f.kind == FIELD_COMBO) {
+                f.hwnd = make(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, id, RECT{f.rect.left, f.rect.top, f.rect.right, f.rect.top + D(240)});
+                for (const auto& option : f.options) SendMessageW(f.hwnd, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option.c_str()));
+                SendMessageW(f.hwnd, CB_SETCURSEL, static_cast<WPARAM>(f.selected), 0);
+                SendMessageW(f.hwnd, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), D(28));
+            } else {
+                DWORD style = WS_TABSTOP;
+                if (f.kind == FIELD_PASSWORD) style |= ES_PASSWORD | ES_AUTOHSCROLL;
+                else if (f.kind == FIELD_TEXT) style |= ES_AUTOHSCROLL;
+                else style |= ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | (f.kind == FIELD_LOG ? ES_READONLY : 0);
+                const int inset = D(10), textH = D(20);
+                RECT er = f.kind == FIELD_MULTILINE || f.kind == FIELD_LOG
+                    ? RECT{f.rect.left + D(8), f.rect.top + D(6), f.rect.right - D(4), f.rect.bottom - D(6)}
+                    : RECT{f.rect.left + inset, f.rect.top + (D(h) - textH) / 2, f.rect.right - inset, f.rect.top + (D(h) - textH) / 2 + textH};
+                f.hwnd = make(L"EDIT", f.value, style, f.kind == FIELD_LOG ? kDialogLogId : id, er);
+                if (f.kind == FIELD_LOG) SendMessageW(f.hwnd, EM_SETLIMITTEXT, 0, 0);
+                SetCue(f.hwnd, f.hint);
+            }
+            static auto setTheme = LoadProc<SetWindowThemeFn>(L"uxtheme.dll", "SetWindowTheme");
+            if (setTheme && f.hwnd) setTheme(f.hwnd, g_darkTheme ? (f.kind == FIELD_COMBO ? L"DarkMode_CFD" : L"DarkMode_Explorer") : L"Explorer", nullptr);
+        }
+        y += h + 14;
+    }
+    if (create) ds.statusHwnd = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kDialogStatusId, RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 22)});
+    if (create) ds.errorHwnd = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kDialogErrorId, RECT{D(kDialogPad), D(y + 22), D(kDialogPad + innerW), D(y + 44)});
+    y += 44 + 8;
+    return y + 38 + kDialogPad;
+}
+void SetDialogError(DialogState& ds, const std::wstring& text) { if (ds.errorHwnd) { SetWindowTextW(ds.errorHwnd, text.c_str()); InvalidateRect(ds.errorHwnd, nullptr, TRUE); } }
+void SetDialogStatus(DialogState& ds, const std::wstring& text) { if (ds.statusHwnd) { SetWindowTextW(ds.statusHwnd, text.c_str()); InvalidateRect(ds.statusHwnd, nullptr, TRUE); } }
+void ReadDialogValues(DialogState& ds) {
+    for (auto& f : ds.fields) {
+        if (!f.hwnd) continue;
+        if (f.kind == FIELD_COMBO) f.selected = static_cast<int>(SendMessageW(f.hwnd, CB_GETCURSEL, 0, 0));
+        else if (f.kind != FIELD_LOG) f.value = WindowText(f.hwnd);
+    }
+}
+void AppendLog(DialogState& ds, const std::wstring& text) {
+    HWND log = nullptr; for (auto& f : ds.fields) if (f.kind == FIELD_LOG) log = f.hwnd;
+    if (!log) return;
+    std::wstring normalized; normalized.reserve(text.size() + 16);
+    for (wchar_t c : text) { if (c == L'\r') continue; if (c == L'\n') normalized += L"\r\n"; else normalized.push_back(c); }
+    const int length = GetWindowTextLengthW(log);
+    SendMessageW(log, EM_SETSEL, static_cast<WPARAM>(length), static_cast<LPARAM>(length));
+    SendMessageW(log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(normalized.c_str()));
+    SendMessageW(log, EM_SCROLLCARET, 0, 0);
+}
+void DialogCommand(DialogState& ds, Action action) {
+    const int code = static_cast<int>(action);
+    if (code >= ACT_DLG_CHECK_0 && code < ACT_DLG_CHECK_0 + 16) {
+        const size_t i = static_cast<size_t>(code - ACT_DLG_CHECK_0);
+        if (i < ds.fields.size()) { ds.fields[i].checked = !ds.fields[i].checked; PlaceDialogButtons(ds); }
+        return;
+    }
+    if (action == ACT_DLG_OK) {
+        ReadDialogValues(ds);
+        const std::wstring error = ds.onOk ? ds.onOk(ds) : L"";
+        if (!error.empty()) { SetDialogError(ds, error); MessageBeep(MB_ICONWARNING); return; }
+        if (!ds.keepOpenOnOk) { ds.accepted = true; ds.done = true; }
+        return;
+    }
+    if (action == ACT_DLG_EXTRA) { if (ds.onExtra) ds.onExtra(ds); return; }
+    if (action == ACT_DLG_CANCEL) {
+        if (ds.onCancel && !ds.onCancel(ds)) return;
+        ds.done = true;
+    }
+}
+LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    DialogState* ds = g_dialog && g_dialog->hwnd == hwnd ? g_dialog : nullptr;
+    switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT:
+            Buffered(hwnd, [ds](HDC dc, int w, int h) {
+                FillRect(dc, RECT{0, 0, w, h}, C_BG);
+                if (!ds) return;
+                const HWND focus = GetFocus();
+                for (const auto& f : ds->fields) {
+                    if (f.kind != FIELD_TEXT && f.kind != FIELD_PASSWORD && f.kind != FIELD_MULTILINE && f.kind != FIELD_LOG) continue;
+                    const bool focused = f.hwnd && focus == f.hwnd;
+                    RoundRectFill(dc, f.rect, C_CARD, focused ? C_ACCENT : C_LINE, 8);
+                    if (focused) RoundRectFill(dc, RECT{f.rect.left + D(8), f.rect.bottom - D(2), f.rect.right - D(8), f.rect.bottom}, C_ACCENT, C_ACCENT, 1, 0);
+                }
+            });
+            return 0;
+        case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: {
+            HDC dc = reinterpret_cast<HDC>(wp); const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+            const bool onCard = msg != WM_CTLCOLORSTATIC || id == kDialogLogId || (id >= kDialogFieldBase && id < kDialogFieldBase + 64);
+            COLORREF text = C_TEXT;
+            if (id == kDialogErrorId) text = C_RED;
+            else if (id == kDialogStatusId) text = C_ACCENT;
+            else if (id >= kDialogLabelBase && id < kDialogFieldBase) text = C_SUB;
+            SetTextColor(dc, text); SetBkColor(dc, onCard ? C_CARD : C_BG);
+            return reinterpret_cast<LRESULT>(onCard ? g_dialogCardBrush : g_dialogBgBrush);
+        }
+        case WM_DRAWITEM: if (HandleDrawItem(reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE; break;
+        case WM_COMMAND:
+            if (!ds) break;
+            if (HIWORD(wp) == BN_CLICKED && LOWORD(wp) >= kControlBase && LOWORD(wp) < kDialogIntroId) { DialogCommand(*ds, static_cast<Action>(LOWORD(wp) - kControlBase)); return 0; }
+            if (LOWORD(wp) == IDOK && HIWORD(wp) == 0) {
+                // Enter: the dialog's default action, unless typing in a multi-line box.
+                if (!ds->okLabel.empty() && ds->okEnabled) DialogCommand(*ds, ACT_DLG_OK);
+                return 0;
+            }
+            if (LOWORD(wp) == IDCANCEL) { DialogCommand(*ds, ACT_DLG_CANCEL); return 0; }
+            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case WM_CLOSE: if (ds) DialogCommand(*ds, ACT_DLG_CANCEL); return 0;
+        case kDialogOutput: {
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lp));
+            if (ds) { AppendLog(*ds, *text); if (ds->onOutput) ds->onOutput(*ds, *text); }
+            return 0;
+        }
+        case kDialogFinished: if (ds && ds->onFinished) ds->onFinished(*ds, static_cast<DWORD>(wp), lp != 0); return 0;
+        default: break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+// Runs a modal form over the main window. Returns true when the user confirmed it.
+bool RunDialog(DialogState& ds) {
+    if (g_dialog) return false;
+    g_dialogBgBrush = CreateSolidBrush(C_BG); g_dialogCardBrush = CreateSolidBrush(C_CARD);
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    g_dialog = &ds;
+    ds.hwnd = CreateWindowExW(exStyle, kDialogClassName, ds.title.c_str(), style, 0, 0, 100, 100, g_hwnd, nullptr, g_instance, nullptr);
+    if (!ds.hwnd) { g_dialog = nullptr; DeleteObject(g_dialogBgBrush); DeleteObject(g_dialogCardBrush); return false; }
+    static auto dwmSet = LoadProc<DwmSetAttributeFn>(L"dwmapi.dll", "DwmSetWindowAttribute");
+    if (dwmSet) { BOOL dark = g_darkTheme ? TRUE : FALSE; if (FAILED(dwmSet(ds.hwnd, 20, &dark, sizeof(dark)))) dwmSet(ds.hwnd, 19, &dark, sizeof(dark)); }
+    const int heightDip = LayoutDialog(ds, false);
+    RECT frame{0, 0, D(kDialogW), D(heightDip)};
+    if (auto adjust = LoadProc<AdjustRectForDpiFn>(L"user32.dll", "AdjustWindowRectExForDpi")) adjust(&frame, style, FALSE, exStyle, static_cast<UINT>(g_dpi));
+    else AdjustWindowRectEx(&frame, style, FALSE, exStyle);
+    RECT owner{}; GetWindowRect(g_hwnd, &owner);
+    if (!IsWindowVisible(g_hwnd) || IsIconic(g_hwnd)) { MONITORINFO mi{}; mi.cbSize = sizeof(mi); GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi); owner = mi.rcWork; }
+    const int fw = frame.right - frame.left, fh = frame.bottom - frame.top;
+    SetWindowPos(ds.hwnd, nullptr, owner.left + (owner.right - owner.left - fw) / 2, owner.top + (owner.bottom - owner.top - fh) / 2, fw, fh, SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutDialog(ds, true);
+    PlaceDialogButtons(ds);
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(ds.hwnd, SW_SHOW); SetForegroundWindow(ds.hwnd);
+    for (auto& f : ds.fields) if (f.hwnd && f.kind != FIELD_LOG) { SetFocus(f.hwnd); if (f.kind != FIELD_COMBO) SendMessageW(f.hwnd, EM_SETSEL, 0, -1); break; }
+    if (ds.onShown) ds.onShown(ds);
+    MSG msg{}; bool quit = false;
+    while (!ds.done) {
+        const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got <= 0) { quit = true; break; }
+        if (!IsDialogMessageW(ds.hwnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    EnableWindow(g_hwnd, TRUE);
+    ForgetControls(ds.hwnd);
+    DestroyWindow(ds.hwnd); ds.hwnd = nullptr; g_dialog = nullptr;
+    DeleteObject(g_dialogBgBrush); DeleteObject(g_dialogCardBrush); g_dialogBgBrush = g_dialogCardBrush = nullptr;
+    if (IsWindowVisible(g_hwnd)) SetForegroundWindow(g_hwnd);
+    if (quit) PostQuitMessage(static_cast<int>(msg.wParam));
+    return ds.accepted;
+}
+
+// --- Validation helpers ---------------------------------------------------------------------
+bool ValidAccountName(const std::wstring& s) {
+    if (s.empty() || s.size() > 32 || s == L"main") return false;
+    for (wchar_t c : s) if (!(iswalnum(c) && c < 128) && c != L'-' && c != L'_') return false;
+    return true;
+}
+bool ValidToken(const std::wstring& s) {
+    if (s.size() != 48 || s.compare(0, 5, L"mgst_") != 0) return false;
+    for (size_t i = 5; i < s.size(); ++i) { wchar_t c = s[i]; if (!((c < 128 && iswalnum(c)) || c == L'_' || c == L'-')) return false; }
+    return true;
+}
+std::wstring Trim(std::wstring s) {
+    while (!s.empty() && iswspace(s.back())) s.pop_back();
+    size_t start = 0; while (start < s.size() && iswspace(s[start])) ++start;
+    return s.substr(start);
+}
+std::wstring JsonEscape(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t c : s) {
+        if (c == L'"' || c == L'\\') { out.push_back(L'\\'); out.push_back(c); }
+        else if (c < 0x20) { wchar_t buffer[8]; std::swprintf(buffer, 8, L"\\u%04x", static_cast<unsigned>(c)); out += buffer; }
+        else out.push_back(c);
+    }
+    return out;
+}
+
+// --- Primary account ------------------------------------------------------------------------
+void EditPrimaryAccount() {
+    if (g_state.accounts.size() < 2) { SetNotice(L"只有一个账号时不需要设置主账号。", NOTICE_INFO); return; }
+    DialogState ds; ds.title = L"设置主账号"; ds.okLabel = L"保存";
+    ds.intro = L"主账号可以随时取得这台电脑的键鼠控制权。保存后几秒内生效，不需要重启守护进程。";
+    Field combo; combo.kind = FIELD_COMBO; combo.label = L"主账号";
+    for (size_t i = 0; i < g_state.accounts.size(); ++i) { combo.options.push_back(g_state.accounts[i].name); if (g_state.accounts[i].primary) combo.selected = static_cast<int>(i); }
+    ds.fields.push_back(combo);
+    ds.onOk = [](DialogState& d) -> std::wstring {
+        const Field& f = d.fields[0];
+        if (f.selected < 0 || f.selected >= static_cast<int>(f.options.size())) return L"请选择一个账号。";
+        CreateDirectoryW(g_stateDir.c_str(), nullptr);
+        if (!WriteUtf8File(g_stateDir + L"\\primary.txt", f.options[static_cast<size_t>(f.selected)] + L"\n")) return L"无法写入 primary.txt。";
+        return L"";
+    };
+    if (RunDialog(ds)) { SetNotice(L"主账号已改为 " + ds.fields[0].options[static_cast<size_t>(ds.fields[0].selected)] + L"，几秒内生效。", NOTICE_SUCCESS); RequestRefresh(); }
+}
+
+// --- Device names ---------------------------------------------------------------------------
+void EditDeviceNames() {
+    Json current; const bool parsed = ParseJsonFile(g_stateDir + L"\\device.json", current) && current.kind == Json::Object;
+    auto value = [&](const wchar_t* key) { return parsed ? JsonString(current.get(key)) : std::wstring(); };
+    DialogState ds; ds.title = L"修改设备名称"; ds.okLabel = L"保存";
+    ds.intro = L"只改 Muse 里显示的名字，不改电脑系统的名字。留空表示使用默认值。";
+    Field name; name.kind = FIELD_TEXT; name.label = L"显示名称（中文可以，最多 64 字）"; name.value = value(L"display_name"); name.hint = L"默认：" + MachineName();
+    Field modelId; modelId.kind = FIELD_TEXT; modelId.label = L"型号 ID（小写字母、数字和 -）"; modelId.value = value(L"model_id"); modelId.hint = L"默认：muse-gadget-windows";
+    Field modelName; modelName.kind = FIELD_TEXT; modelName.label = L"型号名称（仅英文，不能含引号和反斜杠）"; modelName.value = value(L"model_name"); modelName.hint = L"默认：Windows PC";
+    Field restart; restart.kind = FIELD_CHECK; restart.checked = true;
+    restart.label = g_state.running ? L"保存后在后台重启守护进程，让新名字立即生效" : L"保存后在后台启动守护进程";
+    ds.fields = {name, modelId, modelName};
+    if (!g_state.accounts.empty()) ds.fields.push_back(restart);
+    ds.onOk = [](DialogState& d) -> std::wstring {
+        const std::wstring display = Trim(d.fields[0].value), id = Trim(d.fields[1].value), model = Trim(d.fields[2].value);
+        if (display.size() > 64) return L"显示名称最多 64 个字符。";
+        for (wchar_t c : display) if (c < 0x20) return L"显示名称不能包含控制字符。";
+        if (id.size() > 64) return L"型号 ID 最多 64 个字符。";
+        for (wchar_t c : id) if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-')) return L"型号 ID 只能包含小写字母、数字和 -。";
+        if (model.size() > 128) return L"型号名称最多 128 个字符。";
+        for (wchar_t c : model) if (c < 0x20 || c > 0x7E || c == L'"' || c == L'\\') return L"型号名称只能用英文字符，且不能包含引号和反斜杠。";
+        std::wstring json = L"{"; bool first = true;
+        auto add = [&](const wchar_t* key, const std::wstring& v) { if (v.empty()) return; json += (first ? L"" : L",") + std::wstring(L"\"") + key + L"\":\"" + JsonEscape(v) + L"\""; first = false; };
+        add(L"display_name", display); add(L"model_id", id); add(L"model_name", model); json += L"}";
+        CreateDirectoryW(g_stateDir.c_str(), nullptr);
+        if (!WriteUtf8File(g_stateDir + L"\\device.json", json)) return L"无法写入 device.json。";
+        return L"";
+    };
+    if (!RunDialog(ds)) return;
+    const bool apply = ds.fields.size() > 3 && ds.fields[3].checked;
+    SetNotice(apply ? L"设备名称已保存，正在应用。" : L"设备名称已保存，下次启动守护进程时生效。", NOTICE_SUCCESS);
+    if (apply) RestartDaemon();
+}
+
+// --- Proxy ----------------------------------------------------------------------------------
+void EditProxy() {
+    const std::wstring path = g_appDir + L"\\proxy.txt";
+    std::wstring text = ReadText(path); if (!text.empty() && text[0] == 0xFEFF) text.erase(0, 1);
+    std::wstring normalized; for (wchar_t c : text) { if (c == L'\r') continue; if (c == L'\n') normalized += L"\r\n"; else normalized.push_back(c); }
+    DialogState ds; ds.title = L"编辑网络代理"; ds.okLabel = L"保存";
+    ds.intro = L"每行一个代理，写多行会自动选最快的并在失败时切换。留空表示直连（或使用系统环境变量里的代理）。以 # 开头的行是注释。";
+    Field box; box.kind = FIELD_MULTILINE; box.label = L"proxy.txt"; box.value = normalized; box.hint = L"http://192.168.1.10:7890";
+    Field note; note.kind = FIELD_NOTE; note.label = L"格式：http://地址:端口、socks5://地址:端口，或 socks5://用户名:密码@地址:端口";
+    Field restart; restart.kind = FIELD_CHECK; restart.checked = true;
+    restart.label = g_state.running ? L"保存后在后台重启守护进程，让代理立即生效" : L"保存后在后台启动守护进程";
+    ds.fields = {box, note};
+    if (!g_state.accounts.empty()) ds.fields.push_back(restart);
+    ds.onOk = [path](DialogState& d) -> std::wstring {
+        std::wstring content; for (wchar_t c : d.fields[0].value) if (c != L'\r') content.push_back(c);
+        size_t start = 0;
+        while (start < content.size()) {
+            size_t end = content.find(L'\n', start); if (end == std::wstring::npos) end = content.size();
+            std::wstring line = Trim(content.substr(start, end - start));
+            const size_t comment = line.find(L" #"); if (comment != std::wstring::npos) line = Trim(line.substr(0, comment));
+            if (!line.empty() && line[0] != L'#') {
+                const size_t scheme = line.find(L"://");
+                if (scheme != std::wstring::npos) {
+                    const std::wstring s = Lower(line.substr(0, scheme));
+                    if (s != L"http" && s != L"https" && s != L"socks5" && s != L"socks5h" && s != L"socks4") return L"不支持的代理类型：" + line;
+                }
+                if (line.find(L':', scheme == std::wstring::npos ? 0 : scheme + 3) == std::wstring::npos) return L"缺少端口：" + line;
+            }
+            start = end + 1;
+        }
+        if (!content.empty() && content.back() != L'\n') content.push_back(L'\n');
+        if (!WriteUtf8File(path, content)) return L"无法写入 proxy.txt。";
+        return L"";
+    };
+    if (!RunDialog(ds)) return;
+    const bool apply = ds.fields.size() > 2 && ds.fields[2].checked;
+    SetNotice(apply ? L"代理已保存，正在应用。" : L"代理已保存，下次启动守护进程时生效。", NOTICE_SUCCESS);
+    LayoutContent();
+    if (apply) RestartDaemon();
+}
+
+// --- Pairing --------------------------------------------------------------------------------
+struct PairJob {
+    std::wstring account, tokenFile;
+    HWND dialog = nullptr;
+    std::atomic<HANDLE> process{nullptr}, stdinWrite{nullptr};
+    std::atomic<bool> cancelled{false};
+};
+void PostDialogText(HWND dialog, const std::wstring& text) {
+    auto* copy = new std::wstring(text);
+    if (!PostMessageW(dialog, kDialogOutput, 0, reinterpret_cast<LPARAM>(copy))) delete copy;
+}
+// Runs one step with its output streamed to the dialog. Returns false when it could not start.
+bool RunStreamed(PairJob& job, const std::wstring& command, DWORD& exitCode, bool withStdin) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE outRead = nullptr, outWrite = nullptr, inRead = nullptr, inWrite = nullptr;
+    if (!CreatePipe(&outRead, &outWrite, &sa, 0)) return false;
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+    if (withStdin) { if (!CreatePipe(&inRead, &inWrite, &sa, 0)) { CloseHandle(outRead); CloseHandle(outWrite); return false; } SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0); }
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    si.hStdOutput = outWrite; si.hStdError = outWrite; si.hStdInput = inRead;
+    PROCESS_INFORMATION pi{}; std::wstring cmd = command;
+    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_appDir.c_str(), &si, &pi);
+    CloseHandle(outWrite); if (inRead) CloseHandle(inRead);
+    if (!ok) { CloseHandle(outRead); if (inWrite) CloseHandle(inWrite); return false; }
+    job.process = pi.hProcess; job.stdinWrite = inWrite;
+    std::string pending; char buffer[2048]; DWORD n = 0;
+    while (ReadFile(outRead, buffer, sizeof(buffer), &n, nullptr) && n) {
+        pending.append(buffer, n);
+        const size_t cut = pending.find_last_of('\n');
+        if (cut == std::string::npos && pending.size() < 4096) continue;
+        const size_t take = cut == std::string::npos ? pending.size() : cut + 1;
+        const int chars = MultiByteToWideChar(CP_UTF8, 0, pending.data(), static_cast<int>(take), nullptr, 0);
+        std::wstring text(static_cast<size_t>(std::max(0, chars)), L'\0');
+        if (chars > 0) MultiByteToWideChar(CP_UTF8, 0, pending.data(), static_cast<int>(take), text.data(), chars);
+        pending.erase(0, take);
+        PostDialogText(job.dialog, text);
+    }
+    if (!pending.empty()) {
+        const int chars = MultiByteToWideChar(CP_UTF8, 0, pending.data(), static_cast<int>(pending.size()), nullptr, 0);
+        std::wstring text(static_cast<size_t>(std::max(0, chars)), L'\0');
+        if (chars > 0) MultiByteToWideChar(CP_UTF8, 0, pending.data(), static_cast<int>(pending.size()), text.data(), chars);
+        PostDialogText(job.dialog, text + L"\n");
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    job.stdinWrite = nullptr; job.process = nullptr;
+    if (inWrite) CloseHandle(inWrite);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(outRead);
+    return true;
+}
+DWORD WINAPI PairThread(LPVOID param) {
+    PairJob& job = *static_cast<PairJob*>(param);
+    DWORD code = 1; bool success = false;
+    const std::wstring python = L"python.exe";
+    do {
+        PostDialogText(job.dialog, L"检查 Python 依赖…\n");
+        if (!RunStreamed(job, python + L" -c \"import usb, libusb_package, cryptography, websockets\"", code, false)) {
+            PostDialogText(job.dialog, L"没找到 Python。请到 python.org 安装 3.10 以上版本，安装时勾选 Add python.exe to PATH。\n");
+            code = 9009; break;
+        }
+        if (job.cancelled) break;
+        if (code != 0) {
+            PostDialogText(job.dialog, L"正在安装依赖（只需一次）…\n");
+            if (!RunStreamed(job, python + L" -m pip install --no-warn-script-location --disable-pip-version-check -r requirements.txt", code, false) || code != 0) {
+                PostDialogText(job.dialog, L"依赖安装失败，请查看上面的输出。\n"); break;
+            }
+        }
+        if (job.cancelled) break;
+        PostDialogText(job.dialog, L"\n开始配对：请在手机 Muse App 里选择“添加设备”，点 MuseGadget-XXXXXX。Wi-Fi 步骤随便填即可（电脑本身有网）。\n\n");
+        std::wstring cmd = python + L" -u winpair.py --random-addr";
+        if (!job.account.empty()) cmd += L" --account " + QuoteArg(job.account);
+        if (!job.tokenFile.empty()) cmd += L" --token-file " + QuoteArg(job.tokenFile);
+        if (!RunStreamed(job, cmd, code, true)) { PostDialogText(job.dialog, L"无法启动 winpair.py。\n"); break; }
+        success = code == 0 && !job.cancelled;
+    } while (false);
+    if (!job.tokenFile.empty()) DeleteFileW(job.tokenFile.c_str());
+    PostMessageW(job.dialog, kDialogFinished, code, success ? 1 : 0);
+    return 0;
+}
+void PairAccount(bool extra) {
+    // Step 1: the form.
+    DialogState form; form.title = extra ? L"添加 Muse 账号" : L"配对主账号"; form.okLabel = L"开始配对";
+    form.intro = extra ? L"用另一个 Muse 账号控制这台电脑。需要该账号的 SDK token，并用那个账号的手机 Muse App 添加设备。"
+                       : L"把这台电脑配对到你的 Muse 账号。需要先用 Zadig 把蓝牙适配器切到 WinUSB，并在 Muse App 里打开开发者模式。";
+    const bool mainHasToken = !extra && Exists(g_stateDir + L"\\sdk_token");
+    if (extra) { Field name; name.kind = FIELD_TEXT; name.label = L"账号名称（字母、数字、- 或 _）"; name.hint = L"例如 work"; form.fields.push_back(name); }
+    Field token; token.kind = FIELD_PASSWORD; token.label = L"SDK token（Muse App › 设置 › 设备 › 开发者模式）";
+    token.hint = mainHasToken ? L"留空则使用已保存的 token" : L"mgst_ 开头，共 48 位";
+    form.fields.push_back(token);
+    Field start; start.kind = FIELD_CHECK; start.checked = true;
+    start.label = g_state.running ? L"配对成功后在后台重启守护进程，让账号立即上线" : L"配对成功后在后台启动守护进程";
+    form.fields.push_back(start);
+    form.onOk = [extra, mainHasToken](DialogState& d) -> std::wstring {
+        size_t i = 0;
+        if (extra) {
+            const std::wstring name = Trim(d.fields[0].value);
+            if (!ValidAccountName(name)) return L"账号名称只能用 1–32 个字母、数字、- 或 _，且不能叫 main。";
+            for (const auto& a : g_state.accounts) if (a.name == name) return L"已经有叫 " + name + L" 的账号了。";
+            i = 1;
+        }
+        const std::wstring t = Trim(d.fields[i].value);
+        if (t.empty() && !mainHasToken) return L"请填写 SDK token。";
+        if (!t.empty() && !ValidToken(t)) return L"SDK token 格式不对：应以 mgst_ 开头，共 48 位。";
+        return L"";
+    };
+    if (!RunDialog(form)) return;
+    const size_t tokenIndex = extra ? 1 : 0;
+    const std::wstring account = extra ? Trim(form.fields[0].value) : L"";
+    const std::wstring tokenValue = Trim(form.fields[tokenIndex].value);
+    const bool startAfter = form.fields[tokenIndex + 1].checked;
+
+    // Step 2: progress with the live output of winpair.py.
+    auto job = std::make_unique<PairJob>(); job->account = account;
+    if (!tokenValue.empty()) {
+        CreateDirectoryW(g_stateDir.c_str(), nullptr);
+        job->tokenFile = g_stateDir + L"\\.sdk_token.pairing";
+        if (!WriteUtf8File(job->tokenFile, tokenValue + L"\n")) { SetNotice(L"无法写入临时 token 文件。", NOTICE_ERROR); return; }
+    }
+    DialogState progress; progress.title = extra ? L"添加账号：配对中" : L"配对中"; progress.cancelLabel = L"取消"; progress.okLabel = L"";
+    progress.extraLabel = L"确认配对"; progress.extraEnabled = false;
+    progress.intro = L"手机 Muse App › 添加设备 › 点 MuseGadget-XXXXXX。App 要求确认时，点下面的“确认配对”（相当于在电脑上按一下）。";
+    Field log; log.kind = FIELD_LOG; progress.fields.push_back(log);
+    bool finished = false, succeeded = false;
+    progress.onShown = [&job](DialogState& d) {
+        job->dialog = d.hwnd;
+        SetDialogStatus(d, L"正在准备…");
+        HANDLE thread = CreateThread(nullptr, 0, PairThread, job.get(), 0, nullptr);
+        if (thread) CloseHandle(thread); else PostMessageW(d.hwnd, kDialogFinished, 1, 0);
+    };
+    progress.onOutput = [](DialogState& d, const std::wstring& text) {
+        if (text.find(L"confirm required") != std::wstring::npos) {
+            d.extraEnabled = true; PlaceDialogButtons(d);
+            SetDialogStatus(d, L"手机已请求确认：点“确认配对”。");
+            FlashWindow(d.hwnd, TRUE);
+        } else if (text.find(L"press confirmed") != std::wstring::npos) {
+            d.extraEnabled = false; PlaceDialogButtons(d); SetDialogStatus(d, L"已确认，正在完成配对…");
+        } else if (text.find(L"开始配对") != std::wstring::npos) {
+            SetDialogStatus(d, L"等待手机连接…");
+        }
+    };
+    progress.onExtra = [&job](DialogState& d) {
+        HANDLE in = job->stdinWrite;
+        DWORD written = 0;
+        if (in && WriteFile(in, "\r\n", 2, &written, nullptr)) SetDialogStatus(d, L"已发送确认…");
+        else SetDialogError(d, L"配对程序没有在等待确认。");
+    };
+    progress.onCancel = [&job, &finished](DialogState& d) -> bool {
+        if (finished) return true;
+        if (MessageBoxW(d.hwnd, L"配对还没完成，确定取消吗？", L"取消配对", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return false;
+        job->cancelled = true;
+        HANDLE process = job->process; if (process) TerminateProcess(process, 1);
+        SetDialogStatus(d, L"正在取消…");
+        return false;  // closes when the worker reports back
+    };
+    progress.onFinished = [&finished, &succeeded, &job](DialogState& d, DWORD code, bool success) {
+        finished = true; succeeded = success;
+        d.extraLabel.clear(); d.cancelLabel = L"关闭";
+        if (job->cancelled) { d.done = true; return; }
+        if (success) SetDialogStatus(d, L"配对成功。");
+        else SetDialogError(d, L"配对失败（退出码 " + std::to_wstring(code) + L"）。请查看上面的输出，或状态目录里的 winpair.log。");
+        PlaceDialogButtons(d);
+    };
+    RunDialog(progress);
+    if (!finished) { job.release(); return; }  // worker still running after a forced quit; let it finish on its own
+    RequestRefresh();
+    if (job->cancelled) { SetNotice(L"已取消配对。", NOTICE_INFO); return; }
+    if (!succeeded) { SetNotice(L"配对没有完成。", NOTICE_WARNING, 15000); return; }
+    if (startAfter) { SetNotice(extra ? L"账号已添加，正在后台启动守护进程。" : L"配对成功，正在后台启动守护进程。", NOTICE_SUCCESS); g_pairStartPending = true; }
+    else SetNotice(L"配对成功。启动守护进程后账号即可上线。", NOTICE_SUCCESS, 15000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dispatch and state handling
+// ---------------------------------------------------------------------------------------------
 void Dispatch(Action action) {
     const int code = static_cast<int>(action);
     if (code >= ACT_ACCENT_0 && code < ACT_ACCENT_0 + kAccentCount) {
@@ -1380,44 +2151,50 @@ void Dispatch(Action action) {
         case ACT_NAV_ACCOUNTS: case ACT_GOTO_ACCOUNTS: SelectPage(PAGE_ACCOUNTS); break;
         case ACT_NAV_SETTINGS: SelectPage(PAGE_SETTINGS); break;
         case ACT_TOGGLE: ToggleDaemon(); break;
+        case ACT_RESTART: RestartDaemon(false); break;
         case ACT_REFRESH: RequestRefresh(true); SetNotice(L"正在刷新状态…", NOTICE_INFO, 2500); break;
-        case ACT_PAIR_MAIN: g_pairBaseline = g_state.accounts.size(); RunScript(action, L"1", true); break;
-        case ACT_PAIR_EXTRA: g_pairBaseline = g_state.accounts.size(); RunScript(action, L"11", true); break;
-        case ACT_PRIMARY: RunScript(action, L"12", true); break;
-        case ACT_DEVICE_NAME: RunScript(action, L"13", true); break;
-        case ACT_AUTOSTART: if (RunScript(action, L"4", false)) AddPending(action, true); LayoutContent(); break;
-        case ACT_AUTOSTART_ADMIN: if (RunScript(action, L"5", false)) AddPending(action, true); LayoutContent(); break;
+        case ACT_PAIR_MAIN: PairAccount(false); break;
+        case ACT_PAIR_EXTRA: PairAccount(true); break;
+        case ACT_PRIMARY: EditPrimaryAccount(); break;
+        case ACT_DEVICE_NAME: EditDeviceNames(); break;
+        case ACT_EDIT_PROXY: EditProxy(); break;
+        case ACT_AUTOSTART: if (RunScript(action, {L"4"}, false)) AddPending(action, true); LayoutContent(); break;
+        case ACT_AUTOSTART_ADMIN: if (RunScript(action, {L"5"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_REMOVE_AUTOSTART:
             if (MessageBoxW(g_hwnd, L"卸载后，登录 Windows 时不再自动启动守护进程。\n\n确定卸载吗？", L"确认卸载登录自启", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES)
-                if (RunScript(action, L"6", false)) { AddPending(action, false); LayoutContent(); }
+                if (RunScript(action, {L"6"}, false)) { AddPending(action, false); LayoutContent(); }
             break;
         case ACT_START_FOREGROUND:
         case ACT_START_ADMIN:
             if (g_state.running) { SetNotice(L"守护进程已在运行。前台启动前请先停止它，避免两个实例争用同一身份。", NOTICE_WARNING); break; }
-            RunScript(action, action == ACT_START_ADMIN ? L"3" : L"2", true, true);
+            RunScript(action, {action == ACT_START_ADMIN ? L"3" : L"2"}, true, true);
             break;
         case ACT_LOGS: OpenTextFile(g_logFile, L"尚无守护进程日志。启动守护进程后，运行日志会追加到此文件。\r\n", L"运行日志"); break;
         case ACT_ACTION_LOG: OpenTextFile(g_actionLogFile, L"尚无操作记录。控制中心在后台执行的操作会记录到此文件。\r\n", L"操作日志"); break;
+        case ACT_CLEAR_LOGS: ClearLog(g_logFile, {g_logFile + L".1", g_logFile + L".2", g_stateDir + L"\\winpair.log"}, L"运行日志"); break;
+        case ACT_CLEAR_ACTION_LOG: ClearLog(g_actionLogFile, {g_actionLogFile + L".old"}, L"操作日志"); break;
         case ACT_STATE_DIR: OpenFolder(g_stateDir); break;
         case ACT_COMMANDS: OpenFolder(g_commandsDir); break;
         case ACT_RDP:
             if (MessageBoxW(g_hwnd, L"切换到本机控制台会断开当前远程桌面窗口，但桌面会继续运行。\n\n确定继续吗？",
                             L"确认切换 Windows 会话", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES)
-                RunScript(action, L"rdp-confirmed", false);
+                RunScript(action, {L"rdp-confirmed"}, false);
             break;
-        case ACT_MENU: RunScript(action, L"menu", true, true); break;
+        case ACT_MENU: RunScript(action, {L"menu"}, true, true); break;
         case ACT_EXIT: DestroyWindow(g_hwnd); break;
         default: break;
     }
 }
 void OnJobDone(std::unique_ptr<JobResult> result) {
     g_busy.erase(static_cast<int>(result->action));
+    auto dropPending = [&]() {
+        g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingOp& p) { return p.action == result->action; }), g_pending.end());
+    };
     if (!result->launched) {
-        g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingOp& p) { return p.action == result->action; }), g_pending.end());
-        SetNotice(L"无法启动 Windows PowerShell，操作未执行。", NOTICE_ERROR, 15000);
-    } else if (result->exitCode != 0 && (result->action == ACT_TOGGLE || result->action == ACT_AUTOSTART || result->action == ACT_AUTOSTART_ADMIN ||
-                                          result->action == ACT_REMOVE_AUTOSTART || result->action == ACT_RDP)) {
-        g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingOp& p) { return p.action == result->action; }), g_pending.end());
+        dropPending(); SetNotice(L"无法启动 Windows PowerShell，操作未执行。", NOTICE_ERROR, 15000);
+    } else if (result->exitCode != 0 && (result->action == ACT_TOGGLE || result->action == ACT_RESTART || result->action == ACT_AUTOSTART ||
+                                          result->action == ACT_AUTOSTART_ADMIN || result->action == ACT_REMOVE_AUTOSTART || result->action == ACT_RDP)) {
+        dropPending();
         SetNotice(std::wstring(ActionName(result->action)) + L"失败（退出码 " + std::to_wstring(result->exitCode) + L"），详情见设置 › 操作日志。", NOTICE_ERROR, 20000);
     } else if (result->action == ACT_RDP) {
         SetNotice(L"已提交切换本机控制台。", NOTICE_SUCCESS);
@@ -1432,34 +2209,36 @@ void ResolvePending() {
         bool done = false;
         switch (it->action) {
             case ACT_TOGGLE: done = it->startTarget ? g_state.running : !g_state.running; break;
+            case ACT_RESTART: done = !g_busy.count(ACT_RESTART) && g_state.running && g_state.diagnosticsFresh && g_state.daemonStartedAt >= it->sinceUnix - 1; break;
             case ACT_AUTOSTART: done = g_state.taskKnown && g_state.taskExists && !g_state.taskElevated; break;
             case ACT_AUTOSTART_ADMIN: done = g_state.taskKnown && g_state.taskExists && g_state.taskElevated; break;
             case ACT_REMOVE_AUTOSTART: done = g_state.taskKnown && !g_state.taskExists; break;
             default: done = true; break;
         }
         if (done) {
-            if (it->action == ACT_TOGGLE) SetNotice(it->startTarget ? L"守护进程已启动。" : L"守护进程已停止。", NOTICE_SUCCESS);
+            if (it->action == ACT_TOGGLE) SetNotice(it->startTarget ? L"守护进程已在后台启动。" : L"守护进程已停止。", NOTICE_SUCCESS);
+            else if (it->action == ACT_RESTART) SetNotice(L"守护进程已重启，新配置已生效。", NOTICE_SUCCESS);
             else if (it->action == ACT_REMOVE_AUTOSTART) SetNotice(L"登录自启已卸载。", NOTICE_SUCCESS);
             else SetNotice(L"登录自启已安装。", NOTICE_SUCCESS);
             it = g_pending.erase(it); continue;
         }
-        if (now - it->since > kPendingTimeoutMs && !g_busy.count(it->action)) {
-            SetNotice(std::wstring(ActionName(it->action)) + L"在 30 秒内没有生效。若弹出了管理员确认请先处理，详情见设置 › 操作日志。", NOTICE_WARNING, 20000);
+        const ULONGLONG timeout = it->action == ACT_RESTART ? kPendingTimeoutMs * 2 : kPendingTimeoutMs;
+        if (now - it->since > timeout && !g_busy.count(it->action)) {
+            SetNotice(std::wstring(ActionName(it->action)) + L"没有按时生效。若弹出了管理员确认请先处理，详情见设置 › 操作日志。", NOTICE_WARNING, 20000);
             it = g_pending.erase(it); continue;
         }
         ++it;
     }
     bool needTask = false;
-    for (const auto& p : g_pending) if (p.action != ACT_TOGGLE) needTask = true;
+    for (const auto& p : g_pending) if (p.action != ACT_TOGGLE && p.action != ACT_RESTART) needTask = true;
     if (needTask) g_taskCacheInvalid = true;
     g_fastPoll = !g_pending.empty();
 }
 void OnState(std::unique_ptr<AppState> state) {
     g_state = std::move(*state);
-    if (g_pairBaseline != static_cast<size_t>(-1) && !g_busy.count(ACT_PAIR_MAIN) && !g_busy.count(ACT_PAIR_EXTRA)) {
-        if (g_state.accounts.size() > g_pairBaseline)
-            SetNotice(g_state.running ? L"配对成功。重启守护进程后新账号即可上线。" : L"配对成功。启动守护进程后账号即可上线。", NOTICE_SUCCESS, 20000);
-        g_pairBaseline = static_cast<size_t>(-1);
+    if (g_pairStartPending && !g_busy.count(ACT_TOGGLE) && !g_busy.count(ACT_RESTART)) {
+        g_pairStartPending = false;
+        if (g_state.running) RestartDaemon(false); else StartDaemon();
     }
     ResolvePending();
     if (!g_notice.text.empty() && GetTickCount64() > g_notice.expires) g_notice = Notice{};
@@ -1478,11 +2257,12 @@ void ShowTrayMenu() {
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 501, L"打开控制中心");
-    const bool pending = FindPending(ACT_TOGGLE) != nullptr;
-    const bool canToggle = !pending && (g_state.running || !g_state.accounts.empty());
-    AppendMenuW(menu, MF_STRING | (canToggle ? 0 : MF_GRAYED), 502, pending ? L"处理中…" : (g_state.running ? L"停止守护进程" : L"启动守护进程"));
+    const bool busy = DaemonBusy() || g_dialog != nullptr;
+    const bool canToggle = !busy && (g_state.running || !g_state.accounts.empty());
+    AppendMenuW(menu, MF_STRING | (canToggle ? 0 : MF_GRAYED), 502, busy ? L"处理中…" : (g_state.running ? L"停止守护进程" : L"启动守护进程"));
+    if (g_state.running) AppendMenuW(menu, MF_STRING | (busy ? MF_GRAYED : 0), 504, L"重启守护进程");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 503, L"退出 Muse Gadget Hub");
+    AppendMenuW(menu, MF_STRING | (g_dialog ? MF_GRAYED : 0), 503, L"退出 Muse Gadget Hub");
     SetMenuDefaultItem(menu, 501, FALSE);
     POINT p{}; GetCursorPos(&p); SetForegroundWindow(g_hwnd);
     UINT selected = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, g_hwnd, nullptr);
@@ -1491,6 +2271,7 @@ void ShowTrayMenu() {
         case 501: ShowPanel(); break;
         case 502: ToggleDaemon(); break;
         case 503: Dispatch(ACT_EXIT); break;
+        case 504: RestartDaemon(false); break;
         default: break;
     }
     RequestRefresh();
@@ -1594,10 +2375,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 // Keyboard shortcuts that work wherever focus is.
 bool HandleShortcut(const MSG& msg) {
-    if (msg.message != WM_KEYDOWN) return false;
+    if (msg.message != WM_KEYDOWN || g_dialog) return false;
+    if (msg.hwnd != g_hwnd && !IsChild(g_hwnd, msg.hwnd)) return false;
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     if (ctrl && msg.wParam >= '1' && msg.wParam <= '3') { SelectPage(static_cast<Page>(msg.wParam - '1')); return true; }
     if (msg.wParam == VK_F5) { Dispatch(ACT_REFRESH); return true; }
+    if (msg.wParam == VK_TAB && !ctrl && (GetKeyState(VK_MENU) & 0x8000) == 0) return MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
     RECT client{}; if (g_content) GetClientRect(g_content, &client);
     switch (msg.wParam) {
         case VK_PRIOR: ScrollTo(g_scrollPx - (client.bottom - D(40))); return true;
@@ -1641,6 +2424,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
     g_settingsFile = g_stateDir + L"\\ui-theme.ini";
     g_commandsDir = GetEnv(L"MUSEGADGET_COMMANDS_DIR"); if (g_commandsDir.empty()) g_commandsDir = g_stateDir + L"\\commands";
     LoadSettings();
+    // Child Python processes stream UTF-8 output without buffering (pairing progress).
+    SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+    SetEnvironmentVariableW(L"PYTHONUNBUFFERED", L"1");
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     HDC screen = GetDC(nullptr); g_dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96; if (screen) ReleaseDC(nullptr, screen);
@@ -1652,7 +2438,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
     wc.hbrBackground = nullptr; wc.lpszClassName = kClassName;
     WNDCLASSEXW content{}; content.cbSize = sizeof(content); content.lpfnWndProc = ContentProc; content.hInstance = instance;
     content.hCursor = LoadCursorW(nullptr, IDC_ARROW); content.lpszClassName = kContentClassName;
-    if (!RegisterClassExW(&wc) || !RegisterClassExW(&content)) { MessageBoxW(nullptr, L"无法注册窗口类。", L"Muse Gadget Hub", MB_ICONERROR); return 1; }
+    WNDCLASSEXW dialog{}; dialog.cbSize = sizeof(dialog); dialog.lpfnWndProc = DialogProc; dialog.hInstance = instance;
+    dialog.hCursor = LoadCursorW(nullptr, IDC_ARROW); dialog.hIcon = wc.hIcon; dialog.hIconSm = g_iconSmall; dialog.lpszClassName = kDialogClassName;
+    if (!RegisterClassExW(&wc) || !RegisterClassExW(&content) || !RegisterClassExW(&dialog)) { MessageBoxW(nullptr, L"无法注册窗口类。", L"Muse Gadget Hub", MB_ICONERROR); return 1; }
 
     g_hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, kClassName, L"Muse Gadget Hub", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1200, 800, nullptr, nullptr, instance, nullptr);
