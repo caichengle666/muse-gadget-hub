@@ -45,12 +45,11 @@ ACCOUNTS_DIR = "accounts"
 MAIN_ACCOUNT = "main"
 DEVICE_FILE = "device.json"      # the owner's names for this device, shared by every account
 PRIMARY_FILE = "primary.txt"     # the owner's choice of primary account, one name
-# The owner's display names for accounts, {account: label}. Only what is shown
-# changes; the account keeps its name (main stays the state dir itself).
-LABELS_FILE = "labels.json"
-MAX_LABEL = 32
+# The owner's notes on accounts, {account: note}, shown beside the account's name.
+NOTES_FILE = "notes.json"
+MAX_NOTE = 32
 # Per account folder: the name of the Muse it belongs to, as the VM last said
-# ({"muse_name": "小弟"}); the account's default display name.
+# ({"muse_name": "小弟"}); accounts are shown by it (display_names).
 MUSE_FILE = "muse.json"
 _ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 CUSTOM_SERVER_HOSTS_ENV = "MUSEGADGET_CUSTOM_SERVER_HOSTS"
@@ -109,55 +108,50 @@ def primary_account(root: Path | None = None) -> str:
     return name if name == MAIN_ACCOUNT or _ACCOUNT_RE.fullmatch(name) else ""
 
 
-def check_label(label: str) -> str:
-    """An account label, trimmed; ValueError for one too long or with control characters."""
-    label = (label or "").strip()
-    if len(label) > MAX_LABEL or any(ord(ch) < 32 or ord(ch) == 127 for ch in label):
-        raise ValueError(f"a label is at most {MAX_LABEL} characters without control characters")
-    return label
+def check_note(note: str) -> str:
+    """An account note, trimmed; ValueError for one too long or with control characters."""
+    note = (note or "").strip()
+    if len(note) > MAX_NOTE or any(ord(ch) < 32 or ord(ch) == 127 for ch in note):
+        raise ValueError(f"a note is at most {MAX_NOTE} characters without control characters")
+    return note
 
 
-def account_labels(root: Path | None = None) -> dict:
-    """labels.json in the state dir: {account: label}; bad entries are skipped."""
+def account_notes(root: Path | None = None) -> dict:
+    """notes.json in the state dir: {account: note}; bad entries are skipped."""
     try:
-        data = json.loads(((root or state_dir()) / LABELS_FILE).read_text(encoding="utf-8-sig"))
+        data = json.loads(((root or state_dir()) / NOTES_FILE).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     out = {}
     if isinstance(data, dict):
-        for name, label in data.items():
-            if not isinstance(name, str) or not isinstance(label, str):
+        for name, note in data.items():
+            if not isinstance(name, str) or not isinstance(note, str):
                 continue
             if name != MAIN_ACCOUNT and not _ACCOUNT_RE.fullmatch(name):
                 continue
             try:
-                label = check_label(label)
+                note = check_note(note)
             except ValueError:
                 continue
-            if label:
-                out[name] = label
+            if note:
+                out[name] = note
     return out
 
 
-def account_label(name: str, root: Path | None = None) -> str:
-    """What the owner calls account ``name``: its label, else the name itself."""
-    return account_labels(root).get(name) or name
-
-
-def set_account_label(name: str, label: str, root: Path | None = None) -> dict:
-    """Give account ``name`` a label (empty: back to its name); the labels after."""
+def set_account_note(name: str, note: str, root: Path | None = None) -> dict:
+    """Give account ``name`` a note (empty removes it); the notes after."""
     root = root or state_dir()
     if name != MAIN_ACCOUNT and not _ACCOUNT_RE.fullmatch(name or ""):
         raise ValueError("an account name is 1-32 letters, digits, - or _")
-    label = check_label(label)
-    labels = account_labels(root)
-    if label and label != name:
-        labels[name] = label
+    note = check_note(note)
+    notes = account_notes(root)
+    if note:
+        notes[name] = note
     else:
-        labels.pop(name, None)
+        notes.pop(name, None)
     with owner_lock(root):
-        save_json(LABELS_FILE, labels, root)
-    return labels
+        save_json(NOTES_FILE, notes, root)
+    return notes
 
 
 def muse_name(directory: Path) -> str:
@@ -180,10 +174,10 @@ def save_muse_name(name: str, directory: Path) -> None:
 
 
 def display_names(entries: list) -> dict:
-    """{account: shown} for (account, label, muse name) in account order. The owner's
-    label wins, then the Muse's name, then the account id; a name shown for several
-    accounts gets 1, 2, 3... after it (小弟1, 小弟2), in that order."""
-    base = [(n, (label or "").strip() or (muse or "").strip() or n) for n, label, muse in entries]
+    """{account: shown} for (account, Muse name) in account order: the Muse's name,
+    else the account id; a name shown for several accounts gets 1, 2, 3... after it
+    (小弟1, 小弟2), in that order. Every platform shows accounts by this rule."""
+    base = [(n, (muse or "").strip() or n) for n, muse in entries]
     counts: dict = {}
     for _, shown in base:
         counts[shown] = counts.get(shown, 0) + 1
@@ -195,6 +189,16 @@ def display_names(entries: list) -> dict:
             shown = f"{shown}{seen[shown]}"
         out[n] = shown
     return out
+
+
+def account_view(names: list, root: Path | None = None) -> list:
+    """For screens: each account's id, shown name, Muse name and the owner's note."""
+    root = root or state_dir()
+    muse = {n: muse_name(account_dir(n, root)) for n in names}
+    shown = display_names([(n, muse[n]) for n in names])
+    notes = account_notes(root)
+    return [{"name": n, "label": shown[n], "muse_name": muse[n], "note": notes.get(n, "")}
+            for n in names]
 
 
 def sdk_token(directory: Path | None = None, use_env: bool = True) -> str | None:

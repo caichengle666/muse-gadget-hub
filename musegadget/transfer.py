@@ -113,22 +113,28 @@ def delete(name: str, root: Path | None = None) -> dict:
             (root / config.PRIMARY_FILE).unlink()
     except OSError:
         pass
-    if name in config.account_labels(root):     # a new account by this name starts unlabeled
+    if name in config.account_notes(root):     # a new account by this name starts without one
         try:
-            config.set_account_label(name, "", root)
+            config.set_account_note(name, "", root)
         except (OSError, ValueError):
             pass
     return {"deleted": name}
 
 
-def label(name: str, text: str, root: Path | None = None) -> dict:
-    """Rename how an account is shown (empty: its own name again)."""
+def note(name: str, text: str, root: Path | None = None) -> dict:
+    """Set the owner's note on an account (empty removes it)."""
     root = root or config.state_dir()
     try:
-        labels = config.set_account_label(name, text, root)
+        notes = config.set_account_note(name, text, root)
     except (OSError, ValueError) as exc:
         return {"error": str(exc)}
-    return {"account": name, "label": labels.get(name, name)}
+    return {"account": name, "note": notes.get(name, "")}
+
+
+def names(root: Path | None = None) -> dict:
+    """Every paired account as screens show it (id, shown name, Muse name, note)."""
+    root = root or config.state_dir()
+    return {"accounts": config.account_view([n for n, _ in config.accounts(root)], root)}
 
 
 def _write(path: Path, text: str) -> None:
@@ -149,8 +155,11 @@ def main(argv: list[str] | None = None) -> int:
     exp.add_argument("--out", required=True)
     sub.add_parser("forget", help="remove this account's pairing")
     sub.add_parser("delete", help="remove this account from this device")
-    lab = sub.add_parser("label", help="set how this account is shown (empty: its name)")
-    lab.add_argument("--text", default="")
+    nt = sub.add_parser("note", help="set the owner's note on this account (empty removes it)")
+    nt.add_argument("--text", default="")
+    ls = sub.add_parser("names", help="every paired account as screens show it")
+    ls.add_argument("--plain", action="store_true",
+                    help="one line per account: id, shown name, note (tab separated)")
     args = ap.parse_args(argv)
     try:
         directory = config.account_dir(args.account)
@@ -159,8 +168,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if args.cmd == "delete":
             result = delete(args.account)
-        elif args.cmd == "label":
-            result = label(args.account, args.text)
+        elif args.cmd == "note":
+            result = note(args.account, args.text)
+        elif args.cmd == "names":
+            result = names()
+            if args.plain:
+                for a in result["accounts"]:
+                    print(f"{a['name']}\t{a['label']}\t{a['note']}")
+                return 0
         elif args.cmd == "import":
             results = []
             for name in args.files:

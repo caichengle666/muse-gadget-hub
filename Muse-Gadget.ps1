@@ -97,6 +97,43 @@ function Get-PairedAccountNames {
     return $names
 }
 
+# How every screen shows an account (same rule as config.display_names in Python):
+# its Muse's name (muse.json in the account folder), else the account id; a name
+# shown for several accounts gets 1, 2, 3... after it. notes.json holds the owner's notes.
+function Get-AccountView {
+    $notes = @{}
+    $notesFile = Join-Path $StateDir "notes.json"
+    if (Test-Path $notesFile) {
+        try { (Get-Content -LiteralPath $notesFile -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties |
+              ForEach-Object { $notes[$_.Name] = ([string]$_.Value).Trim() } } catch {}
+    }
+    $rows = @()
+    foreach ($name in @(Get-PairedAccountNames)) {
+        $dir = if ($name -eq "main") { $StateDir } else { Join-Path (Join-Path $StateDir "accounts") $name }
+        $muse = ""
+        $museFile = Join-Path $dir "muse.json"
+        if (Test-Path $museFile) {
+            try { $muse = ([string](Get-Content -LiteralPath $museFile -Raw -Encoding UTF8 | ConvertFrom-Json).muse_name).Trim() } catch {}
+        }
+        $rows += [pscustomobject]@{ name = $name; label = $(if ($muse) { $muse } else { $name }); note = [string]$notes[$name] }
+    }
+    $counts = @{}; $seen = @{}
+    foreach ($r in $rows) { $counts[$r.label] = 1 + [int]$counts[$r.label] }
+    foreach ($r in $rows) {
+        if ($counts[$r.label] -gt 1) { $seen[$r.label] = 1 + [int]$seen[$r.label]; $r.label = $r.label + $seen[$r.label] }
+    }
+    return $rows
+}
+
+# "小弟1（main） · 书房那台": the shown name, the id when it differs, and the note.
+function Format-Account($Account) {
+    $label = [string]$Account.label
+    if (-not $label) { $label = [string]$Account.name }
+    $text = if ($label -eq [string]$Account.name) { $label } else { "$label（$($Account.name)）" }
+    if ($Account.note) { $text += " · $($Account.note)" }
+    return $text
+}
+
 function Start-Tray {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -299,9 +336,10 @@ function Start-Tray {
         if ($null -ne $Snapshot -and @($Snapshot.accounts).Count -gt 0) {
             $displayAccounts = @($Snapshot.accounts)
         } else {
-            foreach ($name in $PairedNames) {
+            foreach ($view in @(Get-AccountView)) {
                 $displayAccounts += [pscustomobject]@{
-                    name = $name; connected = $null; primary = $false; recent_commands = @()
+                    name = $view.name; label = $view.label; note = $view.note
+                    connected = $null; primary = $false; recent_commands = @()
                 }
             }
         }
@@ -316,8 +354,7 @@ function Start-Tray {
             [void]$accountPanel.Controls.Add($empty)
         }
         foreach ($account in $displayAccounts) {
-            $accountName = [string]$account.name
-            if (-not $accountName) { $accountName = "Muse 账号" }
+            $accountName = if ($account.name) { Format-Account $account } else { "Muse 账号" }
             $cardWidth = [Math]::Max(300, ($accountPanel.ClientSize.Width - 20))
             $accountCard = & $makeCard 0 0 $cardWidth 74 13
             $accountCard.Margin = [System.Windows.Forms.Padding]::new(0, 0, 0, 8)
@@ -473,8 +510,8 @@ function Start-Tray {
             $stale = [System.Windows.Forms.ToolStripMenuItem]::new("离线或状态快照已过期")
             $stale.Enabled = $false
             [void]$menu.Items.Add($stale)
-            foreach ($name in @(Get-PairedAccountNames)) {
-                $unknown = [System.Windows.Forms.ToolStripMenuItem]::new("$name · 状态未知")
+            foreach ($view in @(Get-AccountView)) {
+                $unknown = [System.Windows.Forms.ToolStripMenuItem]::new("$(Format-Account $view) · 状态未知")
                 $unknown.Enabled = $false
                 [void]$menu.Items.Add($unknown)
             }
@@ -484,7 +521,7 @@ function Start-Tray {
                 if ($account.connected) { $flags += "在线" } else { $flags += "离线" }
                 if ($account.primary) { $flags += "主账号" }
                 if ($snapshot.control -and $snapshot.control.holder -eq $account.name) { $flags += "控制中" }
-                $entry = [System.Windows.Forms.ToolStripMenuItem]::new("$($account.name) · $($flags -join ' · ')")
+                $entry = [System.Windows.Forms.ToolStripMenuItem]::new("$(Format-Account $account) · $($flags -join ' · ')")
                 $entry.Enabled = $false
                 [void]$menu.Items.Add($entry)
                 $recent = @($account.recent_commands)
@@ -727,30 +764,45 @@ function Invoke-Item([string]$Number) {
             }
         }
         "12" {
-            $names = @()
-            if (Test-Path (Join-Path $StateDir "pairing.json")) { $names += "main" }
-            $extra = Join-Path $StateDir "accounts"
-            if (Test-Path $extra) {
-                Get-ChildItem -LiteralPath $extra -Directory | Sort-Object Name | ForEach-Object {
-                    if (Test-Path (Join-Path $_.FullName "pairing.json")) { $names += $_.Name }
-                }
-            }
+            $views = @(Get-AccountView)
+            $names = @($views | ForEach-Object { $_.name })
             if ($names.Count -lt 2) { Write-Host "只有一个账号，不用设主账号。"; return }
             $file = Join-Path $StateDir "primary.txt"
             $now = if (Test-Path $file) { (Get-Content -LiteralPath $file -Raw).Trim() } else { "" }
             if (-not $now) { $now = $names[0] }
             for ($i = 0; $i -lt $names.Count; $i++) {
                 $mark = if ($names[$i] -eq $now) { "  （当前主账号）" } else { "" }
-                Write-Host ("  {0}  {1}{2}" -f ($i + 1), $names[$i], $mark)
+                Write-Host ("  {0}  {1}{2}" -f ($i + 1), (Format-Account $views[$i]), $mark)
             }
             $n = 0
             if (-not [int]::TryParse((Read-Host "选哪个当主账号？输入数字后回车").Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $names.Count) {
                 Write-Host "已取消。"; return
             }
             Set-Content -LiteralPath $file -Value $names[$n - 1] -Encoding UTF8
-            Write-Host "主账号改成 $($names[$n - 1])，守护进程在运行的话几秒内生效，不用重启。" -ForegroundColor Green
+            Write-Host "主账号改成 $(Format-Account $views[$n - 1])，守护进程在运行的话几秒内生效，不用重启。" -ForegroundColor Green
         }
         "13" { Set-DeviceNames }
+        "14" {
+            $views = @(Get-AccountView)
+            if ($views.Count -eq 0) { Write-Host "还没有配对的账号。"; return }
+            $pick = 0
+            if ($views.Count -gt 1) {
+                for ($i = 0; $i -lt $views.Count; $i++) { Write-Host ("  {0}  {1}" -f ($i + 1), (Format-Account $views[$i])) }
+                $n = 0
+                if (-not [int]::TryParse((Read-Host "给哪个账号写备注？输入数字后回车").Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $views.Count) {
+                    Write-Host "已取消。"; return
+                }
+                $pick = $n - 1
+            }
+            $view = $views[$pick]
+            $now = if ($view.note) { $view.note } else { "（无）" }
+            $text = (Read-Host "$($view.label) 的备注，现在是 $now（最多 32 字；直接回车 = 不变，输入 - = 删除）").Trim()
+            if (-not $text) { Write-Host "没有改。"; return }
+            if ($text -eq "-") { $text = "" }
+            $result = python -m musegadget.transfer --account $view.name note --text $text
+            if ($LASTEXITCODE -eq 0) { Write-Host "已保存，守护进程在运行的话几秒内显示。" -ForegroundColor Green }
+            else { Write-Host "没保存：$result" -ForegroundColor Red }
+        }
         default { Write-Host "没有这个选项。" }
     }
 }
@@ -759,7 +811,7 @@ if ($Item -eq "tray") { Start-Tray; exit }
 if ($Item -eq "menu") { $Item = "" }
 
 if ($Item) {
-    $interactiveItems = @("1", "8", "9", "11", "12", "13")
+    $interactiveItems = @("1", "8", "9", "11", "12", "13", "14")
     $headlessItems = @("4", "5", "6", "7", "10", "daemon-start", "daemon-stop", "rdp-confirmed")
     $transcriptStarted = $false
     if ($Item -in $headlessItems) {
@@ -796,6 +848,7 @@ while ($true) {
     Write-Host " 11  再配对一个 Muse 账号（多账号控制这台电脑）"
     Write-Host " 12  设定主账号（多账号时，它随时能拿到控制权）"
     Write-Host " 13  改 Muse 里显示的设备名称（不改系统机器名）"
+    Write-Host " 14  给账号写备注（显示在账号名字旁边）"
     Write-Host "  0  退出"
     Write-Host ""
     $pick = (Read-Host "请输入数字后回车").Trim()

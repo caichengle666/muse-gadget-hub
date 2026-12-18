@@ -70,9 +70,7 @@ def accounts() -> list:
     folder = root / config.ACCOUNTS_DIR
     if folder.is_dir():
         names += sorted(p.name for p in folder.iterdir() if p.is_dir())
-    labels = config.account_labels(root)
-    shown = config.display_names([(n, labels.get(n, ""), config.muse_name(config.account_dir(n, root)))
-                                  for n in names])
+    view = {a["name"]: a for a in config.account_view(names, root)}
     out = []
     for name in names:
         directory = config.account_dir(name, root)
@@ -81,7 +79,7 @@ def accounts() -> list:
             token = bool(config.sdk_token(directory, use_env=False))
         except ValueError:
             token = False
-        out.append({"name": name, "label": shown[name], "paired": bool(pairing) and config.pairing_problem(pairing) is None,
+        out.append({"name": name, "label": view[name]["label"], "note": view[name]["note"], "paired": bool(pairing) and config.pairing_problem(pairing) is None,
                     "node_id": (pairing or {}).get("node_id", ""), "sdk_token": token})
     return out
 
@@ -110,10 +108,10 @@ def export_file(account: str, kind: str) -> dict:
     return transfer.export_text(_account_dir(account), kind)
 
 
-def set_label(account: str, text: str) -> dict:
-    """Rename how an account is shown in the app and to the other accounts."""
+def set_note(account: str, text: str) -> dict:
+    """Set the owner's note on an account (empty removes it)."""
     from musegadget import transfer
-    return transfer.label(account or config.MAIN_ACCOUNT, text, config.state_dir())
+    return transfer.note(account or config.MAIN_ACCOUNT, text, config.state_dir())
 
 
 def forget(account: str) -> dict:

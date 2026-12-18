@@ -122,6 +122,13 @@ class MainActivity : Activity() {
             toast(if (r.has("error")) "令牌不对：${r.getString("error")}" else "已保存")
             if (!r.has("error")) token.setText("")
         }, 12)
+        // The owner's note on the account above, shown beside its name (notes.json, shared with the PC).
+        val note = ui.field("账号备注（可选，最多 32 字，留空删除）")
+        ui.add(acct, note, 14)
+        ui.add(acct, ui.secondary("保存备注") {
+            val r = Py.call("set_note", account.text.toString().trim(), note.text.toString())
+            toast(if (r.has("error")) "没保存：${r.getString("error")}" else "已保存")
+        }, 8)
         ui.add(acct, ui.text("代理（可选，多个用逗号隔开，重启生效）", 12f, Palette.SUB), 18)
         proxy = ui.field("http://主机:端口 或 socks5://主机:端口")
         proxy.setText(Prefs.proxy(this))
@@ -485,7 +492,9 @@ class MainActivity : Activity() {
             val onlineNow = runtime?.optBoolean("connected") == true
             line.addView(ui.dot(if (onlineNow) Palette.OK else if (paired && hasToken) Palette.WARN else Palette.SUB),
                 LinearLayout.LayoutParams(ui.dp(7), ui.dp(7)).apply { marginEnd = ui.dp(10) })
-            line.addView(ui.text(a.optString("label").ifEmpty { a.getString("name") }, 14f, Palette.ON_HEAD, true),
+            val shownName = a.optString("label").ifEmpty { a.getString("name") }
+            val noteText = a.optString("note")
+            line.addView(ui.text(if (noteText.isEmpty()) shownName else "$shownName · $noteText", 14f, Palette.ON_HEAD, true),
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             val labels = mutableListOf(if (onlineNow) "在线" else "离线",
                 if (runtime?.optBoolean("primary") == true) "主账号" else null,

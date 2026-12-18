@@ -424,56 +424,55 @@ def test_control_status_write_does_not_fsync(tmp_path, monkeypatch):
     assert config.load_json("control-status.json", tmp_path)["control"] is None
 
 
-def test_account_labels_rename_what_is_shown_not_the_account(tmp_path):
+def test_account_notes_are_kept_beside_the_account(tmp_path):
     from musegadget import transfer
-    assert config.account_label("main", tmp_path) == "main"
-    config.set_account_label("main", "  书房电脑 ", tmp_path)
-    assert config.account_labels(tmp_path) == {"main": "书房电脑"}
-    assert config.account_dir("main", tmp_path) == tmp_path      # still the state dir
-    assert transfer.label("main", "", tmp_path) == {"account": "main", "label": "main"}
-    assert config.account_labels(tmp_path) == {}
+    config.set_account_note("main", "  书房那台 ", tmp_path)
+    assert config.account_notes(tmp_path) == {"main": "书房那台"}
+    assert config.account_dir("main", tmp_path) == tmp_path      # the id never changes
+    assert transfer.note("main", "", tmp_path) == {"account": "main", "note": ""}
+    assert config.account_notes(tmp_path) == {}
     with pytest.raises(ValueError):
-        config.set_account_label("main", "x" * 33, tmp_path)
+        config.set_account_note("main", "x" * 33, tmp_path)
     with pytest.raises(ValueError):
-        config.set_account_label("../evil", "a", tmp_path)
-    (tmp_path / config.LABELS_FILE).write_text('{"main": "ok", "bad/name": "x", "work": 3}', encoding="utf-8")
-    assert config.account_labels(tmp_path) == {"main": "ok"}
+        config.set_account_note("../evil", "a", tmp_path)
+    (tmp_path / config.NOTES_FILE).write_text('{"main": "ok", "bad/name": "x", "work": 3}', encoding="utf-8")
+    assert config.account_notes(tmp_path) == {"main": "ok"}
 
 
-def test_deleting_an_account_drops_its_label(tmp_path):
+def test_deleting_an_account_drops_its_note(tmp_path):
     from musegadget import transfer
     work = tmp_path / config.ACCOUNTS_DIR / "work"
     work.mkdir(parents=True)
     (work / config.PAIRING_FILE).write_text("{}", encoding="utf-8")
-    config.set_account_label("work", "工作号", tmp_path)
+    config.set_account_note("work", "工作号", tmp_path)
     assert transfer.delete("work", tmp_path) == {"deleted": "work"}
-    assert config.account_labels(tmp_path) == {}
-
-
-def test_labels_show_in_status_and_refusals():
-    control.reset()
-    control.register("main", primary=True, label="书房")
-    control.register("work")
-    accounts = {a["name"]: a for a in control.status()["accounts"]}
-    assert accounts["main"]["label"] == "书房" and accounts["work"]["label"] == "work"
-    control.set_labels({"main": "书房", "work": "工作号"})   # labels.json is the whole truth
-    assert control.label("work") == "工作号" and control.label("main") == "书房"
-    assert control.claim("main") == ""
-    assert control.claim("work").startswith("refused: account 书房 has control")
-    control.reset()
+    assert config.account_notes(tmp_path) == {}
 
 
 def test_accounts_show_their_muse_name_numbered_when_repeated(tmp_path):
-    assert config.display_names([("main", "", "小弟"), ("work", "", "小弟"), ("x", "", "")]) == \
+    from musegadget import transfer
+    assert config.display_names([("main", "小弟"), ("work", "小弟"), ("x", "")]) == \
         {"main": "小弟1", "work": "小弟2", "x": "x"}
-    assert config.display_names([("main", "书房", "小弟"), ("work", "", "小弟")]) == \
-        {"main": "书房", "work": "小弟"}
+    (tmp_path / config.PAIRING_FILE).write_text("{}", encoding="utf-8")
+    work = tmp_path / config.ACCOUNTS_DIR / "work"
+    work.mkdir(parents=True)
+    (work / config.PAIRING_FILE).write_text("{}", encoding="utf-8")
     config.save_muse_name("小弟", tmp_path)
+    config.save_muse_name("小弟", work)
+    config.set_account_note("work", "公司", tmp_path)
     assert config.muse_name(tmp_path) == "小弟"
+    assert transfer.names(tmp_path)["accounts"] == [
+        {"name": "main", "label": "小弟1", "muse_name": "小弟", "note": ""},
+        {"name": "work", "label": "小弟2", "muse_name": "小弟", "note": "公司"}]
     control.reset()
     control.register("main", primary=True, muse_name="小弟")
-    control.register("work")
+    control.register("work", note="公司")
     control.set_muse_name("work", "小弟")
-    shown = {a["name"]: a["label"] for a in control.status()["accounts"]}
-    assert shown == {"main": "小弟1", "work": "小弟2"}
+    accounts = {a["name"]: a for a in control.status()["accounts"]}
+    assert accounts["main"]["label"] == "小弟1" and accounts["work"]["label"] == "小弟2"
+    assert accounts["work"]["note"] == "公司"
+    control.set_notes({"main": "书房"})
+    assert {a["name"]: a["note"] for a in control.status()["accounts"]} == {"main": "书房", "work": ""}
+    assert control.claim("main") == ""
+    assert control.claim("work").startswith("refused: account 小弟1 has control")
     control.reset()

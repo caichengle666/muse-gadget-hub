@@ -98,7 +98,7 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
-    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_RENAME_ACCOUNT,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -262,12 +262,12 @@ private:
 // ---------------------------------------------------------------------------------------------
 struct Account {
     std::wstring name;   // the account's id: main or its folder under accounts\ (never changes)
-    std::wstring label;  // the owner's display name from labels.json; empty: none
+    std::wstring note;   // the owner's note from notes.json, shown beside the name; empty: none
     std::wstring muse;   // the Muse's name as its VM last said (muse.json in the account folder)
-    std::wstring shown;  // label, else Muse name, else id; 1, 2, 3... after a name shown twice
+    std::wstring shown;  // Muse name, else id; 1, 2, 3... after a name shown twice (config.display_names)
     std::wstring Shown() const { return shown.empty() ? name : shown; }
-    // For pickers: the shown name with the id beside it.
-    std::wstring Choice() const { return Shown() == name ? name : Shown() + L"（" + name + L"）"; }
+    // For pickers and the tray: the shown name, its id when they differ, and the note.
+    std::wstring Choice() const { return (Shown() == name ? name : Shown() + L"（" + name + L"）") + (note.empty() ? L"" : L" · " + note); }
     bool connected = false, primary = false;
     std::wstring command;
     bool lastOk = false;
@@ -518,7 +518,7 @@ AppState ReadState(TaskCache& cache) {
         const Json* accounts = root.get(L"accounts");
         if (accounts && accounts->kind == Json::Array) for (const auto& item : accounts->array) {
             if (item.kind != Json::Object) continue;
-            Account a; a.name = JsonString(item.get(L"name"), L"Muse 账号"); a.muse = JsonString(item.get(L"muse_name"));
+            Account a; a.name = JsonString(item.get(L"name"), L"Muse 账号"); a.muse = JsonString(item.get(L"muse_name")); a.note = JsonString(item.get(L"note"));
             a.connected = JsonBool(item.get(L"connected")); a.primary = JsonBool(item.get(L"primary"));
             const Json* recent = item.get(L"recent_commands");
             if (recent && recent->kind == Json::Array && !recent->array.empty()) {
@@ -556,17 +556,17 @@ AppState ReadState(TaskCache& cache) {
         for (auto& a : state.accounts) a.primary = a.name == primary;
         if (primary.empty() && !state.accounts.empty()) state.accounts.front().primary = true;
     }
-    // labels.json is read here too, so a rename shows at once and also while the daemon is stopped.
-    Json labels;
-    if (ParseJsonFile(g_stateDir + L"\\labels.json", labels) && labels.kind == Json::Object)
-        for (auto& a : state.accounts) { a.label = JsonString(labels.get(a.name.c_str())); if (a.label == a.name) a.label.clear(); }
-    // Same rule as config.display_names: label, else the Muse's name, else the id; duplicates get 1, 2, 3...
+    // notes.json is read here too, so a note shows at once and also while the daemon is stopped.
+    Json notes;
+    if (ParseJsonFile(g_stateDir + L"\\notes.json", notes) && notes.kind == Json::Object)
+        for (auto& a : state.accounts) a.note = Trim(JsonString(notes.get(a.name.c_str())));
+    // Same rule as config.display_names: the Muse's name, else the id; duplicates get 1, 2, 3...
     std::map<std::wstring, int> counts, seen;
     for (auto& a : state.accounts) {
         Json muse;
         const std::wstring dir = a.name == L"main" ? g_stateDir : g_stateDir + L"\\accounts\\" + a.name;
         if (a.muse.empty() && ParseJsonFile(dir + L"\\muse.json", muse) && muse.kind == Json::Object) a.muse = Trim(JsonString(muse.get(L"muse_name")));
-        a.shown = !Trim(a.label).empty() ? Trim(a.label) : (!a.muse.empty() ? a.muse : a.name);
+        a.shown = !a.muse.empty() ? a.muse : a.name;
         ++counts[a.shown];
     }
     for (auto& a : state.accounts) if (counts[a.shown] > 1) a.shown += std::to_wstring(++seen[a.shown]);
@@ -1011,6 +1011,7 @@ int BuildHome(HDC dc, int width) {
             Text(dc, a.Shown(), Rc(x + 42, ry, leftW - 150, 22), C_TEXT, 14, true);
             std::wstring role = a.primary ? L"主账号" : L"辅助账号";
             if (!g_state.controller.empty() && g_state.controller == a.name) role += L"  ·  正在控制键鼠";
+            if (!a.note.empty()) role += L"  ·  " + a.note;
             Text(dc, role, Rc(x + 42, ry + 22, leftW - 150, 18), C_SUB, 12);
             Badge(dc, Rc(x + leftW - 20 - 72, ry + 6, 72, 26), state, c);
             PlaceLabel(dc, L"home.acc" + std::to_wstring(i), Rc(x + 20, ry, leftW - 40, 40), L"账号 " + a.Choice() + L"，" + role + L"，" + state);
@@ -1035,14 +1036,14 @@ int BuildHome(HDC dc, int width) {
 }
 
 int BuildAccounts(HDC dc, int width) {
-    int y = BuildHeading(dc, width, L"账号管理", L"配对、导入导出、重命名或删除 Muse 账号，设置主账号与设备名称");
+    int y = BuildHeading(dc, width, L"账号管理", L"配对、导入导出、备注或删除 Muse 账号，设置主账号与设备名称");
     const int w = width - kPad * 2, x = kPad;
     const size_t count = g_state.accounts.size();
     std::vector<FlowItem> tools;
     if (!g_state.HasMain()) tools.push_back({ACT_PAIR_MAIN, L"配对主账号", STYLE_PRIMARY, true});
     else tools.push_back({ACT_PAIR_EXTRA, L"添加账号", STYLE_PRIMARY, true});
     if (count >= 2) tools.push_back({ACT_PRIMARY, L"设置主账号", STYLE_NORMAL, true});
-    if (count > 0) tools.push_back({ACT_RENAME_ACCOUNT, L"重命名账号", STYLE_NORMAL, true});
+    if (count > 0) tools.push_back({ACT_ACCOUNT_NOTE, L"账号备注", STYLE_NORMAL, true});
     tools.push_back({ACT_DEVICE_NAME, L"修改设备名称", STYLE_NORMAL, true});
     tools.push_back({ACT_IMPORT_PAIRING, L"导入配对", STYLE_NORMAL, true});
     if (count > 0) tools.push_back({ACT_EXPORT_PAIRING, L"导出配对", STYLE_NORMAL, true});
@@ -1070,7 +1071,8 @@ int BuildAccounts(HDC dc, int width) {
             const std::wstring kind = std::wstring(a.primary ? L"主账号" : L"辅助账号") + (a.Shown() == a.name ? L"" : L"（" + a.name + L"）");
             std::wstring role = a.primary ? kind + L" · 可随时取得键鼠控制权" : kind;
             if (!g_state.controller.empty() && g_state.controller == a.name) role = kind + L" · 正在控制键鼠";
-            Text(dc, role, Rc(cx + 22, cy + 54, cardW - 44, 20), C_ACCENT, 13, true);
+            Text(dc, role, Rc(cx + 22, cy + (a.note.empty() ? 54 : 48), cardW - 44, 20), C_ACCENT, 13, true);
+            if (!a.note.empty()) Text(dc, L"备注：" + a.note, Rc(cx + 22, cy + 68, cardW - 44, 17), C_SUB, 12);
             if (dc) FillRect(dc, Rc(cx + 22, cy + 86, cardW - 44, 1), C_LINE);
             Text(dc, L"最近命令", Rc(cx + 22, cy + 96, 80, 20), C_HINT, 12);
             Text(dc, a.command.empty() ? L"暂无" : a.command, Rc(cx + 100, cy + 96, cardW - 122, 20), C_TEXT, 13, true);
@@ -1078,7 +1080,7 @@ int BuildAccounts(HDC dc, int width) {
                 : (a.lastOk ? L"执行成功" : L"执行失败") + std::wstring(L" · ") + std::to_wstring(a.durationMs) + L" ms";
             Text(dc, result, Rc(cx + 100, cy + 118, cardW - 122, 18), a.command.empty() ? C_HINT : (a.lastOk ? C_GREEN : C_RED), 12);
             PlaceLabel(dc, L"acc.card" + std::to_wstring(i), Rc(cx + 16, cy + 14, cardW - 32, cardH - 28),
-                       L"账号 " + a.Shown() + L"，" + state + L"，" + role + L"，最近命令 " + (a.command.empty() ? L"暂无" : a.command + L"，" + result));
+                       L"账号 " + a.Shown() + (a.note.empty() ? L"" : L"，备注 " + a.note) + L"，" + state + L"，" + role + L"，最近命令 " + (a.command.empty() ? L"暂无" : a.command + L"，" + result));
         }
         // A dedicated tile for adding another account, right after the existing ones.
         if (g_state.HasMain()) {
@@ -2013,29 +2015,29 @@ void EditPrimaryAccount() {
     if (RunDialog(ds)) { SetNotice(L"主账号已改为 " + ds.fields[0].options[static_cast<size_t>(ds.fields[0].selected)] + L"，几秒内生效。", NOTICE_SUCCESS); RequestRefresh(); }
 }
 
-// --- Account labels -------------------------------------------------------------------------
-// labels.json in the state dir maps an account id to the name the owner sees ({"main": "书房电脑"}).
-// Only what is shown changes: the id stays (main is the state dir itself; primary.txt, export,
-// delete and --account keep using it). The daemon rereads the file every 2 s, so no restart.
-constexpr size_t kMaxLabel = 32;
-std::wstring SaveAccountLabel(const std::wstring& id, const std::wstring& label) {
-    Json current; std::map<std::wstring, std::wstring> labels;
-    if (ParseJsonFile(g_stateDir + L"\\labels.json", current) && current.kind == Json::Object)
-        for (const auto& item : current.object) if (item.second.kind == Json::String && !item.second.string.empty()) labels[item.first] = item.second.string;
-    if (label.empty() || label == id) labels.erase(id); else labels[id] = label;
+// --- Account notes --------------------------------------------------------------------------
+// notes.json in the state dir maps an account id to the owner's note ({"main": "书房那台"}), shown
+// beside the account's name. The name itself is the Muse's (config.display_names) and the id never
+// changes. The daemon rereads the file every 2 s, so no restart.
+constexpr size_t kMaxNote = 32;
+std::wstring SaveAccountNote(const std::wstring& id, const std::wstring& note) {
+    Json current; std::map<std::wstring, std::wstring> notes;
+    if (ParseJsonFile(g_stateDir + L"\\notes.json", current) && current.kind == Json::Object)
+        for (const auto& item : current.object) if (item.second.kind == Json::String && !item.second.string.empty()) notes[item.first] = item.second.string;
+    if (note.empty()) notes.erase(id); else notes[id] = note;
     std::wstring json = L"{"; bool first = true;
-    for (const auto& item : labels) { json += (first ? L"" : L",") + std::wstring(L"\"") + JsonEscape(item.first) + L"\":\"" + JsonEscape(item.second) + L"\""; first = false; }
+    for (const auto& item : notes) { json += (first ? L"" : L",") + std::wstring(L"\"") + JsonEscape(item.first) + L"\":\"" + JsonEscape(item.second) + L"\""; first = false; }
     json += L"}\n";
     CreateDirectoryW(g_stateDir.c_str(), nullptr);
-    return WriteUtf8File(g_stateDir + L"\\labels.json", json) ? L"" : L"无法写入 labels.json。";
+    return WriteUtf8File(g_stateDir + L"\\notes.json", json) ? L"" : L"无法写入 notes.json。";
 }
-void RenameAccount() {
-    if (g_state.accounts.empty()) { SetNotice(L"还没有可以重命名的账号。", NOTICE_INFO); return; }
+void EditAccountNote() {
+    if (g_state.accounts.empty()) { SetNotice(L"还没有可以备注的账号。", NOTICE_INFO); return; }
     std::vector<Account> accounts = g_state.accounts;  // a refresh during the dialogs must not shift the choice
     size_t index = 0;
     if (accounts.size() > 1) {
-        DialogState pick; pick.title = L"重命名账号"; pick.okLabel = L"下一步";
-        pick.intro = L"选择要重命名的账号。";
+        DialogState pick; pick.title = L"账号备注"; pick.okLabel = L"下一步";
+        pick.intro = L"选择要备注的账号。";
         Field combo; combo.kind = FIELD_COMBO; combo.label = L"账号";
         for (size_t i = 0; i < accounts.size(); ++i) { combo.options.push_back(accounts[i].Choice()); if (accounts[i].primary) combo.selected = static_cast<int>(i); }
         pick.fields.push_back(combo);
@@ -2046,20 +2048,20 @@ void RenameAccount() {
         index = static_cast<size_t>(pick.fields[0].selected);
     }
     const Account& a = accounts[index];
-    DialogState ds; ds.title = L"重命名账号"; ds.okLabel = L"保存";
-    ds.intro = L"默认显示这个账号对应的 Muse 名字，重名时自动加 1、2、3 区分；在这里可以另起一个名字。只改控制中心、托盘和安卓 App 里显示的名字，账号 ID “" + a.name + L"”和配对都不变，不需要重新配对或重启守护进程。Muse App 里看到的设备名请用“修改设备名称”。";
-    Field name; name.kind = FIELD_TEXT; name.label = L"显示名称（中文可以，最多 32 字，留空则用 Muse 的名字" + (a.muse.empty() ? L"" : L" " + a.muse) + L"）"; name.value = a.label; name.hint = L"例如 书房电脑";
-    ds.fields.push_back(name);
+    DialogState ds; ds.title = L"账号备注 · " + a.Shown(); ds.okLabel = L"保存";
+    ds.intro = L"账号名字跟随它的 Muse（重名时自动加 1、2、3），备注显示在名字旁边，控制中心、托盘、Linux 菜单和安卓 App 都能看到。不影响配对，也不用重启守护进程。";
+    Field note; note.kind = FIELD_TEXT; note.label = L"备注（中文可以，最多 32 字，留空删除）"; note.value = a.note; note.hint = L"例如 书房那台、公司号";
+    ds.fields.push_back(note);
     std::wstring saved;
     ds.onOk = [&a, &saved](DialogState& d) -> std::wstring {
-        const std::wstring label = Trim(d.fields[0].value);
-        if (label.size() > kMaxLabel) return L"显示名称最多 32 个字符。";
-        for (wchar_t c : label) if (c < 0x20 || c == 0x7F) return L"显示名称不能包含控制字符。";
-        saved = label;
-        return SaveAccountLabel(a.name, label);
+        const std::wstring text = Trim(d.fields[0].value);
+        if (text.size() > kMaxNote) return L"备注最多 32 个字符。";
+        for (wchar_t c : text) if (c < 0x20 || c == 0x7F) return L"备注不能包含控制字符。";
+        saved = text;
+        return SaveAccountNote(a.name, text);
     };
     if (!RunDialog(ds)) return;
-    SetNotice(saved.empty() || saved == a.name ? L"账号 " + a.name + L" 已恢复默认名字。" : L"账号 " + a.name + L" 已改名为 " + saved + L"。", NOTICE_SUCCESS);
+    SetNotice(saved.empty() ? L"已删除 " + a.Shown() + L" 的备注。" : L"已给 " + a.Shown() + L" 备注：" + saved + L"。", NOTICE_SUCCESS);
     RequestRefresh(true);
 }
 
@@ -2731,7 +2733,7 @@ void DeleteAccount() {
         const std::wstring question = L"确定从这台电脑删除账号 " + shown + L" 吗？\n\n它的配对和 SDK token 会被删除，无法撤销（除非之前导出过配对）。";
         if (MessageBoxW(d.hwnd, question.c_str(), L"删除账号", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return L"已取消。";
         const std::wstring error = RemoveAccountFiles(account);
-        if (error.empty()) { SaveAccountLabel(account, L""); return L""; }  // a later account by this id starts unlabeled
+        if (error.empty()) { SaveAccountNote(account, L""); return L""; }  // a later account by this id starts without one
         return g_state.running ? L"删除失败（" + error + L"）：文件可能正被守护进程占用，请先在设备总览停止守护进程再删除。"
                                : L"删除失败：" + error;
     };
@@ -2868,7 +2870,7 @@ void Dispatch(Action action) {
         case ACT_IMPORT_PAIRING: ImportPairing(); break;
         case ACT_EXPORT_PAIRING: ExportPairing(); break;
         case ACT_DELETE_ACCOUNT: DeleteAccount(); break;
-        case ACT_RENAME_ACCOUNT: RenameAccount(); break;
+        case ACT_ACCOUNT_NOTE: EditAccountNote(); break;
         case ACT_AUTOSTART: if (RunScript(action, {L"4"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_AUTOSTART_ADMIN: if (RunScript(action, {L"5"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_REMOVE_AUTOSTART:
@@ -2964,7 +2966,7 @@ void ShowTrayMenu() {
     const StatusInfo status = CurrentStatus();
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status.title.c_str());
     for (const auto& account : g_state.accounts) {
-        std::wstring row = account.Shown() + L" · " + (!g_state.snapshotFresh ? L"状态未知" : (account.connected ? L"在线" : L"离线"));
+        std::wstring row = account.Choice() + L" · " + (!g_state.snapshotFresh ? L"状态未知" : (account.connected ? L"在线" : L"离线"));
         if (account.primary) row += L" · 主账号";
         if (!g_state.controller.empty() && g_state.controller == account.name) row += L" · 控制中";
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, row.c_str());

@@ -40,8 +40,27 @@ ensure_deps() {
 running() { pgrep -u "$(id -u)" -f "$DAEMON" >/dev/null 2>&1; }
 unit_installed() { [ -f "$UNIT_FILE" ]; }
 
+# Every paired account as all screens show it: id<TAB>shown name<TAB>note (shown = its
+# Muse's name, numbered 1, 2, 3 when repeated, else the id; see config.display_names).
+account_lines() {
+    [ -x "$PY" ] || return 0
+    MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer names --plain 2>/dev/null
+}
+
+# "小弟1（main） · 书房那台"
+format_account() {
+    local id="$1" shown="$2" note="$3" text
+    if [ "$shown" = "$id" ] || [ -z "$shown" ]; then text="$id"; else text="$shown（$id）"; fi
+    [ -n "$note" ] && text="$text · $note"
+    printf '%s' "$text"
+}
+
 show_status() {
     if [ -f "$STATE/pairing.json" ]; then echo "  配对：    已配对"; else echo "  配对：    未配对"; fi
+    local id shown note
+    while IFS=$'\t' read -r id shown note; do
+        [ -n "$id" ] && echo "  账号：    $(format_account "$id" "$shown" "$note")"
+    done < <(account_lines)
     if unit_installed; then
         echo "  开机自启：已安装（$(systemctl is-enabled "$UNIT" 2>/dev/null || echo 未启用)）"
     else
@@ -121,26 +140,53 @@ toggle_daemon() {
 }
 
 set_primary() {
-    local names=() n now
-    [ -f "$STATE/pairing.json" ] && names+=("main")
-    if [ -d "$STATE/accounts" ]; then
-        for dir in "$STATE"/accounts/*/; do
-            [ -f "$dir/pairing.json" ] && names+=("$(basename "$dir")")
-        done
+    local names=() shown=() n now id label note
+    while IFS=$'\t' read -r id label note; do
+        [ -n "$id" ] && names+=("$id") && shown+=("$(format_account "$id" "$label" "$note")")
+    done < <(account_lines)
+    if [ "${#names[@]}" -eq 0 ]; then
+        [ -f "$STATE/pairing.json" ] && names+=("main") && shown+=("main")
+        if [ -d "$STATE/accounts" ]; then
+            for dir in "$STATE"/accounts/*/; do
+                [ -f "$dir/pairing.json" ] && names+=("$(basename "$dir")") && shown+=("$(basename "$dir")")
+            done
+        fi
     fi
     if [ "${#names[@]}" -lt 2 ]; then echo "只有一个账号，不用设主账号。"; return; fi
     now="$(cat "$STATE/primary.txt" 2>/dev/null | tr -d '[:space:]')"
     [ -z "$now" ] && now="${names[0]}"
     for i in "${!names[@]}"; do
         mark=""; [ "${names[$i]}" = "$now" ] && mark="  （当前主账号）"
-        echo "  $((i + 1))  ${names[$i]}$mark"
+        echo "  $((i + 1))  ${shown[$i]}$mark"
     done
     read -r -p "选哪个当主账号？输入数字后回车：" n
     if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "${#names[@]}" ]; then
         echo "已取消。"; return
     fi
     printf '%s\n' "${names[$((n - 1))]}" > "$STATE/primary.txt"
-    echo "主账号改成 ${names[$((n - 1))]}，守护进程在运行的话几秒内生效，不用重启。"
+    echo "主账号改成 ${shown[$((n - 1))]}，守护进程在运行的话几秒内生效，不用重启。"
+}
+
+set_note() {
+    local ids=() labels=() notes=() id label note n pick=0 text
+    while IFS=$'\t' read -r id label note; do
+        [ -n "$id" ] && ids+=("$id") && labels+=("$label") && notes+=("$note")
+    done < <(account_lines)
+    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号（或依赖没装好，先选 1）。"; return; fi
+    if [ "${#ids[@]}" -gt 1 ]; then
+        for i in "${!ids[@]}"; do echo "  $((i + 1))  $(format_account "${ids[$i]}" "${labels[$i]}" "${notes[$i]}")"; done
+        read -r -p "给哪个账号写备注？输入数字后回车：" n
+        if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "${#ids[@]}" ]; then echo "已取消。"; return; fi
+        pick=$((n - 1))
+    fi
+    read -r -p "${labels[$pick]} 的备注，现在是 ${notes[$pick]:-（无）}（最多 32 字；直接回车 = 不变，输入 - = 删除）：" text
+    [ -z "$text" ] && { echo "没有改。"; return; }
+    [ "$text" = "-" ] && text=""
+    if MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "${ids[$pick]}" note --text "$text" >/dev/null; then
+        echo "已保存，守护进程在运行的话几秒内显示。"
+    else
+        echo "没保存：备注最多 32 字，不能有控制字符。"
+    fi
 }
 
 run_item() {
@@ -161,6 +207,7 @@ run_item() {
            echo "用另一个账号的手机 Muse App 添加设备，SDK token 填那个账号的。"
            pair --account "$name" && echo "配对成功。选 5 停止再选 5 开启后所有账号一起在线。" ;;
         9) set_primary ;;
+        10) set_note ;;
         *) echo "没有这个选项。" ;;
     esac
 }
@@ -186,6 +233,7 @@ while true; do
     echo "  7  自定义命令文件夹"
     echo "  8  再配对一个 Muse 账号（多账号控制这台电脑）"
     echo "  9  设定主账号（多账号时，它随时能拿到控制权）"
+    echo " 10  给账号写备注（显示在账号名字旁边）"
     echo "  0  退出"
     echo ""
     read -r -p "请输入数字后回车：" pick
