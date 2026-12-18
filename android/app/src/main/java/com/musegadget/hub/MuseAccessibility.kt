@@ -21,6 +21,8 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** The accessibility service: reads the screen and acts on it for Muse. */
 class MuseAccessibility : AccessibilityService() {
@@ -171,16 +173,16 @@ class MuseAccessibility : AccessibilityService() {
 
     private fun dispatch(g: GestureDescription): Boolean {
         val latch = CountDownLatch(1)
-        var ok = false
+        val ok = AtomicBoolean(false)
         val sent = Bridged.onMain(main) {
             dispatchGesture(g, object : GestureResultCallback() {
-                override fun onCompleted(d: GestureDescription?) { ok = true; latch.countDown() }
+                override fun onCompleted(d: GestureDescription?) { ok.set(true); latch.countDown() }
                 override fun onCancelled(d: GestureDescription?) { latch.countDown() }
             }, null)
         }
         if (!sent) return false
         latch.await(65, TimeUnit.SECONDS)
-        return ok
+        return ok.get()
     }
 
     // -- keys and text ---------------------------------------------------------
@@ -376,12 +378,27 @@ class MuseAccessibility : AccessibilityService() {
 
 /** Runs a block on the main thread and waits for it (Android wants some calls there). */
 object Bridged {
+    private const val PENDING = 0
+    private const val RUNNING = 1
+    private const val CANCELLED = 2
+
+    /** If the main thread does not get to [block] within 5 s, the call gives up and the
+     *  block is cancelled: a late run would inject a stale gesture after the caller was
+     *  already told it failed. A block that has started is waited for. */
     fun onMain(handler: Handler, block: () -> Boolean): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) return block()
         val latch = CountDownLatch(1)
-        var result = false
-        handler.post { try { result = block() } finally { latch.countDown() } }
-        latch.await(5, TimeUnit.SECONDS)
-        return result
+        val state = AtomicInteger(PENDING)
+        val result = AtomicBoolean(false)
+        val posted = handler.post {
+            if (state.compareAndSet(PENDING, RUNNING)) {
+                try { result.set(block()) } finally { latch.countDown() }
+            }
+        }
+        if (!posted) return false
+        if (latch.await(5, TimeUnit.SECONDS)) return result.get()
+        if (state.compareAndSet(PENDING, CANCELLED)) return false     // never ran, never will
+        latch.await(5, TimeUnit.SECONDS)                              // it started just now: let it finish
+        return result.get()
     }
 }

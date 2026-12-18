@@ -23,6 +23,14 @@ object Prefs {
     fun lastUpdateCheck(c: Context): Long = prefs(c).getLong("update_check", 0)
     fun setLastUpdateCheck(c: Context, v: Long) = prefs(c).edit().putLong("update_check", v).apply()
 
+    /** Update checks that failed in a row since the last one that worked (backoff). */
+    fun updateFailures(c: Context): Int = prefs(c).getInt("update_failures", 0)
+    fun setUpdateFailures(c: Context, v: Int) = prefs(c).edit().putInt("update_failures", v).apply()
+
+    /** POST_NOTIFICATIONS was already asked for once on this install (Android 13+). */
+    fun askedNotifications(c: Context): Boolean = prefs(c).getBoolean("asked_notifications", false)
+    fun setAskedNotifications(c: Context, v: Boolean) = prefs(c).edit().putBoolean("asked_notifications", v).apply()
+
     /** The Bluetooth name the phone had before pairing renamed it. */
     fun savedBtName(c: Context): String? = prefs(c).getString("bt_name", null)
     fun setSavedBtName(c: Context, v: String?) = prefs(c).edit().putString("bt_name", v).apply()

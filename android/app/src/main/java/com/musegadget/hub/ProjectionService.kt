@@ -33,9 +33,15 @@ class ProjectionService : Service() {
     private var display: VirtualDisplay? = null
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
-    private var width = 0
-    private var height = 0
+    @Volatile private var width = 0
+    @Volatile private var height = 0
     private var density = 0
+    /** The newest frame, copied out of the ImageReader as soon as it arrives (the Image is
+     *  closed at once). A static screen produces no new frames, so this is what is on screen. */
+    @Volatile private var latest: Bitmap? = null
+    private var lastConvertMs = 0L
+    private var drainPending = false
+    private var displayListener: DisplayManager.DisplayListener? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -92,40 +98,117 @@ class ProjectionService : Service() {
         val worker = HandlerThread("muse-projection").also { it.start() }
         thread = worker
         handler = Handler(worker.looper)
-        val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+        val imageReader = newReader(width, height)
         reader = imageReader
         media.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 stopSelf()
+            }
+
+            // Android 14+: the captured content changed size (rotation, fold, resize).
+            override fun onCapturedContentResize(w: Int, h: Int) {
+                resize(w, h)
             }
         }, handler)
         projection = media
         display = media.createVirtualDisplay("Muse Gadget screen capture", width, height, density,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, imageReader.surface, null, handler)
             ?: throw BridgeError("could not create a screen capture session")
+        // Before Android 14 there is no resize callback: follow the default display instead.
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(id: Int) {}
+            override fun onDisplayRemoved(id: Int) {}
+            override fun onDisplayChanged(id: Int) {
+                if (id != android.view.Display.DEFAULT_DISPLAY) return
+                val m = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(m)
+                resize(m.widthPixels, m.heightPixels)
+            }
+        }
+        dm.registerDisplayListener(listener, handler)
+        displayListener = listener
         instance = this
     }
 
-    private fun capture(): Bitmap {
-        val source = reader ?: throw BridgeError("screen capture session is not active")
+    private fun newReader(w: Int, h: Int): ImageReader =
+        ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3).also { r ->
+            r.setOnImageAvailableListener({ onFrame(it) }, handler)
+        }
+
+    /** On the capture thread: keep a Bitmap copy of the newest frame (at most ~4 a second). */
+    private fun onFrame(source: ImageReader) {
+        if (source !== reader) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val wait = FRAME_EVERY_MS - (now - lastConvertMs)
+        if (wait > 0) {
+            // Leave the frame queued; take the newest one when the wait is over, so the last
+            // frame of an animation is never lost.
+            if (!drainPending) {
+                drainPending = true
+                handler?.postDelayed({ drainPending = false; reader?.let { onFrame(it) } }, wait)
+            }
+            return
+        }
+        val image = try { source.acquireLatestImage() } catch (e: Exception) { null } ?: return
+        lastConvertMs = now
+        try {
+            latest = toBitmap(image)
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "frame copy failed", e)
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun toBitmap(img: Image): Bitmap {
+        val plane = img.planes.firstOrNull() ?: throw BridgeError("screen frame has no image plane")
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val paddedWidth = rowStride / pixelStride
+        val padded = Bitmap.createBitmap(paddedWidth, img.height, Bitmap.Config.ARGB_8888)
+        padded.copyPixelsFromBuffer(plane.buffer)
+        val w = minOf(img.width, padded.width)
+        if (w == padded.width) return padded
+        val cropped = Bitmap.createBitmap(padded, 0, 0, w, padded.height)
+        if (cropped !== padded) padded.recycle()
+        return cropped
+    }
+
+    /** New size (rotation / resize): a matching ImageReader and VirtualDisplay size. */
+    private fun resize(w: Int, h: Int) {
+        if (w <= 0 || h <= 0 || (w == width && h == height)) return
+        val vd = display ?: return
+        try {
+            val old = reader
+            val fresh = newReader(w, h)
+            width = w
+            height = h
+            reader = fresh
+            vd.resize(w, h, density)
+            vd.surface = fresh.surface
+            latest = null                       // the old frame has the old shape
+            try { old?.close() } catch (_: Exception) {}
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "capture resize failed", e)
+        }
+    }
+
+    /** The newest frame (shared: callers must not draw on it). Waits for the first one. */
+    private fun capture(): Bitmap = try {
+        if (reader == null) throw BridgeError("screen capture session is not active")
         val deadline = System.currentTimeMillis() + 4000
-        var image: Image? = null
-        while (System.currentTimeMillis() < deadline && image == null) {
-            image = try { source.acquireLatestImage() } catch (_: Exception) { null }
-            if (image == null) Thread.sleep(50)
+        var frame = latest
+        while (frame == null && System.currentTimeMillis() < deadline) {
+            if (reader == null) throw BridgeError("screen capture session ended")
+            Thread.sleep(50)
+            frame = latest
         }
-        val frame = image ?: throw BridgeError("no screen frame arrived; unlock the phone and try again")
-        frame.use { img ->
-            val plane = img.planes.firstOrNull() ?: throw BridgeError("screen frame has no image plane")
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val paddedWidth = rowStride / pixelStride
-            val padded = Bitmap.createBitmap(paddedWidth, img.height, Bitmap.Config.ARGB_8888)
-            padded.copyPixelsFromBuffer(plane.buffer)
-            val cropped = Bitmap.createBitmap(padded, 0, 0, minOf(width, padded.width), minOf(height, padded.height))
-            if (cropped !== padded) padded.recycle()
-            return cropped
-        }
+        frame ?: throw BridgeError("no screen frame arrived; unlock the phone and try again")
+    } catch (e: IllegalStateException) {
+        // The session was torn down underneath us (projection stopped, service destroyed).
+        throw BridgeError("screen capture session ended: ${e.message ?: "stopped"}")
     }
 
     fun screenshot(args: JSONObject): JSONObject = encodeScreenshot(capture(), args)
@@ -183,7 +266,8 @@ class ProjectionService : Service() {
             val height = (source.height.toLong() * width / source.width).toInt().coerceAtLeast(1)
             scaled = if (width == source.width) source else Bitmap.createScaledBitmap(source, width, height, true)
             args.optJSONObject("grid")?.let { g ->
-                if (!scaled.isMutable) scaled = scaled.copy(Bitmap.Config.ARGB_8888, true)
+                // Never draw on the cached frame itself: it is shared by later captures.
+                if (!scaled.isMutable || scaled === full) scaled = scaled.copy(Bitmap.Config.ARGB_8888, true)
                 ShotGrid.draw(scaled, g.getDouble("cell") * scaled.width / source.width,
                     g.getInt("cols"), g.getInt("rows"))
             }
@@ -203,6 +287,11 @@ class ProjectionService : Service() {
 
     override fun onDestroy() {
         instance = null
+        displayListener?.let { l ->
+            try { (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(l) } catch (_: Exception) {}
+        }
+        displayListener = null
+        latest = null
         try { display?.release() } catch (_: Exception) {}
         display = null
         try { reader?.close() } catch (_: Exception) {}
@@ -225,7 +314,8 @@ class ProjectionService : Service() {
     companion object {
         private const val TAG = "ProjectionService"
         private const val CHANNEL = "projection"
-        private const val NOTIFICATION_ID = 3
+        private const val NOTIFICATION_ID = Alerts.ID_PROJECTION
+        private const val FRAME_EVERY_MS = 250L
         private const val EXTRA_RESULT_CODE = "projection_result_code"
         private const val EXTRA_RESULT_DATA = "projection_result_data"
 

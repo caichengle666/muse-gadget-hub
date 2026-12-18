@@ -155,6 +155,50 @@ object Phone {
         return JSONObject().put("text", ClipActivity.result ?: "")
     }
 
+    /** Vendor "autostart / background" screens, by brand; each tried in order. */
+    private val autostart: List<Pair<List<String>, List<Pair<String, String>>>> = listOf(
+        listOf("xiaomi", "redmi", "poco") to listOf(
+            "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            "com.miui.securitycenter" to "com.miui.powercenter.PowerSettings"),
+        listOf("huawei") to listOf(
+            "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            "com.huawei.systemmanager" to "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity",
+            "com.huawei.systemmanager" to "com.huawei.systemmanager.optimize.process.ProtectActivity"),
+        listOf("honor") to listOf(
+            "com.hihonor.systemmanager" to "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            "com.huawei.systemmanager" to "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"),
+        listOf("oppo", "realme", "oneplus") to listOf(
+            "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+            "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
+            "com.oplus.safecenter" to "com.oplus.safecenter.permission.startup.StartupAppListActivity",
+            "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity",
+            "com.oneplus.security" to "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"),
+        listOf("vivo", "iqoo") to listOf(
+            "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+            "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+            "com.iqoo.secure" to "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
+        listOf("samsung") to listOf(
+            "com.samsung.android.sm_cn" to "com.samsung.android.sm.ui.ram.AutoRunActivity",
+            "com.samsung.android.lool" to "com.samsung.android.sm.battery.ui.BatteryActivity",
+            "com.samsung.android.sm" to "com.samsung.android.sm.battery.ui.BatteryActivity"),
+    )
+
+    /** Opens this phone maker's autostart / background-run settings; falls back to the app's details page. */
+    fun openAutostart(c: Context) {
+        val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
+        val candidates = autostart.filter { (names, _) -> names.any { brand.contains(it) } }.flatMap { it.second }
+        for ((pkg, cls) in candidates) {
+            val intent = Intent().setComponent(ComponentName(pkg, cls)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                if (intent.resolveActivity(c.packageManager) == null) continue
+                c.startActivity(intent)
+                return
+            } catch (e: Exception) { /* not exported / moved on this ROM version: try the next */ }
+        }
+        openSettings(c, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, withPackage = true)
+    }
+
     fun openSettings(c: Context, action: String, withPackage: Boolean = false) {
         val intent = Intent(action)
         if (withPackage) intent.data = Uri.parse("package:${c.packageName}")

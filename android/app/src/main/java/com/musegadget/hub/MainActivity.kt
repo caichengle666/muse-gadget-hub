@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
@@ -37,6 +38,9 @@ class MainActivity : Activity() {
         private const val EXPORT_PAIRING_REQUEST = 9
         private const val EXPORT_TOKEN_REQUEST = 10
         const val EXTRA_UPDATE = "update"
+        private const val NOTIFICATION_REQUEST = 2
+        private const val STATE_EXPORT_KIND = "export_kind"
+        private const val STATE_EXPORT_ACCOUNT = "export_account"
     }
     private lateinit var updateState: TextView
     private lateinit var updateButton: TextView
@@ -59,10 +63,22 @@ class MainActivity : Activity() {
     private var logOpen = false
     private var lastRecoveryAttemptMs = 0L
     private var recoveryStartFailed = false
-    private var pendingExportText: String? = null
+    /** The export waiting for its save location: kind and account, kept across process death. */
+    private var pendingExportKind: String? = null
+    private var pendingExportAccount: String? = null
+    private lateinit var notifyWarning: TextView
+    /** Status reads (Python, permissions, log file) run here, never on the main thread. */
+    private val worker = HandlerThread("muse-ui-refresh").apply { start() }
+    private val background = Handler(worker.looper)
+    @Volatile private var refreshing = false
+    private var refreshAgain = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        savedInstanceState?.let {
+            pendingExportKind = it.getString(STATE_EXPORT_KIND)
+            pendingExportAccount = it.getString(STATE_EXPORT_ACCOUNT)
+        }
         Palette.load(this)
         window.statusBarColor = Palette.BG
         window.navigationBarColor = Palette.BG
@@ -82,11 +98,12 @@ class MainActivity : Activity() {
             Phone.openSettings(this, Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, withPackage = true)
         }
         permRow(perm, "oem_background", "自启动 / 后台运行", "部分国产系统需在厂商设置允许自启动和后台运行") {
-            Phone.openSettings(this, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, withPackage = true)
+            Phone.openAutostart(this)
         }
-        if (Build.VERSION.SDK_INT >= 33) permRow(perm, "notifications", "通知", "显示在线、连接及需处理提醒") {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        if (Build.VERSION.SDK_INT >= 31) permRow(perm, "exact_alarm", "闹钟和提醒", "建议：让看门狗在后台被杀后能自动恢复服务") {
+            Phone.openSettings(this, Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, withPackage = true)
         }
+        permRow(perm, "notifications", "通知", "显示在线、连接及需处理提醒") { askNotifications() }
         if (Build.VERSION.SDK_INT >= 30) permRow(perm, "all_files", "所有文件访问", "可选：让 Muse 读写手机文件") {
             Phone.openSettings(this, Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, withPackage = true)
         }
@@ -270,6 +287,14 @@ class MainActivity : Activity() {
         ui.add(card, accountsView, 16)
         statusDetail = ui.text("", 12f, Palette.ON_HEAD_SUB)
         ui.add(card, statusDetail, 8)
+        notifyWarning = ui.text("⚠ 通知已关闭：无障碍被关、服务停止、更新待确认等提醒都看不到。点这里开启。",
+            13f, 0xFFFFFFFF.toInt(), true).apply {
+            background = ui.round(0xFFDC2626.toInt(), 12)
+            setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
+            visibility = View.GONE
+            setOnClickListener { askNotifications() }
+        }
+        ui.add(card, notifyWarning, 10)
         runButton = ui.text("", 16f, Palette.accent.headA, true).apply {
             gravity = Gravity.CENTER; isClickable = true
             background = ui.ripple(ui.round(0xFFFFFFFF.toInt(), 16))
@@ -317,7 +342,39 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         ensureDaemonRunning(reportFailure = true, force = true)
+        if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted() && !Prefs.askedNotifications(this)) {
+            Prefs.setAskedNotifications(this, true)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+        }
         main.post(ticker)
+    }
+
+    private fun notificationsGranted(): Boolean =
+        (Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
+            Alerts.notificationsEnabled(this)
+
+    /** Ask for POST_NOTIFICATIONS (13+); after a refusal Android only lets the settings page change it. */
+    private fun askNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            (!Prefs.askedNotifications(this) || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))) {
+            Prefs.setAskedNotifications(this, true)
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+            return
+        }
+        val intent = if (Build.VERSION.SDK_INT >= 26)
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName"))
+        try { startActivity(intent) } catch (e: Exception) {
+            Phone.openSettings(this, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, withPackage = true)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingExportKind?.let { outState.putString(STATE_EXPORT_KIND, it) }
+        pendingExportAccount?.let { outState.putString(STATE_EXPORT_ACCOUNT, it) }
     }
 
     override fun onPause() {
@@ -332,13 +389,39 @@ class MainActivity : Activity() {
         }
     }
 
+    /** What the screen shows, read off the main thread. */
+    private class Snapshot(val status: JSONObject, val perms: JSONObject, val pair: JSONObject?, val log: String)
+
+    /** Reads status off the main thread, then draws it; overlapping calls fold into one more pass. */
     private fun refresh() {
         ensureDaemonRunning()
-        val s = try { Py.call("status") } catch (e: Exception) { JSONObject().put("error", e.message) }
+        if (refreshing) { refreshAgain = true; return }
+        refreshing = true
+        val wantPair = pairing
+        val logLines = if (logOpen) 200 else 8
+        val app = applicationContext
+        background.post {
+            val snap = try {
+                val s = try { Py.call("status") } catch (e: Exception) { JSONObject().put("error", e.message) }
+                val p = try { Phone.permissions(app) } catch (e: Exception) { JSONObject() }
+                val ps = if (wantPair) try { Py.call("pair_status") } catch (e: Exception) { JSONObject() } else null
+                Snapshot(s, p, ps, tail(File(App.stateDir(app), "muse-gadget.log"), logLines))
+            } catch (e: Exception) { null }
+            main.post {
+                refreshing = false
+                if (isFinishing || isDestroyed) return@post
+                if (snap != null) render(snap)
+                if (refreshAgain) { refreshAgain = false; refresh() }
+            }
+        }
+    }
+
+    private fun render(snap: Snapshot) {
+        val s = snap.status
         val running = Prefs.wantRunning(this)
         val serviceAlive = DaemonService.alive
         val online = s.optJSONArray("online")?.length() ?: 0
-        val p = Phone.permissions(this)
+        val p = snap.perms
         val accessibilityEnabled = p.optBoolean("accessibility_enabled", p.optBoolean("accessibility"))
         val accessibilityConnected = p.optBoolean("accessibility_connected", p.optBoolean("accessibility"))
         val batteryUnrestricted = p.optBoolean("battery_unrestricted", true)
@@ -397,6 +480,7 @@ class MainActivity : Activity() {
             }
             val controlInfo = s.optJSONObject("control")?.optJSONObject("control")
             val isController = controlInfo?.optString("holder") == a.optString("name")
+            val leftS = controlInfo?.optInt("left_s", 0) ?: 0
             val line = ui.row().apply { setPadding(0, ui.dp(3), 0, ui.dp(3)) }
             val onlineNow = runtime?.optBoolean("connected") == true
             line.addView(ui.dot(if (onlineNow) Palette.OK else if (paired && hasToken) Palette.WARN else Palette.SUB),
@@ -405,7 +489,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             val labels = mutableListOf(if (onlineNow) "在线" else "离线",
                 if (runtime?.optBoolean("primary") == true) "主账号" else null,
-                if (isController) "控制中" else null,
+                if (isController) (if (leftS > 0) "控制中 ${leftS}s" else "控制中") else null,
                 if (paired) "已配对" else "未配对", if (hasToken) "有令牌" else "缺令牌")
             line.addView(ui.text(labels.filterNotNull()
                 .joinToString(" · "), 12f, Palette.ON_HEAD_SUB))
@@ -425,6 +509,10 @@ class MainActivity : Activity() {
         })
         showPerm("battery_unrestricted", batteryUnrestricted, true)
         showPerm("oem_background", false, true, "去设置")
+        if (Build.VERSION.SDK_INT >= 31) showPerm("exact_alarm", DaemonService.canExact(this), true)
+        val notifyOk = notificationsGranted()
+        showPerm("notifications", notifyOk, true)
+        notifyWarning.visibility = if (notifyOk) View.GONE else View.VISIBLE
         showPerm("screenshots", p.getBoolean("screenshots"), true, when {
             p.optBoolean("media_projection_session_alive") -> "录制中"
             p.optBoolean("accessibility_screenshots") -> "无障碍截图可用"
@@ -440,10 +528,8 @@ class MainActivity : Activity() {
             }
         }
         if (p.has("all_files")) showPerm("all_files", p.getBoolean("all_files"), true)
-        if (Build.VERSION.SDK_INT >= 33) showPerm("notifications",
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED, true)
-        if (pairing) {
-            val ps = Py.call("pair_status")
+        val ps = snap.pair
+        if (pairing && ps != null) {
             val phase = ps.optString("phase")
             setPair(when (phase) {
                 "waiting" -> "等待 Muse App 连接…（${GadgetBle.lastError.ifEmpty { "广播中" }}）"
@@ -456,7 +542,7 @@ class MainActivity : Activity() {
             confirm.visibility = if (phase == "confirm") View.VISIBLE else View.GONE
             if (phase == "paired") main.postDelayed({ stopPairing("配对成功，点上面的启动上线") }, 1500)
         }
-        logView.text = tail(File(App.stateDir(this), "muse-gadget.log"), if (logOpen) 200 else 8).ifEmpty { "还没有日志" }
+        logView.text = snap.log.ifEmpty { "还没有日志" }
     }
 
     private fun ensureDaemonRunning(reportFailure: Boolean = false, force: Boolean = false) {
@@ -537,6 +623,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startPairing()
+        if (requestCode == NOTIFICATION_REQUEST) refresh()
     }
 
     @Deprecated("Activity result API needs AndroidX; this app has none")
@@ -552,13 +639,22 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == EXPORT_PAIRING_REQUEST || requestCode == EXPORT_TOKEN_REQUEST) {
-            val text = pendingExportText
-            pendingExportText = null
-            if (resultCode == RESULT_OK && data?.data != null && text != null) {
+            // The content is read again now, not kept in memory: the process may have been
+            // killed while the file picker was open.
+            val kind = pendingExportKind ?: if (requestCode == EXPORT_PAIRING_REQUEST) "pairing" else "token"
+            val acct = pendingExportAccount ?: account.text.toString().trim()
+            pendingExportKind = null
+            pendingExportAccount = null
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) {
                 try {
-                    contentResolver.openOutputStream(data.data!!)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    val r = Py.call("export_file", acct, kind)
+                    if (r.has("error")) throw IllegalStateException(r.optString("error"))
+                    val text = r.optString("text")
+                    if (text.isEmpty()) throw IllegalStateException("没有可导出的内容")
+                    contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
                         ?: throw IllegalStateException("无法打开所选位置")
-                    toast("凭据文件已导出")
+                    if (kind == "pairing") offerStopAfterExport(acct) else toast("凭据文件已导出")
                 } catch (e: Exception) { toast("导出失败：${e.message}") }
             }
             return
@@ -602,7 +698,7 @@ class MainActivity : Activity() {
         val result = try { Py.call("export_file", account.text.toString().trim(), kind) }
             catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
         if (result.has("error")) { toast(result.optString("error")); return }
-        pendingExportText = result.optString("text")
+        val acct = account.text.toString().trim()
         val request = if (kind == "pairing") EXPORT_PAIRING_REQUEST else EXPORT_TOKEN_REQUEST
         val warning = if (kind == "pairing")
             "pairing.json 含此账号的访问凭据，可代表该配对设备连接。导出后请妥善保管；同一份配对不能在两台设备同时在线。"
@@ -610,8 +706,10 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("导出敏感凭据？")
             .setMessage(warning)
-            .setNegativeButton("取消") { _, _ -> pendingExportText = null }
+            .setNegativeButton("取消", null)
             .setPositiveButton("选择保存位置") { _, _ ->
+                pendingExportKind = kind
+                pendingExportAccount = acct
                 startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = result.optString("mime", "application/octet-stream")
@@ -620,8 +718,36 @@ class MainActivity : Activity() {
             }.show()
     }
 
+    /** A pairing moved to another device must not stay online here too: offer to stop it locally. */
+    private fun offerStopAfterExport(acct: String) {
+        val label = acct.ifEmpty { "主账号" }
+        AlertDialog.Builder(this)
+            .setTitle("配对文件已导出")
+            .setMessage("同一份配对不能在两台设备同时在线。准备在另一台设备上使用的话，" +
+                "可以现在停掉本机的“$label”：\n\n· 忘记本机配对：删除本机这份配对（令牌保留），之后本机不再用它上线；" +
+                "要再用需重新导入或配对。\n· 只停后台服务：本机所有账号下线，随时可以再点“启动上线”。")
+            .setPositiveButton("忘记本机配对") { _, _ ->
+                val r = try { Py.call("forget", acct) } catch (e: Exception) { JSONObject().put("error", e.message) }
+                if (r.has("error")) { toast("没能删除：${r.optString("error")}"); return@setPositiveButton }
+                toast("已删除本机的“$label”配对")
+                if (Prefs.wantRunning(this)) {
+                    DaemonService.stop(this)
+                    main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
+                } else refresh()
+            }
+            .setNeutralButton("只停后台服务") { _, _ ->
+                DaemonService.stop(this)
+                recoveryStartFailed = false
+                main.postDelayed({ refresh() }, 500)
+            }
+            .setNegativeButton("保留", null)
+            .show()
+    }
+
     override fun onDestroy() {
         if (pairing) stopPairing("")
+        main.removeCallbacksAndMessages(null)
+        worker.quitSafely()
         super.onDestroy()
     }
 
@@ -635,8 +761,7 @@ class MainActivity : Activity() {
     private fun checkUpdate() {
         updateState.text = "正在检查…"
         Thread {
-            val r = try { ApkUpdate.check(this) } catch (e: Exception) { JSONObject().put("error", e.message) }
-            if (!r.has("error")) Prefs.setLastUpdateCheck(this, System.currentTimeMillis())
+            val r = ApkUpdate.check(this)      // records the attempt (and backs off after failures)
             main.post {
                 when {
                     r.has("error") -> updateState.text = "检查失败：${r.optString("error")}"

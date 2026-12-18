@@ -7,6 +7,18 @@ import android.graphics.Rect
 
 /** screen.capture's labelled grid (musegadget/grid.py sizes it): rows A-Z, columns from 1. */
 object ShotGrid {
+    /** Row label: A..Z, then AA, AB … (grid.py caps rows at 26 today; this keeps labels sane beyond). */
+    fun rowLabel(index: Int): String {
+        var n = index + 1
+        val sb = StringBuilder()
+        while (n > 0) {
+            val r = (n - 1) % 26
+            sb.append('A' + r)
+            n = (n - 1) / 26
+        }
+        return sb.reverse().toString()
+    }
+
     fun draw(bitmap: Bitmap, cell: Double, cols: Int, rows: Int) {
         val canvas = Canvas(bitmap)
         val line = Paint().apply { color = 0x6EFF0060; strokeWidth = 1f }
@@ -32,6 +44,6 @@ object ShotGrid {
             canvas.drawText(label, left + 2f - bounds.left, top + 1f + size * 0.85f, text)
         }
         for (c in 0 until cols) tag((c + 1).toString(), (c + 0.5) * cell, size / 2.0 + 1)
-        for (r in 0 until rows) tag(('A' + r).toString(), size / 2.0 + 3, maxOf((r + 0.5) * cell, size * 1.8))
+        for (r in 0 until rows) tag(rowLabel(r), size / 2.0 + 3, maxOf((r + 0.5) * cell, size * 1.8))
     }
 }

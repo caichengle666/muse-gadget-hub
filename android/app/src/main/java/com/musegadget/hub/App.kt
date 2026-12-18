@@ -1,7 +1,9 @@
 package com.musegadget.hub
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.os.Bundle
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -14,6 +16,15 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityResumed(a: Activity) { resumed += 1 }
+            override fun onActivityPaused(a: Activity) { resumed = (resumed - 1).coerceAtLeast(0) }
+            override fun onActivityCreated(a: Activity, b: Bundle?) {}
+            override fun onActivityStarted(a: Activity) {}
+            override fun onActivityStopped(a: Activity) {}
+            override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
+            override fun onActivityDestroyed(a: Activity) {}
+        })
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this))
     }
@@ -21,6 +32,12 @@ class App : Application() {
     companion object {
         lateinit var instance: App
             private set
+
+        /** Activities of this app now resumed (on screen); main thread only writes it. */
+        @Volatile private var resumed = 0
+
+        /** One of our screens is in front, so starting an activity is not a background launch. */
+        val foreground: Boolean get() = resumed > 0
 
         fun stateDir(context: Context): File = File(context.filesDir, "state")
     }

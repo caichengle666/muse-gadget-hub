@@ -8,6 +8,23 @@ plugins {
 val pkgVersion: String = Regex("__version__ = \"([^\"]+)\"")
     .find(rootDir.resolve("../musegadget/__init__.py").readText())!!.groupValues[1]
 
+// versionCode = major*10_000_000 + minor*100_000 + patch*100 + build (build: -PmuseBuild=0..99,
+// for a rebuild of the same version). 0.2.4 -> 200400, above the 20400 the old scheme gave
+// 0.2.4, so this build installs over every APK released so far. Suffixes ("rc1", ".dev0") are
+// ignored; out-of-range parts fail the build instead of silently wrapping.
+fun museVersionCode(version: String, build: Int): Int {
+    val parts = Regex("\\d+").findAll(version.substringBefore('-').substringBefore('+')).map { it.value.toInt() }.take(3).toList()
+    require(parts.isNotEmpty()) { "no version number in '$version'" }
+    val (major, minor, patch) = (parts + listOf(0, 0, 0)).take(3)
+    require(major in 0..209 && minor in 0..99 && patch in 0..999 && build in 0..99) {
+        "version $version / build $build does not fit the versionCode scheme"
+    }
+    val code = major * 10_000_000 + minor * 100_000 + patch * 100 + build
+    // Last code of the old scheme (0.2.4 -> 20400): never go below it, or updates stop installing.
+    check(code > 20_400) { "versionCode $code must stay above 20400 (released 0.2.4)" }
+    return code
+}
+
 android {
     namespace = "com.musegadget.hub"
     compileSdk = 35
@@ -16,8 +33,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionName = pkgVersion
-        // Two spare digits (0.2.3 -> 20300) so a rebuild can always be installed over an older one.
-        versionCode = pkgVersion.split(".").fold(0) { acc, part -> acc * 100 + part.toInt() } * 100
+        versionCode = museVersionCode(pkgVersion, (findProperty("museBuild") as String?)?.toInt() ?: 0)
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     // Release signing key from ~/.gradle/gradle.properties (or -P): museKeystore,

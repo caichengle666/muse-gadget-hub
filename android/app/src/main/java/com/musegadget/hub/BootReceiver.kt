@@ -3,18 +3,30 @@ package com.musegadget.hub
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 
-/** After a reboot, an app update, or the watchdog alarm: back online if the owner
- *  left it running and the system has stopped it. */
+/** After a reboot or an app update: back online if the owner left it running.
+ *  Exported only because the system sends BOOT_COMPLETED / MY_PACKAGE_REPLACED;
+ *  the watchdog alarm goes to the private WatchdogReceiver instead. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (!Prefs.wantRunning(context)) return
-        if (intent.action == DaemonService.ACTION_WATCHDOG && DaemonService.alive) return
-        try {
-            DaemonService.start(context)
-        } catch (e: Exception) {      // Android 12+ may refuse a background start; the next alarm retries
-            Log.w("BootReceiver", "could not start the daemon", e)
+        when (intent.action) {
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED, "android.intent.action.QUICKBOOT_POWERON" -> Unit
+            DaemonService.ACTION_WATCHDOG -> Unit     // an alarm set by an older version (cancelled on next start)
+            else -> return                            // anything else another app sends is ignored
         }
+        if (!Prefs.wantRunning(context)) return
+        DaemonService.scheduleWatchdog(context)
+        if (!DaemonService.alive) DaemonService.startFromBackground(context)
+    }
+}
+
+/** The watchdog alarm (not exported): sets the next one, restarts the daemon if it is gone. */
+class WatchdogReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != DaemonService.ACTION_WATCHDOG) return
+        if (!Prefs.wantRunning(context)) return
+        DaemonService.scheduleWatchdog(context)
+        if (!DaemonService.alive) DaemonService.startFromBackground(context)
     }
 }

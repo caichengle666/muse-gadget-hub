@@ -28,10 +28,12 @@ import android.util.Log
  */
 class DaemonService : Service() {
     @Volatile private var stopping = false
+    @Volatile private var generation = 0
     private var worker: Thread? = null
     private var wake: PowerManager.WakeLock? = null
     private var monitor: Thread? = null
     private var shown = ""
+    private var networkRegistered = false
     private val network = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(n: Network) { try { Py.raw("network_up") } catch (e: Exception) {} }
     }
@@ -48,14 +50,23 @@ class DaemonService : Service() {
             STATE_CONNECTING
         }
         startInForeground()
+        Alerts.cancel(this, Alerts.ID_RESTORE)
         if (worker?.isAlive != true) {
             stopping = false
+            // A re-entry after the worker ended: drop the old monitor and wake lock before new ones.
+            val gen = ++generation
+            monitor?.interrupt()
+            releaseWake()
             wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "musegadget:daemon").apply { acquire() }
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "musegadget:daemon").apply {
+                    setReferenceCounted(false)
+                    acquire(WAKE_MS)            // renewed by the monitor every 30 s while it runs
+                }
             worker = Thread({ loop() }, "muse-daemon").also { it.start() }
-            monitor = Thread({ watch() }, "muse-monitor").also { it.start() }
-            if (Build.VERSION.SDK_INT >= 24) try {
+            monitor = Thread({ watch(gen) }, "muse-monitor").also { it.start() }
+            if (!networkRegistered && Build.VERSION.SDK_INT >= 24) try {
                 (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).registerDefaultNetworkCallback(network)
+                networkRegistered = true
             } catch (e: Exception) { Log.w(TAG, "no network callback", e) }
             alive = true
         }
@@ -97,8 +108,9 @@ class DaemonService : Service() {
     }
 
     /** Every 30 s: keep the notification true; twice a day: look for a new version. */
-    private fun watch() {
-        while (!stopping) {
+    private fun watch(gen: Int) {
+        while (!stopping && gen == generation) {
+            try { wake?.acquire(WAKE_MS) } catch (e: Exception) { Log.w(TAG, "wake lock renew", e) }
             try {
                 val online = Py.call("status").optJSONArray("online")?.length() ?: 0
                 val permissions = Phone.permissions(this)
@@ -110,8 +122,7 @@ class DaemonService : Service() {
                     else -> STATE_CONNECTING
                 })
                 if (ApkUpdate.due(this)) {
-                    val r = ApkUpdate.check(this)
-                    if (!r.has("error")) Prefs.setLastUpdateCheck(this, System.currentTimeMillis())
+                    val r = ApkUpdate.check(this)        // records the attempt; failures back off
                     if (r.optBoolean("newer")) notifyUpdate(r.optString("latest"))
                 }
             } catch (e: Exception) { Log.w(TAG, "monitor", e) }
@@ -122,7 +133,21 @@ class DaemonService : Service() {
     private fun notifyState(state: String) {
         if (state == shown) return
         shown = state
-        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(1, build(state))
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(Alerts.ID_DAEMON, build(state))
+        } catch (e: Exception) { Log.w(TAG, "notify", e) }
+        attention(state)
+    }
+
+    /** Accessibility off / not connected also pops up on the high-importance channel. */
+    private fun attention(state: String) {
+        when (state) {
+            STATE_NO_ACCESSIBILITY -> Alerts.attention(this, Alerts.ID_ATTENTION, "Muse 无法操作这台手机",
+                "无障碍服务已被关闭，点这里去设置重新开启 Muse Gadget。", Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            STATE_ACCESSIBILITY_DISCONNECTED -> Alerts.attention(this, Alerts.ID_ATTENTION, "Muse 无法操作这台手机",
+                "无障碍已开启但服务未连接，点这里检查设置（可关掉再打开一次）。", Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            else -> Alerts.cancel(this, Alerts.ID_ATTENTION)
+        }
     }
 
     private fun notifyUpdate(tag: String) {
@@ -130,7 +155,9 @@ class DaemonService : Service() {
             .putExtra(MainActivity.EXTRA_UPDATE, true), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val n = builder().setContentTitle("Muse Gadget 有新版 $tag").setContentText("点这里更新")
             .setSmallIcon(R.drawable.ic_stat_muse).setContentIntent(open).setAutoCancel(true).build()
-        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(2, n)
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(Alerts.ID_UPDATE, n)
+        } catch (e: Exception) { Log.w(TAG, "notify", e) }
     }
 
     private fun displayName(): String =
@@ -139,25 +166,28 @@ class DaemonService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        generation += 1
         alive = false
         try { Py.raw("stop") } catch (e: Exception) {}
-        if (Build.VERSION.SDK_INT >= 24) try {
+        if (networkRegistered && Build.VERSION.SDK_INT >= 24) try {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(network)
         } catch (e: Exception) {}
+        networkRegistered = false
         worker?.interrupt()
         monitor?.interrupt()
-        wake?.let { if (it.isHeld) it.release() }
+        releaseWake()
+        Alerts.cancel(this, Alerts.ID_ATTENTION)
+        // Stopped while the owner still wants it online (not their Stop button): say so.
+        if (Prefs.wantRunning(this)) Alerts.restoreNeeded(this)
         super.onDestroy()
     }
 
-    private fun builder(): Notification.Builder {
-        if (Build.VERSION.SDK_INT >= 26) {
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                .createNotificationChannel(NotificationChannel(CHANNEL, "Muse 连接", NotificationManager.IMPORTANCE_LOW))
-            return Notification.Builder(this, CHANNEL)
-        }
-        @Suppress("DEPRECATION") return Notification.Builder(this)
+    private fun releaseWake() {
+        wake?.let { try { if (it.isHeld) it.release() } catch (e: Exception) {} }
+        wake = null
     }
+
+    private fun builder(): Notification.Builder = Alerts.builder(this, Alerts.CHANNEL_DAEMON)
 
     private fun build(state: String): Notification {
         val (text, target) = when (state) {
@@ -176,15 +206,15 @@ class DaemonService : Service() {
     private fun startInForeground() {
         val notification = build(shown.ifEmpty { STATE_CONNECTING })
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            startForeground(Alerts.ID_DAEMON, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
-            startForeground(1, notification)
+            startForeground(Alerts.ID_DAEMON, notification)
         }
     }
 
     companion object {
         private const val TAG = "DaemonService"
-        private const val CHANNEL = "daemon"
+        private const val WAKE_MS = 10 * 60_000L
         const val ACTION_STOP = "stop"
         const val ACTION_WATCHDOG = "com.musegadget.hub.WATCHDOG"
         private const val STATE_ONLINE = "online"
@@ -198,14 +228,41 @@ class DaemonService : Service() {
         @Volatile var alive = false
 
         private fun watchdog(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 0,
-            Intent(c, BootReceiver::class.java).setAction(ACTION_WATCHDOG), PendingIntent.FLAG_IMMUTABLE)
+            Intent(c, WatchdogReceiver::class.java).setAction(ACTION_WATCHDOG),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+        /** The repeating alarm older versions aimed at the exported BootReceiver. */
+        private fun legacyWatchdog(c: Context): PendingIntent? = PendingIntent.getBroadcast(c, 0,
+            Intent(c, BootReceiver::class.java).setAction(ACTION_WATCHDOG),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE)
+
+        /** Exact alarms may be scheduled (Android 12+ asks the owner; earlier always yes). */
+        fun canExact(c: Context): Boolean = Build.VERSION.SDK_INT < 31 ||
+            (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).canScheduleExactAlarms()
+
+        /**
+         * The next watchdog check in 15 min, one-shot (the receiver sets the following one).
+         * An exact allow-while-idle alarm lets its receiver start a foreground service on
+         * Android 12+; without the exact-alarm permission it is inexact and the start may be
+         * refused, which startFromBackground turns into a tap-to-restore notification.
+         */
+        fun scheduleWatchdog(c: Context) {
+            val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            legacyWatchdog(c)?.let { try { am.cancel(it); it.cancel() } catch (e: Exception) {} }
+            val at = SystemClock.elapsedRealtime() + WATCHDOG_MS
+            try {
+                if (canExact(c)) am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, watchdog(c))
+                else am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, watchdog(c))
+            } catch (e: SecurityException) {      // exact permission revoked between check and set
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, watchdog(c))
+            }
+        }
 
         fun start(c: Context): Boolean {
             Prefs.setWantRunning(c, true)
+            try { scheduleWatchdog(c) } catch (e: Exception) { Log.w(TAG, "watchdog alarm", e) }
             return try {
                 val intent = Intent(c, DaemonService::class.java)
-                (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).setInexactRepeating(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WATCHDOG_MS, WATCHDOG_MS, watchdog(c))
                 if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(intent) else c.startService(intent)
                 true
             } catch (e: Exception) {
@@ -214,9 +271,27 @@ class DaemonService : Service() {
             }
         }
 
+        /** From a receiver: start, and if Android refuses a background start, ask the owner to tap. */
+        fun startFromBackground(c: Context) {
+            val ok = try {
+                val intent = Intent(c, DaemonService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(intent) else c.startService(intent)
+                true
+            } catch (e: Exception) {
+                // ForegroundServiceStartNotAllowedException (Android 12+) or IllegalStateException
+                // (8-11 background-start limits): the next alarm retries, the owner can tap now.
+                Log.w(TAG, "background start refused", e)
+                false
+            }
+            if (!ok) Alerts.restoreNeeded(c)
+        }
+
         fun stop(c: Context) {
             Prefs.setWantRunning(c, false)
-            (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(watchdog(c))
+            val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            am.cancel(watchdog(c))
+            legacyWatchdog(c)?.let { am.cancel(it) }
+            Alerts.cancel(c, Alerts.ID_RESTORE)
             c.stopService(Intent(c, DaemonService::class.java))
         }
     }
