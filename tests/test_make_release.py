@@ -33,3 +33,24 @@ def test_zips_split_by_platform(tmp_path):
 def test_version_matches_package():
     from musegadget import __version__
     assert make_release.version() == __version__
+
+
+def test_build_info_read_through_the_loader(tmp_path, monkeypatch):
+    """On Android the package sits in a zip: build.json must be read via its loader."""
+    import json, sys, zipfile as zf
+    pkg = tmp_path / "pkg.zip"
+    with zf.ZipFile(pkg, "w") as z:
+        z.writestr("musegadget/__init__.py", (ROOT / "musegadget" / "__init__.py").read_text(encoding="utf-8"))
+        z.writestr("musegadget/build.json", json.dumps({"commit": "abc123def456"}))
+    saved = {k: v for k, v in sys.modules.items() if k == "musegadget" or k.startswith("musegadget.")}
+    for k in saved:
+        del sys.modules[k]
+    monkeypatch.syspath_prepend(str(pkg))
+    try:
+        import musegadget
+        assert musegadget.__file__.startswith(str(pkg))
+        assert musegadget.build_info() == {"commit": "abc123def456"}
+    finally:
+        for k in [k for k in sys.modules if k == "musegadget" or k.startswith("musegadget.")]:
+            del sys.modules[k]
+        sys.modules.update(saved)

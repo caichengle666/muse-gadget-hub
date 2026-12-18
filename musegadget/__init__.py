@@ -23,10 +23,13 @@ def build_info() -> dict:
     import json
     import os
     import subprocess
+    import pkgutil
     here = os.path.dirname(os.path.abspath(__file__))
     try:
-        with open(os.path.join(here, "build.json"), encoding="utf-8") as f:
-            info = json.load(f)
+        # Through the package's loader: on Android the package lives inside the APK's
+        # zip (Chaquopy), where open() on a path next to __file__ finds nothing.
+        data = pkgutil.get_data(__name__, "build.json")
+        info = json.loads(data.decode("utf-8")) if data else None
         if isinstance(info, dict):
             return info
     except (OSError, ValueError):
