@@ -98,7 +98,7 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
-    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -1014,7 +1014,7 @@ int BuildHome(HDC dc, int width) {
 }
 
 int BuildAccounts(HDC dc, int width) {
-    int y = BuildHeading(dc, width, L"账号管理", L"配对 Muse 账号、设置主账号与设备名称");
+    int y = BuildHeading(dc, width, L"账号管理", L"配对、导入导出或删除 Muse 账号，设置主账号与设备名称");
     const int w = width - kPad * 2, x = kPad;
     const size_t count = g_state.accounts.size();
     std::vector<FlowItem> tools;
@@ -1024,6 +1024,7 @@ int BuildAccounts(HDC dc, int width) {
     tools.push_back({ACT_DEVICE_NAME, L"修改设备名称", STYLE_NORMAL, true});
     tools.push_back({ACT_IMPORT_PAIRING, L"导入配对", STYLE_NORMAL, true});
     if (count > 0) tools.push_back({ACT_EXPORT_PAIRING, L"导出配对", STYLE_NORMAL, true});
+    if (count > 0) tools.push_back({ACT_DELETE_ACCOUNT, L"删除账号", STYLE_NORMAL, true});
     y += FlowButtons(dc, x, y, w, tools, C_BG) + 18;
 
     if (count == 0) {
@@ -2592,6 +2593,48 @@ void ExportPairing() {
     (void)written;
 }
 
+void DeleteAccount() {
+    if (g_state.accounts.empty()) { SetNotice(L"没有可以删除的账号。", NOTICE_INFO); return; }
+    DialogState ds; ds.title = L"删除账号"; ds.okLabel = L"删除";
+    ds.intro = L"从这台电脑移除一个 Muse 账号：删除它的配对和 SDK token，这台电脑不再为它上线。Muse App 里的设备记录不会自动消失，需要在该账号的 App 里手动移除设备。以后想恢复，可以重新配对或导入之前导出的配对。";
+    Field combo; combo.kind = FIELD_COMBO; combo.label = L"要删除的账号";
+    for (const auto& a : g_state.accounts) combo.options.push_back(a.name);
+    combo.selected = static_cast<int>(combo.options.size()) - 1;
+    Field note; note.kind = FIELD_NOTE; note.label = L"删除 main（主账号）只清除它的配对和 token，设备名称、日志和其他账号都保留。删除前想换设备用，可以先“导出配对”。";
+    Field restart; restart.kind = FIELD_CHECK; restart.checked = true; restart.label = L"删除后在后台重启守护进程，让改动立即生效";
+    ds.fields = {combo, note};
+    if (g_state.running) ds.fields.push_back(restart);
+    std::wstring account;
+    ds.onOk = [&account](DialogState& d) -> std::wstring {
+        const Field& f = d.fields[0];
+        if (f.selected < 0 || f.selected >= static_cast<int>(f.options.size())) return L"请选择一个账号。";
+        account = f.options[static_cast<size_t>(f.selected)];
+        const std::wstring question = L"确定从这台电脑删除账号 " + account + L" 吗？\n\n它的配对和 SDK token 会被删除，无法撤销（除非之前导出过配对）。";
+        if (MessageBoxW(d.hwnd, question.c_str(), L"删除账号", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return L"已取消。";
+        Json result; std::wstring raw;
+        if (!RunPythonJson(L"--account " + QuoteArg(account) + L" delete", result, raw)) return PythonMissingText();
+        if (const Json* error = result.get(L"error")) {
+            const std::wstring text = JsonString(error);
+            if (g_state.running && (text.find(L"Permission") != std::wstring::npos || text.find(L"WinError 32") != std::wstring::npos || text.find(L"WinError 5") != std::wstring::npos))
+                return L"文件正被守护进程占用。请先在设备总览停止守护进程，再删除。";
+            return L"删除失败：" + TransferError(text);
+        }
+        return L"";
+    };
+    const bool wasLast = g_state.accounts.size() == 1;
+    if (!RunDialog(ds)) return;
+    RequestRefresh(true);
+    const bool apply = ds.fields.size() > 2 && ds.fields[2].checked;
+    if (apply && wasLast) {  // nothing left to run: stop instead of restarting
+        SetNotice(L"已删除账号 " + account + L"，没有账号了，正在停止守护进程。", NOTICE_SUCCESS, 15000);
+        if (!DaemonBusy() && RunScript(ACT_TOGGLE, {L"daemon-stop"}, false)) AddPending(ACT_TOGGLE, false);
+        LayoutMain();
+        return;
+    }
+    SetNotice(L"已删除账号 " + account + (apply ? L"，正在重启守护进程。" : L"。别忘了在 Muse App 里移除这台设备。"), NOTICE_SUCCESS, 15000);
+    if (apply) RestartDaemon(false);
+}
+
 void ImportPairing() {
     std::vector<std::wstring> files;
     {
@@ -2709,6 +2752,7 @@ void Dispatch(Action action) {
         case ACT_RESTORE_BT: RestoreBluetoothDriver(); break;
         case ACT_IMPORT_PAIRING: ImportPairing(); break;
         case ACT_EXPORT_PAIRING: ExportPairing(); break;
+        case ACT_DELETE_ACCOUNT: DeleteAccount(); break;
         case ACT_AUTOSTART: if (RunScript(action, {L"4"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_AUTOSTART_ADMIN: if (RunScript(action, {L"5"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_REMOVE_AUTOSTART:

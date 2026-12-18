@@ -75,6 +75,47 @@ def forget(directory: Path) -> dict:
     return {"forgotten": True}
 
 
+def delete(name: str, root: Path | None = None) -> dict:
+    """Remove an account from this device. The main account keeps its folder
+    (it is the state dir: device names, logs, other accounts) and loses its
+    pairing, identity and SDK token; any other account's folder goes entirely.
+    primary.txt naming it is cleared. The Muse cloud still lists the device
+    until it is removed in the Muse app."""
+    import shutil
+    root = root or config.state_dir()
+    try:
+        directory = config.account_dir(name, root)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if name == config.MAIN_ACCOUNT:
+        result = forget(directory)
+        if "error" in result:
+            return result
+        try:
+            (directory / config.SDK_TOKEN_FILE).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return {"error": str(exc)}
+    else:
+        accounts_root = (root / config.ACCOUNTS_DIR).resolve()
+        target = directory.resolve()
+        if target.parent != accounts_root:
+            return {"error": "refusing to delete outside the accounts folder"}
+        if not target.is_dir():
+            return {"error": "no such account"}
+        try:
+            shutil.rmtree(target)
+        except OSError as exc:
+            return {"error": str(exc)}
+    try:
+        if config.primary_account(root) == name:
+            (root / config.PRIMARY_FILE).unlink()
+    except OSError:
+        pass
+    return {"deleted": name}
+
+
 def _write(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
@@ -92,13 +133,16 @@ def main(argv: list[str] | None = None) -> int:
     exp.add_argument("--kind", choices=("pairing", "token"), required=True)
     exp.add_argument("--out", required=True)
     sub.add_parser("forget", help="remove this account's pairing")
+    sub.add_parser("delete", help="remove this account from this device")
     args = ap.parse_args(argv)
     try:
         directory = config.account_dir(args.account)
     except ValueError as exc:
         result: dict = {"error": str(exc)}
     else:
-        if args.cmd == "import":
+        if args.cmd == "delete":
+            result = delete(args.account)
+        elif args.cmd == "import":
             results = []
             for name in args.files:
                 try:

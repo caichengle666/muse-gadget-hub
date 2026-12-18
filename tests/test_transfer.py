@@ -44,3 +44,25 @@ def test_cli_errors(tmp_path, monkeypatch, capsys):
     assert transfer.main(["import", str(junk), str(tmp_path / "missing")]) == 1
     result = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert len(result["results"]) == 2 and all("error" in r for r in result["results"])
+
+
+def test_delete_accounts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(config.STATE_DIR_ENV, str(tmp_path))
+    config.save_json(config.PAIRING_FILE, RECORD, tmp_path)
+    (tmp_path / config.SDK_TOKEN_FILE).write_text(TOKEN, encoding="utf-8")
+    (tmp_path / config.DEVICE_FILE).write_text("{}", encoding="utf-8")
+    work = config.account_dir("work", tmp_path)
+    config.save_json(config.PAIRING_FILE, RECORD, work)
+    (tmp_path / config.PRIMARY_FILE).write_text("work\n", encoding="utf-8")
+
+    assert transfer.main(["--account", "work", "delete"]) == 0
+    assert not work.exists()
+    assert not (tmp_path / config.PRIMARY_FILE).exists()        # primary named it
+    assert transfer.main(["--account", "work", "delete"]) == 1   # already gone
+
+    assert transfer.main(["delete"]) == 0                         # main: credentials only
+    assert not (tmp_path / config.PAIRING_FILE).exists()
+    assert not (tmp_path / config.SDK_TOKEN_FILE).exists()
+    assert (tmp_path / config.DEVICE_FILE).exists()
+    assert transfer.main(["--account", "..", "delete"]) == 1
+    capsys.readouterr()
