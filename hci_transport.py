@@ -13,6 +13,7 @@ import struct
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Callable
 
 from gatt import MG_SERVICE_UUID, SETUP_SERVICE_UUID, AttServer, GattDatabase
@@ -37,6 +38,19 @@ HCI_LE_REMOVE_ADV_SET = 0x203A
 HCI_LE_REMOTE_CONN_PARAM_REPLY = 0x2020
 HCI_LE_REMOTE_CONN_PARAM_NEG_REPLY = 0x2021
 HCI_DISCONNECT = 0x0406
+BCM_DOWNLOAD_MINIDRIVER = 0xFC2E   # Broadcom/Cypress: get ready for a PatchRAM download
+
+# Bluetooth SIG company ids, as HCI Read Local Version reports the manufacturer.
+MANUFACTURERS = {2: "Intel", 10: "CSR/Qualcomm", 15: "Broadcom", 29: "Qualcomm",
+                 70: "MediaTek", 93: "Realtek", 305: "Cypress"}
+# Controllers that run firmware their Windows driver loaded and can lose it on
+# HCI Reset: the reset is skipped for them unless asked for (Intel 8087:0032,
+# 2026-12-13). Every other chip is reset, which clears what the Windows driver
+# left behind (advertising sets, accept list); Broadcom and Realtek keep a
+# loaded patch across HCI Reset (Linux resets right after loading it).
+KEEP_FIRMWARE_MANUFACTURERS = {2}
+# Controllers that take a PatchRAM .hcd file (Broadcom/Cypress; Linux btbcm).
+PATCHRAM_MANUFACTURERS = {15, 305}
 CREDIT_WAIT_S = 2.0
 
 EP_EVENT_IN = 0x81
@@ -133,9 +147,52 @@ def conn_params_valid(i_min: int, i_max: int, latency: int, timeout: int) -> boo
             and timeout * 4 > (1 + latency) * i_max)
 
 
+def is_bluetooth_usb(dev) -> bool:
+    """A USB Bluetooth controller by its class codes (E0/01/01, Core Vol 4 Part B),
+    on the device or on any interface of a composite device."""
+    try:
+        if (dev.bDeviceClass, dev.bDeviceSubClass, dev.bDeviceProtocol) == (0xE0, 0x01, 0x01):
+            return True
+        for cfg in dev:
+            for intf in cfg:
+                if (intf.bInterfaceClass, intf.bInterfaceSubClass,
+                        intf.bInterfaceProtocol) == (0xE0, 0x01, 0x01):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _usb_backend(log: Callable[[str], None]):
+    try:
+        import libusb_package
+        return libusb_package.get_libusb1_backend()
+    except Exception as exc:
+        log(f"libusb-package backend unavailable ({exc}); trying default backend")
+        return None
+
+
+def candidate_adapters(log: Callable[[str], None]) -> list:
+    """(vid, pid, name) to try: the verified adapters first, then every other USB
+    Bluetooth controller libusb can see, so a new chip needs no code change."""
+    out = list(KNOWN_ADAPTERS)
+    try:
+        import usb.core
+        found = usb.core.find(find_all=True, backend=_usb_backend(log)) or []
+        for dev in found:
+            ident = (dev.idVendor, dev.idProduct)
+            if is_bluetooth_usb(dev) and all((v, p) != ident for v, p, _ in out):
+                out.append((*ident, "USB Bluetooth controller (not yet verified)"))
+    except Exception as exc:
+        log(f"could not list USB devices ({exc}); trying the verified adapters only")
+    return out
+
+
 def open_device_auto(log: Callable[[str], None]):
-    """Try known Bluetooth adapters in order; return (dev, vid, pid)."""
-    for vid, pid, name in KNOWN_ADAPTERS:
+    """Open the first Bluetooth controller that answers through WinUSB/libusb;
+    return (dev, vid, pid)."""
+    tried = candidate_adapters(log)
+    for vid, pid, name in tried:
         try:
             dev = open_device(vid, pid, log)
             log(f"auto-detected Bluetooth adapter {vid:04x}:{pid:04x} ({name})")
@@ -143,23 +200,48 @@ def open_device_auto(log: Callable[[str], None]):
         except SystemExit:
             continue
     raise SystemExit(
-        "no known Bluetooth adapter found via WinUSB. Tried: "
-        + ", ".join(f"{v:04x}:{p:04x}" for v, p, _ in KNOWN_ADAPTERS)
+        "no Bluetooth adapter found via WinUSB. Tried: "
+        + ", ".join(f"{v:04x}:{p:04x}" for v, p, _ in tried)
         + ". Check Zadig WinUSB driver, or pass --vid/--pid explicitly "
           "(Device Manager > Bluetooth > Properties > Details > Hardware Ids).")
+
+
+def find_patch(vid: int, pid: int, folders: list) -> Path | None:
+    """A PatchRAM file for this adapter in ``folders``: any *.hcd whose name holds
+    VID-PID (BCM20702A1-05ac-828d.hcd, as Linux firmware packages name them)."""
+    tag = f"{vid:04x}-{pid:04x}"
+    for folder in folders:
+        try:
+            for path in sorted(Path(folder).glob("*")):
+                if path.suffix.lower() == ".hcd" and tag in path.name.lower():
+                    return path
+        except OSError:
+            continue
+    return None
+
+
+def parse_hcd(data: bytes) -> list:
+    """An .hcd file as its HCI commands: [(opcode, params)]."""
+    records, i = [], 0
+    while i < len(data):
+        if i + 3 > len(data):
+            raise ValueError("truncated .hcd record header")
+        opcode, length = struct.unpack_from("<HB", data, i)
+        i += 3
+        if i + length > len(data):
+            raise ValueError("truncated .hcd record")
+        records.append((opcode, bytes(data[i:i + length])))
+        i += length
+    if not records:
+        raise ValueError("empty .hcd file")
+    return records
 
 
 def open_device(vid: int, pid: int, log: Callable[[str], None]):
     import usb.core
     import usb.util
 
-    backend = None
-    try:
-        import libusb_package
-        backend = libusb_package.get_libusb1_backend()
-    except Exception as exc:
-        log(f"libusb-package backend unavailable ({exc}); trying default backend")
-    dev = usb.core.find(idVendor=vid, idProduct=pid, backend=backend)
+    dev = usb.core.find(idVendor=vid, idProduct=pid, backend=_usb_backend(log))
     if dev is None:
         raise SystemExit(
             f"adapter {vid:04x}:{pid:04x} not found. Check: plugged in? "
@@ -245,10 +327,14 @@ class HciTransport:
     # length, PHY) are BT4.2+/5 and CSR8510 rejects them with 0x12.
     LE_EVENT_MASK_BT40 = bytes([0x1F, 0, 0, 0, 0, 0, 0, 0])
 
-    def start(self, *, no_reset: bool) -> str:
-        """Init controller, return BD address string 'aa:bb:..' lowercase."""
+    def start(self, *, no_reset: bool | None = None, patch: Path | None = None) -> str:
+        """Init controller, return BD address string 'aa:bb:..' lowercase.
+
+        ``no_reset`` None decides by the chip's manufacturer (Read Local Version,
+        KEEP_FIRMWARE_MANUFACTURERS). ``patch``: a PatchRAM .hcd loaded first on a
+        Broadcom/Cypress chip, then the chip is reset to run it."""
         try:
-            return self._start(no_reset=no_reset)
+            return self._start(no_reset=no_reset, patch=patch)
         except BaseException:
             # Reader threads must not spam read errors after a failed
             # start (CSR8510 LE Set Event Mask 0x12, 2026-12-13); the
@@ -258,11 +344,51 @@ class HciTransport:
             self._release()
             raise
 
-    def _start(self, *, no_reset: bool) -> str:
+    def manufacturer(self) -> int:
+        """The controller's manufacturer id (Read Local Version), without a reset."""
+        ret = self.cmd_checked(HCI_READ_LOCAL_VERSION, what="Read Local Version")
+        return struct.unpack_from("<H", ret, 5)[0]
+
+    def load_patchram(self, path: Path) -> None:
+        """Broadcom PatchRAM download, as Linux btbcm does it: Download Minidriver,
+        every record of the .hcd (the last one launches it), wait, then reset."""
+        records = parse_hcd(Path(path).read_bytes())
+        self.log(f"loading firmware patch {Path(path).name} ({len(records)} records)")
+        self.cmd_checked(BCM_DOWNLOAD_MINIDRIVER, what="Download Minidriver")
+        time.sleep(0.05)
+        for opcode, params in records:
+            ret = self.cmd(opcode, params)
+            status = ret[0] if ret else 0xFF
+            if status != 0:
+                raise RuntimeError(f"firmware patch record 0x{opcode:04X} failed "
+                                   f"(HCI status 0x{status:02X})")
+        time.sleep(0.25)
+        self.cmd_checked(HCI_RESET, what="HCI Reset (run the patch)")
+        time.sleep(0.2)
+
+    def _start(self, *, no_reset: bool | None, patch: Path | None = None) -> str:
         threading.Thread(target=self._event_loop, daemon=True).start()
         threading.Thread(target=self._acl_loop, daemon=True).start()
-        if no_reset:
-            self.log("skipping HCI Reset (--no-reset)")
+        maker = None
+        if no_reset is None or patch is not None:
+            maker = self.manufacturer()
+            self.log(f"controller made by {MANUFACTURERS.get(maker, f'company {maker}')}")
+        patched = False
+        if patch is not None:
+            if maker in PATCHRAM_MANUFACTURERS:
+                self.load_patchram(patch)
+                patched = True
+            else:
+                self.log(f"ignoring {Path(patch).name}: .hcd patches are for Broadcom/Cypress chips")
+        if no_reset is None:
+            no_reset = maker in KEEP_FIRMWARE_MANUFACTURERS
+            if no_reset:
+                self.log("this chip keeps driver-loaded firmware: skipping HCI Reset "
+                         "(--reset forces one)")
+        if patched:
+            pass                    # load_patchram already reset the chip
+        elif no_reset:
+            self.log("skipping HCI Reset")
         else:
             self.cmd_checked(HCI_RESET, what="HCI Reset")
             time.sleep(0.2)

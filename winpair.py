@@ -28,7 +28,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gatt import MG_CONTROL_UUID, build_database          # noqa: E402
-from hci_transport import HciTransport, TcpHciDevice, open_device, open_device_auto  # noqa: E402
+from hci_transport import (HciTransport, TcpHciDevice, find_patch, open_device,  # noqa: E402
+                           open_device_auto)
 from token_wizard import ensure_sdk_token       # noqa: E402
 from musegadget import __version__, config, identity, network, provision  # noqa: E402
 from musegadget.ble_setup import SetupController  # noqa: E402
@@ -110,13 +111,21 @@ def parse_host_port(text: str) -> tuple[str, int] | None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--vid", default="", help="USB vendor id hex; empty = auto-detect known adapters")
+    ap.add_argument("--vid", default="", help="USB vendor id hex; empty = auto-detect "
+                    "(verified adapters first, then any USB Bluetooth controller)")
     ap.add_argument("--pid", default="", help="USB product id hex; empty = auto-detect")
     ap.add_argument("--hci", type=int, default=-1,
                     help="Linux: adapter index (hci0 = 0); default the first one not busy")
     ap.add_argument("--no-reset", action="store_true",
-                    help="skip HCI Reset (default on Windows for Intel chips, which keep "
-                         "driver-loaded firmware; Linux resets unless this is given)")
+                    help="skip HCI Reset (on Windows the default follows the chip's maker: "
+                         "Intel keeps driver-loaded firmware and is not reset; Linux resets "
+                         "unless this is given)")
+    ap.add_argument("--reset", action="store_true",
+                    help="Windows: send HCI Reset whatever the chip's maker")
+    ap.add_argument("--hcd", default="",
+                    help="Broadcom/Cypress PatchRAM firmware (.hcd) to load before pairing "
+                         "(default: a *VID-PID*.hcd in the firmware folder next to this "
+                         "script or in the state dir)")
     ap.add_argument("--state-dir", default="",
                     help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin, "
                          "/var/lib/muse-gadget on Linux, or $MUSEGADGET_STATE_DIR)")
@@ -243,17 +252,28 @@ def main(argv: list[str] | None = None) -> int:
         if usb_id:
             dev = open_device(*usb_id, log)
             log(f"opened {args.vid}:{args.pid}")
-            _vid = usb_id[0]
+            _vid, _pid = usb_id
         else:
             dev, _vid, _pid = open_device_auto(log)
-        if _vid == 0x8087 and not args.no_reset:
-            # Intel chips keep driver-loaded firmware; HCI Reset can
-            # drop the patch. Default to no-reset so double-click
-            # pairing works without knowing this flag.
-            args.no_reset = True
-            log("Intel adapter: defaulting to --no-reset")
+        # Any chip works without a code change: whether to reset follows its maker
+        # (HciTransport.start), and a firmware patch is picked up by file name.
+        if args.no_reset:
+            reset_choice = True
+        elif args.reset:
+            reset_choice = False
+        else:
+            reset_choice = None
+        if args.hcd:
+            patch = Path(args.hcd)
+        else:
+            patch = find_patch(_vid, _pid, [HERE / "firmware", config.state_dir() / "firmware"])
+        if patch is not None:
+            log(f"firmware patch for {_vid:04x}:{_pid:04x}: {patch}")
     transport = HciTransport(dev, log)
-    bd_addr = transport.start(no_reset=args.no_reset)
+    if bridge or (os.name != "nt" and not usb_id):
+        bd_addr = transport.start(no_reset=args.no_reset)
+    else:
+        bd_addr = transport.start(no_reset=reset_choice, patch=patch)
 
     linux = args.profile == "linux"
     adv_mode = args.adv_mode or ("setup" if linux else "rotate")
