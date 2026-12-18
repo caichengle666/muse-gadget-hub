@@ -149,6 +149,12 @@ def ui_act(params: dict) -> dict:
         result["note"] = note
     if action in ("click", "type", "set_value"):
         _unstick(result)
+        center = entry.get("center") or {}
+        if center.get("x") is not None:
+            try:                    # the window being worked on, for input.keyboard's check
+                winmgr.remember_target(winmgr.window_at(center["x"], center["y"]))
+            except Exception:
+                pass
     if action == "click":
         result["method"] = _click(element, props, params)
     elif action == "invoke":

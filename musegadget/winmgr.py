@@ -35,7 +35,10 @@ SPECS = {
             "action": {"type": "string", "description": "focus/minimize/maximize/restore/close/move/topmost/untopmost."},
         },
         "optional": {
-            "title": {"type": "string", "description": "Window title substring (case-insensitive)."},
+            "title": {"type": "string", "description": "Window title substring (case-insensitive); "
+                      "when no title contains it, the program's exe name (telegram = Telegram.exe)."},
+            "exe": {"type": "string", "description": "Program exe name (Telegram.exe or telegram); "
+                    "with title, the window of that program whose title contains it."},
             "hwnd": {"type": "integer", "description": "Exact window handle, e.g. from ui.windows."},
             "x": {"type": "integer", "description": "move: new left edge."},
             "y": {"type": "integer", "description": "move: new top edge."},
@@ -65,12 +68,27 @@ def as_hwnd(value) -> int | None:
     return None
 
 
-def match_windows(windows: list[dict], title=None, hwnd=None) -> list[dict]:
-    """Windows matching an exact hwnd, else a title substring; foreground first.
+def _exe_stem(exe: str) -> str:
+    name = (exe or "").strip().lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def match_windows(windows: list[dict], title=None, hwnd=None, exe=None) -> list[dict]:
+    """Windows matching an exact hwnd, else an exe name, else a title substring; foreground first.
 
     A title that is all digits is taken as an hwnd, so callers can pass
-    the hwnd from ui.windows anywhere a title goes.
+    the hwnd from ui.windows anywhere a title goes. A title no window title
+    contains also matches the program's exe name (Telegram's window is titled
+    after the chat, its exe is Telegram.exe), so every ``window`` parameter
+    takes either.
     """
+    if exe:
+        stem = _exe_stem(str(exe))
+        found = [w for w in windows if _exe_stem(w.get("exe", "")) == stem]
+        if title and isinstance(title, str) and title.strip():
+            needle = title.strip().lower()
+            found = [w for w in found if needle in w["title"].lower()]
+        return sorted(found, key=lambda w: not w["foreground"])
     hwnd = hwnd or as_hwnd(title)
     if hwnd:
         try:
@@ -82,6 +100,9 @@ def match_windows(windows: list[dict], title=None, hwnd=None) -> list[dict]:
         raise WindowError("give title or hwnd")
     needle = title.strip().lower()
     found = [w for w in windows if needle in w["title"].lower()]
+    if not found:
+        stem = _exe_stem(needle)
+        found = [w for w in windows if _exe_stem(w.get("exe", "")) == stem]
     return sorted(found, key=lambda w: not w["foreground"])
 
 
@@ -339,17 +360,73 @@ def _attached(ctypes, user32, hwnd) -> None:
 FOCUS_ATTEMPTS = (_plain, _after_alt, _attached)
 
 
-def find_windows(title=None, hwnd=None) -> list[dict]:
-    return match_windows(list_windows(), title, hwnd)
+def find_windows(title=None, hwnd=None, exe=None) -> list[dict]:
+    return match_windows(list_windows(), title, hwnd, exe)
 
 
 def find_window(params: dict) -> dict:
     title = params.get("title") or params.get("window") or params.get("name")
-    found = find_windows(title, params.get("hwnd"))
+    found = find_windows(title, params.get("hwnd"), params.get("exe"))
     if not found:
-        what = f"hwnd {params['hwnd']}" if params.get("hwnd") else f"title containing {title!r}"
+        if params.get("hwnd"):
+            what = f"hwnd {params['hwnd']}"
+        elif params.get("exe"):
+            what = f"exe {params['exe']!r}" + (f" and title containing {title!r}" if title else "")
+        else:
+            what = f"title or exe containing {title!r}"
         raise WindowError(f"no visible window with {what}")
     return found[0]
+
+
+# The window the controller last acted on (focused, clicked into, or named as a
+# command's window): input.keyboard checks it is still in front before typing, so
+# text never lands in a window that popped up or took focus meanwhile.
+_last_target: dict = {}
+
+
+def remember_target(hwnd: int) -> None:
+    """Record ``hwnd``'s top-level window as the one being worked on."""
+    try:
+        root = root_window(int(hwnd)) if hwnd else 0
+        info = describe(root) if root else None
+    except Exception:
+        return
+    if info:
+        _last_target.clear()
+        _last_target.update({"hwnd": info["hwnd"], "title": info["title"], "exe": info.get("exe", "")})
+
+
+def window_at(x: int, y: int) -> int:
+    """The top-level window under a screen point (0 when none)."""
+    ctypes, wintypes, user32 = _user32()
+    user32.WindowFromPoint.restype = wintypes.HWND
+    hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0
+    return root_window(hwnd) if hwnd else 0
+
+
+def foreground_info() -> dict | None:
+    _ctypes, _wintypes, user32 = _user32()
+    hwnd = user32.GetForegroundWindow()
+    return describe(root_window(hwnd)) if hwnd else None
+
+
+def check_typing_target(window=None) -> dict | None:
+    """Before typing: WindowError unless ``window`` (or, without it, the window last
+    acted on) is the foreground one. Returns the foreground window's description."""
+    if window:
+        check_in_front(window)
+        remember_target(find_window({"title": window})["hwnd"])
+        return foreground_info()
+    now = foreground_info()
+    target = dict(_last_target)
+    if (target and now and target["hwnd"] != now["hwnd"] and is_window(target["hwnd"])
+            and not (now.get("exe") and now.get("exe") == target.get("exe"))):
+        # Another window of the same program (its dialog, a second window) is fine.
+        raise WindowError(
+            f"the window in front is {now['title']!r} ({now.get('exe') or '?'}), not "
+            f"{target['title']!r} that was being worked on; bring it to front "
+            "(ui.window action=focus), pass window=..., or check_foreground=false to type anyway")
+    return now
 
 
 def wait_closed(hwnd: int, pid: int, seconds: float = 3.0) -> tuple[bool, dict | None]:
@@ -372,7 +449,10 @@ def ui_window(params: dict) -> dict:
     ctypes, wintypes, user32 = _user32()
     hwnd = window["hwnd"]
     if action == "focus":
-        return {"window": focus(window), "action": action}
+        result = focus(window)
+        if result.get("foreground"):
+            remember_target(hwnd)
+        return {"window": result, "action": action}
     if action in STATES:
         user32.ShowWindow(hwnd, STATES[action])
     elif action == "close":

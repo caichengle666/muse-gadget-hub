@@ -117,7 +117,9 @@ class Runtime:
                     return
                 time.sleep(min(left, 0.05))
 
-        def call(command, params=None, **kwargs):
+        # Positional-only: a command's own `command`/`params` (system.run command=...)
+        # goes through **kwargs instead of clashing with call's parameters.
+        def call(command, params=None, /, **kwargs):
             check()
             result = self._call_command(str(command), {**(params or {}), **kwargs})
             if not result.get("ok"):

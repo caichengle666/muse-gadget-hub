@@ -169,11 +169,15 @@ WINDOWS_SPECS = {
         },
     },
     "input.keyboard": {
-        "description": "Raw keyboard via SendInput to the focused window: type text (any language), or press a key combo such as ctrl+s, alt+f4, win+r, enter.",
+        "description": "Raw keyboard via SendInput to the focused window: type text (any language), or press a key combo such as ctrl+s, alt+f4, win+r, enter. Returns the foreground window it went to.",
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
             "keys": {"type": "string", "description": "Key combo, +-separated."},
+            "window": {"type": "string", "description": "Type only if this window (title, exe or hwnd) is in front."},
+            "check_foreground": {"type": "boolean", "description": (
+                "Default true: refuse to type when the window in front is not the one last focused "
+                "or clicked into (a popup took focus). false to type into whatever is focused.")},
         },
     },
 }

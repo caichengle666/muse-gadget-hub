@@ -252,6 +252,12 @@ def mouse(params: dict) -> dict:
                clicks=params.get("clicks") or 1, dx=params.get("dx") or 0,
                dy=params.get("dy") or 0, end_x=end_x, end_y=end_y)
     result = {"action": action, "x": x, "y": y}
+    if action in CLICKS + ("down",) and x is not None:
+        try:
+            from musegadget import winmgr
+            winmgr.remember_target(winmgr.window_at(x, y))
+        except Exception:
+            pass
     if released:
         result["released_modifiers"] = released
     if end_x is not None:
@@ -299,6 +305,17 @@ def keyboard(params: dict) -> dict:
     if text and len(text) > uia.MAX_TEXT_CHARS:
         raise InputError(f"text too long (max {uia.MAX_TEXT_CHARS} chars)")
     result = {}
+    # Combos that switch or open windows on purpose (win+r, alt+tab) need no check;
+    # the window they bring up becomes the one being worked on.
+    switching = bool(combo) and not text and _switches_windows(combo)
+    if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
+        from musegadget import winmgr
+        try:
+            front = winmgr.check_typing_target(params.get("window"))
+        except winmgr.WindowError as exc:
+            raise InputError(f"nothing typed: {exc}") from None
+        if front:
+            result["foreground"] = {"title": front["title"], "exe": front.get("exe", "")}
     try:
         released = uia.release_modifiers()
         if released:
@@ -311,7 +328,22 @@ def keyboard(params: dict) -> dict:
             result["pressed"] = combo
     except uia.UiaError as exc:
         raise InputError(str(exc))
+    if switching:
+        time.sleep(0.4)
+        try:
+            from musegadget import winmgr
+            front = winmgr.foreground_info()
+            if front:
+                winmgr.remember_target(front["hwnd"])
+                result["foreground"] = {"title": front["title"], "exe": front.get("exe", "")}
+        except Exception:
+            pass
     return result
+
+
+def _switches_windows(combo: str) -> bool:
+    keys = {k.strip().lower() for k in str(combo).split("+")}
+    return bool(keys & {"win", "lwin", "rwin", "windows", "meta", "super"}) or {"alt", "tab"} <= keys
 
 
 def cursor(params: dict) -> dict:

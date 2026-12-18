@@ -99,7 +99,8 @@ SPECS = {
             "ref (a number ui.act takes), name, control_type, automation_id, class, rect, center, enabled, the "
             "ui.act actions it supports, and toggle/value state where it has one. The window's open "
             "menus, dropdowns and dialogs come as popups. Scroll bars, tooltips, separators and "
-            "empty layout wrappers are left out (pruned counts them). A Chrome/Edge/Electron "
+            "empty layout wrappers are left out (pruned counts them). The elements are in tree; "
+            "node_count is how many (nodes: the same count, old name, going away). A Chrome/Edge/Electron "
             "tree that looks empty needs the app started with --force-renderer-accessibility; "
             "Java apps need `jabswitch -enable`; games and canvases have no tree."
         ),
@@ -1233,7 +1234,9 @@ def ui_tree(params: dict) -> dict:
                 continue            # closed while we looked
         if popups:
             out["popups"] = popups
-    out.update({"tree": tree, "nodes": count[0], "truncated": truncated[0]})
+    # node_count is the number of elements in tree; "nodes" is the same number under its
+    # old name, kept for one version (it read like a list of nodes).
+    out.update({"tree": tree, "node_count": count[0], "nodes": count[0], "truncated": truncated[0]})
     if skipped[0]:
         out["pruned"] = skipped[0]
     return out

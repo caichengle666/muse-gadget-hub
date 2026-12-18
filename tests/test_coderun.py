@@ -96,3 +96,10 @@ def test_marks_pick_and_draw():
     assert legend == [{"ref": 1, "name": "n1", "control_type": "Button"},
                       {"ref": 3, "name": "n3", "control_type": "Pane"}]
     assert image.getpixel((40, 50)) == marks.COLOR      # left edge of ref 1's box
+
+
+def test_call_passes_a_commands_own_command_parameter():
+    """system.run takes `command`; it must not clash with call()'s first argument."""
+    rt, calls = runtime()
+    out = rt.run({"code": "call('system.run', command='dir', params='x')['echo']"})
+    assert out["value"] == {"command": "dir", "params": "x"} and calls[0][0] == "system.run"
