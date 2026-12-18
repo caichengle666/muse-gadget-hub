@@ -15,3 +15,30 @@
 """Linux Device SDK."""
 
 __version__ = "0.2.6"
+
+
+def build_info() -> dict:
+    """The commit this copy was built from: build.json in a release zip, else the
+    git checkout it runs from, else {} (device.health "build")."""
+    import json
+    import os
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(here, "build.json"), encoding="utf-8") as f:
+            info = json.load(f)
+        if isinstance(info, dict):
+            return info
+    except (OSError, ValueError):
+        pass
+    root = os.path.dirname(here)
+    if os.path.isdir(os.path.join(root, ".git")):
+        try:
+            commit = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=root,
+                                    capture_output=True, text=True, timeout=5,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if commit.returncode == 0 and commit.stdout.strip():
+                return {"commit": commit.stdout.strip(), "source": "git checkout"}
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {}

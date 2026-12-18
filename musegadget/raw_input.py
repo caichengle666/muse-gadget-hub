@@ -247,11 +247,21 @@ def mouse(params: dict) -> dict:
             # dx/dy are screen-pixel offsets for drag.
             end_x = x + int(params.get("dx") or 0)
             end_y = y + int(params.get("dy") or 0)
+    result_extra = {}
+    guarded = action in CLICKS + ("drag", "down") and x is not None
+    if guarded and (params.get("check_foreground", True) is not False or params.get("window")):
+        from musegadget import winmgr
+        try:
+            under = winmgr.check_click_target(x, y, params.get("window"))
+        except winmgr.WindowError as exc:
+            raise InputError(f"nothing clicked: {exc}") from None
+        if under:
+            result_extra["window"] = {"title": under["title"], "exe": under.get("exe", "")}
     released = _release_modifiers() if action in CLICKS + ("drag", "down") else []
     send_mouse(action, x, y, paced=True, button=(params.get("button") or "left").lower(),
                clicks=params.get("clicks") or 1, dx=params.get("dx") or 0,
                dy=params.get("dy") or 0, end_x=end_x, end_y=end_y)
-    result = {"action": action, "x": x, "y": y}
+    result = {"action": action, "x": x, "y": y, **result_extra}
     if action in CLICKS + ("down",) and x is not None:
         try:
             from musegadget import winmgr

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -53,13 +54,31 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def write_zip(target: Path, files: list[tuple[str, Path]]) -> None:
+BUILD_FILE = "musegadget/build.json"
+
+
+def build_info() -> bytes:
+    """Which commit a package was built from, so the same version number rebuilt
+    can be told apart (device.health "build"). The commit's own date keeps zips
+    reproducible."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True,
+                              text=True).stdout.strip()
+    try:
+        info = {"commit": git("rev-parse", "--short=12", "HEAD"),
+                "date": git("show", "-s", "--format=%cI", "HEAD")}
+    except (OSError, subprocess.CalledProcessError):
+        info = {"commit": "unknown"}
+    return (json.dumps(info, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def write_zip(target: Path, files: list[tuple[str, "Path | bytes"]]) -> None:
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for name, path in sorted(files):
+        for name, path in sorted(files, key=lambda item: item[0]):
             info = zipfile.ZipInfo(name, FIXED_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = (0o755 if name.endswith((".sh", ".exe")) else 0o644) << 16
-            z.writestr(info, path.read_bytes())
+            z.writestr(info, path if isinstance(path, bytes) else path.read_bytes())
 
 
 def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool) -> dict:
@@ -78,6 +97,9 @@ def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool)
     if zadig is not None:
         windows.append(("zadig.exe", zadig))
     linux = [(n, ROOT / n) for n in names if not WINDOWS_ONLY.search(n) and not n.startswith("examples/guard.ps1")]
+    stamp = build_info()
+    windows.append((BUILD_FILE, stamp))
+    linux.append((BUILD_FILE, stamp))
     result = {}
     for asset, files in (("muse-gadget-windows.zip", windows), ("muse-gadget-linux.zip", linux)):
         target = out / asset

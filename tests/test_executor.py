@@ -201,3 +201,21 @@ def test_system_run_code_page_on_chinese_windows():
     assert executor.decode_output(gbk, 936) == "猪毛pc\n✓ ok\n"
     out, cut = clip_output("猪毛pc\r\n".encode("gbk"), code_page=936)
     assert out == "猪毛pc\n" and not cut
+
+
+@pytest.mark.parametrize("flags", [(True, False, False), (False, True, False),
+                                   (False, False, True), (False, False, False)])
+def test_every_listed_command_is_answered(flags):
+    """device.guide was listed but 'unsupported' through code.run (2026-12-18)."""
+    windows, desktop, android = flags
+    e = Executor(windows=windows, desktop=desktop, android=android)
+    special = {"system.run", "device.health", "code.run", "device.guide"} | executor._FILE_OPS
+    assert [n for n in e.builtins if n not in e._handlers and n not in special] == []
+
+
+def test_device_guide_through_code_run(monkeypatch):
+    e = Executor(windows=False, desktop=False, android=False)
+    out = e.run("code.run", {"code": "call('device.guide')['format']"})
+    assert out["payload"]["value"] == "markdown"
+    health = e.run("device.health", {})["payload"]
+    assert "build" in health

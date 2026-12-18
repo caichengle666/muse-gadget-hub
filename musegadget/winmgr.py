@@ -441,6 +441,39 @@ def foreground_info() -> dict | None:
     return describe(root_window(hwnd)) if hwnd else None
 
 
+def _same_program(a: dict | None, b: dict | None) -> bool:
+    return bool(a and b and (a["hwnd"] == b["hwnd"] or (a.get("exe") and a.get("exe") == b.get("exe"))))
+
+
+def check_click_target(x: int, y: int, window=None) -> dict | None:
+    """Before clicking at (x, y): WindowError when ``window`` is given and another
+    program's window is at that point, or, without it, when another program's window
+    now covers the window being worked on right where the click would land (a popup or
+    toast over the spot read from a screenshot). Clicking outside that window (the
+    taskbar, another program) is never stopped. The window under the point, described."""
+    try:
+        under_hwnd = window_at(x, y)
+        under = describe(under_hwnd) if under_hwnd else None
+    except Exception:           # cannot look (no desktop): no check rather than no click
+        if window:
+            raise
+        return None
+    if window:
+        wanted = find_window({"title": window})
+        if not _same_program(under, wanted):
+            raise WindowError(f"at ({x}, {y}) is {under['title'] if under else 'no window'!r}, "
+                              f"not {wanted['title']!r}")
+        return under
+    target = describe(_last_target["hwnd"]) if _last_target.get("hwnd") else None
+    if target and under and not _same_program(under, target) and target.get("state") != "minimized":
+        box = target.get("rect") or {}
+        if box and box["left"] <= x < box["right"] and box["top"] <= y < box["bottom"]:
+            raise WindowError(
+                f"{under['title']!r} ({under.get('exe') or '?'}) covers {target['title']!r} at "
+                f"({x}, {y}); close or move it, or pass window=... / check_foreground=false to click anyway")
+    return under
+
+
 def check_typing_target(window=None) -> dict | None:
     """Before typing: WindowError unless ``window`` (or, without it, the window last
     acted on) is the foreground one. Returns the foreground window's description."""
@@ -450,8 +483,7 @@ def check_typing_target(window=None) -> dict | None:
         return foreground_info()
     now = foreground_info()
     target = dict(_last_target)
-    if (target and now and target["hwnd"] != now["hwnd"] and is_window(target["hwnd"])
-            and not (now.get("exe") and now.get("exe") == target.get("exe"))):
+    if target and now and not _same_program(now, target) and is_window(target["hwnd"]):
         # Another window of the same program (its dialog, a second window) is fine.
         raise WindowError(
             f"the window in front is {now['title']!r} ({now.get('exe') or '?'}), not "

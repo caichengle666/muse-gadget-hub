@@ -334,3 +334,22 @@ def test_cache_request_brings_every_shown_property(monkeypatch):
     assert element.TreeScope == 1 and children.TreeScope == 3
     for key in ("cache_element", "cache_children"):
         monkeypatch.delattr(uia._local, key, raising=False)
+
+
+def test_find_nothing_says_whether_the_window_has_a_tree(monkeypatch, table):
+    """ui.find returned only [] for Telegram (2026-12-18): say no_tree vs not_found."""
+    from musegadget import winmgr
+    root = El("Telegram", (9, 1), ctype=50032)
+    root.children = [El("", (9, 2))]
+    monkeypatch.setattr(uia, "_root_for", lambda params: (root, 77))
+    monkeypatch.setattr(uia, "_window_hwnd", lambda params: 77)
+    monkeypatch.setattr(uia.surfaces, "self_drawn", lambda hwnd: "")
+    monkeypatch.setattr(uia, "_find_elements", lambda *a, **k: [])
+    monkeypatch.setattr(winmgr, "root_window", lambda h: h)
+    monkeypatch.setattr(winmgr, "describe", lambda h: {"hwnd": h, "title": "龙王群", "exe": "Telegram.exe"})
+    out = uia.ui_find({"name": "发送"})
+    assert out["count"] == 0 and out["reason"] == "no_tree" and "screen.ocr" in out["hint"]
+    assert out["window"]["exe"] == "Telegram.exe"
+    root.children = [El(f"项{i}", (9, 10 + i)) for i in range(8)]
+    out = uia.ui_find({"name": "发送"})
+    assert out["reason"] == "not_found" and out["elements"] == 8

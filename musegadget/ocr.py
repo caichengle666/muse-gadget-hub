@@ -57,6 +57,9 @@ SPECS = {
                 "Only lines containing this text (case- and space-insensitive). With no exact hit, "
                 "near misses come back (fuzzy, read_as, edits): OCR misreads like 接囗 for 接口.")},
             "fuzzy": {"type": "boolean", "description": "false: exact matches only. Default true."},
+            "cache": {"type": "boolean", "description": (
+                "Default true: an area whose pixels have not changed since a recent read is "
+                "answered from memory (cached=true, no 0.5 s recognition). false: always recognize.")},
             "language": {"type": "string", "description": "BCP-47 tag such as zh-Hans-CN or en-US. Default: the user's languages."},
             "words": {"type": "boolean", "description": "Also return each word's rect. Default false."},
             "zoom": {"type": "number", "description": "Enlarge before reading, 0.5-4. Default 2 for areas up to 1 Mpx, else 1."},
@@ -469,6 +472,38 @@ def zoom_param(value) -> float | None:
     return zoom
 
 
+CACHE_SIZE = 8
+_cache: "collections.OrderedDict" = None      # (pixels hash, how) -> (lines, rect, language)
+_cache_lock = threading.Lock()
+
+
+def _cached_read(key, compute):
+    """Recognition is ~0.5 s for a screen; the same pixels read the same way give the
+    same lines, so a repeat (a wait loop, a second find on an unchanged screen) is
+    answered from memory. (lines, rect, language, from_cache)."""
+    import collections
+    import copy
+    global _cache
+    with _cache_lock:
+        if _cache is None:
+            _cache = collections.OrderedDict()
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+            return (*copy.deepcopy(hit), True)
+    value = compute()
+    with _cache_lock:
+        _cache[key] = copy.deepcopy(value)
+        while len(_cache) > CACHE_SIZE:
+            _cache.popitem(last=False)
+    return (*value, False)
+
+
+def pixels_key(image) -> str:
+    import hashlib
+    return hashlib.blake2b(image.tobytes(), digest_size=16).hexdigest() + f"{image.size}{image.mode}"
+
+
 def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dict, str]:
     """OCR the screen area the params name; (lines, rect, language)."""
     zoom = zoom_param(params.get("zoom"))
@@ -488,6 +523,17 @@ def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dic
     if timing is not None:
         timing["capture_ms"] = int((time.perf_counter() - started) * 1000)
     language = params.get("language") or None
+    if params.get("cache", True) is False:
+        return _recognize_area(image, rect, language, zoom, degrees, vertical)
+    key = (pixels_key(image), tuple(sorted(rect.items())), language, zoom, degrees, vertical)
+    lines, rect, used, hit = _cached_read(
+        key, lambda: _recognize_area(image, rect, language, zoom, degrees, vertical))
+    if timing is not None and hit:
+        timing["cached"] = True
+    return lines, rect, used
+
+
+def _recognize_area(image, rect, language, zoom, degrees, vertical):
     if vertical:
         import numpy
         try:

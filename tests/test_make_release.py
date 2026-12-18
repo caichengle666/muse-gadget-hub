@@ -24,6 +24,10 @@ def test_zips_split_by_platform(tmp_path):
     assert "Muse-Gadget-Gui.exe" in win and "Muse-Gadget.ps1" in win and "muse-gadget.sh" not in win
     assert "muse-gadget.sh" in lin
     assert not any(n.lower().endswith((".ps1", ".bat", ".exe")) for n in lin)
+    import json
+    stamp = json.loads(zipfile.ZipFile(tmp_path / "dist" / "muse-gadget-windows.zip")
+                       .read("musegadget/build.json"))
+    assert len(stamp["commit"]) == 12 and stamp["date"]      # rebuilds of one version differ here
 
 
 def test_version_matches_package():

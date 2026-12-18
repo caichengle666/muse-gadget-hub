@@ -304,7 +304,31 @@ def _grab_background(params: dict):
     return image, rect, "printwindow" + (" (black)" if note else ""), None
 
 
+KEEP_CAPTURES = 20
+
+
+def capture_path(folder=None, now=None, keep: int = KEEP_CAPTURES) -> str:
+    """A fresh file in the state dir's captures folder, keeping the newest ``keep``."""
+    import datetime
+    from musegadget import config
+    folder = folder or os.path.join(str(config.state_dir()), "captures")
+    os.makedirs(folder, exist_ok=True)
+    old = sorted(f for f in os.listdir(folder) if f.startswith("capture-") and f.endswith(".jpg"))
+    for name in old[:max(0, len(old) - keep + 1)]:
+        try:
+            os.remove(os.path.join(folder, name))
+        except OSError:
+            pass
+    stamp = (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    return os.path.join(folder, f"capture-{stamp}.jpg")
+
+
 def capture(params: dict) -> dict:
+    if params.get("inline") is False and not params.get("save_path"):
+        # Not the picture itself: saved on the PC, its path and size come back
+        # (file.read image=true shows it later). The grid stays on unless turned off.
+        params = {**params, "save_path": capture_path(),
+                  "grid": params.get("grid", True)}
     _monitor, max_width, quality, max_bytes = clamp_params(params)
     image, rect, backend, monitor = grab_image(params)
     legend, marks_note = None, ""

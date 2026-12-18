@@ -10,3 +10,4 @@ dist/
 .pytest_cache/
 *.res
 /Muse-Gadget-Gui.exe
+musegadget/build.json

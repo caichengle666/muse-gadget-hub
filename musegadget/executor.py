@@ -147,6 +147,9 @@ WINDOWS_SPECS = {
             "max_width": {"type": "integer", "description": "Max image width. Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "save_path": {"type": "string", "description": "Save the JPEG on the PC at this absolute path and return the path instead of the image."},
+            "inline": {"type": "boolean", "description": (
+                "false: do not return the picture; save it in the state dir's captures folder (the "
+                "newest 20 are kept) and return saved (its path), size and grid. Default true.")},
             "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
             "grid": grid.SPEC,
             "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},
@@ -174,6 +177,10 @@ WINDOWS_SPECS = {
             "scale": {"type": "number", "description": "screen.capture scale, if x/y are image pixels."},
             "origin_x": {"type": "integer", "description": "screen.capture origin.x."},
             "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
+            "window": {"type": "string", "description": "Click only if this window (title, exe or hwnd) is at the point."},
+            "check_foreground": {"type": "boolean", "description": (
+                "Default true: refuse a click that would land on another program's window covering "
+                "the window last focused or clicked into. false to click anyway.")},
         },
     },
     "input.keyboard": {
@@ -436,6 +443,10 @@ class Executor:
                 result = self.file_op(command.split(".")[1], params)
             elif command == "device.health":
                 result = ok(device_health(self.windows, self.android))
+            elif command == device_guide.COMMAND:
+                # The link answers it before it reaches here; code.run's call() does not
+                # go through the link, so the executor answers it too.
+                result = ok(guide_payload(self.windows, self.android))
             elif command == "code.run":
                 try:
                     result = ok(self.code.run(dict(params)))
@@ -659,10 +670,24 @@ def is_elevated() -> bool | None:
         return None
 
 
+def guide_payload(windows: bool, android: bool) -> dict:
+    """device.guide as the link returns it: the guide plus this device's live state."""
+    payload = device_guide.payload(device_guide.default_guide())
+    if windows or android:
+        try:
+            from musegadget import capabilities
+            payload["capabilities"] = capabilities.read()
+        except Exception as exc:        # never fails the guide
+            log.warning("device.guide capabilities unavailable: %s", type(exc).__name__)
+    return payload
+
+
 def device_health(windows: bool | None = None, android: bool = False) -> dict:
     windows = host.WINDOWS if windows is None else windows
+    from musegadget import build_info
     health: dict = {
         "version": __version__,
+        "build": build_info(),
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
         "user": (os.environ.get("USERNAME") or os.environ.get("USER")

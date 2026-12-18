@@ -125,7 +125,8 @@ SPECS = {
             "action at any depth (web pages included); same fields as ui.tree (ref included) plus parent "
             "(its control_type and class). No criteria lists every element in order, up to limit; "
             "more=true when it stopped at limit. The element with keyboard focus has focused=true. "
-            "The window's open menus, dropdowns and dialogs are searched first (popup=true)."
+            "The window's open menus, dropdowns and dialogs are searched first (popup=true). "
+            "No match: reason no_tree (the window draws its own UI: use screen.ocr) or not_found, with a hint."
         ),
         "required": {},
         "optional": {
@@ -1305,10 +1306,65 @@ def ui_find(params: dict) -> dict:
     out = {"matches": entries, "count": len(entries)}
     if len(entries) >= limit and not params.get("focused"):
         out["more"] = True
+    if not entries and not params.get("focused") and not params.get("ref"):
+        out.update(_why_nothing(params))
     note = "; ".join(filter(None, [_background_note(params), *notes]))
     if note:
         out["note"] = note
     return out
+
+
+THIN_TREE = 3           # a window with this few elements has no real accessibility tree
+COUNT_CAP = 40
+
+
+def count_elements(root, cap: int = COUNT_CAP) -> int:
+    """Elements under ``root`` (breadth first), stopping at ``cap``."""
+    seen, queue = 0, [root]
+    while queue and seen < cap:
+        element = queue.pop(0)
+        try:
+            kids = _children(element)
+        except Exception:
+            continue
+        seen += len(kids)
+        queue.extend(child for child, _cached in kids)
+    return min(seen, cap)
+
+
+def _why_nothing(params: dict) -> dict:
+    """When ui.find matched nothing: was it not there, or does the window have no
+    accessibility tree to search (custom-drawn: Telegram, games, consoles)?"""
+    try:
+        root, hwnd = _root_for(params)
+    except Exception:
+        return {}
+    info: dict = {}
+    try:
+        from musegadget import winmgr
+        window = winmgr.describe(winmgr.root_window(hwnd)) if hwnd else None
+        if window:
+            info["window"] = {"title": window["title"], "exe": window.get("exe", "")}
+    except Exception:
+        window = None
+    name = repr(window["title"]) if window else "the window"
+    why = surfaces.self_drawn(hwnd) if hwnd else ""
+    if why:
+        info.update(reason="no_tree", hint=f"{name}: {why}; use screen.ocr find=... instead")
+        return info
+    count = count_elements(root)
+    info["elements"] = count if count < COUNT_CAP else f"{COUNT_CAP}+"
+    if count <= THIN_TREE:
+        info.update(reason="no_tree", hint=(
+            f"{name} exposes only {count} accessibility elements: it draws its own UI "
+            "(Qt, Electron without --force-renderer-accessibility, a console or a game); "
+            "use screen.ocr find=... instead"))
+    else:
+        info.update(reason="not_found", hint=(
+            f"{name} has an accessibility tree but nothing matched: name is a substring "
+            "match, so check the spelling, look with ui.tree, or add include_offscreen=true "
+            "for scrolled-away items"))
+    return info
 
 
 def supports(props: dict, action: str) -> bool:

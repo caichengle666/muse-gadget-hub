@@ -246,3 +246,36 @@ def test_find_falls_back_to_near_misses():
     assert ocr.select(lines, "打印机", words=False, max_lines=10)["count"] == 0   # nothing close
     exact = ocr.select(lines, "设置", words=False, max_lines=10)
     assert "fuzzy" not in exact and exact["count"] == 1
+
+
+def test_unchanged_pixels_are_not_recognized_twice(monkeypatch):
+    from PIL import Image
+    shots = {"image": Image.new("RGB", (40, 20), "white")}
+    rect = {"left": 0, "top": 0, "width": 40, "height": 20}
+    monkeypatch.setattr(ocr.screen, "grab_image", lambda area: (shots["image"], rect, "gdi", 0))
+    runs = []
+
+    def recognize(image, origin, language=None, zoom=None):
+        runs.append(1)
+        return ocr.build_lines([[("确定", (0, 0, 20, 20))]], 1.0, origin), "zh-Hans-CN"
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    ocr._cache = None
+    first, second = {}, {}
+    ocr.read_area({}, first)
+    lines, _rect, _lang = ocr.read_area({}, second)
+    assert len(runs) == 1 and second.get("cached") and not first.get("cached")
+    lines[0]["text"] = "changed by the caller"                  # the cache keeps its own copy
+    assert ocr.read_area({})[0][0]["text"] == "确定"
+    shots["image"] = Image.new("RGB", (40, 20), "black")       # the screen changed
+    ocr.read_area({})
+    ocr.read_area({"cache": False})
+    assert len(runs) == 3
+
+
+def test_capture_path_keeps_the_newest(tmp_path):
+    import datetime
+    for i in range(25):
+        path = ocr.screen.capture_path(str(tmp_path), datetime.datetime(2026, 12, 18, 22, 0, i))
+        open(path, "wb").close()
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert len(files) == 20 and files[-1] == "capture-20261218-220024-000.jpg"
