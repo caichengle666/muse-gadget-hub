@@ -83,3 +83,28 @@ def test_logging_without_console(state, monkeypatch):
     for handler in logging.getLogger().handlers:
         handler.flush()
     assert "hello file" in (state / windaemon.LOG_FILE).read_text(encoding="utf-8")
+
+
+def test_primary_watcher_gets_account_names_not_device_names(state, monkeypatch, no_proxy_env):
+    """Regression: the primary.txt watcher was handed the device-name dict, so a
+    new primary was always 'not paired' and the switch never applied."""
+    config.save_json(config.PAIRING_FILE, PAIRING)
+    config.save_json(config.PAIRING_FILE, {**PAIRING, "node_id": "gadget-abc124"},
+                     config.account_dir("work", state))
+    (state / config.DEVICE_FILE).write_text('{"display_name": "PC", "model_id": "m"}', encoding="utf-8")
+    seen = {}
+
+    class FakeService:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self):
+            pass
+
+    async def fake_run_all(services, watch=None, **kwargs):
+        seen["watch"] = watch
+
+    monkeypatch.setattr(windaemon, "Service", FakeService)
+    monkeypatch.setattr(windaemon, "_run_all", fake_run_all)
+    assert windaemon.main(["--no-token-prompt"]) == 0
+    assert seen["watch"][0] == state and list(seen["watch"][1]) == ["main", "work"]

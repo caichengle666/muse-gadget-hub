@@ -145,10 +145,10 @@ def main(argv: list[str] | None = None) -> int:
              "PowerShell" if host.WINDOWS else "bash")
     executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
                         guard=guard.load(state))
-    names = config.device_names(state)
+    device_names = config.device_names(state)
     if args.name:
-        names["display_name"] = args.name
-    names.setdefault("display_name", socket.gethostname())
+        device_names["display_name"] = args.name
+    device_names.setdefault("display_name", socket.gethostname())
     services = []
     for name, directory in paired:
         sdk_token = _sdk_token(name, directory, args)
@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
             identity=ident,
             executor=executor,
             sdk_token=sdk_token,
-            **names,
+            **device_names,
             guide_capabilities=capabilities.read,
             account=name,
             directory=directory,
