@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Build the release zips from the tracked files (git ls-files).
+
+    python tools/make_release.py --out dist [--gui Muse-Gadget-Gui.exe] [--zadig zadig.exe]
+
+muse-gadget-windows.zip: the Python package, the PowerShell menu and scripts,
+    the control center (Muse-Gadget-Gui.exe) and Zadig.
+muse-gadget-linux.zip:   the same package without anything Windows-only
+    (no .exe, .ps1, .bat; no Zadig: Linux pairs through the kernel's HCI socket).
+
+Both unpack in place over an install (musegadget.updater): files at the zip
+root, as before. Clients up to 0.2.3 only know muse-gadget-windows.zip (and
+muse-gadget-hub.zip), so every release keeps uploading the Windows zip.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+# Never shipped: sources of other artifacts and repo tooling.
+EXCLUDE_DIRS = ("android/", "windows/", ".github/", "tools/")
+EXCLUDE_FILES = {".gitignore"}
+WINDOWS_ONLY = re.compile(r"(\.ps1|\.bat|\.exe)$", re.I)
+LINUX_ONLY = {"muse-gadget.sh"}
+REQUIRED = ("windaemon.py", "musegadget/__init__.py", "musegadget/update_helper.py", "requirements.txt")
+ZADIG_SHA256 = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"   # zadig-2.9.exe
+FIXED_TIME = (2020, 1, 1, 0, 0, 0)          # reproducible zips
+
+
+def tracked() -> list[str]:
+    out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True).stdout
+    names = [n for n in out.decode().split("\0") if n]
+    return sorted(n for n in names
+                  if not n.startswith(EXCLUDE_DIRS) and n not in EXCLUDE_FILES and (ROOT / n).is_file())
+
+
+def version() -> str:
+    text = (ROOT / "musegadget" / "__init__.py").read_text(encoding="utf-8")
+    return re.search(r'__version__\s*=\s*"([^"]+)"', text).group(1)
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 16), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_zip(target: Path, files: list[tuple[str, Path]]) -> None:
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for name, path in sorted(files):
+            info = zipfile.ZipInfo(name, FIXED_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (0o755 if name.endswith((".sh", ".exe")) else 0o644) << 16
+            z.writestr(info, path.read_bytes())
+
+
+def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool) -> dict:
+    names = tracked()
+    for needed in REQUIRED:
+        if needed not in names:
+            raise SystemExit(f"missing {needed}")
+    if require_extras and (gui is None or zadig is None):
+        raise SystemExit("--gui and --zadig are required for a release")
+    if zadig is not None and sha256(zadig) != ZADIG_SHA256:
+        raise SystemExit("zadig.exe does not match the pinned sha256")
+    out.mkdir(parents=True, exist_ok=True)
+    windows = [(n, ROOT / n) for n in names if n not in LINUX_ONLY]
+    if gui is not None:
+        windows.append(("Muse-Gadget-Gui.exe", gui))
+    if zadig is not None:
+        windows.append(("zadig.exe", zadig))
+    linux = [(n, ROOT / n) for n in names if not WINDOWS_ONLY.search(n) and not n.startswith("examples/guard.ps1")]
+    result = {}
+    for asset, files in (("muse-gadget-windows.zip", windows), ("muse-gadget-linux.zip", linux)):
+        target = out / asset
+        write_zip(target, files)
+        result[asset] = (len(files), target.stat().st_size, sha256(target))
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", default="dist")
+    ap.add_argument("--gui", type=Path)
+    ap.add_argument("--zadig", type=Path)
+    ap.add_argument("--release", action="store_true", help="require the GUI and Zadig")
+    ap.add_argument("--print-version", action="store_true")
+    args = ap.parse_args(argv)
+    if args.print_version:
+        print(version())
+        return 0
+    for asset, (count, size, digest) in build(Path(args.out), args.gui, args.zadig, args.release).items():
+        print(f"{asset}: {count} files, {size} bytes, sha256 {digest}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

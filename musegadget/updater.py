@@ -52,14 +52,17 @@ from musegadget import __version__, config, network, update_helper
 log = logging.getLogger(__name__)
 
 REPO = os.environ.get("MUSE_GADGET_UPDATE_REPO", "caichengle666/muse-gadget-hub")
-# One package for every platform, released under each platform's name; hub is the
-# name 0.2.3 releases used. Any of them will do, this platform's first.
+# Each platform's package (tools/make_release.py); hub is the name 0.2.3 releases
+# used for the one shared package. Since 0.2.5 the Windows zip also carries the
+# control center and Zadig and the Linux zip leaves every Windows-only file out,
+# so Windows never takes the Linux zip. Linux may fall back to the Windows or hub
+# zip of an older release (a superset of what it needs).
 ALL_ASSETS = ("muse-gadget-linux.zip", "muse-gadget-windows.zip", "muse-gadget-hub.zip")
 
 
 def platform_assets(windows: bool = os.name == "nt") -> tuple:
     linux, win, hub = ALL_ASSETS
-    return (win, linux, hub) if windows else (linux, win, hub)
+    return (win, hub) if windows else (linux, win, hub)
 
 
 ASSETS = platform_assets()

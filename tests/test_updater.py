@@ -270,6 +270,12 @@ def test_linux_prefers_linux_zip_when_both_are_published():
         == "muse-gadget-windows.zip"
 
 
+def test_windows_never_takes_the_linux_zip():
+    with pytest.raises(UpdateError):
+        updater.fetch_release(get=fake_get(b"zip", asset="muse-gadget-linux.zip"),
+                              assets=updater.platform_assets(True))
+
+
 @pytest.mark.parametrize("published", ["muse-gadget-windows.zip", "muse-gadget-hub.zip"])
 def test_older_releases_still_found_on_linux(published):
     get = fake_get(b"zip", asset=published)

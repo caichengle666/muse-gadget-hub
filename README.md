@@ -132,7 +132,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时还会提供 `ui.windows`、`ui.window`、`screen.capture`、`input.mouse`、`input.keyboard`（能打中文）。安装 AT-SPI 后还可用 `ui.tree`、`ui.find`、`ui.wait`、`ui.element_at` 读取应用暴露的控件和文字，`ui.act` 能读文字（get_text）、点击（click）、聚焦（focus）、改写（set_text）和输入（type），这些 ref 也能在 `input.sequence`/触发器步骤里直接点；以 root/systemd 运行时会自动找到桌面用户的 D-Bus 会话（也可用 `MUSEGADGET_DBUS_ADDRESS` 指定），`input.sequence.observe` 可返回画面变化与新出现的无障碍文字。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面仍不支持屏幕控制；没有 AT-SPI 时读取文字的命令会给出安装提示。
 
-- 下载：Release 里的 `muse-gadget-linux.zip`（和 Windows 包内容相同），解压后运行。
+- 下载：Release 里的 `muse-gadget-linux.zip`（只含 Linux 需要的文件，没有 exe、PowerShell 脚本和 Zadig），解压后运行。
 - 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、有 BLE 的蓝牙（没有就用下面的蓝牙中继）。AT-SPI 是可选项；Ubuntu/Debian 安装：`sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`。若使用隔离 `.venv`，需让它能导入系统的 `python3-pyatspi`（例如创建 venv 时加 `--system-site-packages`）；不装也不影响 X11 截图与坐标输入。
 - 和官方一样以 root 运行，菜单会自己用 sudo 提权：`bash muse-gadget.sh`。1 配对（配对时把蓝牙从系统手里借来，配完自动还回去，不用 Zadig）、2 前台启动、3 安装开机自启（systemd 系统服务，开机不用登录就运行）、4 卸载、5 开关守护进程、6 日志、7 自定义命令文件夹、8 再配对一个账号、9 设定主账号。第一次运行会在程序目录建 `.venv` 并装依赖。
 - 状态目录 `/var/lib/muse-gadget`（只有 root 能读，`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。
@@ -189,7 +189,10 @@ python .\winpair.py --bridge <本地电脑IP>:19355 --bridge-token <口令>
 
 ## 发布须知（维护者）
 
-- 每个 Release 都要上传 `muse-gadget-linux.zip`、`muse-gadget-windows.zip`（同一个全平台包）和 `muse-gadget-android.apk`。**`muse-gadget-windows.zip` 必须一直上传**：0.2.3 及更早的客户端只认这个名字（0.2.3 还认 `muse-gadget-hub.zip`，多传一份更稳），少了它们的 `device.update` 会报找不到资产。
+- 发布全部在 GitHub Actions 完成，不用本地编译：把 `musegadget/__init__.py` 的 `__version__` 改成新版本并合入 main，然后推送同名标签（如 `git tag v0.2.5 && git push origin v0.2.5`）。`Release` 工作流会跑测试，编译 APK 和控制中心 `Muse-Gadget-Gui.exe`，打包两个 zip，再发布 Release。标签和版本号对不上会直接失败。手动运行（Actions › Release › Run workflow）是演练，只产出构建文件，不发布。
+- `muse-gadget-windows.zip`：Python 包、PowerShell 菜单和脚本、`Muse-Gadget-Gui.exe`、`zadig.exe`（2.9，固定 sha256）。`muse-gadget-linux.zip`：同一个包，去掉所有 Windows 专用文件。打包规则见 `tools/make_release.py`。
+- APK 用仓库 Secrets 里的发布密钥签名：`MUSE_KEYSTORE_BASE64`（keystore 文件的 base64）、`MUSE_KEYSTORE_PASSWORD`、`MUSE_KEY_ALIAS`。必须是以前发布 APK 用的同一把钥匙，否则手机上无法覆盖安装。没有密钥时打标签会失败。
+- **`muse-gadget-windows.zip` 必须一直上传**：0.2.3 及更早的客户端只认这个名字（0.2.3 还认 `muse-gadget-hub.zip`），少了它们的 `device.update` 会报找不到资产。0.2.5 起 Windows 只更新 Windows 包，Linux 优先 Linux 包。
 
 ## 安全警告
 
@@ -405,7 +408,7 @@ deliberate evasion).
 
 The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop it also offers `ui.windows`, `ui.window`, `screen.capture`, `input.mouse` and `input.keyboard` (any language). Install the optional AT-SPI bindings to use `ui.tree`, `ui.find`, `ui.wait` and `ui.element_at` for controls/text exposed by apps, and `ui.act` to read (get_text), click, focus, replace (set_text) or type into them; their refs also work in `input.sequence`/trigger steps. Run as root/systemd, the daemon finds the desktop user's D-Bus session by itself (`MUSEGADGET_DBUS_ADDRESS` overrides); `input.sequence.observe` can report screen changes and newly exposed accessible text. The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. Wayland screen control is still unsupported; without AT-SPI, text-reading commands return an install hint.
 
-- Download `muse-gadget-linux.zip` from the Release (same content as the Windows zip) and unpack it.
+- Download `muse-gadget-linux.zip` from the Release (Linux files only: no .exe, PowerShell scripts or Zadig) and unpack it.
 - Needs Python 3.10+, `python3-venv`, and Bluetooth LE (or the relay below). Optional AT-SPI on Ubuntu/Debian: `sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`. If the daemon uses an isolated `.venv`, create it with `--system-site-packages` so it can import the system binding; X11 screenshots and coordinate input work without AT-SPI.
 - Runs as root like the official gadget; the menu raises itself with sudo: `bash muse-gadget.sh` — 1 pair (the adapter is borrowed from BlueZ through the kernel's HCI user channel and handed back after, no driver swap), 2 run in the foreground, 3 autostart (systemd system service, runs at boot without a login), 4 remove it, 5 toggle the daemon, 6 log, 7 drop-in folder, 8 pair another account, 9 primary account. The first run makes `.venv` in the program folder.
 - State dir `/var/lib/muse-gadget` (root only; `MUSEGADGET_STATE_DIR` moves it), log `windaemon.log` there.
@@ -463,7 +466,10 @@ tunnel); the token grants control of the radio.
 
 ## Releasing (maintainers)
 
-- Every release uploads `muse-gadget-linux.zip`, `muse-gadget-windows.zip` (the same all-platform package) and `muse-gadget-android.apk`. **Always keep uploading `muse-gadget-windows.zip`**: clients up to 0.2.3 look only for that name (0.2.3 also takes `muse-gadget-hub.zip`; uploading it too is safer), and without it their `device.update` reports a missing asset.
+- Releases are built entirely by GitHub Actions: set `__version__` in `musegadget/__init__.py`, merge to main, then push the matching tag (`git tag v0.2.5 && git push origin v0.2.5`). The `Release` workflow runs the tests, builds the APK and the control center `Muse-Gadget-Gui.exe`, packs both zips and publishes the release; a tag that does not match the version fails. Running it by hand (Actions › Release › Run workflow) is a dry run that only uploads artifacts.
+- `muse-gadget-windows.zip`: the Python package, PowerShell menu and scripts, `Muse-Gadget-Gui.exe` and `zadig.exe` (2.9, pinned sha256). `muse-gadget-linux.zip`: the same package without any Windows-only file. Rules: `tools/make_release.py`.
+- The APK is signed with the release key from repository secrets `MUSE_KEYSTORE_BASE64` (base64 of the keystore), `MUSE_KEYSTORE_PASSWORD`, `MUSE_KEY_ALIAS`; it must be the key earlier APKs used, or phones cannot install the update over the old app. A tag without the key fails.
+- **Always keep uploading `muse-gadget-windows.zip`**: clients up to 0.2.3 look only for that name (0.2.3 also takes `muse-gadget-hub.zip`). From 0.2.5 Windows updates only from the Windows zip and Linux prefers the Linux zip.
 
 ## Security
 
