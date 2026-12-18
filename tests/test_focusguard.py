@@ -87,3 +87,16 @@ def test_android_app_start_makes_the_app_the_target(phone, monkeypatch):
     assert out["target"]["exe"] == "com.android.permissioncontroller"
     with pytest.raises(DroidError, match="nothing touched"):
         droidcmds.touch({"x": 50, "y": 300})        # Telegram's part of the screen
+
+
+def test_android_target_hidden_by_the_shade_is_still_the_target(phone):
+    """Shade pulled down over 红果: its window leaves the list, a tap on the shade is refused."""
+    from musegadget import droid as d
+    shade = {"windows": [{"id": 11, "type": "system", "layer": 9, "active": True,
+                          "package": "com.android.systemui", "title": "通知栏", "bounds": [0, 0, 1080, 2400]}]}
+    droidcmds.TARGET.remember({"id": 7, "title": "红果", "exe": "com.hongguo", "owner": "com.hongguo"})
+    d.use(lambda op, args: shade if op == "windows" else {"done": True})
+    with pytest.raises(DroidError, match="systemui.*not '红果'"):
+        droidcmds.touch({"x": 540, "y": 960})
+    droidcmds.touch({"x": 540, "y": 960, "check_foreground": False})
+    assert droidcmds.TARGET.get()["exe"] == "com.hongguo"     # system windows never become the target

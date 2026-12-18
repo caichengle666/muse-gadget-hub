@@ -356,8 +356,14 @@ def _named(windows: list[dict], window) -> dict:
 
 
 def _target(windows: list[dict]) -> dict:
-    owner = TARGET.get().get("owner")
-    return next((w for w in windows if w["owner"] == owner), {}) if owner else {}
+    """The app being worked on: its window when listed, else as remembered. A window
+    fully covered (the notification shade pulled all the way down) drops out of the
+    accessibility window list, and the app is still the target then."""
+    remembered = TARGET.get()
+    owner = remembered.get("owner")
+    if not owner:
+        return {}
+    return next((w for w in windows if w["owner"] == owner), remembered)
 
 
 def check_touch(x: int, y: int, window=None) -> dict | None:
