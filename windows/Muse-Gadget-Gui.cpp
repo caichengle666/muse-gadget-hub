@@ -15,6 +15,8 @@
 //     exact place they are drawn, without the controls ever painting.
 //   - Configuration (pairing, primary account, device names, proxy) runs in in-window forms;
 //     pairing streams winpair.py output into the form and the daemon is (re)started afterwards.
+//   - Pairing first checks the Bluetooth adapter's driver (SetupAPI) and, when it is not WinUSB
+//     yet, prepares and launches Zadig and waits for the switch; Settings can restore it.
 
 #ifndef UNICODE
 #define UNICODE
@@ -32,6 +34,9 @@
 #include <winreg.h>
 #include <wingdi.h>
 #include <gdiplus.h>
+#include <setupapi.h>
+#include <bcrypt.h>
+#include <urlmon.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -60,6 +65,8 @@ constexpr UINT kJobMessage = WM_APP + 3;     // lParam: JobResult* (owned by rec
 constexpr UINT kShowMessage = WM_APP + 4;    // sent by a second instance
 constexpr UINT kDialogOutput = WM_APP + 10;  // lParam: std::wstring* (owned by receiver)
 constexpr UINT kDialogFinished = WM_APP + 11; // wParam: exit code, lParam: success
+constexpr UINT kDialogEvent = WM_APP + 12;    // dialog-specific background events
+constexpr UINT_PTR kDialogTimer = 7;
 constexpr UINT_PTR kTickTimer = 1;
 constexpr UINT kTrayId = 1;
 constexpr int kControlBase = 2000;
@@ -90,7 +97,7 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
-    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -259,6 +266,11 @@ struct Account {
     bool lastOk = false;
     int durationMs = 0;
 };
+struct BtAdapter {
+    unsigned vid = 0, pid = 0;
+    std::wstring name, instanceId, service, infPath;
+    bool winusb = false, known = false;
+};
 struct AppState {
     bool valid = false;
     bool snapshotFresh = false, diagnosticsFresh = false, proxyLatencyValid = false, proxyProbeFailed = false;
@@ -268,6 +280,8 @@ struct AppState {
     double snapshotUpdatedAt = 0, daemonStartedAt = 0;
     std::wstring version, hostname, proxy, controller;
     std::vector<Account> accounts;
+    std::vector<BtAdapter> adapters;
+    bool adaptersScanned = false;
     int OnlineCount() const { int n = 0; if (snapshotFresh) for (const auto& a : accounts) if (a.connected) ++n; return n; }
     bool HasMain() const { for (const auto& a : accounts) if (a.name == L"main") return true; return false; }
 };
@@ -288,6 +302,7 @@ struct Field {
     std::vector<std::wstring> options;
     int selected = 0;
     bool checked = false;
+    int minHeight = 0;
     HWND hwnd = nullptr, labelHwnd = nullptr;
     RECT rect{};
 };
@@ -301,6 +316,8 @@ struct DialogState {
     std::function<bool(DialogState&)> onCancel;
     std::function<void(DialogState&, const std::wstring&)> onOutput;
     std::function<void(DialogState&, DWORD, bool)> onFinished;
+    std::function<void(DialogState&)> onTimer;
+    std::function<void(DialogState&, WPARAM, LPARAM)> onEvent;
 };
 struct JobResult { Action action = ACT_NONE; bool launched = false; DWORD exitCode = 0; };
 struct Notice { std::wstring text; NoticeKind kind = NOTICE_INFO; ULONGLONG expires = 0; };
@@ -327,7 +344,7 @@ std::map<int, bool> g_busy;
 Notice g_notice;
 
 HANDLE g_workerThread = nullptr, g_quitEvent = nullptr, g_refreshEvent = nullptr;
-std::atomic<bool> g_windowVisible{true}, g_taskCacheInvalid{false}, g_fastPoll{false};
+std::atomic<bool> g_windowVisible{true}, g_taskCacheInvalid{false}, g_fastPoll{false}, g_adapterRescan{false};
 
 // ---------------------------------------------------------------------------------------------
 // Small utilities
@@ -536,10 +553,16 @@ AppState ReadState(TaskCache& cache) {
     state.running = state.snapshotFresh || state.taskRunning || state.daemonAlive;
     return state;
 }
+std::vector<BtAdapter> FindBluetoothAdapters();
+const BtAdapter* ReadyAdapter(const std::vector<BtAdapter>& list);
+std::wstring AdapterLine(const BtAdapter& a);
 DWORD WINAPI StateWorker(LPVOID) {
     TaskCache cache;
+    std::vector<BtAdapter> adapters; ULONGLONG adaptersAt = 0; bool scanned = false;
     for (;;) {
         auto* state = new AppState(ReadState(cache));
+        if (!scanned || GetTickCount64() - adaptersAt > 10000 || g_adapterRescan.exchange(false)) { adapters = FindBluetoothAdapters(); adaptersAt = GetTickCount64(); scanned = true; }
+        state->adapters = adapters; state->adaptersScanned = true;
         if (!PostMessageW(g_hwnd, kStateMessage, 0, reinterpret_cast<LPARAM>(state))) delete state;
         const DWORD interval = g_fastPoll ? 1000 : (g_windowVisible ? 2000 : 8000);
         HANDLE events[2] = {g_quitEvent, g_refreshEvent};
@@ -548,7 +571,7 @@ DWORD WINAPI StateWorker(LPVOID) {
     return 0;
 }
 void RequestRefresh(bool includeTask = false) {
-    if (includeTask) g_taskCacheInvalid = true;
+    if (includeTask) { g_taskCacheInvalid = true; g_adapterRescan = true; }
     if (g_refreshEvent) SetEvent(g_refreshEvent);
 }
 
@@ -1094,6 +1117,23 @@ int BuildSettings(HDC dc, int width) {
         Text(dc, L"前台诊断", Rc(x + 22, sepY + 14, w - 44, 20), C_TEXT, 14, true);
         Text(dc, L"在命令行窗口里运行守护进程，便于查看实时输出；关闭窗口即停止。已在运行时需先停止。", Rc(x + 22, sepY + 38, w - 44, 20), C_SUB, 12);
         PlaceLabel(dc, L"set.foreground", Rc(x + 22, sepY + 14, w - 44, 44), L"前台诊断：在命令行窗口里运行守护进程，便于查看实时输出；关闭窗口即停止。已在运行时需先停止。");
+        y = bottom + gap;
+    }
+    // Bluetooth adapter (pairing only)
+    {
+        const BtAdapter* ready = ReadyAdapter(g_state.adapters);
+        std::wstring line = !g_state.adaptersScanned ? L"正在检测…" : (g_state.adapters.empty() ? L"未检测到 USB 蓝牙适配器" : AdapterLine(ready ? *ready : g_state.adapters.front()));
+        const int top = y;
+        const int bh = FlowButtons(dc, x + 22, top + 104, w - 44, {
+            {ACT_ZADIG, L"切换为 WinUSB（配对用）", STYLE_NORMAL, ready == nullptr},
+            {ACT_RESTORE_BT, g_busy.count(ACT_RESTORE_BT) ? L"恢复中…" : L"恢复 Windows 蓝牙驱动", STYLE_NORMAL, ready != nullptr},
+        }, C_CARD);
+        const int bottom = top + 104 + bh + 20;
+        Card(dc, Rc(x, top, w, bottom - top));
+        TextL(dc, L"set.btTitle", L"", L"蓝牙适配器", Rc(x + 22, top + 18, w - 44, 24), C_TEXT, 16, true);
+        TextL(dc, L"set.bt", L"蓝牙适配器：" + line, line, Rc(x + 22, top + 50, w - 44, 20), ready ? C_GREEN : C_SUB, 13, true);
+        TextL(dc, L"set.btHint", L"", L"只有配对时需要 WinUSB。守护进程不用蓝牙，配对完成后可以恢复系统驱动，让蓝牙键盘、耳机继续使用。",
+              Rc(x + 22, top + 74, w - 44, 20), C_HINT, 12);
         y = bottom + gap;
     }
     // Proxy
@@ -1690,7 +1730,7 @@ int LayoutDialog(DialogState& ds, bool create) {
     for (size_t i = 0; i < ds.fields.size(); ++i) {
         Field& f = ds.fields[i];
         if (f.kind == FIELD_NOTE) {
-            const int h = ToDip(MeasureWrapped(f.label, D(innerW), 12)) + 4;
+            const int h = std::max(f.minHeight, ToDip(MeasureWrapped(f.label, D(innerW), 12)) + 4);
             if (create) f.labelHwnd = make(L"STATIC", f.label, SS_LEFT | SS_NOPREFIX, kDialogLabelBase + static_cast<int>(i), RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + h)});
             y += h + 14; continue;
         }
@@ -1819,6 +1859,8 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case kDialogFinished: if (ds && ds->onFinished) ds->onFinished(*ds, static_cast<DWORD>(wp), lp != 0); return 0;
+        case kDialogEvent: if (ds && ds->onEvent) ds->onEvent(*ds, wp, lp); return 0;
+        case WM_TIMER: if (wp == kDialogTimer && ds && ds->onTimer && !ds->done) ds->onTimer(*ds); return 0;
         default: break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1847,12 +1889,14 @@ bool RunDialog(DialogState& ds) {
     ShowWindow(ds.hwnd, SW_SHOW); SetForegroundWindow(ds.hwnd);
     for (auto& f : ds.fields) if (f.hwnd && f.kind != FIELD_LOG) { SetFocus(f.hwnd); if (f.kind != FIELD_COMBO) SendMessageW(f.hwnd, EM_SETSEL, 0, -1); break; }
     if (ds.onShown) ds.onShown(ds);
+    if (ds.onTimer) SetTimer(ds.hwnd, kDialogTimer, 1500, nullptr);
     MSG msg{}; bool quit = false;
     while (!ds.done) {
         const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
         if (got <= 0) { quit = true; break; }
         if (!IsDialogMessageW(ds.hwnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
+    if (ds.onTimer) KillTimer(ds.hwnd, kDialogTimer);
     EnableWindow(g_hwnd, TRUE);
     ForgetControls(ds.hwnd);
     DestroyWindow(ds.hwnd); ds.hwnd = nullptr; g_dialog = nullptr;
@@ -1981,9 +2025,237 @@ void EditProxy() {
     if (apply) RestartDaemon();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Bluetooth adapter driver (WinUSB via Zadig)
+// ---------------------------------------------------------------------------------------------
+// Pairing drives the Bluetooth chip directly over WinUSB, so the adapter's driver has to be
+// switched from Windows' own (BTHUSB) to WinUSB once. Zadig (libwdi) does that switch; the
+// control center finds the adapter, prepares Zadig, waits for the switch and can undo it.
+constexpr wchar_t kZadigUrl[] = L"https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe";
+constexpr char kZadigSha256[] = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b";
+constexpr wchar_t kZadigPage[] = L"https://zadig.akeo.ie/";
+struct KnownAdapter { unsigned vid, pid; const wchar_t* name; };
+const KnownAdapter kKnownAdapters[] = {  // keep in sync with hci_transport.KNOWN_ADAPTERS
+    {0x8087, 0x0032, L"Intel Wireless Bluetooth（内置）"},
+    {0x0A12, 0x0001, L"CSR8510 蓝牙适配器"},
+    {0x2357, 0x0604, L"TP-Link UB500 (RTL8761B)"},
+    {0x0BDA, 0x8771, L"Realtek RTL8761B 蓝牙适配器"},
+};
+
+bool ParseVidPid(const std::wstring& id, unsigned& vid, unsigned& pid, bool& isInterface) {
+    const std::wstring up = [&] { std::wstring u = id; for (auto& c : u) c = static_cast<wchar_t>(towupper(c)); return u; }();
+    const size_t v = up.find(L"VID_"), p = up.find(L"PID_");
+    if (v == std::wstring::npos || p == std::wstring::npos || v + 8 > up.size() || p + 8 > up.size()) return false;
+    vid = static_cast<unsigned>(wcstoul(up.substr(v + 4, 4).c_str(), nullptr, 16));
+    pid = static_cast<unsigned>(wcstoul(up.substr(p + 4, 4).c_str(), nullptr, 16));
+    isInterface = up.find(L"&MI_") != std::wstring::npos;
+    return true;
+}
+std::wstring DeviceProperty(HDEVINFO set, SP_DEVINFO_DATA& data, DWORD property) {
+    wchar_t buffer[1024]{}; DWORD type = 0;
+    if (!SetupDiGetDeviceRegistryPropertyW(set, &data, property, &type, reinterpret_cast<BYTE*>(buffer), sizeof(buffer) - sizeof(wchar_t), nullptr)) return L"";
+    return buffer;  // for REG_MULTI_SZ this is the first string
+}
+std::vector<BtAdapter> FindBluetoothAdapters() {
+    std::vector<BtAdapter> found;
+    HDEVINFO set = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return found;
+    SP_DEVINFO_DATA data{}; data.cbSize = sizeof(data);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &data); ++i) {
+        wchar_t instance[512]{};
+        if (!SetupDiGetDeviceInstanceIdW(set, &data, instance, 512, nullptr)) continue;
+        unsigned vid = 0, pid = 0; bool isInterface = false;
+        if (!ParseVidPid(instance, vid, pid, isInterface) || isInterface) continue;
+        const std::wstring service = DeviceProperty(set, data, SPDRP_SERVICE);
+        const std::wstring cls = DeviceProperty(set, data, SPDRP_CLASS);
+        const KnownAdapter* known = nullptr;
+        for (const auto& k : kKnownAdapters) if (k.vid == vid && k.pid == pid) known = &k;
+        const bool bluetooth = Lower(cls) == L"bluetooth" || Lower(service) == L"bthusb";
+        if (!known && !bluetooth) continue;
+        BtAdapter a; a.vid = vid; a.pid = pid; a.instanceId = instance; a.service = service; a.known = known != nullptr;
+        a.name = DeviceProperty(set, data, SPDRP_FRIENDLYNAME);
+        if (a.name.empty()) a.name = DeviceProperty(set, data, SPDRP_DEVICEDESC);
+        if (a.name.empty() && known) a.name = known->name;
+        if (a.name.empty()) a.name = L"USB 蓝牙适配器";
+        a.winusb = Lower(service) == L"winusb";
+        if (HKEY key = SetupDiOpenDevRegKey(set, &data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ); key != INVALID_HANDLE_VALUE) {
+            wchar_t inf[MAX_PATH]{}; DWORD size = sizeof(inf) - sizeof(wchar_t), type = 0;
+            if (RegQueryValueExW(key, L"InfPath", nullptr, &type, reinterpret_cast<BYTE*>(inf), &size) == ERROR_SUCCESS && type == REG_SZ) a.infPath = inf;
+            RegCloseKey(key);
+        }
+        found.push_back(std::move(a));
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    // Ready adapters first, then the ones winpair knows, then the rest.
+    std::stable_sort(found.begin(), found.end(), [](const BtAdapter& l, const BtAdapter& r) {
+        return std::make_pair(!l.winusb, !l.known) < std::make_pair(!r.winusb, !r.known);
+    });
+    return found;
+}
+std::wstring HexId(unsigned value) { wchar_t buffer[8]{}; std::swprintf(buffer, 8, L"%04x", value); return buffer; }
+std::wstring AdapterLine(const BtAdapter& a) {
+    std::wstring driver = a.winusb ? L"WinUSB（可配对）" : (Lower(a.service) == L"bthusb" ? L"Windows 蓝牙驱动" : (a.service.empty() ? L"无驱动" : a.service));
+    return a.name + L"  ·  " + HexId(a.vid) + L":" + HexId(a.pid) + L"  ·  " + driver;
+}
+const BtAdapter* ReadyAdapter(const std::vector<BtAdapter>& list) {
+    for (const auto& a : list) if (a.winusb) return &a;
+    return nullptr;
+}
+std::wstring FindZadig() {
+    const std::wstring dirs[] = {g_appDir, g_appDir + L"\\windows", g_appDir + L"\\tools", g_stateDir + L"\\zadig"};
+    for (const auto& dir : dirs) {
+        WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((dir + L"\\zadig*.exe").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        std::wstring name = fd.cFileName; FindClose(h);
+        return dir + L"\\" + name;
+    }
+    return L"";
+}
+bool Sha256File(const std::wstring& path, std::string& hex) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_HASH_HANDLE hash = nullptr; bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 && BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+        std::vector<unsigned char> buffer(1 << 16); DWORD n = 0; ok = true;
+        while (ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &n, nullptr) && n)
+            if (BCryptHashData(hash, buffer.data(), n, 0) != 0) { ok = false; break; }
+        unsigned char digest[32]{};
+        if (ok && BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0) {
+            static const char* digits = "0123456789abcdef"; hex.clear();
+            for (unsigned char b : digest) { hex.push_back(digits[b >> 4]); hex.push_back(digits[b & 15]); }
+        } else ok = false;
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(file);
+    return ok;
+}
+struct DownloadJob { HWND dialog; std::wstring target; };
+DWORD WINAPI DownloadZadigThread(LPVOID param) {
+    std::unique_ptr<DownloadJob> job(static_cast<DownloadJob*>(param));
+    const std::wstring part = job->target + L".part";
+    DeleteFileW(part.c_str());
+    bool ok = SUCCEEDED(URLDownloadToFileW(nullptr, kZadigUrl, part.c_str(), 0, nullptr));
+    std::string hex;
+    if (ok) ok = Sha256File(part, hex) && hex == kZadigSha256;
+    if (ok) ok = MoveFileExW(part.c_str(), job->target.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+    if (!ok) DeleteFileW(part.c_str());
+    PostMessageW(job->dialog, kDialogEvent, 1, ok ? 1 : 0);
+    return 0;
+}
+// Launches Zadig with an ini that lists every device and preselects WinUSB. Zadig reads
+// zadig.ini from its working directory and elevates itself (UAC).
+bool LaunchZadig(const std::wstring& exe) {
+    const std::wstring dir = g_stateDir + L"\\zadig";
+    CreateDirectoryW(g_stateDir.c_str(), nullptr); CreateDirectoryW(dir.c_str(), nullptr);
+    WriteUtf8File(dir + L"\\zadig.ini",
+        L"[general]\n  advanced_mode = false\n  exit_on_success = true\n  log_level = 1\n"
+        L"[device]\n  list_all = true\n  include_hubs = false\n  trim_whitespaces = true\n"
+        L"[driver]\n  default_driver = 0\n  extract_only = false\n");
+    SHELLEXECUTEINFOW info{}; info.cbSize = sizeof(info); info.fMask = SEE_MASK_NOASYNC; info.hwnd = g_dialog ? g_dialog->hwnd : g_hwnd;
+    info.lpVerb = L"runas"; info.lpFile = exe.c_str(); info.lpDirectory = dir.c_str(); info.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&info) != FALSE;
+}
+// Driver step of pairing. Returns the adapter to pair with, or nothing when the user left.
+bool PrepareAdapter(BtAdapter& chosen) {
+    std::vector<BtAdapter> adapters = FindBluetoothAdapters();
+    if (const BtAdapter* ready = ReadyAdapter(adapters)) { chosen = *ready; return true; }
+
+    DialogState ds; ds.title = L"准备蓝牙适配器"; ds.okLabel = L"继续配对"; ds.okEnabled = false;
+    ds.intro = L"配对需要直接控制蓝牙芯片，要先把蓝牙适配器的驱动切换为 WinUSB（只需一次）。切换期间这台电脑的蓝牙键盘、耳机会断开；配对完成后可以在“设置 › 蓝牙适配器”一键恢复。";
+    Field list; list.kind = FIELD_NOTE; list.label = L"正在检测蓝牙适配器…"; list.minHeight = 96;
+    Field steps; steps.kind = FIELD_NOTE; steps.minHeight = 66;
+    ds.fields = {list, steps};
+    std::wstring zadig = FindZadig();
+    bool downloading = false, zadigStarted = false;
+    auto refresh = [&](DialogState& d) {
+        adapters = FindBluetoothAdapters();
+        std::wstring text;
+        if (adapters.empty()) text = L"没有检测到 USB 蓝牙适配器。请插上蓝牙适配器（或确认主板蓝牙已在 BIOS 中开启），这里会自动刷新。";
+        else { text = L"检测到的蓝牙适配器："; for (const auto& a : adapters) text += L"\n•  " + AdapterLine(a); }
+        SetWindowTextW(d.fields[0].labelHwnd, text.c_str());
+        const BtAdapter* ready = ReadyAdapter(adapters);
+        d.okEnabled = ready != nullptr;
+        if (ready) {
+            chosen = *ready;
+            SetDialogStatus(d, L"已切换为 WinUSB，可以开始配对。若配对时找不到适配器，请重启电脑后再试。");
+            d.extraLabel = L"";
+        } else if (downloading) {
+            d.extraLabel = L"正在下载 Zadig…"; d.extraEnabled = false;
+        } else if (zadig.empty()) {
+            d.extraLabel = L"下载 Zadig"; d.extraEnabled = true;
+            SetDialogStatus(d, L"程序目录里没有 zadig.exe，可以自动下载官方 Zadig 2.9（约 5 MB，校验 SHA-256）。");
+        } else {
+            d.extraLabel = zadigStarted ? L"重新打开 Zadig" : L"打开 Zadig 切换驱动"; d.extraEnabled = true;
+            const std::wstring target = adapters.empty() ? std::wstring(L"你的蓝牙适配器") : L"“" + adapters.front().name + L"”（USB ID " + HexId(adapters.front().vid) + L" " + HexId(adapters.front().pid) + L"）";
+            SetWindowTextW(d.fields[1].labelHwnd, (L"在 Zadig 里：①下拉框选择 " + target + L"；②确认箭头右侧是 WinUSB；③点 Replace Driver 并等待完成。Zadig 会请求管理员权限。").c_str());
+            SetDialogStatus(d, zadigStarted ? L"等待驱动切换完成，这里会自动检测…" : L"");
+        }
+        PlaceDialogButtons(d);
+    };
+    ds.onShown = [&](DialogState& d) { refresh(d); };
+    ds.onTimer = [&](DialogState& d) { refresh(d); };
+    ds.onExtra = [&](DialogState& d) {
+        SetDialogError(d, L"");
+        if (zadig.empty()) {
+            const std::wstring dir = g_stateDir + L"\\zadig"; CreateDirectoryW(g_stateDir.c_str(), nullptr); CreateDirectoryW(dir.c_str(), nullptr);
+            auto* job = new DownloadJob{d.hwnd, dir + L"\\zadig.exe"};
+            HANDLE thread = CreateThread(nullptr, 0, DownloadZadigThread, job, 0, nullptr);
+            if (!thread) { delete job; SetDialogError(d, L"无法开始下载。"); return; }
+            CloseHandle(thread); downloading = true;
+            SetDialogStatus(d, L"正在从 GitHub 下载 Zadig…");
+            refresh(d); return;
+        }
+        if (LaunchZadig(zadig)) { zadigStarted = true; refresh(d); }
+        else SetDialogError(d, L"Zadig 没有启动（可能取消了管理员确认）。");
+    };
+    ds.onEvent = [&](DialogState& d, WPARAM code, LPARAM ok) {
+        if (code != 1) return;
+        downloading = false;
+        if (ok) { zadig = FindZadig(); SetDialogStatus(d, L"Zadig 已下载。"); }
+        else {
+            SetDialogError(d, L"下载失败或校验不通过。可以手动从 zadig.akeo.ie 下载 zadig.exe 放到程序目录。");
+            ShellExecuteW(d.hwnd, L"open", kZadigPage, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        refresh(d);
+    };
+    return RunDialog(ds);
+}
+// Gives the adapter back to Windows' Bluetooth stack: removes the WinUSB driver package that
+// Zadig installed and rescans, so Windows binds its own driver again.
+void RestoreBluetoothDriver() {
+    std::vector<BtAdapter> adapters = FindBluetoothAdapters();
+    const BtAdapter* ready = ReadyAdapter(adapters);
+    if (!ready) { SetNotice(L"没有使用 WinUSB 的蓝牙适配器，不需要恢复。", NOTICE_INFO); return; }
+    const std::wstring inf = ready->infPath;
+    if (Lower(inf).rfind(L"oem", 0) != 0) {
+        SetNotice(L"无法确定 Zadig 安装的驱动包，请在设备管理器里卸载该设备并勾选删除驱动。", NOTICE_WARNING, 20000); return;
+    }
+    const std::wstring question = L"把“" + ready->name + L"”恢复为 Windows 蓝牙驱动？\n\n恢复后蓝牙键盘、耳机可以重新使用；守护进程不受影响。以后再配对新账号时需要重新切换为 WinUSB。\n\n需要管理员权限。";
+    if (MessageBoxW(g_hwnd, question.c_str(), L"恢复蓝牙驱动", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+    const std::wstring script = L"pnputil /delete-driver " + inf + L" /uninstall /force; pnputil /scan-devices";
+    std::wstring args = L"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + script + L"\"";
+    SHELLEXECUTEINFOW info{}; info.cbSize = sizeof(info); info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC; info.hwnd = g_hwnd;
+    info.lpVerb = L"runas"; const std::wstring ps = PowerShellPath(); info.lpFile = ps.c_str(); info.lpParameters = args.c_str(); info.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&info) || !info.hProcess) { SetNotice(L"没有执行恢复（可能取消了管理员确认）。", NOTICE_WARNING); return; }
+    g_busy[ACT_RESTORE_BT] = true; LayoutContent();
+    SetNotice(L"正在恢复蓝牙驱动…", NOTICE_INFO, 60000);
+    struct Wait { HANDLE process; };
+    auto* wait = new Wait{info.hProcess};
+    HANDLE thread = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+        std::unique_ptr<Wait> w(static_cast<Wait*>(p));
+        WaitForSingleObject(w->process, 120000); DWORD code = 1; GetExitCodeProcess(w->process, &code); CloseHandle(w->process);
+        auto* result = new JobResult{ACT_RESTORE_BT, true, code};
+        if (!PostMessageW(g_hwnd, kJobMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
+        return 0;
+    }, wait, 0, nullptr);
+    if (thread) CloseHandle(thread); else { CloseHandle(info.hProcess); delete wait; g_busy.erase(ACT_RESTORE_BT); }
+}
+
 // --- Pairing --------------------------------------------------------------------------------
 struct PairJob {
     std::wstring account, tokenFile;
+    unsigned vid = 0, pid = 0;
     HWND dialog = nullptr;
     std::atomic<HANDLE> process{nullptr}, stdinWrite{nullptr};
     std::atomic<bool> cancelled{false};
@@ -2051,6 +2323,7 @@ DWORD WINAPI PairThread(LPVOID param) {
         if (job.cancelled) break;
         PostDialogText(job.dialog, L"\n开始配对：请在手机 Muse App 里选择“添加设备”，点 MuseGadget-XXXXXX。Wi-Fi 步骤随便填即可（电脑本身有网）。\n\n");
         std::wstring cmd = python + L" -u winpair.py --random-addr";
+        if (job.vid) cmd += L" --vid " + HexId(job.vid) + L" --pid " + HexId(job.pid);
         if (!job.account.empty()) cmd += L" --account " + QuoteArg(job.account);
         if (!job.tokenFile.empty()) cmd += L" --token-file " + QuoteArg(job.tokenFile);
         if (!RunStreamed(job, cmd, code, true)) { PostDialogText(job.dialog, L"无法启动 winpair.py。\n"); break; }
@@ -2061,6 +2334,9 @@ DWORD WINAPI PairThread(LPVOID param) {
     return 0;
 }
 void PairAccount(bool extra) {
+    // Step 0: the adapter must be on WinUSB.
+    BtAdapter adapter;
+    if (!PrepareAdapter(adapter)) return;
     // Step 1: the form.
     DialogState form; form.title = extra ? L"添加 Muse 账号" : L"配对主账号"; form.okLabel = L"开始配对";
     form.intro = extra ? L"用另一个 Muse 账号控制这台电脑。需要该账号的 SDK token，并用那个账号的手机 Muse App 添加设备。"
@@ -2093,7 +2369,7 @@ void PairAccount(bool extra) {
     const bool startAfter = form.fields[tokenIndex + 1].checked;
 
     // Step 2: progress with the live output of winpair.py.
-    auto job = std::make_unique<PairJob>(); job->account = account;
+    auto job = std::make_unique<PairJob>(); job->account = account; job->vid = adapter.vid; job->pid = adapter.pid;
     if (!tokenValue.empty()) {
         CreateDirectoryW(g_stateDir.c_str(), nullptr);
         job->tokenFile = g_stateDir + L"\\.sdk_token.pairing";
@@ -2140,7 +2416,7 @@ void PairAccount(bool extra) {
         d.extraLabel.clear(); d.cancelLabel = L"关闭";
         if (job->cancelled) { d.done = true; return; }
         if (success) SetDialogStatus(d, L"配对成功。");
-        else SetDialogError(d, L"配对失败（退出码 " + std::to_wstring(code) + L"）。请查看上面的输出，或状态目录里的 winpair.log。");
+        else SetDialogError(d, L"配对失败（退出码 " + std::to_wstring(code) + L"）。刚切换过驱动的话先重启电脑再试；详情见上面的输出或 winpair.log。");
         PlaceDialogButtons(d);
     };
     RunDialog(progress);
@@ -2175,6 +2451,13 @@ void Dispatch(Action action) {
         case ACT_PRIMARY: EditPrimaryAccount(); break;
         case ACT_DEVICE_NAME: EditDeviceNames(); break;
         case ACT_EDIT_PROXY: EditProxy(); break;
+        case ACT_ZADIG: {
+            BtAdapter adapter;
+            if (PrepareAdapter(adapter)) SetNotice(L"“" + adapter.name + L"”已是 WinUSB，可以配对。", NOTICE_SUCCESS);
+            RequestRefresh(true);
+            break;
+        }
+        case ACT_RESTORE_BT: RestoreBluetoothDriver(); break;
         case ACT_AUTOSTART: if (RunScript(action, {L"4"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_AUTOSTART_ADMIN: if (RunScript(action, {L"5"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_REMOVE_AUTOSTART:
@@ -2215,6 +2498,9 @@ void OnJobDone(std::unique_ptr<JobResult> result) {
         SetNotice(std::wstring(ActionName(result->action)) + L"失败（退出码 " + std::to_wstring(result->exitCode) + L"），详情见设置 › 操作日志。", NOTICE_ERROR, 20000);
     } else if (result->action == ACT_RDP) {
         SetNotice(L"已提交切换本机控制台。", NOTICE_SUCCESS);
+    } else if (result->action == ACT_RESTORE_BT) {
+        SetNotice(result->exitCode == 0 ? L"已恢复 Windows 蓝牙驱动。若蓝牙仍不可用，请重新插拔适配器或重启电脑。"
+                                        : L"恢复蓝牙驱动没有完全成功，请在设备管理器里卸载该设备并勾选删除驱动。", result->exitCode == 0 ? NOTICE_SUCCESS : NOTICE_WARNING, 20000);
     }
     RequestRefresh(true);
     LayoutMain();
