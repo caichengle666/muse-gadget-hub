@@ -177,7 +177,9 @@ WINDOWS_SPECS = {
             "window": {"type": "string", "description": "Type only if this window (title, exe or hwnd) is in front."},
             "check_foreground": {"type": "boolean", "description": (
                 "Default true: refuse to type when the window in front is not the one last focused "
-                "or clicked into (a popup took focus). false to type into whatever is focused.")},
+                "or clicked into (a popup took focus). false to type into whatever is focused. "
+                "Note: a win+... or alt+tab combo makes whatever comes to front the new target, so "
+                "after one check result.foreground, or pass window=, before typing.")},
         },
     },
 }

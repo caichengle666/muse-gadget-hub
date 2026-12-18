@@ -182,6 +182,41 @@ def _exe_name(ctypes, wintypes, pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
+def exe_running(name: str) -> bool:
+    """Whether a process with this exe name (with or without .exe) is running."""
+    import ctypes
+    from ctypes import wintypes
+    stem = _exe_stem(name)
+    pids = (wintypes.DWORD * 4096)()
+    needed = wintypes.DWORD()
+    try:
+        if not ctypes.WinDLL("psapi").EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(needed)):
+            return False
+    except (OSError, AttributeError):
+        return False
+    count = needed.value // ctypes.sizeof(wintypes.DWORD)
+    return any(pid and _exe_stem(_exe_name(ctypes, wintypes, pid)) == stem for pid in pids[:count])
+
+
+def _not_found(title, exe=None) -> str:
+    """Why no window matched: no such title, and is the program running at all?"""
+    name = exe or title
+    try:
+        running = exe_running(str(name))
+    except Exception:
+        running = None
+    stem = _exe_stem(str(name))
+    if exe:
+        base = f"no visible window of {stem}.exe" + (f" with a title containing {title!r}" if title else "")
+    else:
+        base = f"no visible window has a title containing {title!r}, and no window belongs to {stem}.exe"
+    if running is True:
+        return base + f" ({stem}.exe is running but shows no window: minimized to the tray, or on another desktop)"
+    if running is False:
+        return base + f" ({stem}.exe is not running)"
+    return base
+
+
 def _outer_rect(ctypes, wintypes, user32, hwnd: int) -> dict:
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
@@ -368,13 +403,9 @@ def find_window(params: dict) -> dict:
     title = params.get("title") or params.get("window") or params.get("name")
     found = find_windows(title, params.get("hwnd"), params.get("exe"))
     if not found:
-        if params.get("hwnd"):
-            what = f"hwnd {params['hwnd']}"
-        elif params.get("exe"):
-            what = f"exe {params['exe']!r}" + (f" and title containing {title!r}" if title else "")
-        else:
-            what = f"title or exe containing {title!r}"
-        raise WindowError(f"no visible window with {what}")
+        if params.get("hwnd") or as_hwnd(title):
+            raise WindowError(f"no visible window with hwnd {params.get('hwnd') or title}")
+        raise WindowError(_not_found(title, params.get("exe")))
     return found[0]
 
 

@@ -61,3 +61,15 @@ def test_keyboard_checks_by_default_and_can_be_told_not_to(monkeypatch, screen):
     assert out["pressed"] == "win+r" and winmgr._last_target["hwnd"] == 30
     out = raw_input.keyboard({"text": "ok"})                 # Notepad is now the target
     assert out["foreground"]["exe"] == "notepad.exe"
+
+
+def test_not_found_says_whether_the_program_runs(monkeypatch):
+    monkeypatch.setattr(winmgr, "list_windows", lambda: [NOTE])
+    monkeypatch.setattr(winmgr, "exe_running", lambda name: False)
+    with pytest.raises(WindowError, match="telegram.exe is not running"):
+        winmgr.find_window({"title": "telegram"})
+    monkeypatch.setattr(winmgr, "exe_running", lambda name: True)
+    with pytest.raises(WindowError, match="running but shows no window"):
+        winmgr.find_window({"title": "Telegram"})
+    with pytest.raises(WindowError, match="no visible window with hwnd 99"):
+        winmgr.find_window({"hwnd": 99})

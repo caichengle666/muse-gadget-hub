@@ -336,6 +336,8 @@ def keyboard(params: dict) -> dict:
             if front:
                 winmgr.remember_target(front["hwnd"])
                 result["foreground"] = {"title": front["title"], "exe": front.get("exe", "")}
+                result["note"] = ("the window now in front is the new typing target; "
+                                  "check foreground before typing")
         except Exception:
             pass
     return result
