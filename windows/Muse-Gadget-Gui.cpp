@@ -2381,7 +2381,7 @@ void RestoreBluetoothDriver() {
 
 // --- Pairing --------------------------------------------------------------------------------
 struct PairJob {
-    std::wstring account, tokenFile;
+    std::wstring account, tokenFile, resetFlag;  // resetFlag: L"", L"--no-reset" or L"--reset"
     unsigned vid = 0, pid = 0;
     HWND dialog = nullptr;
     std::atomic<HANDLE> process{nullptr}, stdinWrite{nullptr};
@@ -2453,6 +2453,7 @@ DWORD WINAPI PairThread(LPVOID param) {
         if (job.vid) cmd += L" --vid " + HexId(job.vid) + L" --pid " + HexId(job.pid);
         if (!job.account.empty()) cmd += L" --account " + QuoteArg(job.account);
         if (!job.tokenFile.empty()) cmd += L" --token-file " + QuoteArg(job.tokenFile);
+        if (!job.resetFlag.empty()) cmd += L" " + job.resetFlag;
         if (!RunStreamed(job, cmd, code, true)) { PostDialogText(job.dialog, L"无法启动 winpair.py。\n"); break; }
         success = code == 0 && !job.cancelled;
     } while (false);
@@ -2460,6 +2461,27 @@ DWORD WINAPI PairThread(LPVOID param) {
     PostMessageW(job.dialog, kDialogFinished, code, success ? 1 : 0);
     return 0;
 }
+// The HCI Reset choice per adapter (pair-options.json in the state dir, {"05ac:828d": "no-reset"}),
+// so pairing another account on the same chip starts from what worked.
+const wchar_t* const kResetModes[3] = {L"auto", L"no-reset", L"reset"};
+int SavedResetMode(const std::wstring& key) {
+    Json saved;
+    if (!ParseJsonFile(g_stateDir + L"\\pair-options.json", saved) || saved.kind != Json::Object) return 0;
+    const std::wstring mode = JsonString(saved.get(key.c_str()));
+    for (int i = 0; i < 3; ++i) if (mode == kResetModes[i]) return i;
+    return 0;
+}
+void SaveResetMode(const std::wstring& key, int mode) {
+    Json saved; std::map<std::wstring, std::wstring> modes;
+    if (ParseJsonFile(g_stateDir + L"\\pair-options.json", saved) && saved.kind == Json::Object)
+        for (const auto& item : saved.object) if (item.second.kind == Json::String) modes[item.first] = item.second.string;
+    if (mode <= 0 || mode > 2) modes.erase(key); else modes[key] = kResetModes[mode];
+    std::wstring json = L"{"; bool first = true;
+    for (const auto& item : modes) { json += (first ? L"" : L",") + std::wstring(L"\"") + JsonEscape(item.first) + L"\":\"" + JsonEscape(item.second) + L"\""; first = false; }
+    CreateDirectoryW(g_stateDir.c_str(), nullptr);
+    WriteUtf8File(g_stateDir + L"\\pair-options.json", json + L"}\n");
+}
+
 void PairAccount(bool extra) {
     // Step 0: the adapter must be on WinUSB.
     // Adding an account goes through the same driver step: if the Windows driver was restored
@@ -2475,6 +2497,12 @@ void PairAccount(bool extra) {
     Field token; token.kind = FIELD_PASSWORD; token.label = L"SDK token（Muse App › 设置 › 设备 › 开发者模式）";
     token.hint = mainHasToken ? L"留空则使用已保存的 token" : L"mgst_ 开头，共 48 位";
     form.fields.push_back(token);
+    const std::wstring adapterKey = HexId(adapter.vid) + L":" + HexId(adapter.pid);
+    Field reset; reset.kind = FIELD_COMBO; reset.label = L"HCI Reset（" + adapterKey + L"）";
+    reset.options = {L"自动：按芯片厂商决定（推荐）", L"不发送：固件靠 Windows 驱动加载、一 Reset 就失效的芯片",
+                     L"强制发送：自动模式下广播或连接异常时试试"};
+    reset.selected = SavedResetMode(adapterKey);
+    form.fields.push_back(reset);
     Field start; start.kind = FIELD_CHECK; start.checked = true;
     start.label = g_state.running ? L"配对成功后在后台重启守护进程，让账号立即上线" : L"配对成功后在后台启动守护进程";
     form.fields.push_back(start);
@@ -2495,10 +2523,13 @@ void PairAccount(bool extra) {
     const size_t tokenIndex = extra ? 1 : 0;
     const std::wstring account = extra ? Trim(form.fields[0].value) : L"";
     const std::wstring tokenValue = Trim(form.fields[tokenIndex].value);
-    const bool startAfter = form.fields[tokenIndex + 1].checked;
+    const int resetMode = form.fields[tokenIndex + 1].selected;
+    const bool startAfter = form.fields[tokenIndex + 2].checked;
+    SaveResetMode(adapterKey, resetMode);
 
     // Step 2: progress with the live output of winpair.py.
     auto job = std::make_unique<PairJob>(); job->account = account; job->vid = adapter.vid; job->pid = adapter.pid;
+    job->resetFlag = resetMode == 1 ? L"--no-reset" : (resetMode == 2 ? L"--reset" : L"");
     if (!tokenValue.empty()) {
         CreateDirectoryW(g_stateDir.c_str(), nullptr);
         job->tokenFile = g_stateDir + L"\\.sdk_token.pairing";
@@ -2545,7 +2576,7 @@ void PairAccount(bool extra) {
         d.extraLabel.clear(); d.cancelLabel = L"关闭";
         if (job->cancelled) { d.done = true; return; }
         if (success) SetDialogStatus(d, L"配对成功。");
-        else SetDialogError(d, L"配对失败（退出码 " + std::to_wstring(code) + L"）。刚切换过驱动的话先重启电脑再试；详情见上面的输出或 winpair.log。");
+        else SetDialogError(d, L"配对失败（退出码 " + std::to_wstring(code) + L"）。刚切换过驱动的话先重启电脑再试；手机搜不到设备或连上就断，可以在配对表单里换一种 HCI Reset 选项再试。详情见上面的输出或 winpair.log。");
         PlaceDialogButtons(d);
     };
     RunDialog(progress);
