@@ -75,21 +75,33 @@ def test_not_found_says_whether_the_program_runs(monkeypatch):
         winmgr.find_window({"hwnd": 99})
 
 
-def test_click_refused_when_a_popup_covers_the_target(monkeypatch, screen):
-    rects = {40: {"left": 0, "top": 0, "right": 800, "bottom": 600}}
-    toast = {"hwnd": 50, "title": "新消息", "exe": "QQ.exe", "foreground": False, "state": "normal",
-             "rect": {"left": 600, "top": 500, "right": 800, "bottom": 600}}
-    tg = dict(TG, state="normal", rect=rects[40])
-    by_hwnd = {40: tg, 50: toast, 30: NOTE, 41: TG_DIALOG}
+def test_click_refused_off_the_window_being_worked_on(monkeypatch, screen):
+    """Hark's window targeted, Notepad brought forward, (800,600) clicked a browser
+    picture-in-picture (2026-12-18): refuse, like the keyboard does."""
+    hark = {"hwnd": 40, "title": "Hark", "exe": "chrome.exe", "state": "normal", "foreground": False,
+            "rect": {"left": 0, "top": 0, "right": 1200, "bottom": 900}}
+    pip = {"hwnd": 50, "title": "画中画", "exe": "chrome.exe", "state": "normal", "foreground": False,
+           "rect": {"left": 700, "top": 500, "right": 1000, "bottom": 700}}
+    note = dict(NOTE, state="normal")
+    menu = {"hwnd": 41, "title": "", "exe": "chrome.exe", "state": "normal", "rect": {}}
+    by_hwnd = {40: hark, 50: pip, 30: note, 41: menu}
     monkeypatch.setattr(winmgr, "describe", lambda h: by_hwnd.get(h))
+    monkeypatch.setattr(winmgr, "is_window", lambda h: h in by_hwnd)
+    monkeypatch.setattr(winmgr, "owner_root", lambda h: {41: 40}.get(h, h))
+    monkeypatch.setattr(winmgr, "foreground_info", lambda: note)
     under = {"hwnd": 40}
     monkeypatch.setattr(winmgr, "window_at", lambda x, y: under["hwnd"])
     winmgr.remember_target(40)
-    assert winmgr.check_click_target(100, 100)["exe"] == "Telegram.exe"
-    under["hwnd"] = 50                                     # a toast over Telegram's corner
-    with pytest.raises(WindowError, match="covers"):
-        winmgr.check_click_target(700, 550)
-    assert winmgr.check_click_target(900, 550)["exe"] == "QQ.exe"   # outside Telegram: allowed
-    monkeypatch.setattr(winmgr, "list_windows", lambda: [tg, toast])
-    with pytest.raises(WindowError, match="not '龙王群'"):
-        winmgr.check_click_target(700, 550, window="telegram")
+    assert winmgr.check_click_target(100, 100)["title"] == "Hark"
+    under["hwnd"] = 41                                   # Hark's own menu: fine
+    assert winmgr.check_click_target(100, 100)
+    under["hwnd"] = 50                                   # same exe, another window
+    with pytest.raises(WindowError, match="画中画.*not 'Hark'.*is in front"):
+        winmgr.check_click_target(800, 600)
+    under["hwnd"] = 30
+    with pytest.raises(WindowError, match="not 'Hark'"):
+        winmgr.check_click_target(800, 600)
+    monkeypatch.setattr(winmgr, "list_windows", lambda: [hark, pip, note])
+    assert winmgr.check_click_target(800, 600, window="记事本")["hwnd"] == 30
+    with pytest.raises(WindowError, match="not 'Hark'"):
+        winmgr.check_click_target(800, 600, window="Hark")

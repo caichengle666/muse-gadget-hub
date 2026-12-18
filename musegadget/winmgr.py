@@ -445,12 +445,31 @@ def _same_program(a: dict | None, b: dict | None) -> bool:
     return bool(a and b and (a["hwnd"] == b["hwnd"] or (a.get("exe") and a.get("exe") == b.get("exe"))))
 
 
+def owner_root(hwnd: int) -> int:
+    """The window that owns ``hwnd``'s popups and dialogs (itself when it has no owner)."""
+    _ctypes, _wintypes, user32 = _user32()
+    return int(user32.GetAncestor(hwnd, 3) or hwnd)     # GA_ROOTOWNER
+
+
+def _same_window(a: dict | None, b: dict | None) -> bool:
+    """The same window, or one's popup/dialog/menu: never just the same program (a
+    browser's picture-in-picture is the same exe but not the page being worked on)."""
+    if not (a and b):
+        return False
+    if a["hwnd"] == b["hwnd"]:
+        return True
+    try:
+        return owner_root(a["hwnd"]) == owner_root(b["hwnd"])
+    except Exception:
+        return False
+
+
 def check_click_target(x: int, y: int, window=None) -> dict | None:
-    """Before clicking at (x, y): WindowError when ``window`` is given and another
-    program's window is at that point, or, without it, when another program's window
-    now covers the window being worked on right where the click would land (a popup or
-    toast over the spot read from a screenshot). Clicking outside that window (the
-    taskbar, another program) is never stopped. The window under the point, described."""
+    """Before clicking at (x, y), like input.keyboard's check: the window under the point
+    must be the window being worked on (the one last focused or clicked into, or
+    ``window``), or a popup/dialog it owns. Otherwise WindowError naming what is there
+    and what is in front, nothing clicked. With no window being worked on yet the click
+    goes through (and the clicked window becomes it). The window under the point."""
     try:
         under_hwnd = window_at(x, y)
         under = describe(under_hwnd) if under_hwnd else None
@@ -458,20 +477,26 @@ def check_click_target(x: int, y: int, window=None) -> dict | None:
         if window:
             raise
         return None
+    where = repr(under["title"]) + f" ({under.get('exe') or '?'})" if under else "no window"
     if window:
         wanted = find_window({"title": window})
-        if not _same_program(under, wanted):
-            raise WindowError(f"at ({x}, {y}) is {under['title'] if under else 'no window'!r}, "
-                              f"not {wanted['title']!r}")
+        if not _same_window(under, wanted):
+            raise WindowError(f"at ({x}, {y}) is {where}, not {wanted['title']!r}")
         return under
     target = describe(_last_target["hwnd"]) if _last_target.get("hwnd") else None
-    if target and under and not _same_program(under, target) and target.get("state") != "minimized":
-        box = target.get("rect") or {}
-        if box and box["left"] <= x < box["right"] and box["top"] <= y < box["bottom"]:
-            raise WindowError(
-                f"{under['title']!r} ({under.get('exe') or '?'}) covers {target['title']!r} at "
-                f"({x}, {y}); close or move it, or pass window=... / check_foreground=false to click anyway")
-    return under
+    if not target or not is_window(target["hwnd"]) or _same_window(under, target):
+        return under
+    try:
+        front = foreground_info()
+    except Exception:
+        front = None
+    in_front = ""
+    if front and not _same_window(front, target):
+        in_front = f"; {front['title']!r} ({front.get('exe') or '?'}) is in front"
+    raise WindowError(
+        f"at ({x}, {y}) is {where}, not {target['title']!r} you were working in{in_front}. "
+        f"Pass window=... to click there on purpose (focus it first to work in it), or "
+        f"check_foreground=false to click anyway")
 
 
 def check_typing_target(window=None) -> dict | None:

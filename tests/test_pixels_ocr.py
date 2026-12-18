@@ -279,3 +279,16 @@ def test_capture_path_keeps_the_newest(tmp_path):
         open(path, "wb").close()
     files = sorted(p.name for p in tmp_path.iterdir())
     assert len(files) == 20 and files[-1] == "capture-20261218-220024-000.jpg"
+
+
+def test_capture_saves_by_default_and_inline_returns_the_picture(monkeypatch, tmp_path):
+    from PIL import Image
+    screen = ocr.screen
+    rect = {"left": 0, "top": 0, "width": 200, "height": 100}
+    monkeypatch.setattr(screen, "grab_image",
+                        lambda p: (Image.new("RGB", (200, 100), "white"), rect, "gdi", 0))
+    monkeypatch.setattr(screen, "capture_path", lambda: str(tmp_path / "capture-1.jpg"))
+    out = screen.capture({})
+    assert "data_b64" not in out and out["saved"].endswith("capture-1.jpg") and out["bytes"] > 0
+    assert (tmp_path / "capture-1.jpg").stat().st_size == out["bytes"]
+    assert screen.capture({"inline": True})["data_b64"]

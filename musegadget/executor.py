@@ -131,8 +131,10 @@ WINDOWS_SPECS = {
     },
     "screen.capture": {
         "description": (
-            "Screenshot as base64 JPEG (capped to fit one control message): the "
-            "desktop, a monitor, a window or an area. Returns width/height, scale "
+            "Screenshot of the desktop, a monitor, a window or an area. By default the "
+            "JPEG is saved on the PC and only its path (saved), size and grid come back; "
+            "inline=true returns the picture itself as base64 (capped to fit one control "
+            "message), or file.read image=true shows a saved one later. Returns width/height, scale "
             "(image px per screen px), origin and source_width/source_height; pass "
             "scale+origin to input.mouse to click image coordinates."
         ),
@@ -148,8 +150,8 @@ WINDOWS_SPECS = {
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "save_path": {"type": "string", "description": "Save the JPEG on the PC at this absolute path and return the path instead of the image."},
             "inline": {"type": "boolean", "description": (
-                "false: do not return the picture; save it in the state dir's captures folder (the "
-                "newest 20 are kept) and return saved (its path), size and grid. Default true.")},
+                "true: return the picture as data_b64. Default false: save it in the state dir's "
+                "captures folder (the newest 20 are kept) and return saved (its path), size and grid.")},
             "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
             "grid": grid.SPEC,
             "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},
@@ -179,8 +181,10 @@ WINDOWS_SPECS = {
             "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
             "window": {"type": "string", "description": "Click only if this window (title, exe or hwnd) is at the point."},
             "check_foreground": {"type": "boolean", "description": (
-                "Default true: refuse a click that would land on another program's window covering "
-                "the window last focused or clicked into. false to click anyway.")},
+                "Default true, like input.keyboard: refuse a click whose point is not on the window "
+                "last focused or clicked into (or its own popups/dialogs), e.g. another window came "
+                "to the front or a picture-in-picture sits there. window=... clicks another window "
+                "on purpose; false clicks anyway.")},
         },
     },
     "input.keyboard": {

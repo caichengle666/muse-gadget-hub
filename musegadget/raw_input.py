@@ -251,8 +251,15 @@ def mouse(params: dict) -> dict:
     guarded = action in CLICKS + ("drag", "down") and x is not None
     if guarded and (params.get("check_foreground", True) is not False or params.get("window")):
         from musegadget import winmgr
+        window = params.get("window")
+        if not window and ref is not None:
+            # A ref names its own window: click it only if that window is at the point.
+            from musegadget import refs
+            entry = refs.TABLE.get(ref) or {}
+            if entry.get("kind") == "element" and entry.get("window"):
+                window = str(entry["window"])
         try:
-            under = winmgr.check_click_target(x, y, params.get("window"))
+            under = winmgr.check_click_target(x, y, window)
         except winmgr.WindowError as exc:
             raise InputError(f"nothing clicked: {exc}") from None
         if under:

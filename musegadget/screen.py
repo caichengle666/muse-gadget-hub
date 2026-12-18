@@ -324,11 +324,11 @@ def capture_path(folder=None, now=None, keep: int = KEEP_CAPTURES) -> str:
 
 
 def capture(params: dict) -> dict:
-    if params.get("inline") is False and not params.get("save_path"):
+    auto_save = params.get("inline") is not True and not params.get("save_path")
+    if auto_save:
         # Not the picture itself: saved on the PC, its path and size come back
         # (file.read image=true shows it later). The grid stays on unless turned off.
-        params = {**params, "save_path": capture_path(),
-                  "grid": params.get("grid", True)}
+        params = {**params, "grid": params.get("grid", True)}
     _monitor, max_width, quality, max_bytes = clamp_params(params)
     image, rect, backend, monitor = grab_image(params)
     legend, marks_note = None, ""
@@ -367,8 +367,9 @@ def capture(params: dict) -> dict:
         result["grid"] = grid.legend(plan, scale)
     if marks_note:
         result["note"] = "; ".join(filter(None, [result.get("note"), marks_note]))
-    if params.get("save_path"):
-        result["saved"] = save_jpeg(params["save_path"], jpeg)
+    if params.get("save_path") or auto_save:
+        result["saved"] = save_jpeg(params.get("save_path") or capture_path(), jpeg)
+        result["bytes"] = len(jpeg)
     else:
         result["data_b64"] = base64.b64encode(jpeg).decode("ascii")
     return result
