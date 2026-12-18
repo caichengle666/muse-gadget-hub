@@ -76,8 +76,13 @@ def check_window(window: str) -> None:
         raise InputError(str(exc)) from None
 
 
-def _no_ref(_ref):
-    raise InputError("ref needs Windows UI Automation; give x/y")
+def _locate_ref(ref) -> tuple[int, int]:
+    """Center of an AT-SPI (or observed text) ref: its nodes carry screen rectangles."""
+    from musegadget import xatspi
+    try:
+        return xatspi.ref_point(ref)
+    except XError as exc:
+        raise InputError(str(exc)) from None
 
 
 class XRunner(sequence.Runner):
@@ -85,7 +90,7 @@ class XRunner(sequence.Runner):
 
     def __init__(self, send_mouse_=None, check_window_=None, x=None, sleep=None) -> None:
         super().__init__(send=lambda _events: None, send_mouse=send_mouse_ or send_mouse,
-                         sleep=sleep, locate=_no_ref, check_window=check_window_ or check_window)
+                         sleep=sleep, locate=_locate_ref, check_window=check_window_ or check_window)
         self.x = x or _x
 
     def _one(self, step: dict, match, wait) -> None:

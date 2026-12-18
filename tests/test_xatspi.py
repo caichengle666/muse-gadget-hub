@@ -93,11 +93,11 @@ def test_atspi_tree_is_bounded_and_reports_more(monkeypatch):
     assert tree["more"] is True
 
 
-def test_atspi_read_action_is_explicitly_read_only(monkeypatch):
+def test_atspi_unknown_action_is_refused(monkeypatch):
     desktop = fake_tree()
     monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
-    with pytest.raises(XError, match="get_text only"):
-        xatspi.act({"action": "click", "name": "Save", "window": "Main"})
+    with pytest.raises(XError, match="click, focus, set_text"):
+        xatspi.act({"action": "invoke", "name": "Save", "window": "Main"})
 
 
 def test_atspi_missing_binding_has_install_hint(monkeypatch):
@@ -129,3 +129,209 @@ def test_linux_observer_reports_changed_pixels_and_new_atspi_text():
     assert result["changed"] is True
     assert result["rect"]["left"] == 100 and result["rect"]["top"] == 200
     assert result["lines"][0]["text"] == "新文字"
+
+
+# --- ui.act click / focus / set_text / type ---------------------------------------
+
+class ActingNode(FakeNode):
+    def __init__(self, *a, actions=(), editable=True, focusable=True, **k):
+        super().__init__(*a, **k)
+        self.actions, self.done = list(actions), []
+        self.editable, self.focusable = editable, focusable
+        self.nActions = len(self.actions)
+
+    def queryAction(self):
+        if not self.actions:
+            raise NotImplementedError("no Action interface")
+        return self
+
+    def getName(self, *index):
+        return self.actions[index[0]] if index else self.name
+
+    def doAction(self, i):
+        self.done.append(self.actions[i])
+        return True
+
+    def grabFocus(self):
+        self.done.append("focus")
+        return self.focusable
+
+    def queryEditableText(self):
+        if not self.editable:
+            raise NotImplementedError("no EditableText")
+        return self
+
+    def setTextContents(self, text):
+        self.text = text
+        self.done.append(("set", text))
+        return True
+
+
+def acting_tree(node):
+    frame = FakeNode("frame", "Main window", children=[node], rect=(0, 0, 500, 300),
+                     states=("enabled", "showing", "active"))
+    return FakeNode("desktop", "desktop", children=[FakeNode("application", "App", children=[frame])])
+
+
+@pytest.fixture
+def x_input(monkeypatch):
+    """Record what would go through XTEST instead of a real display."""
+    from musegadget import xinput, xsteps
+    sent = []
+    monkeypatch.setattr(xatspi, "_x_input", lambda fn: fn("display"))
+    monkeypatch.setattr(xinput, "_move", lambda d, x, y: sent.append(("move", x, y)))
+    monkeypatch.setattr(xinput, "_click", lambda d, button, count: sent.append(("click", button)))
+    monkeypatch.setattr(xinput, "HOVER_S", 0)
+    monkeypatch.setattr(xsteps, "_type", lambda d, text: sent.append(("type", text)))
+    monkeypatch.setattr(xsteps, "_combo", lambda d, keys: sent.append(("combo", len(keys))))
+    monkeypatch.setattr(xatspi, "_keysym", lambda name: name)
+    return sent
+
+
+def test_click_uses_the_elements_own_action(monkeypatch, x_input):
+    button = ActingNode("push button", "OK", actions=["press", "click"], rect=(10, 10, 40, 20),
+                        states=("enabled", "showing"))
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, acting_tree(button)))
+    out = xatspi.act({"action": "click", "name": "OK", "window": "Main"})
+    assert out["method"] == "action click" and button.done == ["click"] and x_input == []
+
+
+def test_click_without_an_action_clicks_the_center(monkeypatch, x_input):
+    label = ActingNode("label", "Link", rect=(10, 20, 40, 20), states=("enabled", "showing"))
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, acting_tree(label)))
+    out = xatspi.act({"action": "click", "name": "Link", "window": "Main"})
+    assert x_input == [("move", 30, 30), ("click", 1)] and out["method"] == "mouse at 30,30"
+
+
+def test_focus_and_set_text(monkeypatch, x_input):
+    entry = ActingNode("text", "Name", rect=(0, 0, 100, 20), states=("enabled", "showing"))
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, acting_tree(entry)))
+    assert xatspi.act({"action": "focus", "name": "Name"})["method"] == "grabFocus"
+    out = xatspi.act({"action": "set_text", "name": "Name", "text": "你好"})
+    assert out["method"] == "EditableText" and entry.text == "你好" and x_input == []
+    with pytest.raises(XError, match="needs text"):
+        xatspi.act({"action": "set_text", "name": "Name"})
+
+
+def test_set_text_without_editable_text_types_over_it(monkeypatch, x_input):
+    entry = ActingNode("text", "Name", editable=False, rect=(0, 0, 100, 20),
+                       states=("enabled", "showing"))
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, acting_tree(entry)))
+    out = xatspi.act({"action": "set_text", "name": "Name", "text": "abc"})
+    assert out["method"] == "keyboard" and entry.done == ["focus"]
+    assert x_input == [("combo", 2), ("type", "abc")]
+    x_input.clear()
+    xatspi.act({"action": "type", "name": "Name", "text": "d"})
+    assert x_input == [("type", "d")]
+
+
+def test_atspi_ref_is_clickable_in_steps(monkeypatch):
+    from musegadget import sequence, xsteps
+    desktop = fake_tree()
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
+    ref = xatspi.find({"window": "Main", "name": "Save"})["elements"][0]["ref"]
+    assert xatspi.ref_point(ref) == (35, 32)
+    steps = sequence.parse_steps([{"do": "click", "ref": ref}])
+    clicks = []
+    runner = xsteps.XRunner(send_mouse_=lambda kind, x, y, *a, **k: clicks.append((kind, x, y)),
+                            check_window_=lambda w: None, x=lambda fn: None, sleep=lambda s: None)
+    runner.run(steps)
+    assert clicks == [("click", 35, 32)]
+    # AT-SPI gone: the position it was last seen at is used.
+    monkeypatch.setattr(xatspi, "_api", lambda: (_ for _ in ()).throw(XError("no bus")))
+    assert xatspi.ref_point(ref) == (35, 32)
+
+
+# --- window fallback, lock, availability ---------------------------------------------
+
+def test_unmatched_x_title_falls_back_to_the_active_frame(monkeypatch):
+    from musegadget import xwindows
+    desktop = fake_tree()
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
+    monkeypatch.setattr(xwindows, "windows", lambda _p: {"windows": [
+        {"title": "Mozilla Firefox — a page", "foreground": True}]})
+    assert xatspi.tree({})["element"]["name"] == "Main window"
+    with pytest.raises(XError, match="no AT-SPI window"):
+        xatspi.tree({"window": "Firefox"})          # an explicit title still must match
+
+
+def test_pyatspi_calls_are_serialized(monkeypatch):
+    import threading
+    import time as _time
+    inside, most = [0], [0]
+
+    class Slow(FakeNode):
+        def getName(self):
+            inside[0] += 1
+            most[0] = max(most[0], inside[0])
+            _time.sleep(0.002)
+            inside[0] -= 1
+            return self.name
+    frame = Slow("frame", "Main window", children=[Slow("push button", "b", states=("showing",))
+                                                    for _ in range(5)], states=("showing",))
+    desktop = FakeNode("desktop", "d", children=[FakeNode("application", "a", children=[frame])])
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
+    threads = [threading.Thread(target=xatspi.find, args=({"window": "Main"},)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert most[0] == 1
+
+
+def test_availability_reports_missing_bindings(monkeypatch):
+    import importlib.util
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    out = xatspi.availability()
+    assert out["available"] is False and "python3-pyatspi" in out["reason"]
+
+
+def test_capabilities_report_accessibility_on_a_linux_desktop(monkeypatch):
+    from musegadget import capabilities, host, xsession
+    monkeypatch.setattr(host, "ANDROID", False)
+    monkeypatch.setattr(capabilities.os, "name", "posix")
+    monkeypatch.setattr(xsession, "desktop", lambda: True)
+    monkeypatch.setattr(xatspi, "availability", lambda: {"available": True})
+    assert capabilities.read()["accessibility"] == {"available": True}
+
+
+# --- the desktop user's session bus (daemon as root) ------------------------------------
+
+def _proc(tmp_path, pid, env, uid):
+    folder = tmp_path / "proc" / str(pid)
+    folder.mkdir(parents=True)
+    (folder / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in env.items()))
+    return uid
+
+
+def test_session_bus_found_from_a_process_on_the_display(tmp_path):
+    uids = {"1": 0, "2": 1000, "3": 1000}
+    _proc(tmp_path, 1, {"DISPLAY": ":0", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/root/bus"}, 0)
+    _proc(tmp_path, 2, {"DISPLAY": ":0.0", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                        "XDG_RUNTIME_DIR": "/run/user/1000", "AT_SPI_BUS_ADDRESS": "unix:path=/a11y"}, 1000)
+    _proc(tmp_path, 3, {"DISPLAY": ":1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/other"}, 1000)
+    from musegadget import xsession
+    found = xsession.find_session_bus(":0", proc=str(tmp_path / "proc"),
+                                      uid_of=lambda path: uids[path.rsplit("/", 1)[1]])
+    assert found == {"address": "unix:path=/run/user/1000/bus", "runtime_dir": "/run/user/1000",
+                     "uid": 1000, "at_spi": "unix:path=/a11y"}
+
+
+def test_session_bus_falls_back_to_run_user(tmp_path, monkeypatch):
+    from musegadget import xsession
+    (tmp_path / "proc").mkdir()
+    bus = tmp_path / "run" / "1000" / "bus"
+    bus.parent.mkdir(parents=True)
+    bus.write_text("")
+    (tmp_path / "run" / "0").mkdir()
+    found = xsession.find_session_bus(":0", proc=str(tmp_path / "proc"), run_user=str(tmp_path / "run"))
+    assert found["address"] == f"unix:path={bus}" and found["uid"] == 1000
+    for name in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "MUSEGADGET_DBUS_ADDRESS",
+                 "XDG_RUNTIME_DIR"):
+        monkeypatch.setenv(name, "x")       # so teardown removes what the code sets
+        monkeypatch.delenv(name)
+    assert xsession.ensure_session_bus(display=":0", proc=str(tmp_path / "proc"),
+                                       run_user=str(tmp_path / "run")) is True
+    import os
+    assert os.environ["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={bus}"
+    assert os.environ["XDG_RUNTIME_DIR"] == str(bus.parent)

@@ -372,3 +372,53 @@ def test_device_names_saved_checked_and_defaulted(tmp_path):
             config.check_device(bad)
     config.save_json(config.DEVICE_FILE, {"model_id": "Bad Id"}, tmp_path)
     assert config.device_names(tmp_path) == {}
+
+
+def test_new_controller_is_published_at_once():
+    two_accounts()
+    seen = []
+    control.set_status_sink(seen.append)
+    seen.clear()
+    control.claim("work")
+    assert seen and seen[-1]["control"]["holder"] == "work"
+    count = len(seen)
+    control.claim("work")                       # a renewal is not a change
+    assert len(seen) == count
+
+
+def test_status_snapshots_are_written_one_at_a_time_in_order():
+    two_accounts()
+    inside, overlaps, written = [0], [], []
+
+    def sink(snapshot):
+        inside[0] += 1
+        overlaps.append(inside[0])
+        total = sum(len(a["recent_commands"]) for a in snapshot["accounts"])
+        written.append(total)
+        inside[0] -= 1
+    control.set_status_sink(sink)
+    written.clear()
+    threads = [threading.Thread(target=control.record_command, args=("work", "x", True, 1))
+               for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert max(overlaps) == 1
+    assert written == sorted(written)           # never an older snapshot after a newer one
+
+
+def test_local_status_is_written_on_linux_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(windaemon.host, "WINDOWS", False)
+    monkeypatch.setattr(windaemon, "_write_daemon_status", lambda *a, **k: None)
+    windaemon._publish_local_status(tmp_path, 1234.0)
+    control.register("main", primary=True)
+    snapshot = config.load_json("control-status.json", tmp_path)
+    assert snapshot["accounts"][0]["name"] == "main"
+    assert not list(tmp_path.glob(".control-status.*.tmp"))
+
+
+def test_control_status_write_does_not_fsync(tmp_path, monkeypatch):
+    monkeypatch.setattr(windaemon.os, "fsync", lambda fd: pytest.fail("fsync per command"))
+    windaemon._write_control_status(tmp_path, {"accounts": [], "control": None})
+    assert config.load_json("control-status.json", tmp_path)["control"] is None

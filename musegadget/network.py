@@ -161,6 +161,11 @@ def set_target(host: str, port: int = 443) -> None:
     _target = (host, port)
 
 
+def target() -> tuple[str, int]:
+    """The server proxies are timed against (host, port)."""
+    return _target
+
+
 def current() -> str:
     """The proxy in use: its URL, "direct", or "" when no proxy is configured."""
     with _lock:

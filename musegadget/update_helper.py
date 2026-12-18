@@ -12,6 +12,19 @@ pid, the program folder, the backup folder, the files the update
 created, how to start the daemon and how long the new one has to
 connect. The new daemon writes ``started_pid`` when it starts and
 ``state=confirmed`` once it is registered with Muse.
+
+Dependencies: when the release changes requirements.txt the old process
+does not pip install (on Windows its loaded .pyd files would make pip fail
+or leave a half-installed package in the shared site-packages). The state
+carries ``deps`` instead and this helper installs them after the old
+daemon has exited, before starting the new one. It saves ``pip freeze``
+first; a rollback reinstalls those pinned versions (best effort: packages
+the new release added stay, which the old version ignores).
+
+Timing: the new daemon gets ``confirm_s`` (10 minutes) to register while
+it is alive; if it exits first the old version is put back at once. At
+the deadline, a network that cannot be reached is not the new version's
+fault, so it gets up to ``NETWORK_GRACE_S`` more.
 """
 
 from __future__ import annotations
@@ -19,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -28,21 +42,91 @@ TASK_NAME = "MuseGadgetWin"           # Windows autostart task
 SYSTEMD_UNIT = "muse-gadget.service"   # Linux autostart (system unit, root)
 EXIT_WAIT_S = 30
 START_WAIT_S = 60
+CONFIRM_S = 600                       # the new daemon, while alive, has this long to register
+DEAD_GRACE_S = 5                      # a started daemon gone this long (no newer pid): roll back
+NETWORK_GRACE_S = 600                 # extra wait while the network cannot be reached
+PROBE_EVERY_S = 30
+PIP_TIMEOUT_S = 600
 POLL_S = 1.0
+RETRIES = 10                          # Windows: a reader or writer briefly holds the file
 DETACHED = 0x00000008 | 0x00000200 | 0x08000000   # detached, new group, no window
+
+
+def retry(action, attempts: int = RETRIES, sleep=time.sleep):
+    """Run ``action``; a PermissionError (Windows: file open elsewhere) is tried again."""
+    for attempt in range(attempts):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            sleep(0.05 * (attempt + 1))
 
 
 def read(path: Path) -> dict:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(retry(lambda: path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return {}
 
 
 def write(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(".tmp")
+    """Atomically, with a temporary name of this process's own (two writers never share one)."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        retry(lambda: os.replace(tmp, path))
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """Same content (cheap size check first)."""
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                x, y = fa.read(1 << 16), fb.read(1 << 16)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
+def replace_file(source: Path, target: Path) -> str:
+    """Copy ``source`` over ``target`` atomically: a temporary file beside it, then
+    os.replace. A target Windows keeps locked (a running exe) is renamed aside to
+    NAME.old first, which Windows allows. "same", "replaced" or "renamed"; raises
+    OSError when even that fails."""
+    if target.exists() and same_file(source, target):
+        return "same"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.new")
+    shutil.copy2(source, tmp)
+    try:
+        try:
+            retry(lambda: os.replace(tmp, target), attempts=3)
+            return "replaced"
+        except PermissionError:
+            aside = target.with_name(target.name + ".old")
+            try:
+                aside.unlink()
+            except OSError:
+                pass
+            os.rename(target, aside)
+            os.replace(tmp, target)
+            return "renamed"
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def alive(pid: int) -> bool:
@@ -131,15 +215,68 @@ def restore(state: dict) -> list[str]:
         except OSError as exc:
             problems.append(f"{rel}: {exc}")
     for path in sorted(backup.rglob("*")):
-        if path.is_file():
+        if path.is_file() and path != backup / FREEZE_FILE:
             rel = path.relative_to(backup)
-            target = program / rel
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+                replace_file(path, program / rel)
             except OSError as exc:
                 problems.append(f"{rel}: {exc}")
     return problems
+
+
+# --- dependencies ------------------------------------------------------------
+
+FREEZE_FILE = "pip-freeze.txt"        # in the backup folder, never copied back
+
+
+def _pip(python: str, args: list[str], timeout: float = PIP_TIMEOUT_S):
+    try:
+        return subprocess.run([python, "-m", "pip", *args, "--disable-pip-version-check"],
+                              capture_output=True, text=True, timeout=timeout,
+                              encoding="utf-8", errors="replace",
+                              creationflags=0x08000000 if os.name == "nt" else 0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(args, -1, "", str(exc))
+
+
+def install_deps(state: dict, pip=_pip) -> str:
+    """The new requirements, installed now that the old daemon is gone; "" or the error."""
+    deps = state.get("deps") or {}
+    if not deps:
+        return ""
+    python, backup = deps["python"], Path(state["backup_dir"])
+    frozen = pip(python, ["freeze"])
+    if frozen.returncode == 0:
+        # Pinned lines only: local paths and editable installs cannot be reinstalled.
+        lines = [line for line in frozen.stdout.splitlines()
+                 if "==" in line and not line.startswith("-e") and " @ " not in line]
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / FREEZE_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    done = pip(python, ["install", "--no-warn-script-location", "-r", deps["requirements"]])
+    if done.returncode != 0:
+        return "installing the new dependencies failed: " + (done.stderr or done.stdout)[-800:]
+    return ""
+
+
+def restore_deps(state: dict, pip=_pip) -> list[str]:
+    """Back to the versions pip had before the update (best effort)."""
+    deps = state.get("deps") or {}
+    frozen = Path(state.get("backup_dir") or ".") / FREEZE_FILE
+    if not deps or not frozen.is_file():
+        return []
+    done = pip(deps["python"], ["install", "--no-warn-script-location", "-r", str(frozen)])
+    return [] if done.returncode == 0 else ["dependencies: " + (done.stderr or done.stdout)[-300:]]
+
+
+def reachable(probe, timeout: float = 5.0) -> bool:
+    """Can this computer open a TCP connection to [host, port] (no probe: assume yes)."""
+    if not probe:
+        return True
+    try:
+        socket.create_connection((probe[0], int(probe[1])), timeout=timeout).close()
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def wait_for(state_file: Path, test, seconds: float, sleep=time.sleep) -> dict | None:
@@ -153,30 +290,75 @@ def wait_for(state_file: Path, test, seconds: float, sleep=time.sleep) -> dict |
         sleep(POLL_S)
 
 
+def watch(state_file: Path, seconds: float, sleep=time.sleep, is_alive=None,
+          is_reachable=None, clock=time.monotonic) -> tuple[str, str]:
+    """Wait for the started daemon to confirm: ("confirmed", "") or ("failed", reason).
+
+    A daemon that exits (and no newer one has written its pid) fails at once;
+    one that is alive gets ``seconds``, and up to NETWORK_GRACE_S more while
+    the network cannot be reached."""
+    is_alive = is_alive or alive
+    is_reachable = is_reachable or reachable
+    deadline = clock() + seconds
+    hard_deadline = deadline + NETWORK_GRACE_S
+    dead_since = None
+    while True:
+        state = read(state_file)
+        if state.get("state") == "confirmed":
+            return "confirmed", ""
+        pid = int(state.get("started_pid") or 0)
+        now = clock()
+        if pid and not is_alive(pid):
+            dead_since = now if dead_since is None else dead_since
+            if now - dead_since >= DEAD_GRACE_S:
+                return "failed", "the new version exited before it connected to Muse"
+        else:
+            dead_since = None
+        if now >= deadline:
+            if read(state_file).get("state") == "confirmed":     # confirmed just now
+                return "confirmed", ""
+            if now < hard_deadline and pid and is_alive(pid) \
+                    and not is_reachable(state.get("probe")):
+                deadline = min(now + PROBE_EVERY_S, hard_deadline)    # not its fault: wait
+                continue
+            return "failed", "the new version did not connect to Muse in time"
+        sleep(POLL_S)
+
+
+def roll_back(state_file: Path, reason: str) -> str:
+    state = read(state_file)
+    if state.get("state") == "confirmed":
+        return "confirmed"
+    stop_daemon(int(state.get("started_pid") or 0))
+    problems = restore(state) + restore_deps(state)
+    state.update(state="rolled_back", reported=False, started_pid=None, reason=reason)
+    if problems:
+        state["restore_problems"] = problems[:20]
+    write(state_file, state)
+    launch(state)
+    return "rolled_back"
+
+
 def run(state_file: Path, sleep=time.sleep) -> str:
     state = read(state_file)
     if not state:
         return "no state"
     if not wait_gone(int(state.get("old_pid") or 0), EXIT_WAIT_S, sleep):
         kill(int(state["old_pid"]))
+    if state.get("state") == "applying":      # files were being replaced when it stopped
+        return roll_back(state_file, "the update was interrupted while replacing files")
+    problem = install_deps(state)
+    if problem:
+        return roll_back(state_file, problem)
     launch(state)       # the new daemon writes to the state file from here on
-    started = wait_for(state_file, lambda s: s.get("started_pid"), START_WAIT_S, sleep)
-    if started is not None:
-        confirmed = wait_for(state_file, lambda s: s.get("state") == "confirmed",
-                             float(state.get("confirm_s") or 120), sleep)
-        if confirmed is not None:
-            return "confirmed"
-    state = read(state_file)
-    stop_daemon(int(state.get("started_pid") or 0))
-    problems = restore(state)
-    state.update(state="rolled_back", reported=False, started_pid=None,
-                 reason=("the new version did not start" if started is None
-                         else "the new version did not connect to Muse in time"))
-    if problems:
-        state["restore_problems"] = problems[:20]
-    write(state_file, state)
-    launch(state)
-    return "rolled_back"
+    started = wait_for(state_file, lambda s: s.get("started_pid") or s.get("state") == "confirmed",
+                       START_WAIT_S, sleep)
+    if started is None:
+        return roll_back(state_file, "the new version did not start")
+    outcome, reason = watch(state_file, float(state.get("confirm_s") or CONFIRM_S), sleep)
+    if outcome == "confirmed":
+        return "confirmed"
+    return roll_back(state_file, reason)
 
 
 if __name__ == "__main__":

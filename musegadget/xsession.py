@@ -222,6 +222,96 @@ def desktop() -> bool:
     return _desktop[0]
 
 
+# ---------------------------------------------------------------------------
+# The desktop user's D-Bus session (AT-SPI lives on it)
+# ---------------------------------------------------------------------------
+
+RUN_USER = "/run/user"
+
+
+def _environ(proc: str, pid: str) -> dict:
+    return {k.decode("utf-8", "replace"): v.decode("utf-8", "replace") for k, v in
+            (item.split(b"=", 1) for item in
+             _read(os.path.join(proc, pid, "environ")).split(b"\0") if b"=" in item)}
+
+
+def _uid(path: str) -> int:
+    return os.stat(path).st_uid
+
+
+def find_session_bus(display: str | None = None, proc: str = "/proc",
+                     run_user: str = RUN_USER, uid_of=_uid) -> dict:
+    """The session bus of whoever uses ``display``: {address, runtime_dir, uid, at_spi}, or {}.
+
+    A process on that display that carries DBUS_SESSION_BUS_ADDRESS wins (the
+    one most of them name); else /run/user/<uid>/bus of the user owning those
+    processes; else the only non-root /run/user/<uid>/bus there is."""
+    display = _norm(display) if display else None
+    addresses: dict[str, int] = {}
+    runtime: dict[str, str] = {}
+    at_spi = ""
+    owners: dict[int, int] = {}
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        env = _environ(proc, pid)
+        if not env.get("DISPLAY") or (display and _norm(env["DISPLAY"]) != display):
+            continue
+        try:
+            uid = uid_of(os.path.join(proc, pid))
+        except OSError:
+            continue
+        if uid == 0:
+            continue                    # root's own processes (this daemon) say nothing
+        owners[uid] = owners.get(uid, 0) + 1
+        address = env.get("DBUS_SESSION_BUS_ADDRESS")
+        if address:
+            addresses[address] = addresses.get(address, 0) + 1
+            if env.get("XDG_RUNTIME_DIR"):
+                runtime[address] = env["XDG_RUNTIME_DIR"]
+        at_spi = at_spi or env.get("AT_SPI_BUS_ADDRESS", "")
+    if addresses:
+        address = max(addresses, key=addresses.get)
+        uid = max(owners, key=owners.get) if owners else None
+        return {"address": address, "runtime_dir": runtime.get(address), "uid": uid,
+                "at_spi": at_spi}
+    uids = sorted(owners, key=lambda u: -owners[u])
+    if not uids:
+        try:
+            uids = [int(u) for u in os.listdir(run_user) if u.isdigit() and u != "0"]
+        except OSError:
+            uids = []
+        if len(uids) != 1:
+            return {}
+    for uid in uids:
+        bus = os.path.join(run_user, str(uid), "bus")
+        if os.path.exists(bus):
+            return {"address": f"unix:path={bus}", "runtime_dir": os.path.dirname(bus), "uid": uid}
+    return {}
+
+
+def ensure_session_bus(**where) -> bool:
+    """Set DBUS_SESSION_BUS_ADDRESS (and XDG_RUNTIME_DIR) to the desktop user's
+    session when this daemon (root, systemd) has none, before AT-SPI connects.
+    MUSEGADGET_DBUS_ADDRESS overrides the search. True when an address is set."""
+    if os.environ.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("AT_SPI_BUS_ADDRESS"):
+        return True
+    wanted = os.environ.get("MUSEGADGET_DBUS_ADDRESS")
+    found = {"address": wanted} if wanted else find_session_bus(
+        where.pop("display", None) or _where.get("display") or os.environ.get("DISPLAY"), **where)
+    if not found.get("address"):
+        return False
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = found["address"]
+    if found.get("runtime_dir") and not os.environ.get("XDG_RUNTIME_DIR"):
+        os.environ["XDG_RUNTIME_DIR"] = found["runtime_dir"]
+    if found.get("at_spi"):
+        os.environ["AT_SPI_BUS_ADDRESS"] = found["at_spi"]     # skips asking the session bus
+    log.info("accessibility: session bus %s (uid %s)", found["address"], found.get("uid"))
+    return True
+
+
 def facts() -> dict:
     """For device.health: the display in use, if any was opened."""
     with _lock:

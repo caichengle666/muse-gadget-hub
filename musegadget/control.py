@@ -31,6 +31,7 @@ ACTIONS = frozenset({
 
 _account: contextvars.ContextVar = contextvars.ContextVar("musegadget_account", default=None)
 _lock = threading.Lock()
+_publish_lock = threading.Lock()   # one snapshot written at a time, in the order taken
 _connected: dict[str, bool] = {}
 _primary: str | None = None
 _holder: str | None = None
@@ -96,7 +97,7 @@ def record_command(account: str | None, command: str, succeeded: bool,
 
 
 def set_status_sink(sink) -> None:
-    """Set an optional local snapshot writer (used by the Windows tray UI)."""
+    """Set an optional local snapshot writer (control-status.json; the Windows tray reads it)."""
     global _status_sink
     with _lock:
         _status_sink = sink
@@ -130,7 +131,10 @@ def claim(account: str | None) -> str:
                     f"for {math.ceil(_until - now)} more s")
         if _holder not in (None, account) and now < _until:
             log.info("account %s took control from %s", account, _holder)
+        changed = _holder != account or now >= _until
         _holder, _until = account, now + HOLD_S
+    if changed:
+        _publish()          # a new controller shows at once, not at the next 2 s tick
     return ""
 
 
@@ -148,14 +152,18 @@ def connected() -> dict:
 def status() -> dict:
     """Accounts, recent command names and the current input controller."""
     with _lock:
-        left = _until - clock()
-        holder = _holder if _holder is not None and left > 0 else None
-        return {
-            "accounts": [{"name": n, "connected": c, "primary": n == _primary,
-                          "recent_commands": list(_recent.get(n, ())) }
-                         for n, c in _connected.items()],
-            "control": {"holder": holder, "left_s": math.ceil(left)} if holder else None,
-        }
+        return _snapshot()
+
+
+def _snapshot() -> dict:
+    left = _until - clock()
+    holder = _holder if _holder is not None and left > 0 else None
+    return {
+        "accounts": [{"name": n, "connected": c, "primary": n == _primary,
+                      "recent_commands": list(_recent.get(n, ())) }
+                     for n, c in _connected.items()],
+        "control": {"holder": holder, "left_s": math.ceil(left)} if holder else None,
+    }
 
 
 def health() -> dict:
@@ -166,11 +174,20 @@ def health() -> dict:
     return status()
 
 
+def publish() -> None:
+    """Write the current snapshot through the sink now (the daemon's 2 s refresh)."""
+    _publish()
+
+
 def _publish() -> None:
-    with _lock:
-        sink = _status_sink
-    if sink is not None:
-        try:
-            sink(status())
-        except Exception:
-            log.debug("could not publish local account status", exc_info=True)
+    # The snapshot is taken and written under one lock, so an older snapshot can
+    # never overwrite a newer one; _lock itself is not held while writing.
+    with _publish_lock:
+        with _lock:
+            sink = _status_sink
+            snapshot = _snapshot() if sink is not None else None
+        if sink is not None:
+            try:
+                sink(snapshot)
+            except Exception:
+                log.debug("could not publish local account status", exc_info=True)

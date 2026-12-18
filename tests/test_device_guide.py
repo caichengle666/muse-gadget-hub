@@ -18,3 +18,16 @@ def test_default_guides_fit_hard_limit():
     assert len(device_guide.LINUX_GUIDE.encode("utf-8")) <= 2048
     assert len(device_guide.LINUX_DESKTOP_GUIDE.encode("utf-8")) <= 2048
     assert len(device_guide.ANDROID_GUIDE.encode("utf-8")) <= 2048
+
+
+def test_windows_guide_points_to_ui_tree_for_hidden_trees():
+    from musegadget import uia
+    assert "jabswitch" not in device_guide.WINDOWS_GUIDE
+    assert "`ui.tree`" in device_guide.WINDOWS_GUIDE
+    tree = uia.SPECS["ui.tree"]["description"]
+    assert "--force-renderer-accessibility" in tree and "jabswitch -enable" in tree
+
+
+def test_linux_desktop_guide_names_wait_and_element_at():
+    guide = device_guide.LINUX_DESKTOP_GUIDE
+    assert "`ui.wait`" in guide and "`ui.element_at`" in guide

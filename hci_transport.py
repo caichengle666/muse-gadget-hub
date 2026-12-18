@@ -34,6 +34,8 @@ HCI_LE_SET_EXT_ADV_DATA = 0x2037
 HCI_LE_SET_EXT_SCAN_RSP_DATA = 0x2038
 HCI_LE_SET_EXT_ADV_ENABLE = 0x2039
 HCI_LE_REMOVE_ADV_SET = 0x203A
+HCI_LE_REMOTE_CONN_PARAM_REPLY = 0x2020
+HCI_LE_REMOTE_CONN_PARAM_NEG_REPLY = 0x2021
 HCI_DISCONNECT = 0x0406
 CREDIT_WAIT_S = 2.0
 
@@ -124,6 +126,13 @@ KNOWN_ADAPTERS = [
 ]
 
 
+def conn_params_valid(i_min: int, i_max: int, latency: int, timeout: int) -> bool:
+    """LE connection parameters within the Core spec's ranges (Vol 4 Part E 7.8.31)."""
+    return (6 <= i_min <= i_max <= 3200 and latency <= 499 and 10 <= timeout <= 3200
+            # supervision timeout (10 ms units) > (1 + latency) * max interval (1.25 ms) * 2
+            and timeout * 4 > (1 + latency) * i_max)
+
+
 def open_device_auto(log: Callable[[str], None]):
     """Try known Bluetooth adapters in order; return (dev, vid, pid)."""
     for vid, pid, name in KNOWN_ADAPTERS:
@@ -194,6 +203,10 @@ class HciTransport:
         self.running = True
         self.closing = False
         self._rx_buf = bytearray()
+        self._adv_mode, self._adv_flags = "rotate", 0x02
+        self._ext_adv = False        # this run advertises with the extended commands
+        self._ext_mode = False       # the controller refused a legacy command with 0x0C
+        self._readvertise = False    # a disconnect ended advertising (non-rotate modes)
 
     # -- HCI commands ------------------------------------------------------
     def cmd(self, opcode: int, params: bytes = b"", timeout: float = 5.0) -> bytes:
@@ -223,6 +236,9 @@ class HciTransport:
             raise RuntimeError(f"{what} failed, HCI status 0x{status:02X}")
         return ret
 
+    # The full LE mask (ff x 8) includes bit 5, LE Remote Connection Parameter
+    # Request (BT 4.1+): every such request is answered (_on_conn_param_request),
+    # or the link times out (0x22/0x3B) when an iPhone asks for new parameters.
     # BT4.0 LE event mask, bits 0-4 only: connection complete,
     # advertising report, connection update, read remote features,
     # LTK request. Bits 9/12/13 (enhanced connection complete, data
@@ -288,33 +304,50 @@ class HciTransport:
         return self.bd_addr
 
     # -- advertising ---------------------------------------------------------
+    def _quiet_cmd(self, what: str, opcode: int, params: bytes) -> int | None:
+        """Send, log, never raise; the status (None on timeout/error)."""
+        try:
+            ret = self.cmd(opcode, params, timeout=2)
+        except Exception as exc:
+            self.log(f"{what}: ignored error ({exc})")
+            return None
+        status = ret[0] if ret else 0xFF
+        note = {0x01: " (unknown command: not supported, fine)",
+                0x0C: " (disallowed in this mode, fine)"}.get(status, "")
+        self.log(f"{what}: status=0x{status:02X}{note}")
+        return status
+
     def _disable_all_advertising(self) -> None:
         """Best-effort quiesce before (re)configuring advertising.
 
         A previous run may have left legacy advertising enabled, or ext
         adv set 0 created/enabled; LE Set Ext Adv Params then fails with
         0x0C Command Disallowed (Intel 8087:0032, 2026-12-13). Disable
-        legacy, disable ext set 0, remove ext set 0; ignore errors,
-        log each result.
+        legacy; the extended commands (disable and remove set 0) only when
+        this run uses them or the controller refuses legacy ones with 0x0C
+        (it was left in extended mode, e.g. by BlueZ without a reset): a
+        controller that never saw them is not pushed into extended mode.
+        0x01/0x0C answers are expected and ignored.
         """
-        for what, opcode, params in (
-                ("LE Set Adv Enable (disable legacy)",
-                 HCI_LE_SET_ADV_ENABLE, b"\x00"),
-                ("LE Set Ext Adv Enable (disable set 0)",
-                 HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(False)),
-                ("LE Remove Advertising Set (set 0)",
-                 HCI_LE_REMOVE_ADV_SET, b"\x00")):
-            try:
-                ret = self.cmd(opcode, params, timeout=2)
-                status = ret[0] if ret else 0xFF
-                self.log(f"{what}: status=0x{status:02X}")
-            except Exception as exc:
-                self.log(f"{what}: ignored error ({exc})")
+        legacy = self._quiet_cmd("LE Set Adv Enable (disable legacy)",
+                                 HCI_LE_SET_ADV_ENABLE, b"\x00")
+        if legacy == 0x0C:
+            self._ext_mode = True
+        if not (self._ext_adv or self._ext_mode):
+            return
+        self._quiet_cmd("LE Set Ext Adv Enable (disable set 0)",
+                        HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(False))
+        self._quiet_cmd("LE Remove Advertising Set (set 0)", HCI_LE_REMOVE_ADV_SET, b"\x00")
 
     def advertise(self, name: str, mode: str = "rotate", flags: int = 0x02,
                   random_addr: str = "", ext_adv: bool = False) -> None:
-        self._adv_mode, self._adv_flags, self._ext_adv = mode, flags, ext_adv
+        self._adv_mode, self._adv_flags = mode, flags
+        self._ext_adv = ext_adv or self._ext_mode
         self._disable_all_advertising()
+        if self._ext_mode and not ext_adv:
+            ext_adv = self._ext_adv = True
+            self.log("controller is in extended advertising mode (legacy disallowed); "
+                     "using extended advertising")
         self.log("advertising disabled before reconfiguring")
         own_type = 0x00
         if random_addr:
@@ -361,11 +394,23 @@ class HciTransport:
                  f"{' ext-adv' if ext_adv else ''})")
 
     def rotate_once(self, beat: int) -> None:
-        if self.conn_handle is not None or getattr(self, "_adv_mode", "rotate") != "rotate":
+        """Called every beat while nobody is connected: rotate the advertised service
+        (rotate mode); in the other modes start advertising again after a disconnect
+        (a connection ends advertising in the controller)."""
+        if self.conn_handle is not None:
+            return
+        if self._adv_mode != "rotate":
+            if self._readvertise:
+                if self._ext_adv:
+                    self.cmd(HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(True), timeout=2)
+                else:
+                    self.cmd(HCI_LE_SET_ADV_ENABLE, b"\x01", timeout=2)
+                self._readvertise = False
+                self.log("advertising resumed after the disconnect")
             return
         svc = MG_SERVICE_UUID if beat % 2 else SETUP_SERVICE_UUID
-        adv = build_adv_data(svc, getattr(self, "_adv_flags", 0x02))
-        if getattr(self, "_ext_adv", False):
+        adv = build_adv_data(svc, self._adv_flags)
+        if self._ext_adv:
             self.cmd(HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(False), timeout=2)
             self.cmd(HCI_LE_SET_EXT_ADV_DATA, build_ext_adv_data_cmd(adv), timeout=2)
             self.cmd(HCI_LE_SET_EXT_ADV_ENABLE, build_ext_adv_enable(True), timeout=2)
@@ -414,6 +459,8 @@ class HciTransport:
                 if self.att is not None:
                     self.att.mtu = 23
                     self.att._prepare.clear()
+            elif sub == 0x06 and len(params) >= 11:      # Remote Connection Parameter Request
+                self._on_conn_param_request(params)
             elif sub == 0x07:                            # Data Length Change
                 self.log(f"LE data length change {params.hex()}")
             else:
@@ -423,6 +470,7 @@ class HciTransport:
             self.log(f"*** DISCONNECTED handle=0x{handle:03X} reason=0x{params[3]:02X}")
             if handle == self.conn_handle:
                 self.conn_handle = None
+                self._readvertise = True     # non-rotate modes: rotate_once restarts it
                 self._reset_credits()
                 self.on_disconnect()
         elif code == 0x13 and params and self._credits is not None:   # Num Completed Packets
@@ -435,6 +483,24 @@ class HciTransport:
                     break
         else:
             self.log(f"HCI event 0x{code:02X} {params.hex()}")
+
+    def _on_conn_param_request(self, params: bytes) -> None:
+        """Accept the parameters the central asks for (valid ones); refuse others
+        with 0x3B. Sent from its own thread: this runs on the event reader, which
+        must stay free to deliver the reply's Command Complete."""
+        handle, i_min, i_max, latency, timeout = struct.unpack_from("<HHHHH", params, 1)
+        handle &= 0x0FFF
+        if conn_params_valid(i_min, i_max, latency, timeout):
+            opcode = HCI_LE_REMOTE_CONN_PARAM_REPLY
+            body = struct.pack("<HHHHHHH", handle, i_min, i_max, latency, timeout, 0, 0)
+            what = (f"LE Remote Conn Param Reply (interval {i_min}-{i_max}, "
+                    f"latency {latency}, timeout {timeout})")
+        else:
+            opcode = HCI_LE_REMOTE_CONN_PARAM_NEG_REPLY
+            body = struct.pack("<HB", handle, 0x3B)   # Unacceptable Connection Parameters
+            what = f"LE Remote Conn Param Negative Reply ({params[3:11].hex()})"
+        threading.Thread(target=self._quiet_cmd, args=(what, opcode, body),
+                         name="hci-conn-param", daemon=True).start()
 
     def _complete(self, opcode: int, result: bytes) -> None:
         with self._lock:

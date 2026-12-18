@@ -3,8 +3,21 @@
 Only published releases count (not every commit). An update downloads
 the release zip, checks its size (and sha256 when GitHub gives one),
 unpacks it aside, loads it once in a separate Python to catch a broken
-release, installs changed dependencies, backs up the files it replaces,
-copies the new ones in and restarts. The owner's files (proxy.txt next
+release, backs up the files it replaces, copies the new ones in and
+restarts. Changed dependencies are installed by the helper once this
+process has exited (see update_helper.py: on Windows the loaded .pyd
+files would break a pip run from here).
+
+Safety: one update at a time (a thread lock plus an O_EXCL lock file in
+the state dir; a lock whose process is gone or that is too old is stale).
+Before the first file is replaced the state says ``applying`` with the
+backup folder, and each file goes in through a temporary file and
+os.replace, so an update cut off half way (crash, power loss) is undone
+the next time the daemon or the helper starts. A file that is unchanged
+is not touched; a locked one (a running exe) is renamed aside to .old;
+one that still cannot be replaced is skipped and reported when it is not
+part of the program itself (.py, musegadget/, requirements.txt). The whole
+command stays within UPDATE_DEADLINE_S, under its timeout. The owner's files (proxy.txt next
 to the program; commands, templates, routines, tokens in the state dir)
 are never touched.
 
@@ -27,21 +40,29 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 
-from musegadget import __version__, config, network
+from musegadget import __version__, config, network, update_helper
 
 log = logging.getLogger(__name__)
 
 REPO = os.environ.get("MUSE_GADGET_UPDATE_REPO", "caichengle666/muse-gadget-hub")
 # One package for every platform, released under each platform's name; hub is the
 # name 0.2.3 releases used. Any of them will do, this platform's first.
-ASSETS = ("muse-gadget-linux.zip", "muse-gadget-windows.zip", "muse-gadget-hub.zip")
-if os.name == "nt":
-    ASSETS = ASSETS[1:2] + ASSETS[:1] + ASSETS[2:]
+ALL_ASSETS = ("muse-gadget-linux.zip", "muse-gadget-windows.zip", "muse-gadget-hub.zip")
+
+
+def platform_assets(windows: bool = os.name == "nt") -> tuple:
+    linux, win, hub = ALL_ASSETS
+    return (win, linux, hub) if windows else (linux, win, hub)
+
+
+ASSETS = platform_assets()
 ASSET = ASSETS[0]
 API = "https://api.github.com/repos/{repo}/releases/{which}"
 STATE_FILE = "update.json"
@@ -49,8 +70,13 @@ WORK_DIR = "update"
 MANAGED_DIRS = ("musegadget", "tests")     # stale files here are removed
 KEEP = {"proxy.txt"}                        # never written, even if a zip had it
 MAX_DOWNLOAD = 200 * 1024 * 1024
-CONFIRM_S = 120
+CONFIRM_S = update_helper.CONFIRM_S         # the new version, while it runs, has this long
 RESTART_DELAY_S = 2.0
+UPDATE_DEADLINE_S = 540                     # the whole command, under its 600 s timeout
+SMOKE_TIMEOUT_S = 120
+APPLY_RESERVE_S = 30                        # kept for backing up and copying the files
+LOCK_FILE = "update.lock"
+LOCK_STALE_S = 3600
 NOTES_CHARS = 1500
 HTTP_TIMEOUT_S = 30
 
@@ -59,8 +85,8 @@ SPECS = {
         "description": (
             "Update this program to its newest GitHub release and restart (the link drops "
             "for about half a minute). check_only=true only reports current, latest and the "
-            "release notes. If the new version does not connect within 2 minutes, the old "
-            "one is put back and started; either way a chat message reports the outcome."
+            "release notes. If the new version exits, or does not connect within 10 minutes, "
+            "the old one is put back and started; either way a chat message reports the outcome."
         ),
         "required": {},
         "optional": {
@@ -89,11 +115,27 @@ def state_path() -> Path:
     return config.state_dir() / STATE_FILE
 
 
+_PRE_RANK = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "rc": 3, "c": 3}
+_RELEASE = 4
+
+
 def version_tuple(text: str) -> tuple[int, ...]:
-    numbers = re.findall(r"\d+", str(text or ""))
+    """Comparable: four release numbers (missing ones 0), then a pre-release rank and
+    number, so 0.2.5rc1 < 0.2.5 < 0.2.5.1 and v0.2 == 0.2.0.
+
+    dev < a < b < rc < the release; any other "-suffix" counts as an rc."""
+    raw = str(text or "").strip().lstrip("vV")
+    parts = re.split(r"(?i)(?:a|b|c|rc|dev|pre|-)\d*", raw, maxsplit=1)
+    numbers = re.findall(r"\d+", parts[0])
     if not numbers:
         raise UpdateError(f"not a version: {text!r}")
-    return tuple(int(n) for n in numbers[:4])
+    release = [int(n) for n in numbers[:4]] + [0] * (4 - min(len(numbers), 4))
+    suffix = raw[len(parts[0]):].lstrip(".-_").lower() if len(parts) > 1 else ""
+    if not suffix:
+        return (*release, _RELEASE, 0)
+    kind = re.match(r"[a-z]*", suffix).group(0)
+    number = re.search(r"\d+", suffix)
+    return (*release, _PRE_RANK.get(kind, _PRE_RANK["rc"]), int(number.group(0)) if number else 0)
 
 
 def _get(url: str, accept: str = "application/vnd.github+json"):
@@ -116,14 +158,16 @@ def fetch_release(version: str | None = None, get=_get, assets: tuple = ASSETS) 
     by_name = {a.get("name"): a for a in release.get("assets") or []}
     asset = next((by_name[n] for n in assets if n in by_name), None)
     if asset is None:
-        raise UpdateError(f"release {release.get('tag_name')} has no {assets[0]}")
+        raise UpdateError(f"release {release.get('tag_name')} has none of {', '.join(assets)}")
     return {"tag": release.get("tag_name") or "", "name": release.get("name") or "",
+            "asset": asset.get("name") or assets[0],
             "notes": (release.get("body") or "")[:NOTES_CHARS],
             "published": release.get("published_at"), "url": asset["browser_download_url"],
             "size": int(asset.get("size") or 0), "digest": asset.get("digest") or ""}
 
 
-def download(release: dict, target: Path, get=_get) -> Path:
+def download(release: dict, target: Path, get=_get, deadline: float | None = None,
+             clock=time.monotonic) -> Path:
     if release["size"] > MAX_DOWNLOAD:
         raise UpdateError("release zip is too large")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -138,6 +182,9 @@ def download(release: dict, target: Path, get=_get) -> Path:
                 size += len(chunk)
                 if size > MAX_DOWNLOAD:
                     raise UpdateError("release zip is too large")
+                if deadline is not None and clock() > deadline:
+                    raise UpdateError("the download is too slow to finish in time; "
+                                      "nothing was changed, try again later")
                 digest.update(chunk)
                 out.write(chunk)
     except OSError as exc:
@@ -208,60 +255,93 @@ def _run(args: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProc
                           creationflags=0x08000000 if os.name == "nt" else 0)
 
 
-def install_deps(staging: Path, current: Path, run=_run) -> bool:
-    """pip install the new requirements when they changed; True if it ran."""
+def deps_changed(staging: Path, current: Path) -> bool:
+    """The release's requirements.txt differs: the helper installs it after the restart."""
     new, old = staging / "requirements.txt", current / "requirements.txt"
-    if not new.exists() or (old.exists() and new.read_bytes() == old.read_bytes()):
-        return False
-    done = run([console_python(), "-m", "pip", "install", "--disable-pip-version-check",
-                "--no-warn-script-location", "-r", str(new)], staging, 600)
-    if done.returncode != 0:
-        raise UpdateError("installing the new dependencies failed: "
-                          + (done.stderr or done.stdout)[-800:])
-    return True
+    return new.exists() and not (old.exists() and new.read_bytes() == old.read_bytes())
 
 
-def smoke_test(staging: Path, run=_run) -> None:
+# With changed requirements the new dependencies are not installed yet, so a
+# missing third-party module is allowed; a missing module of the program is not.
+_SMOKE = """import os, sys
+sys.path.insert(0, '.')
+try:
+    import musegadget.executor, musegadget.service, musegadget.updater, windaemon
+except ModuleNotFoundError as exc:
+    own = {n[:-3] for n in os.listdir('.') if n.endswith('.py')} | {'musegadget'}
+    if not {missing_ok} or (exc.name or '').split('.')[0] in own:
+        raise
+    print('not installed yet:', exc.name)
+"""
+
+
+def smoke_test(staging: Path, run=_run, missing_ok: bool = False,
+               timeout: float = SMOKE_TIMEOUT_S) -> None:
     """Load the new version's modules in a separate Python."""
-    code = ("import sys; sys.path.insert(0, '.'); "
-            "import musegadget.executor, musegadget.service, musegadget.updater, windaemon")
-    done = run([console_python(), "-c", code], staging, 120)
+    code = _SMOKE.replace("{missing_ok}", str(bool(missing_ok)))
+    try:
+        done = run([console_python(), "-c", code], staging, timeout)
+    except subprocess.TimeoutExpired:
+        raise UpdateError("loading the new version took too long (nothing changed)") from None
     if done.returncode != 0:
         raise UpdateError("the new version does not load: " + (done.stderr or done.stdout)[-800:])
 
 
-def apply(staging: Path, names: list[str], program: Path, backup: Path) -> list[str]:
-    """Copy the new files in, backing up what is replaced or removed; created files.
+def essential(rel: str) -> bool:
+    """A file the program cannot run without: its replacement may never be skipped."""
+    return rel.endswith(".py") or rel.startswith("musegadget/") or rel == "requirements.txt"
 
-    Any failure puts everything back before raising."""
+
+def apply(staging: Path, names: list[str], program: Path, backup: Path,
+          info: dict | None = None) -> tuple[list[str], list[str]]:
+    """Copy the new files in, backing up what is replaced or removed; (created, skipped).
+
+    The state says ``applying`` before the first file changes. Any failure on a
+    file the program needs puts everything back before raising."""
     if backup.exists():
         shutil.rmtree(backup)
     backup.mkdir(parents=True)
+    for rel in names:           # left by an earlier update that renamed a locked file aside
+        try:
+            (program / rel).with_name(Path(rel).name + ".old").unlink(missing_ok=True)
+        except OSError:
+            pass
     new = set(names)
     stale = [p.relative_to(program).as_posix()
              for d in MANAGED_DIRS if (program / d).is_dir()
              for p in (program / d).rglob("*")
              if p.is_file() and "__pycache__" not in p.parts
              and p.relative_to(program).as_posix() not in new]
-    created: list[str] = []
+    created = [rel for rel in names if not (program / rel).exists()]
+    record = {**(info or {}), "state": "applying", "at": _now(), "pid": os.getpid(),
+              "program_dir": str(program), "backup_dir": str(backup), "created": created,
+              "reported": True}
+    _write_state(record)
+    skipped: list[str] = []
     try:
         for rel in names:
-            target = program / rel
+            source, target = staging / rel, program / rel
             if target.exists():
+                if update_helper.same_file(source, target):
+                    continue
                 _copy(target, backup / rel)
-            else:
-                created.append(rel)
-            _copy(staging / rel, target)
+            try:
+                update_helper.replace_file(source, target)
+            except OSError as exc:
+                if essential(rel):
+                    raise
+                log.warning("update: %s is in use and was not replaced: %s", rel, exc)
+                skipped.append(rel)
         for rel in stale:
             _copy(program / rel, backup / rel)
             (program / rel).unlink()
-    except OSError as exc:
-        from musegadget import update_helper
-        update_helper.restore({"program_dir": str(program), "backup_dir": str(backup),
-                               "created": created})
-        raise UpdateError(f"could not replace {exc.filename or 'a file'}: {exc.strerror or exc}"
-                          " (nothing changed)") from None
-    return created
+    except Exception as exc:
+        update_helper.restore(record)
+        reason = (f"could not replace {getattr(exc, 'filename', None) or 'a file'}: "
+                  f"{getattr(exc, 'strerror', None) or exc} (nothing changed)")
+        _write_state({**record, "state": "failed", "reason": reason})
+        raise UpdateError(reason) from None
+    return created, skipped
 
 
 def _copy(source: Path, target: Path) -> None:
@@ -274,18 +354,14 @@ def _now() -> str:
 
 
 def _write_state(data: dict) -> None:
+    """Atomic, retried while the helper has the file open (Windows)."""
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    update_helper.write(path, data)
 
 
 def read_state() -> dict:
-    try:
-        return json.loads(state_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return update_helper.read(state_path())
 
 
 def _restart_in_progress(state: dict) -> bool:
@@ -297,14 +373,85 @@ def _restart_in_progress(state: dict) -> bool:
     except (KeyError, TypeError, ValueError):
         return False
     age = (datetime.datetime.now().astimezone() - at).total_seconds()
-    return age < CONFIRM_S + 300
+    helper = update_helper
+    return age < (helper.EXIT_WAIT_S + helper.PIP_TIMEOUT_S + helper.START_WAIT_S
+                  + CONFIRM_S + helper.NETWORK_GRACE_S + 300)
+
+
+# --- one update at a time ------------------------------------------------------
+
+_update_lock = threading.Lock()       # this process
+
+
+def lock_path() -> Path:
+    return config.state_dir() / LOCK_FILE
+
+
+def _lock_stale(path: Path) -> bool:
+    """The lock's process is gone (or is this one, which holds the thread lock), or it is old."""
+    try:
+        age = time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return age > 60             # empty or garbled: being written now, unless it is old
+    pid = int(data.get("pid") or 0)
+    return age > LOCK_STALE_S or pid == os.getpid() or not update_helper.alive(pid)
+
+
+def _take_lock_file() -> bool:
+    path = lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if not _lock_stale(path):
+                return False
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump({"pid": os.getpid(), "at": _now()}, out)
+        return True
+    return False
+
+
+def _drop_lock_file() -> None:
+    try:
+        lock_path().unlink()
+    except OSError:
+        pass
+
+
+def _probe_target() -> list:
+    """Where the helper checks the network: the proxy in use, else the Noise host."""
+    url = network.current()
+    if url and url != network.DIRECT:
+        parts = urllib.parse.urlsplit(url)
+        return [parts.hostname, parts.port or network.DEFAULT_PORTS.get(parts.scheme, 443)]
+    return list(network.target())
 
 
 def restart_argv() -> list[str]:
     return [windowless_python(), str(program_dir() / "windaemon.py"), *sys.argv[1:]]
 
 
-def update(params: dict, get=_get, run=_run, restart=None) -> dict:
+IN_PROGRESS = "an update is already in progress"
+
+
+def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic) -> dict:
+    deadline = clock() + UPDATE_DEADLINE_S
     current = __version__
     release = fetch_release(params.get("version") or None, get)
     newer = version_tuple(release["tag"]) > version_tuple(current)
@@ -314,31 +461,67 @@ def update(params: dict, get=_get, run=_run, restart=None) -> dict:
         return out
     if not newer and not params.get("force"):
         return {**out, "updated": False, "note": "already up to date"}
+    busy = {**out, "updated": False, "in_progress": True, "note": IN_PROGRESS}
+    if not _update_lock.acquire(blocking=False):
+        return busy
+    try:
+        if not _take_lock_file():
+            return busy
+        try:
+            return _update(out, release, current, get, run, restart, deadline, clock)
+        finally:
+            _drop_lock_file()
+    finally:
+        _update_lock.release()
+
+
+def _time_left(deadline: float, clock, want: float) -> float:
+    left = deadline - clock() - APPLY_RESERVE_S
+    if left < 5:
+        raise UpdateError("the update would not finish within the command's time; "
+                          "nothing was changed, try again later")
+    return min(want, left)
+
+
+def _update(out: dict, release: dict, current: str, get, run, restart,
+            deadline: float, clock) -> dict:
     if _restart_in_progress(read_state()):
         raise UpdateError("an update is already restarting")
     work = work_dir()
     staging = work / "staging"
-    zip_path = download(release, work / ASSET, get)
+    zip_path = download(release, work / release.get("asset", ASSET), get,
+                        deadline=deadline - APPLY_RESERVE_S, clock=clock)
     names = unpack(zip_path, staging)
     version = staged_version(staging)
     if version_tuple(version) != version_tuple(release["tag"]):
         raise UpdateError(f"release {release['tag']} contains version {version}")
     program = program_dir()
-    deps = install_deps(staging, program, run)
-    smoke_test(staging, run)
+    deps = deps_changed(staging, program)
+    smoke_test(staging, run, missing_ok=deps,
+               timeout=_time_left(deadline, clock, SMOKE_TIMEOUT_S))
+    _time_left(deadline, clock, 0)
     helper = work / "update_helper.py"
     shutil.copy2(Path(__file__).with_name("update_helper.py"), helper)   # the working version
     backup = work / "backup"
-    created = apply(staging, names, program, backup)
-    state = {"state": "pending", "from": current, "to": version, "at": _now(),
-             "old_pid": os.getpid(), "program_dir": str(program), "backup_dir": str(backup),
-             "created": created, "argv": restart_argv(), "confirm_s": CONFIRM_S,
-             "started_pid": None, "reported": False}
+    info = {"from": current, "to": version, "old_pid": os.getpid(), "argv": restart_argv(),
+            "confirm_s": CONFIRM_S, "probe": _probe_target(), "started_pid": None,
+            # installed by the helper once this process is gone (see update_helper.py)
+            "deps": ({"python": console_python(),
+                      "requirements": str(program / "requirements.txt")} if deps else None)}
+    created, skipped = apply(staging, names, program, backup, info)
+    state = {**info, "state": "pending", "at": _now(), "program_dir": str(program),
+             "backup_dir": str(backup), "created": created, "skipped": skipped,
+             "reported": False}
     _write_state(state)
     (restart or schedule_restart)(helper)
     log.info("update %s -> %s applied; restarting", current, version)
-    return {**out, "updated": True, "to": version, "dependencies_installed": deps,
-            "restarting_in_s": RESTART_DELAY_S}
+    result = {**out, "updated": True, "to": version, "dependencies_changed": deps,
+              "restarting_in_s": RESTART_DELAY_S}
+    if deps:
+        result["note"] = "the changed dependencies are installed during the restart"
+    if skipped:
+        result["not_replaced_in_use"] = skipped
+    return result
 
 
 def schedule_restart(helper: Path) -> None:
@@ -373,12 +556,29 @@ def schedule_restart(helper: Path) -> None:
 # Hooks the daemon calls
 # ---------------------------------------------------------------------------
 
-def on_start() -> None:
-    """A pending update: record that the new version is running."""
-    state = read_state()
-    if state.get("state") == "pending" and state.get("to") == __version__:
-        state["started_pid"] = os.getpid()
-        _write_state(state)
+def on_start() -> bool:
+    """A pending update: record that the new version is running. An update cut off
+    while it replaced files is undone; True then (the caller starts again, since
+    what it loaded may be a mix of both versions)."""
+    try:
+        state = read_state()
+        pid = int(state.get("pid") or 0)
+        if state.get("state") == "applying" and (pid == os.getpid()
+                                                 or not update_helper.alive(pid)):
+            problems = update_helper.restore(state)
+            state.update(state="rolled_back", reported=False,
+                         reason="the update was interrupted while replacing files")
+            if problems:
+                state["restore_problems"] = problems[:20]
+            _write_state(state)
+            log.warning("an interrupted update was undone (%s)", "; ".join(problems) or "ok")
+            return True
+        if state.get("state") == "pending" and state.get("to") == __version__:
+            state["started_pid"] = os.getpid()
+            _write_state(state)
+    except Exception:
+        log.exception("could not record the update state")
+    return False
 
 
 _report_lock = threading.Lock()     # several accounts register at once
@@ -398,6 +598,8 @@ def _report(send) -> None:
         state.update(state="confirmed", confirmed_at=_now())
         _write_state(state)     # first: the helper is waiting for this
         text = f"已更新到 {state['to']}（原来是 {state.get('from')}）。"
+        if state.get("skipped"):
+            text += "以下文件正在使用、未替换：" + "、".join(state["skipped"][:5])
     elif state.get("state") == "rolled_back":
         text = (f"更新到 {state.get('to')} 失败，已退回 {__version__}："
                 f"{state.get('reason', '')}")

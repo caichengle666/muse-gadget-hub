@@ -136,7 +136,7 @@ class DeviceDescription:
         return {
             "node_id": self.node_id,
             "display_name": self.display_name,
-            "platform": "windows",  # Windows port: was "linux" upstream
+            "platform": host.name(),    # windows, linux or android: the computer it runs on
             "version": self.version,
             "device_family": "gadget",
             "model_id": self.model_id,

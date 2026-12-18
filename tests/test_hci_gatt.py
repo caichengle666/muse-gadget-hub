@@ -214,3 +214,103 @@ def test_cccd_write_and_discovery():
     tx = a.db.characteristic(gatt.SETUP_TX_UUID).value_handle
     a.server.handle(b"\x12" + struct.pack("<H", tx + 1) + b"\x01\x00")
     assert a.sent[-1] == b"\x13"
+
+
+# --- Linux + iPhone pairing fixes ----------------------------------------------
+
+def _meta(sub, body):
+    params = bytes([sub]) + body
+    return params
+
+
+def _wait_for(predicate, seconds=2.0):
+    import time
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_remote_connection_parameter_request_is_accepted():
+    sent = {}
+
+    def reply(opcode, params):
+        sent[opcode] = params
+        return complete(opcode, b"\x00\x40\x00")
+    t = running_transport(FakeUsb(reply))
+    try:
+        # handle 0x40, interval 24-40, latency 0, timeout 500 (iOS-like)
+        t._handle_event(0x3E, _meta(0x06, struct.pack("<HHHHH", 0x40, 24, 40, 0, 500)))
+        assert _wait_for(lambda: ht.HCI_LE_REMOTE_CONN_PARAM_REPLY in sent)
+        assert sent[ht.HCI_LE_REMOTE_CONN_PARAM_REPLY] == struct.pack(
+            "<HHHHHHH", 0x40, 24, 40, 0, 500, 0, 0)
+    finally:
+        t.running = False
+
+
+def test_invalid_connection_parameters_get_a_negative_reply():
+    sent = {}
+
+    def reply(opcode, params):
+        sent[opcode] = params
+        return complete(opcode, b"\x00\x40\x00")
+    t = running_transport(FakeUsb(reply))
+    try:
+        # timeout too short for interval 3200 with latency 10
+        t._handle_event(0x3E, _meta(0x06, struct.pack("<HHHHH", 0x40, 6, 3200, 10, 100)))
+        assert _wait_for(lambda: ht.HCI_LE_REMOTE_CONN_PARAM_NEG_REPLY in sent)
+        assert sent[ht.HCI_LE_REMOTE_CONN_PARAM_NEG_REPLY] == b"\x40\x00\x3b"
+    finally:
+        t.running = False
+
+
+def test_conn_params_valid():
+    assert ht.conn_params_valid(6, 6, 0, 10)
+    assert not ht.conn_params_valid(40, 24, 0, 500)     # min > max
+    assert not ht.conn_params_valid(24, 40, 500, 3200)  # latency out of range
+    assert not ht.conn_params_valid(24, 3200, 4, 3200)  # timeout too short for it
+
+
+def test_quiesce_skips_extended_commands_on_a_legacy_controller():
+    dev = FakeUsb(lambda op, _p: complete(op, b"\x00"))
+    t = running_transport(dev)
+    try:
+        t._disable_all_advertising()
+        assert dev.commands == [ht.HCI_LE_SET_ADV_ENABLE]
+    finally:
+        t.running = False
+
+
+def test_quiesce_and_advertise_switch_to_extended_when_legacy_is_disallowed():
+    def reply(opcode, _p):
+        return complete(opcode, b"\x0c" if opcode in (ht.HCI_LE_SET_ADV_ENABLE,
+                                                       ht.HCI_LE_REMOVE_ADV_SET) else b"\x00")
+    dev = FakeUsb(reply)
+    t = running_transport(dev)
+    try:
+        t.advertise("MuseGadget-ABCDEF", mode="setup")
+        assert ht.HCI_LE_SET_EXT_ADV_ENABLE in dev.commands
+        assert ht.HCI_LE_SET_ADV_PARAMS not in dev.commands        # never legacy again
+        assert ht.HCI_LE_SET_EXT_ADV_PARAMS in dev.commands and t._ext_adv
+    finally:
+        t.running = False
+
+
+def test_non_rotate_mode_advertises_again_after_disconnect():
+    dev = FakeUsb(lambda op, _p: complete(op, b"\x00"))
+    t = running_transport(dev)
+    try:
+        t.advertise("MuseGadget-ABCDEF", mode="setup", flags=0x00)
+        t._handle_event(0x3E, bytes([0x01, 0x00]) + struct.pack("<H", 0x40) + bytes(16))
+        dev.commands.clear()
+        t.rotate_once(1)
+        assert dev.commands == []                              # connected: nothing
+        t._handle_event(0x05, b"\x00" + struct.pack("<H", 0x40) + b"\x13")
+        t.rotate_once(2)
+        assert dev.commands == [ht.HCI_LE_SET_ADV_ENABLE]
+        t.rotate_once(3)
+        assert dev.commands == [ht.HCI_LE_SET_ADV_ENABLE]      # once per disconnect
+    finally:
+        t.running = False

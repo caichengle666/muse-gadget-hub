@@ -213,8 +213,9 @@ def _pointer(step, kind, scale, origin_x, origin_y, allow_match, where) -> dict:
     has_x, has_y = step.get("x") is not None, step.get("y") is not None
     if has_x != has_y:
         raise InputError(f"{where}: give both x and y")
-    if (step.get("ref") is not None or step.get("to_ref") is not None) and not host.WINDOWS:
-        raise InputError(f"{where}: ref needs Windows UI Automation; give x/y")
+    if (step.get("ref") is not None or step.get("to_ref") is not None) and host.ANDROID \
+            and not host.WINDOWS:     # Linux resolves refs through AT-SPI (xsteps)
+        raise InputError(f"{where}: ref is not supported in steps here; give x/y")
     if step.get("ref") is not None:
         if has_x:
             raise InputError(f"{where}: give x/y or ref, not both")

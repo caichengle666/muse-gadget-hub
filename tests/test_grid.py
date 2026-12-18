@@ -46,3 +46,10 @@ def test_grid_default_and_add_grid():
     image, scale, plan = screen.add_grid(pil.new("RGB", (2560, 1440)),
                                          {"left": 0, "top": 0, "width": 2560, "height": 1440}, 1280, 1.0)
     assert image.size == (1280, 720) and scale == 0.5 and plan["cols"] == 46
+
+
+def test_row_labels_go_excel_style_past_z():
+    assert [grid.row_label(i) for i in (0, 25, 26, 27, 51, 52, 701, 702)] == \
+        ["A", "Z", "AA", "AB", "AZ", "BA", "ZZ", "AAA"]
+    plan = {"cell": 10, "cols": 4, "rows": 28}
+    assert grid.legend(plan, 1.0)["labels"] == "A1-AB4"

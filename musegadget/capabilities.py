@@ -33,6 +33,13 @@ def read() -> dict:
             log.debug("capabilities: %s", exc)
         return out
     if os.name != "nt":
+        try:
+            from musegadget import xsession
+            if xsession.desktop():
+                from musegadget import xatspi
+                out["accessibility"] = xatspi.availability()    # ui.* through AT-SPI
+        except Exception as exc:
+            log.debug("capabilities.accessibility: %s", exc)
         return out
     from musegadget import executor, ocr, session, triggers
     parts = {

@@ -39,7 +39,16 @@ def legend(grid: dict, image_scale: float) -> dict:
     """What the result tells the caller: cell size in picture px, and the label range."""
     rows, cols = grid["rows"], grid["cols"]
     return {"cell": round(grid["cell"] * image_scale, 2), "cols": cols, "rows": rows,
-            "labels": f"A1-{string.ascii_uppercase[rows - 1]}{cols}"}
+            "labels": f"A1-{row_label(rows - 1)}{cols}"}
+
+
+def row_label(index: int) -> str:
+    """0 -> A, 25 -> Z, 26 -> AA, 27 -> AB (Excel-style; MAX_ROWS keeps it to A-Z now)."""
+    label, n = "", index + 1
+    while n:
+        n, rest = divmod(n - 1, 26)
+        label = string.ascii_uppercase[rest] + label
+    return label
 
 
 def draw(image, cell: float, cols: int, rows: int) -> None:
@@ -71,7 +80,7 @@ def draw(image, cell: float, cols: int, rows: int) -> None:
     for c in range(cols):
         tag(str(c + 1), (c + 0.5) * cell, size / 2 + 1)
     for r in range(rows):
-        tag(string.ascii_uppercase[r], size / 2 + 3, max((r + 0.5) * cell, size * 1.8))
+        tag(row_label(r), size / 2 + 3, max((r + 0.5) * cell, size * 1.8))
     base = image.convert("RGBA")
     base.alpha_composite(overlay)
     image.paste(base.convert(image.mode))

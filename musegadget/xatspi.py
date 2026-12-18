@@ -4,9 +4,16 @@ The module is optional at runtime: X11 input and screenshots continue to work
 without the distribution-provided AT-SPI bindings. Accessible objects are never
 retained between commands; ``ref`` stores a desktop child-index path and is
 resolved afresh for each read.
+
+pyatspi is not thread-safe: every call into it holds ``_LOCK`` (commands,
+sequence.observe and triggers run on different threads). A daemon running
+as root finds the desktop user's D-Bus session first (xsession).
 """
 from __future__ import annotations
 
+import functools
+import importlib.util
+import threading
 import time
 
 from musegadget import raw_input, refs
@@ -17,6 +24,18 @@ MAX_TREE_NODES = 1000
 MAX_SEARCH_NODES = 20_000
 MAX_FIND = 100
 MAX_TEXT_CHARS = 20_000
+CLICK_ACTIONS = ("click", "press", "activate", "jump", "toggle")
+ACTIONS = ("get_text", "click", "focus", "set_text", "type")
+
+_LOCK = threading.RLock()
+
+
+def _serialized(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
 
 SPECS = {
     "ui.tree": {
@@ -47,9 +66,15 @@ SPECS = {
         },
     },
     "ui.act": {
-        "description": "Read an element's exposed accessible text (read-only). Use a ref from ui.find/ui.tree or name/role.",
-        "required": {"action": {"type": "string", "description": "Only get_text is supported on Linux AT-SPI."}},
+        "description": (
+            "Act on an AT-SPI element (a ref from ui.find/ui.tree, or name/role). get_text reads "
+            "its text; click runs its click/press/activate action, else clicks its center; "
+            "focus gives it keyboard focus; set_text replaces its text; type types text into it."
+        ),
+        "required": {"action": {"type": "string",
+                                "description": "get_text, click, focus, set_text or type."}},
         "optional": {
+            "text": {"type": "string", "description": "For set_text and type."},
             "ref": {"type": "integer", "description": "Element ref from ui.find/ui.tree."},
             "window": {"type": "string", "description": "Window title substring."},
             "name": {"type": "string", "description": "Name substring."},
@@ -83,6 +108,8 @@ SPECS = {
 
 
 def _api():
+    from musegadget import xsession
+    xsession.ensure_session_bus()   # root/systemd: the desktop user's session, before connecting
     try:
         import pyatspi
     except ImportError:
@@ -194,8 +221,10 @@ def _entry(node, pyatspi, path: tuple[int, ...]) -> dict:
 
 
 def _window_root(params: dict, pyatspi, desktop):
-    """Select a top-level AT-SPI frame; use X11's foreground title by default."""
+    """Select a top-level AT-SPI frame; use X11's foreground title by default and,
+    when no frame carries that title, the focused/active application window."""
     wanted = str(params.get("window") or "").strip()
+    explicit = bool(wanted)
     if not wanted:
         try:
             from musegadget import xwindows
@@ -212,17 +241,19 @@ def _window_root(params: dict, pyatspi, desktop):
         role = _role(node).lower()
         if role in ("frame", "window", "dialog"):
             name = _name(node)
-            frames.append((node, path, name, _state(node, pyatspi, "focused"),
+            frames.append((node, path, name,
+                           _state(node, pyatspi, "active") or _state(node, pyatspi, "focused"),
                            _state(node, pyatspi, "showing") or _state(node, pyatspi, "visible")))
             continue
         for index, child in reversed(_children(node)):
             stack.append((child, path + (index,)))
     if wanted:
         matches = [f for f in frames if wanted.lower() in f[2].lower()]
-        if not matches:
+        if not matches and explicit:
             raise XError(f"no AT-SPI window titled like {wanted!r}")
-        matches.sort(key=lambda f: (not f[3], not f[4]))
-        return matches[0][0], matches[0][1]
+        if matches:
+            matches.sort(key=lambda f: (not f[3], not f[4]))
+            return matches[0][0], matches[0][1]
     if frames:
         frames.sort(key=lambda f: (not f[3], not f[4]))
         return frames[0][0], frames[0][1]
@@ -289,6 +320,7 @@ def _matches(params: dict, max_results: int):
     return pyatspi, found, more
 
 
+@_serialized
 def tree(params: dict) -> dict:
     pyatspi, desktop = _api()
     root, root_path = _window_root(params, pyatspi, desktop)
@@ -320,6 +352,7 @@ def tree(params: dict) -> dict:
     return {"element": entry, "more": more, "backend": "atspi"}
 
 
+@_serialized
 def find(params: dict) -> dict:
     limit = _int(params.get("limit"), "limit", 1, MAX_FIND, 20)
     pyatspi, found, more = _matches(params, limit)
@@ -347,10 +380,14 @@ def _resolve_ref(value, pyatspi, desktop):
     return node, path
 
 
+@_serialized
 def act(params: dict) -> dict:
     action = str(params.get("action") or "").lower()
-    if action != "get_text":
-        raise XError("Linux AT-SPI currently supports ui.act action=get_text only")
+    if action not in ACTIONS:
+        raise XError(f"ui.act action must be one of {', '.join(ACTIONS)} on Linux AT-SPI")
+    text = params.get("text")
+    if action in ("set_text", "type") and not isinstance(text, str):
+        raise XError(f"ui.act {action} needs text")
     pyatspi, desktop = _api()
     if params.get("ref") is not None:
         node, path = _resolve_ref(params["ref"], pyatspi, desktop)
@@ -361,10 +398,134 @@ def act(params: dict) -> dict:
             raise XError("no matching AT-SPI element found")
         node, path, _props_ = found[index]
     props = _props(node, pyatspi, path)
-    text = props["text"] or props["name"]
-    return {"action": "get_text", "element": _entry(node, pyatspi, path),
-            "text": text[:MAX_TEXT_CHARS], "source": "atspi" if props["text"] else "name",
-            "backend": "atspi"}
+    out = {"action": action, "backend": "atspi"}
+    if action == "get_text":
+        value = props["text"] or props["name"]
+        out.update(text=value[:MAX_TEXT_CHARS], source="atspi" if props["text"] else "name")
+    elif action == "click":
+        out["method"] = _click(node, props)
+    elif action == "focus":
+        out["method"] = _focus(node, props)
+    elif action == "set_text":
+        out["method"] = _set_text(node, props, text)
+    else:
+        _focus(node, props)
+        _x_input(lambda d: _xsteps()._type(d, text))
+        out["method"] = "keyboard"
+    out["element"] = _entry(node, pyatspi, path)
+    return out
+
+
+def _xsteps():
+    from musegadget import xsteps
+    return xsteps
+
+
+def _x_input(fn) -> None:
+    """fn(display) through X input (XTEST)."""
+    from musegadget import xsession
+    xsession.run(fn)
+
+
+def _click_center(props: dict) -> str:
+    rect = props["rect"]
+    if rect["width"] <= 0 or rect["height"] <= 0:
+        raise XError("the element has no action to click and no screen position")
+    x, y = props["center"]["x"], props["center"]["y"]
+    from musegadget import xinput
+
+    def go(d):
+        xinput._move(d, x, y)
+        time.sleep(xinput.HOVER_S)
+        xinput._click(d, 1, 1)
+    _x_input(go)
+    return f"mouse at {x},{y}"
+
+
+def _click(node, props: dict) -> str:
+    """The element's own click/press/activate action, else a mouse click on its center."""
+    try:
+        action = node.queryAction()
+        names = [str(action.getName(i) or "").lower() for i in range(int(action.nActions))]
+    except Exception:
+        names = []
+    for wanted in CLICK_ACTIONS:
+        if wanted in names:
+            try:
+                if action.doAction(names.index(wanted)):
+                    return f"action {wanted}"
+            except Exception:
+                break
+    return _click_center(props)
+
+
+def _focus(node, props: dict) -> str:
+    try:
+        if node.queryComponent().grabFocus():
+            return "grabFocus"
+    except Exception:
+        pass
+    return _click_center(props)
+
+
+def _set_text(node, props: dict, text: str) -> str:
+    try:
+        if node.queryEditableText().setTextContents(text):
+            return "EditableText"
+    except Exception:
+        pass
+    _focus(node, props)
+    xsteps = _xsteps()
+
+    def go(d):          # select all, then type over it
+        xsteps._combo(d, [_keysym("Control_L"), _keysym("a")])
+        xsteps._type(d, text)
+    _x_input(go)
+    return "keyboard"
+
+
+def _keysym(name: str) -> int:
+    from Xlib import XK
+    return XK.string_to_keysym(name)
+
+
+@_serialized
+def ref_point(ref) -> tuple[int, int]:
+    """Screen center of an AT-SPI ref (its live position, else where it was last seen)."""
+    try:
+        number = refs.ref_param(ref)
+    except ValueError as exc:
+        raise XError(str(exc)) from None
+    entry = refs.TABLE.get(number) if number else None
+    if not entry:
+        raise XError(f"unknown ref {ref}; refs come from ui.find, ui.tree or observe")
+    rect = entry.get("rect") or {}
+    runtime_id = tuple(entry.get("runtime_id") or ())
+    if entry.get("kind") == "element" and runtime_id[:1] == ("atspi",):
+        try:
+            pyatspi, desktop = _api()
+            node, _path = _resolve_ref(number, pyatspi, desktop)
+            live = _rect(node, pyatspi)
+            if live["width"] > 0 and live["height"] > 0:
+                rect = live
+        except XError:
+            pass                    # stale or AT-SPI gone: where it was last seen
+    left, top = rect.get("left", 0), rect.get("top", 0)
+    right, bottom = rect.get("right", left), rect.get("bottom", top)
+    if right <= left or bottom <= top:
+        raise XError(f"ref {ref} has no screen position; give x/y")
+    return (left + right) // 2, (top + bottom) // 2
+
+
+def availability() -> dict:
+    """For capabilities: can ui.* read this desktop through AT-SPI (cheap; no D-Bus call)."""
+    if importlib.util.find_spec("pyatspi") is None:
+        return {"available": False,
+                "reason": "AT-SPI bindings missing (apt install python3-pyatspi at-spi2-core)"}
+    from musegadget import xsession
+    if not xsession.ensure_session_bus():
+        return {"available": False, "reason": "no desktop D-Bus session found"}
+    return {"available": True}
 
 
 def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
@@ -374,19 +535,21 @@ def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
     gone = bool(params.get("gone"))
     deadline = clock() + timeout_ms / 1000
     while True:
-        _pyatspi, found, _more = _matches(params, 1)
-        matched = bool(found)
-        if matched != gone:
-            out = {"matched": matched, "backend": "atspi"}
-            if found:
-                node, path, _props_ = found[0]
-                out["element"] = _entry(node, _pyatspi, path)
-            return out
+        with _LOCK:             # per check, not across the sleeps
+            _pyatspi, found, _more = _matches(params, 1)
+            matched = bool(found)
+            if matched != gone:
+                out = {"matched": matched, "backend": "atspi"}
+                if found:
+                    node, path, _props_ = found[0]
+                    out["element"] = _entry(node, _pyatspi, path)
+                return out
         if clock() >= deadline:
             return {"matched": matched, "timed_out": True, "backend": "atspi"}
         sleep(0.2)
 
 
+@_serialized
 def element_at(params: dict) -> dict:
     for key in ("x", "y"):
         if isinstance(params.get(key), bool) or not isinstance(params.get(key), (int, float)):
@@ -411,6 +574,7 @@ def element_at(params: dict) -> dict:
     return {"element": _entry(best[1], pyatspi, best[2]), "backend": "atspi"}
 
 
+@_serialized
 def text_snapshot(area: dict | None = None) -> list[dict]:
     """Visible text elements and bounds, for Linux sequence.observe."""
     pyatspi, desktop = _api()

@@ -53,9 +53,17 @@ def _bind_user_channel(fd: int, index: int) -> None:
         raise OSError(code, os.strerror(code))
 
 
-def open_user_channel(index: int, log: Callable[[str], None]) -> socket.socket:
+BUSY_HINT = ("bluetoothd keeps using it. Stop it first: sudo systemctl stop bluetooth "
+             "(sudo systemctl start bluetooth afterwards), then pair again")
+
+
+def _need_root() -> None:
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         raise SystemExit("pairing on Linux takes the Bluetooth adapter from BlueZ: run it with sudo")
+
+
+def _take(index: int, log: Callable[[str], None]) -> socket.socket:
+    """Bring hci<index> down and bind the user channel; OSError (EBUSY after retries)."""
     last: OSError | None = None
     for _ in range(BIND_TRIES):
         sock = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, BTPROTO_HCI)
@@ -74,8 +82,40 @@ def open_user_channel(index: int, log: Callable[[str], None]) -> socket.socket:
             if exc.errno != errno.EBUSY:
                 break
             time.sleep(0.5)     # bluetoothd powered it back up in between
-    raise SystemExit(f"could not take hci{index} from BlueZ: {last}. "
-                     "Is it blocked (rfkill unblock bluetooth)? Is another pairing running?")
+    raise last
+
+
+def _explain(index: int, exc: OSError) -> str:
+    if exc.errno == errno.EBUSY:
+        return f"hci{index} is busy: {BUSY_HINT}."
+    return (f"could not take hci{index} from BlueZ: {exc}. "
+            "Is it blocked (rfkill unblock bluetooth)? Is another pairing running?")
+
+
+def open_user_channel(index: int, log: Callable[[str], None]) -> socket.socket:
+    _need_root()
+    try:
+        return _take(index, log)
+    except OSError as exc:
+        raise SystemExit(_explain(index, exc)) from None
+
+
+def open_free_adapter(indexes: list[int], log: Callable[[str], None],
+                      take=None) -> tuple[int, socket.socket]:
+    """The first adapter that is not busy, in index order: (index, socket)."""
+    _need_root()
+    take = take or _take
+    busy = []
+    for index in indexes:
+        try:
+            return index, take(index, log)
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise SystemExit(_explain(index, exc)) from None
+            busy.append(f"hci{index}")
+            log(f"hci{index} is busy; trying the next adapter")
+    raise SystemExit(f"every Bluetooth adapter is busy ({', '.join(busy) or 'none found'}): "
+                     f"{BUSY_HINT}.")
 
 
 class LinuxHciDevice:

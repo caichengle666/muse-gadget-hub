@@ -163,3 +163,50 @@ def test_update_keeps_scripts_runnable(tmp_path):
     updater.unpack(tmp_path / "r.zip", tmp_path / "s")
     assert os.access(tmp_path / "s" / "muse-gadget.sh", os.X_OK)
     assert not os.access(tmp_path / "s" / "windaemon.py", os.X_OK)
+
+
+def test_adapter_selection_skips_a_busy_one(monkeypatch):
+    import errno
+    import hci_linux
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    tried = []
+
+    def take(index, log):
+        tried.append(index)
+        if index == 0:
+            raise OSError(errno.EBUSY, "busy")
+        return "socket"
+    assert hci_linux.open_free_adapter([0, 1], lambda m: None, take=take) == (1, "socket")
+    assert tried == [0, 1]
+
+
+def test_every_adapter_busy_says_to_stop_bluetoothd(monkeypatch):
+    import errno
+    import hci_linux
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def take(index, log):
+        raise OSError(errno.EBUSY, "busy")
+    with pytest.raises(SystemExit, match="systemctl stop bluetooth"):
+        hci_linux.open_free_adapter([0, 1], lambda m: None, take=take)
+    assert "systemctl stop bluetooth" in hci_linux._explain(0, OSError(errno.EBUSY, "busy"))
+
+
+def test_linux_pairing_resets_the_controller_by_default():
+    source = (ROOT / "winpair.py").read_text(encoding="utf-8")
+    linux_branch = source[source.index("import hci_linux"):source.index("    else:\n        if usb_id")]
+    assert "no_reset = True" not in linux_branch
+
+
+def test_registration_reports_the_real_platform(monkeypatch):
+    from musegadget import host, link_client
+    desc = link_client.DeviceDescription(node_id="gadget-abc123", display_name="pc",
+                                         version="0.2.4", commands={})
+    monkeypatch.setattr(host, "WINDOWS", False)
+    monkeypatch.setattr(host, "ANDROID", False)
+    assert desc.register_params()["platform"] == "linux"
+    monkeypatch.setattr(host, "WINDOWS", True)
+    assert desc.register_params()["platform"] == "windows"
+    monkeypatch.setattr(host, "WINDOWS", False)
+    monkeypatch.setattr(host, "ANDROID", True)
+    assert desc.register_params()["platform"] == "android"

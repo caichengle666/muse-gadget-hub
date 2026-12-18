@@ -72,7 +72,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
   - `ui.act {action, ref | name|automation_id|control_type, ...}` 对控件执行：click、invoke、type、get_text、set_value、toggle、select、expand、collapse、scroll_into_view、focus、hover。`hover` 把鼠标移到控件上停 `hover_ms`（默认 800，最长 5000）并留在那里，返回这期间新出现的控件（同一窗口里新增的，加上新弹出的窗口里的全部，带编号，最多 40 个，`appeared_count` 是总数），悬停菜单、提示框这类不点不出的东西直接拿到编号。用 `ref` 时会在原窗口里按运行时 ID 重新找到它（程序重建了控件，比如网页刷新后，按同名同类型找回；有几个同名的就按原来的 ID 或位置区分，页面还在加载时会稍等再找，找回后编号不变，并在返回里说明）；同时给 `name` 会核对名字，不符照样执行但返回 `warning`；编号失效时报错并列出最新的编号。OCR 文字的编号支持 click、get_text、type。`type` 和 `set_value` 写完会读回核对（`verified` 为 true/false；控件本身读不出文字的，比如画布、自绘控件，改为 OCR 控件区域核对，返回 `verified_by: ocr`，200 字以内才核对，密码框不读；两种都不行时为 null）；没有任何文字接口的控件 `get_text` 改为 OCR 读它的区域（`source: ocr`）；滑块、数值框（RangeValue）在 ui.find 里带 `range`（value/min/max），`set_value` 直接设数字并读回；`set_value` 没生效时自动改为全选后键盘输入，被程序改了格式的照实返回、不重输
   - `ui.wait` 等控件或窗口出现或消失；`ui.element_at {x, y}` 查某一点下面是什么控件（也给编号）
 - `input.sequence {steps}` 一次提交一串鼠标键盘动作（`steps` 是对象数组），在电脑上按精确间隔连续执行（每步可带 `repeat`、`gap_ms`；有 `key_down/key_up` 可按住键）。鼠标步骤可以用 `ref` 代替 x/y，拖放可以用 `to_ref` 代替终点坐标（`input.mouse` 也支持 `ref`/`to_ref`）：执行到这一步时再找一次控件，用它当时的位置；控件没了、不在屏幕上或被禁用就停下。任何一步都可以带 `window`：那个窗口不在前台就停下。执行前先整体校验，结束或出错时自动松开还按着的键和鼠标；返回 `timeline`，列出每步开始、结束时间（有 repeat 时还有每次的时间）；中途停下时不报错，返回 `completed: false`、停在第几步 `stopped_at`、原因 `error`，以及已执行步骤的 timeline。任何一步都可以带 `expect`（条件对象，同 `trigger.start`：带颜色的 pixel、element、window、text、image，可加 `gone`、`timeout_ms`）：执行这一步前先检查，最多等 `timeout_ms`，不满足就停下；鼠标步骤带 expect 又不写 x/y 时，点在匹配到的位置。带 `observe` 时，动作前先拍一张，动作后等画面静止（默认 0.25 秒，最多等 3 秒），只返回变化的区域 `rect`、它的图片，`text=true` 时还有它的文字行（带 ref）；`full=true` 返回整个区域
-- `device.update {check_only?, version?, force?}` 从 GitHub 正式发布的版本更新自己：下载 zip（核对大小和 sha256），先在另一个 Python 里加载一遍，依赖有变就自动装，备份后替换文件，然后重启（自启任务在就用任务拉起，不在就直接启动），断线约半分钟。新版 2 分钟内没连上 Muse，自动恢复备份并启动旧版。不论成败，重连后都会在 Muse 聊天里发一条消息说明；`device.health` 的 `last_update` 也显示。proxy.txt、自定义命令、令牌、模板和流程不动。`check_only=true` 只看有没有新版和更新说明
+- `device.update {check_only?, version?, force?}` 从 GitHub 正式发布的版本更新自己：下载 zip（核对大小和 sha256），先在另一个 Python 里加载一遍，备份后替换文件（替换中途断电/崩溃，下次启动自动恢复；正在运行而被锁住的 exe 先改名为 `.old`，实在换不了的非程序文件跳过并在结果里列出），然后重启（自启任务在就用任务拉起，不在就直接启动），断线约半分钟；依赖有变时在旧进程退出后、新版启动前安装。同一时间只跑一个更新，第二个会返回 `in_progress`。新版进程退出就立刻恢复备份并启动旧版；它活着时有 10 分钟连上 Muse（网络不通时再多等最多 10 分钟），超时才退回。不论成败，重连后都会在 Muse 聊天里发一条消息说明；`device.health` 的 `last_update` 也显示。proxy.txt、自定义命令、令牌、模板和流程不动。`check_only=true` 只看有没有新版和更新说明
 - `routine.save {name, steps, description?}` 把一串步骤（同 `input.sequence`，建议带 `expect`）存在电脑上；步骤文字里的 `{{名字}}` 是占位符。`routine.run {name, vars?, observe?}` 在电脑上直接回放，不用问 Muse，返回同 `input.sequence`，外加运行次数；某个 expect 不满足就停下，说明画面变了。`routine.list` 列出已存的（运行次数、上次是否完成），`routine.delete` 删除
 - `code.run {code, timeout_ms?, reset?}` 在守护进程里跑一段 Python（不是沙箱）：`call(命令, 参数...)` 像 Muse 一样调用任意命令（同样过拦截规则），出错抛 `CommandFailed`；`sleep(秒)` 等待；变量在多次调用之间保留，`reset=true` 清空。返回 `print` 的输出 `stdout`、最后一行表达式的值 `value`、`completed`；超过 `timeout_ms`（默认 60 秒，最长 600 秒）在下一行 Python 处停下，失败时松开还按着的修饰键。循环、判断、等待这类要多次来回的事一次做完
 - `trigger.start {when, ..., steps?}` 在电脑上盯着屏幕，条件一满足就在毫秒级执行动作，不用等云端往返：`pixel`（某点变成某颜色，不给颜色就是变了）、`change`（区域画面变化，默认平均差超过 20 才算；开始时和每次触发的动作做完后，等画面静止 0.25 秒再取基准（一直在动最多等 1 秒），动作自己造成、还在渲染的变化不会再触发）、`element`（控件出现）、`window`（窗口出现）、`text`（OCR 读到文字，也认 `rotate`/`vertical`）、`image`（模板图片出现，参数同 `screen.find_image`，默认每 100 毫秒查一次，读屏走 DXGI）；`gone=true` 反过来触发。事件类条件报告两次检查之间发生的所有事，不会漏，每件事都触发（受 `cooldown_ms` 限制）：`process`（按 `exe` 名称，子串或通配符，有进程启动；`gone=true` 是结束）、`file`（`path` 文件夹或单个文件有新增/删除/修改/改名，可加 `recursive`、`pattern`、`events`；系统通知，一次变化太多时报 `overflow`）、`clipboard`（剪贴板变了，带上文字、文件列表或是否图片；`text` 只在包含它时触发）、`foreground`/`shown`（有窗口到前台/新出现，系统事件钩子，可按 `window`、`exe`、`class_name` 过滤，动作作用在窗口中心）。带 `notify`（一段文字）时，每次触发都会以这台设备的名义在 Muse 主聊天里发一条消息（`notify_chat` 给对话 id 就发到那个侧边聊天，`trigger.list` 的 `notify_to` 显示发往哪里），附上触发详情（最多每 5 秒一条，中间没发出去的次数会在下一条里注明），触发器出错停止时也会发；没连上 Muse 时发不出去，`last_error` 会说明。默认每次变成满足时触发一次（`fire=edge`），`fire=level` 满足期间持续触发；不写 x/y 的动作作用在匹配位置。后台运行到 `max_fires`、`duration_ms`（默认 60 秒，最长 1 小时）或 `trigger.stop`；`wait=true` 等结束再返回。`trigger.list` 看检查次数、触发次数、每次检查耗时和最近几次触发（`text` 触发会带上区域里所有识别到的行）；`pixel`/`change` 优先用 DXGI 桌面复制读屏（画面没变时几乎零开销），不可用时自动退回 GDI，`capture` / `capture_note` 字段说明用的哪种及原因；设环境变量 `MUSE_GADGET_CAPTURE=gdi` 可强制 GDI。`keep=true` 不限时长，保存在电脑上，守护进程启动时（包括开机自启后）自动接着盯，直到 `trigger.stop` 或到 `max_fires`；暂时启动不了（窗口还没开、锁屏）就每隔 30 秒到 10 分钟重试一次，这期间 `trigger.list` 的 `waiting` 里能看到它；最多同时 8 个
@@ -130,12 +130,29 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 ## Linux
 
-同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时还会提供 `ui.windows`、`ui.window`、`screen.capture`、`input.mouse`、`input.keyboard`（能打中文）。安装 AT-SPI 后还可用 `ui.tree`、`ui.find`、`ui.act(action=get_text)` 读取应用暴露的控件和文字，`input.sequence.observe` 可返回画面变化与新出现的无障碍文字。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面仍不支持屏幕控制；没有 AT-SPI 时读取文字的命令会给出安装提示。
+同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时还会提供 `ui.windows`、`ui.window`、`screen.capture`、`input.mouse`、`input.keyboard`（能打中文）。安装 AT-SPI 后还可用 `ui.tree`、`ui.find`、`ui.wait`、`ui.element_at` 读取应用暴露的控件和文字，`ui.act` 能读文字（get_text）、点击（click）、聚焦（focus）、改写（set_text）和输入（type），这些 ref 也能在 `input.sequence`/触发器步骤里直接点；以 root/systemd 运行时会自动找到桌面用户的 D-Bus 会话（也可用 `MUSEGADGET_DBUS_ADDRESS` 指定），`input.sequence.observe` 可返回画面变化与新出现的无障碍文字。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面仍不支持屏幕控制；没有 AT-SPI 时读取文字的命令会给出安装提示。
 
+- 下载：Release 里的 `muse-gadget-linux.zip`（和 Windows 包内容相同），解压后运行。
 - 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、有 BLE 的蓝牙（没有就用下面的蓝牙中继）。AT-SPI 是可选项；Ubuntu/Debian 安装：`sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`。若使用隔离 `.venv`，需让它能导入系统的 `python3-pyatspi`（例如创建 venv 时加 `--system-site-packages`）；不装也不影响 X11 截图与坐标输入。
 - 和官方一样以 root 运行，菜单会自己用 sudo 提权：`bash muse-gadget.sh`。1 配对（配对时把蓝牙从系统手里借来，配完自动还回去，不用 Zadig）、2 前台启动、3 安装开机自启（systemd 系统服务，开机不用登录就运行）、4 卸载、5 开关守护进程、6 日志、7 自定义命令文件夹、8 再配对一个账号、9 设定主账号。第一次运行会在程序目录建 `.venv` 并装依赖。
 - 状态目录 `/var/lib/muse-gadget`（只有 root 能读，`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。
-- 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（`--hci 1` 选第二块蓝牙），再 `sudo .venv/bin/python windaemon.py`。
+- 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（默认用第一块不忙的蓝牙，`--hci 1` 指定第二块），再 `sudo .venv/bin/python windaemon.py`。Linux 配对默认先做 HCI Reset，清掉 BlueZ 留下的广播/地址状态；`--no-reset` 可关掉。
+
+### Linux + iPhone 配对排查
+
+iPhone 看不到或连上就断时，抓一份 HCI 日志对照：
+
+```
+sudo systemctl stop bluetooth; sudo rfkill unblock bluetooth
+sudo btmgmt -i hci0 info; hciconfig -a
+# 终端 A（btmon 能看到 user channel 的流量）
+sudo btmon -i hci0 -w /tmp/pair.snoop
+# 终端 B
+sudo .venv/bin/python winpair.py --random-addr --force
+btmon -r /tmp/pair.snoop | grep -nE "Status:|Disallowed|Connection Complete|Remote Connection Parameter|Disconnect|Reason|ATT:|SMP:"
+```
+
+对比实验：加 `--ext-adv`；`--hci 1` 换 USB 适配器；iPhone 上忘记这台设备并重开蓝牙。看 `winpair.log` 里的 LE CONNECTED、MTU exchange、`LE Remote Conn Param Reply`、DISCONNECTED reason，和 Windows 的成功日志比较。提示“hciN is busy”时先 `sudo systemctl stop bluetooth`。
 
 ## 安卓手机
 
@@ -169,6 +186,10 @@ python .\winpair.py --bridge <本地电脑IP>:19355 --bridge-token <口令>
 - CSR 老芯片 LE Set Event Mask 报错 0x12：已自动回退保守掩码。
 - 找不到适配器：Zadig 没换 WinUSB，或型号不在自动探测列表，用 `--vid/--pid` 指定。
 - 配对成功但 App 报网络错误：守护进程没上线，跑 windaemon 后设备变在线，红色提示是旧报错可忽略。
+
+## 发布须知（维护者）
+
+- 每个 Release 都要上传 `muse-gadget-linux.zip`、`muse-gadget-windows.zip`（同一个全平台包）和 `muse-gadget-android.apk`。**`muse-gadget-windows.zip` 必须一直上传**：0.2.3 及更早的客户端只认这个名字（0.2.3 还认 `muse-gadget-hub.zip`，多传一份更稳），少了它们的 `device.update` 会报找不到资产。
 
 ## 安全警告
 
@@ -286,10 +307,15 @@ PowerShell). `device.guide` describes them to Muse.
   returns only what changed (`rect`, image, OCR lines with `text=true`)
 - `device.update`: update from the newest GitHub release (`version`
   for a given tag, `check_only` to just look): download and verify the
-  zip, load it once in a separate Python, install changed
-  requirements, back up and replace the files, restart (through the
-  autostart task when present); if the new version does not reach Muse
-  within 2 minutes the backup is restored and the old one started; the
+  zip, load it once in a separate Python, back up and replace the files
+  (an update cut off half way is undone at the next start; a locked
+  running exe is renamed to `.old`, a non-program file that still cannot
+  be replaced is skipped and listed), restart (through the autostart
+  task when present; changed requirements are installed after the old
+  process exits). One update at a time: a second one answers
+  `in_progress`. If the new version exits, or does not reach Muse within
+  10 minutes while it runs (up to 10 more while the network is down),
+  the backup is restored and the old one started; the
   outcome is posted to the Muse chat and shown in `device.health`
 - `routine.save` / `routine.run` / `routine.list` / `routine.delete`:
   steps saved on the PC (with `{{name}}` placeholders filled from
@@ -377,12 +403,29 @@ deliberate evasion).
 
 ## Linux
 
-The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop it also offers `ui.windows`, `ui.window`, `screen.capture`, `input.mouse` and `input.keyboard` (any language). Install the optional AT-SPI bindings to use `ui.tree`, `ui.find` and read-only `ui.act(action=get_text)` for controls/text exposed by apps; `input.sequence.observe` can report screen changes and newly exposed accessible text. The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. Wayland screen control is still unsupported; without AT-SPI, text-reading commands return an install hint.
+The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop it also offers `ui.windows`, `ui.window`, `screen.capture`, `input.mouse` and `input.keyboard` (any language). Install the optional AT-SPI bindings to use `ui.tree`, `ui.find`, `ui.wait` and `ui.element_at` for controls/text exposed by apps, and `ui.act` to read (get_text), click, focus, replace (set_text) or type into them; their refs also work in `input.sequence`/trigger steps. Run as root/systemd, the daemon finds the desktop user's D-Bus session by itself (`MUSEGADGET_DBUS_ADDRESS` overrides); `input.sequence.observe` can report screen changes and newly exposed accessible text. The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. Wayland screen control is still unsupported; without AT-SPI, text-reading commands return an install hint.
 
+- Download `muse-gadget-linux.zip` from the Release (same content as the Windows zip) and unpack it.
 - Needs Python 3.10+, `python3-venv`, and Bluetooth LE (or the relay below). Optional AT-SPI on Ubuntu/Debian: `sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`. If the daemon uses an isolated `.venv`, create it with `--system-site-packages` so it can import the system binding; X11 screenshots and coordinate input work without AT-SPI.
 - Runs as root like the official gadget; the menu raises itself with sudo: `bash muse-gadget.sh` — 1 pair (the adapter is borrowed from BlueZ through the kernel's HCI user channel and handed back after, no driver swap), 2 run in the foreground, 3 autostart (systemd system service, runs at boot without a login), 4 remove it, 5 toggle the daemon, 6 log, 7 drop-in folder, 8 pair another account, 9 primary account. The first run makes `.venv` in the program folder.
 - State dir `/var/lib/muse-gadget` (root only; `MUSEGADGET_STATE_DIR` moves it), log `windaemon.log` there.
-- Without the menu: `sudo .venv/bin/python winpair.py --random-addr` (`--hci 1` for a second adapter), then `sudo .venv/bin/python windaemon.py`.
+- Without the menu: `sudo .venv/bin/python winpair.py --random-addr` (the first adapter that is not busy; `--hci 1` picks the second), then `sudo .venv/bin/python windaemon.py`. Linux pairing sends HCI Reset first, clearing advertising/address state BlueZ left behind; `--no-reset` skips it.
+
+### Linux + iPhone troubleshooting
+
+When the iPhone does not list the device or drops right after connecting, capture an HCI log:
+
+```
+sudo systemctl stop bluetooth; sudo rfkill unblock bluetooth
+sudo btmgmt -i hci0 info; hciconfig -a
+# terminal A (btmon sees user-channel traffic)
+sudo btmon -i hci0 -w /tmp/pair.snoop
+# terminal B
+sudo .venv/bin/python winpair.py --random-addr --force
+btmon -r /tmp/pair.snoop | grep -nE "Status:|Disallowed|Connection Complete|Remote Connection Parameter|Disconnect|Reason|ATT:|SMP:"
+```
+
+Experiments: add `--ext-adv`; `--hci 1` for a USB adapter; forget the device on the iPhone and toggle Bluetooth. In `winpair.log` compare LE CONNECTED, MTU exchange, `LE Remote Conn Param Reply` and the DISCONNECTED reason with a working Windows log. "hciN is busy" means: `sudo systemctl stop bluetooth` first.
 
 ## Android phone
 
@@ -417,6 +460,10 @@ tunnel); the token grants control of the radio.
   use current code.
 - `SDK token: none`: configure a token as above.
 - CSR 0x12 event-mask error: automatic fallback included.
+
+## Releasing (maintainers)
+
+- Every release uploads `muse-gadget-linux.zip`, `muse-gadget-windows.zip` (the same all-platform package) and `muse-gadget-android.apk`. **Always keep uploading `muse-gadget-windows.zip`**: clients up to 0.2.3 look only for that name (0.2.3 also takes `muse-gadget-hub.zip`; uploading it too is safer), and without it their `device.update` reports a missing asset.
 
 ## Security
 

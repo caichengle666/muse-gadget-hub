@@ -113,9 +113,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vid", default="", help="USB vendor id hex; empty = auto-detect known adapters")
     ap.add_argument("--pid", default="", help="USB product id hex; empty = auto-detect")
     ap.add_argument("--hci", type=int, default=-1,
-                    help="Linux: adapter index (hci0 = 0); default the first one")
+                    help="Linux: adapter index (hci0 = 0); default the first one not busy")
     ap.add_argument("--no-reset", action="store_true",
-                    help="skip HCI Reset (Intel chips keep driver-loaded firmware)")
+                    help="skip HCI Reset (default on Windows for Intel chips, which keep "
+                         "driver-loaded firmware; Linux resets unless this is given)")
     ap.add_argument("--state-dir", default="",
                     help="state directory (default %%LOCALAPPDATA%%\\MuseGadgetWin, "
                          "/var/lib/muse-gadget on Linux, or $MUSEGADGET_STATE_DIR)")
@@ -229,8 +230,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.hci < 0 and not found:
             log("no Bluetooth adapter: pair through another machine's radio with --bridge")
             return 2
-        dev = hci_linux.LinuxHciDevice(args.hci if args.hci >= 0 else found[0], log)
-        args.no_reset = True    # the kernel already set the chip up (firmware included)
+        if args.hci >= 0:
+            dev = hci_linux.LinuxHciDevice(args.hci, log)
+        else:
+            index, sock = hci_linux.open_free_adapter(found, log)
+            dev = hci_linux.LinuxHciDevice(index, log, sock=sock)
+        # HCI Reset by default (--no-reset opts out): it clears what BlueZ/the kernel
+        # left in the controller (extended advertising mode, advertising sets, accept
+        # list, address resolution). The kernel resets the chip on every power-up
+        # too, after loading its firmware, so the reset keeps that firmware.
     else:
         if usb_id:
             dev = open_device(*usb_id, log)

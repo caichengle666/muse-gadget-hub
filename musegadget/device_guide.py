@@ -39,13 +39,12 @@ Route priority: commands (`system.run`, `file.*`) > accessibility
 
 - `system.run` uses PowerShell. `ui.*`, OCR and image matches return `ref`s accepted by target commands.
 - `input.sequence` and `trigger.*` run locally; triggers wait for process, file, clipboard or window changes. `expect` checks the screen; `observe` reports settled changes.
-- `routine.*` saves and replays steps. `code.run` runs Python and can call commands.
-- `input.post` and `background=true` act on a non-front window without moving the mouse.
+- `routine.*` replays saved steps; `code.run` runs Python calling commands; `input.post`/`background=true` act on a back window.
 - Start `browser.*` with `browser.start`. `attach=true` controls your Chrome/Edge via remote debugging (Chrome 144+); click Allow after each reconnect.
 - `device.health` reports current capabilities. `device.update` installs the latest release, restarts and rolls back if startup fails.
-- Owner-defined commands are also available; results include `duration_ms`.
+- Owner commands also exist; results include `duration_ms`.
 
-Limits: the owner's guard may refuse commands; interactive prompts need a person. Run long work in the background with output in a file. GUI needs an unlocked screen; admin windows need an elevated daemon. For hidden UI trees, launch Chrome/Edge/Electron with --force-renderer-accessibility or enable Java with `jabswitch -enable`; games and canvases have no UI tree.
+Limits: the owner's guard may refuse commands; interactive prompts need a person. Run long work in the background with output in a file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
 """
 
 
@@ -85,9 +84,10 @@ done is up to you.
 - Desktop: `ui.windows` / `ui.window` list and arrange windows;
   `screen.capture` sees the screen; `input.mouse` / `input.keyboard`
   act on it like a person (text in any language).
-- With AT-SPI installed, `ui.tree` / `ui.find` read accessible controls
-  and text, `ui.act` can read text, and `input.sequence.observe` reports
-  settled screen changes plus newly exposed text.
+- With AT-SPI installed, `ui.tree` / `ui.find` / `ui.wait` /
+  `ui.element_at` read accessible controls and text, `ui.act` reads,
+  clicks, focuses and types into them (refs also work in steps), and
+  `input.sequence.observe` reports settled changes plus new text.
 - `input.sequence` and `trigger.*` run steps on the computer itself,
   with millisecond timing and no round trip to you; triggers also wait
   for screen, window, clipboard, process and file changes.

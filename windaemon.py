@@ -92,8 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     state = config.state_dir()
     daemon_started_at = time.time()
     setup_logging(state, args.verbose)
-    if host.WINDOWS:
-        control.set_status_sink(lambda snapshot: _write_control_status(state, snapshot, daemon_started_at))
+    _publish_local_status(state, daemon_started_at)
     # One DPI mode for the whole process, before any UIA, capture or input
     # call: otherwise ui.* coordinates are scaled until the first screen.capture.
     if host.WINDOWS:
@@ -130,7 +129,13 @@ def main(argv: list[str] | None = None) -> int:
         chosen = ""
     primary = args.primary or chosen or names[0]
 
-    updater.on_start()      # a pending program update: this is the new version running
+    if updater.on_start():  # a pending program update: this is the new version running
+        # An update cut off while replacing files was undone; what this process
+        # loaded may be a mix of both versions, so start the restored one afresh.
+        log.warning("an interrupted update was undone; starting again")
+        restart = updater.restart_argv()
+        logging.shutdown()
+        os.execv(restart[0], restart)
     log.info("musegadget (%s) %s: state=%s proxy=%s", host.name(), __version__, state,
              network.shown(proxy) or "(none, direct)")
     for entry in network.pool():
@@ -167,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     kept.restore()              # trigger.start keep=true ones from last time
     try:
         asyncio.run(_run_all(services, None if args.primary else (state, names),
-                             status_state=state if host.WINDOWS else None,
+                             status_state=state,
                              daemon_started_at=daemon_started_at))
     except KeyboardInterrupt:
         log.info("stopped")
@@ -193,6 +198,12 @@ PRIMARY_POLL_S = 2.0
 DAEMON_STATUS_FILE = "daemon-status.json"
 
 
+def _publish_local_status(state: Path, daemon_started_at: float) -> None:
+    """control-status.json and daemon-status.json in the state dir, on every platform:
+    written on each change of accounts, controller or commands, and every 2 s."""
+    control.set_status_sink(lambda snapshot: _write_control_status(state, snapshot, daemon_started_at))
+
+
 def _write_control_status(state: Path, snapshot: dict, daemon_started_at: float | None = None) -> None:
     data = dict(snapshot)
     data["updated_at"] = int(time.time())
@@ -201,8 +212,7 @@ def _write_control_status(state: Path, snapshot: dict, daemon_started_at: float 
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
+        # No fsync: this runs on every command; the atomic rename is what readers need.
         os.replace(temporary, state / "control-status.json")
     except BaseException:
         try:
@@ -236,8 +246,6 @@ def _write_daemon_status(state: Path, daemon_started_at: float,
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
         os.replace(temporary, state / DAEMON_STATUS_FILE)
     except BaseException:
         try:
@@ -252,7 +260,7 @@ async def _watch_control_status(state: Path, daemon_started_at: float | None = N
     proxy_probe_task = None
     while True:
         try:
-            _write_control_status(state, control.status(), daemon_started_at)
+            control.publish()   # through the sink: ordered with the writes on each change
             now = time.monotonic()
             if (daemon_started_at is not None and network.current() and now >= next_proxy_probe
                     and (proxy_probe_task is None or proxy_probe_task.done())):
