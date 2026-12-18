@@ -284,9 +284,9 @@ def run(display_name: str) -> dict:
               if config.pairing_problem(config.load_json(config.PAIRING_FILE, d)) is None]
     if not paired:
         return {"error": "not paired"}
-    names = [name for name, _ in paired]
+    accounts_on = [name for name, _ in paired]
     primary = config.primary_account(state)
-    primary = primary if primary in names else names[0]
+    primary = primary if primary in accounts_on else accounts_on[0]
     executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
                         guard=guard.load(state), windows=False, android=True)
     names = config.device_names(state)
@@ -302,7 +302,7 @@ def run(display_name: str) -> dict:
                                 sdk_token=token, **names,
                                 guide_capabilities=capabilities.read, account=name,
                                 directory=directory))
-    log.info("musegadget (android) %s: %s", __version__, ", ".join(names))
+    log.info("musegadget (android) %s: %s", __version__, ", ".join(accounts_on))
     loop = asyncio.new_event_loop()
     with _lock:
         _run.update(loop=loop, services=services)
@@ -330,6 +330,15 @@ def stop() -> None:
             loop.call_soon_threadsafe(service.stop)
 
 
+def network_up() -> None:
+    """The phone's network came back: every account retries at once."""
+    with _lock:
+        loop, services = _run.get("loop"), list(_run.get("services") or ())
+    if loop is not None:
+        for service in services:
+            loop.call_soon_threadsafe(service.poke)
+
+
 def running() -> bool:
     with _lock:
         return bool(_run)
@@ -354,4 +363,25 @@ def save_device(display_name: str = "", model_id: str = "", model_name: str = ""
 
 def status() -> dict:
     """For the app's screen: running, accounts and who holds the controls."""
-    return {"running": running(), "accounts": accounts(), "control": control.health()}
+    return {"running": running(), "accounts": accounts(), "control": control.health(),
+            "online": [name for name, up in control.connected().items() if up]}
+
+
+APK_ASSET = "muse-gadget-android.apk"
+
+
+def apk_update(folder: str, download: bool = False, get=None) -> dict:
+    """The newest release's APK: whether it is newer, and with ``download`` its
+    verified copy in ``folder`` for the app to install."""
+    from musegadget import updater
+    try:
+        get = get or updater._get
+        release = updater.fetch_release(get=get, assets=(APK_ASSET,))
+        newer = updater.version_tuple(release["tag"]) > updater.version_tuple(__version__)
+        out = {"current": __version__, "latest": release["tag"], "newer": newer,
+               "notes": release["notes"]}
+        if download and newer:
+            out["path"] = str(updater.download(release, Path(folder) / APK_ASSET, get))
+    except updater.UpdateError as exc:
+        return {"error": str(exc)}
+    return out

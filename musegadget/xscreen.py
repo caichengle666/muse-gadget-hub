@@ -8,7 +8,7 @@ import base64
 import logging
 import os
 
-from musegadget import screen, xsession, xwindows
+from musegadget import grid, screen, xsession, xwindows
 from musegadget.xsession import XError
 
 log = logging.getLogger(__name__)
@@ -31,6 +31,7 @@ SPECS = {
             "height": {"type": "integer", "description": "Area: height."},
             "max_width": {"type": "integer", "description": "Max image width. Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
+            "grid": grid.SPEC,
             "save_path": {"type": "string", "description": "Save the JPEG on the computer at this absolute path and return the path instead of the image."},
         },
     },
@@ -79,6 +80,24 @@ def _grab_mss(rect: dict):
     return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
 
+def ui_scale(d) -> float:
+    """Desktop scaling from Xft.dpi (96 = 1.0), else GDK_SCALE, else 1.0."""
+    try:
+        from Xlib import Xatom
+        prop = d.screen().root.get_full_property(d.intern_atom("RESOURCE_MANAGER"), Xatom.STRING)
+        text = prop.value.decode("utf-8", "replace") if prop and isinstance(prop.value, bytes) else ""
+        for line in text.splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "Xft.dpi" and float(value) > 0:
+                return float(value) / 96
+    except Exception:
+        pass
+    try:
+        return max(1.0, float(os.environ.get("GDK_SCALE") or 1))
+    except ValueError:
+        return 1.0
+
+
 def target(d, params: dict) -> tuple[dict, int]:
     """(screen rect to grab, monitor number) for what params ask."""
     monitor, *_ = screen.clamp_params(params)
@@ -118,11 +137,15 @@ def capture(params: dict) -> dict:
         backend = "mss"
         if image is None:
             image, backend = _grab_xlib(d, rect), "xgetimage"
-        return image, rect, monitor, backend
+        return image, rect, monitor, backend, ui_scale(d)
 
-    image, rect, monitor, backend = xsession.run(grab)
+    image, rect, monitor, backend, ui = xsession.run(grab)
+    plan, pre = None, 1.0
+    if screen.wants_grid(params):
+        image, pre, plan = screen.add_grid(image, rect, max_width, ui)
     jpeg, width, height, scale, quality_used = screen.encode_jpeg_capped(
         image, max_width, quality, max_bytes)
+    scale *= pre
     result = {
         "format": "jpeg",
         "bytes": len(jpeg),
@@ -136,6 +159,8 @@ def capture(params: dict) -> dict:
         "source_width": rect["width"],
         "source_height": rect["height"],
     }
+    if plan is not None:
+        result["grid"] = grid.legend(plan, scale)
     if params.get("save_path"):
         try:
             result["saved"] = screen.save_jpeg(params["save_path"], jpeg)

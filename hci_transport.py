@@ -21,6 +21,7 @@ HCI_RESET = 0x0C03
 HCI_SET_EVENT_MASK = 0x0C01
 HCI_READ_LOCAL_VERSION = 0x1001
 HCI_READ_BD_ADDR = 0x1009
+HCI_READ_BUFFER_SIZE = 0x1005
 HCI_LE_SET_EVENT_MASK = 0x2001
 HCI_LE_READ_BUFFER_SIZE = 0x2002
 HCI_LE_SET_RANDOM_ADDR = 0x2005
@@ -34,6 +35,7 @@ HCI_LE_SET_EXT_SCAN_RSP_DATA = 0x2038
 HCI_LE_SET_EXT_ADV_ENABLE = 0x2039
 HCI_LE_REMOVE_ADV_SET = 0x203A
 HCI_DISCONNECT = 0x0406
+CREDIT_WAIT_S = 2.0
 
 EP_EVENT_IN = 0x81
 EP_ACL_OUT = 0x02
@@ -177,6 +179,10 @@ class HciTransport:
         self.dev = dev
         self.log = log
         self.acl_mtu = 27
+        # Host flow control: the controller holds only so many ACL packets; send
+        # one more only when Number Of Completed Packets frees a buffer.
+        self.acl_buffers = 0         # 0: not read from the controller yet, no flow control
+        self._credits: threading.BoundedSemaphore | None = None
         self.bd_addr = ""
         self.conn_handle: int | None = None
         self.att: AttServer | None = None
@@ -271,8 +277,14 @@ class HciTransport:
                          + ("retrying BT4.0 mask" if mask == b"\xff" * 8
                             else "continuing with default mask"))
         ret = self.cmd_checked(HCI_LE_READ_BUFFER_SIZE, what="LE Read Buffer Size")
-        self.acl_mtu = struct.unpack_from("<H", ret, 1)[0] or 27
-        self.log(f"  LE ACL packet length={self.acl_mtu}, buffers={ret[3]}")
+        length, buffers = struct.unpack_from("<H", ret, 1)[0], ret[3]
+        if not length or not buffers:    # LE shares the controller's BR/EDR buffers
+            shared = self.cmd_checked(HCI_READ_BUFFER_SIZE, what="Read Buffer Size")
+            length, buffers = struct.unpack_from("<H", shared, 1)[0], struct.unpack_from("<H", shared, 4)[0]
+        self.acl_mtu = max(27, min(length or 27, 251))
+        self.acl_buffers = max(1, buffers)
+        self._reset_credits()
+        self.log(f"  LE ACL packet length={self.acl_mtu}, buffers={self.acl_buffers}")
         return self.bd_addr
 
     # -- advertising ---------------------------------------------------------
@@ -398,6 +410,7 @@ class HciTransport:
                 peer_off = 6  # both legacy and enhanced: addr follows role+type
                 peer = ":".join(f"{b:02X}" for b in reversed(params[peer_off:peer_off + 6]))
                 self.log(f"*** LE CONNECTED status={status} handle=0x{self.conn_handle:03X} peer={peer}")
+                self._reset_credits()
                 if self.att is not None:
                     self.att.mtu = 23
                     self.att._prepare.clear()
@@ -410,9 +423,16 @@ class HciTransport:
             self.log(f"*** DISCONNECTED handle=0x{handle:03X} reason=0x{params[3]:02X}")
             if handle == self.conn_handle:
                 self.conn_handle = None
+                self._reset_credits()
                 self.on_disconnect()
-        elif code == 0x13:                               # Num Completed Packets
-            pass
+        elif code == 0x13 and params and self._credits is not None:   # Num Completed Packets
+            done = sum(struct.unpack_from("<H", params, 1 + 4 * i + 2)[0]
+                       for i in range(params[0]) if len(params) >= 1 + 4 * i + 4)
+            for _ in range(done):
+                try:
+                    self._credits.release()
+                except ValueError:       # completions for packets sent before a reset
+                    break
         else:
             self.log(f"HCI event 0x{code:02X} {params.hex()}")
 
@@ -484,6 +504,11 @@ class HciTransport:
             self.send_l2cap(0x0006, bytes([0x05, 0x05]))
 
     # -- sending -----------------------------------------------------------------
+    def _reset_credits(self) -> None:
+        """Every controller buffer free again (a new or lost connection)."""
+        if self.acl_buffers:
+            self._credits = threading.BoundedSemaphore(self.acl_buffers)
+
     def send_l2cap(self, cid: int, payload: bytes) -> None:
         handle = self.conn_handle
         if handle is None:
@@ -497,6 +522,9 @@ class HciTransport:
                 pb = 0x00 if first else 0x01
                 first = False
                 pkt = struct.pack("<HH", handle | (pb << 12), len(chunk)) + chunk
+                credits = self._credits
+                if credits is not None and not credits.acquire(timeout=CREDIT_WAIT_S):
+                    self.log("controller freed no ACL buffer in time; sending anyway")
                 self.dev.write(EP_ACL_OUT, pkt, timeout=2000)
 
     def send_att(self, att: bytes) -> None:

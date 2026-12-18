@@ -95,6 +95,7 @@ class Service:
     account: str = config.MAIN_ACCOUNT
     directory: Path | None = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
+    _poke: asyncio.Event = field(default_factory=asyncio.Event)   # cut a retry wait short
     _last_refresh_attempt: float = float("-inf")
     _sdk_token_change_warned: bool = False
     _current: LinkSession | None = None
@@ -109,6 +110,10 @@ class Service:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def poke(self) -> None:
+        """Retry now instead of after the current wait (the network came back)."""
+        self._poke.set()
 
     async def run(self) -> None:
         self.describe()  # raises ValueError on an invalid description
@@ -344,7 +349,10 @@ class Service:
         return config.pairing_is(owner, self.directory)
 
     async def _sleep(self, seconds: float) -> None:
+        self._poke.clear()
+        waits = [asyncio.ensure_future(e.wait()) for e in (self._stop, self._poke)]
         try:
-            await asyncio.wait_for(self._stop.wait(), seconds)
-        except asyncio.TimeoutError:
-            pass
+            await asyncio.wait(waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for w in waits:
+                w.cancel()

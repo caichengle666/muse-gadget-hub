@@ -37,8 +37,12 @@ from musegadget import __version__, config, network
 log = logging.getLogger(__name__)
 
 REPO = os.environ.get("MUSE_GADGET_UPDATE_REPO", "caichengle666/muse-gadget-hub")
-ASSET = "muse-gadget-hub.zip"
-ASSETS = (ASSET, "muse-gadget-windows.zip")  # old name, kept for releases made before the rename
+# One package for every platform, released under each platform's name; hub is the
+# name 0.2.3 releases used. Any of them will do, this platform's first.
+ASSETS = ("muse-gadget-linux.zip", "muse-gadget-windows.zip", "muse-gadget-hub.zip")
+if os.name == "nt":
+    ASSETS = ASSETS[1:2] + ASSETS[:1] + ASSETS[2:]
+ASSET = ASSETS[0]
 API = "https://api.github.com/repos/{repo}/releases/{which}"
 STATE_FILE = "update.json"
 WORK_DIR = "update"
@@ -98,7 +102,7 @@ def _get(url: str, accept: str = "application/vnd.github+json"):
     return network.opener().open(request, timeout=HTTP_TIMEOUT_S)
 
 
-def fetch_release(version: str | None = None, get=_get) -> dict:
+def fetch_release(version: str | None = None, get=_get, assets: tuple = ASSETS) -> dict:
     which = f"tags/{version}" if version else "latest"
     try:
         with get(API.format(repo=REPO, which=which)) as response:
@@ -110,9 +114,9 @@ def fetch_release(version: str | None = None, get=_get) -> dict:
     except (OSError, ValueError) as exc:
         raise UpdateError(f"could not reach GitHub: {exc}") from None
     by_name = {a.get("name"): a for a in release.get("assets") or []}
-    asset = next((by_name[n] for n in ASSETS if n in by_name), None)
+    asset = next((by_name[n] for n in assets if n in by_name), None)
     if asset is None:
-        raise UpdateError(f"release {release.get('tag_name')} has no {ASSET}")
+        raise UpdateError(f"release {release.get('tag_name')} has no {assets[0]}")
     return {"tag": release.get("tag_name") or "", "name": release.get("name") or "",
             "notes": (release.get("body") or "")[:NOTES_CHARS],
             "published": release.get("published_at"), "url": asset["browser_download_url"],

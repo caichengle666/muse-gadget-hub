@@ -72,9 +72,10 @@ def test_check_only_changes_nothing(state_dir, monkeypatch):
     assert not state_dir.exists()
 
 
-def test_old_asset_name_still_found(state_dir, monkeypatch):
+@pytest.mark.parametrize("asset", updater.ASSETS)
+def test_every_asset_name_is_found(state_dir, monkeypatch, asset):
     monkeypatch.setattr(updater, "__version__", "0.1.0")
-    get = fake_get(make_zip(RELEASE_FILES), asset="muse-gadget-windows.zip")
+    get = fake_get(make_zip(RELEASE_FILES), asset=asset)
     assert updater.update({"check_only": True}, get=get)["newer"] is True
 
 

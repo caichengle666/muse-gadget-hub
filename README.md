@@ -58,7 +58,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 - `system.run {command, cwd?, timeout_ms?}` 执行 PowerShell
 - `file.read` / `file.write` / `file.list` 读写文件、列目录：`file.write` 可以直接传 `text`（存成 UTF-8），二进制用 `data_b64`；时间是带时区的本地时间
-- `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?}` 截图，返回 base64 JPEG，以及 `scale/origin/source_width/source_height`；`save_path` 只把图存在电脑上；`marks=true` 把前台窗口（或 `window`）里能操作的控件框出来、标上编号（就是 `ui.act` 用的 `ref`），返回 `marks` 列出编号、名字和类型；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
+- `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?, grid?}` 截图，返回 base64 JPEG，以及 `scale/origin/source_width/source_height`；`save_path` 只把图存在电脑上；图上默认画编号格子（行 A–Z、列 1 起，`grid=false` 关掉，存文件时不画），格子大小按这块屏幕的分辨率和系统缩放自动算（整屏约一个按钮大，截小区域格子更细），返回 `grid.cell` 是图上每格多少像素；安卓、Linux 也一样；`marks=true` 把前台窗口（或 `window`）里能操作的控件框出来、标上编号（就是 `ui.act` 用的 `ref`），返回 `marks` 列出编号、名字和类型；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
 - `screen.ocr {window?|x,y,width,height?, find?, language?, words?}` 用 Windows 自带 OCR 读屏幕文字，返回每行的编号 `ref`、文字、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；小字可缩小区域或用 `zoom`（0.5–4，默认小区域 2 倍）放大后再识别。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它（依赖 winrt 包，菜单启动时会自动尝试安装，装不上不影响其他功能；系统需有对应 OCR 语言包；指定的语言没装时改用已装的语言识别（也认英文字母和数字），返回 `note` 说明怎么装）
 - `screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, 区域?}` 以图找图：在屏幕上按原始分辨率找一小块图片（先缩小粗找、再原尺寸精确定位，按亮度比较，换了颜色的同形状也能找到），返回每处的编号 `ref`、矩形、中心点和相似度 `score`（0–1，默认 0.85 以上才算），最像的在前。模板可以是现在从屏幕上截的一块（`template_rect`，加 `save_as` 存下来以后用名字调）、存过的名字，或电脑上的图片文件路径；`list=true` 列出存过的模板（存在状态目录的 templates 里）。纯色模板会被拒绝（那种用像素触发）
 - `input.post {action, window?, x?, y? | ref?, text?, keys?, notches?}` 后台输入：给窗口投递窗口消息，不把它调到前台、不动真鼠标键盘，你同时用电脑也不冲突。鼠标动作（click/double/right/middle/move/down/up/scroll）发给坐标下最深的子窗口（先移过去再按），文字和按键发给该窗口当前有焦点的控件；带 `ref` 不给 `window` 时用找到那个控件的窗口。默认前后各画一次窗口比较，返回 `window_changed` 说明窗口有没有变化。读真实键盘鼠标状态的程序（多数游戏、部分自绘控件）不认；Ctrl/Shift 组合键多数程序不认（返回 `note`）
@@ -139,10 +139,11 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 把一台安卓手机（7.0 以上，免 root）变成 Muse 能控制的设备：读屏幕控件、点击、滑动、输入、截图（11 以上）、打开 App、剪贴板、`file.*`、`code.run`、触发器（控件、窗口、像素、区域变化、切到前台、来通知、文件），多账号和代理同电脑版。
 
-- 安装：从 Release 下载 `muse-gadget-android.apk` 装上。以后新版直接覆盖安装。
+- 安装：从 Release 下载 `muse-gadget-android.apk` 装上。以后在 App 的「更新」卡片一键更新（每天自动查两次，有新版会发通知），也可以手动覆盖安装。
 - 打开 App 按顺序：1 权限（开启无障碍服务「Muse Gadget」，电池设为不受限制，可选所有文件访问、通知）；2 填 SDK 令牌并保存（加第二个账号时先填账号名）；3 开始配对，用另一台手机的 Muse App 添加设备，点出现的 MuseGadget-xxxxxx；4 点「启动」。之后开机自动上线。
 - 配对需要手机有真蓝牙（模拟器、云手机配不了）。没蓝牙或想搬过来：在配对卡片点「导入电脑上的配对文件」，选电脑状态目录里的 `pairing.json` 和 `sdk_token`，导入后自动上线。同一份配对只能一台在线，电脑那边要停掉。
-- 无障碍服务被系统关掉时，读界面和点击会失败，重新打开即可。
+- 无障碍服务被系统关掉时，读界面和点击会失败；通知会提示，点通知去重新打开。通知也显示在线还是正在连接。
+- 网络恢复时立即重连；后台被系统杀掉时，每 15 分钟自动拉起一次。
 
 ## VPS / 没蓝牙的机器
 
@@ -258,8 +259,11 @@ PowerShell). `device.guide` describes them to Muse.
 - `system.run` PowerShell
 - `file.read` / `file.write` (`text` or `data_b64`) / `file.list`
 - `screen.capture` (desktop, monitor, window or area; `save_path`
-  keeps the image on the PC; `marks` boxes and numbers the controls you
-  can act on by their ref; `background` draws a covered window with
+  keeps the image on the PC; a labelled grid (rows A-Z, columns from 1)
+  is drawn unless `grid=false` or saving, sized from the screen's own
+  resolution and scaling, finer on a small area, with `grid.cell` its
+  size in image px, on Android and Linux too; `marks` boxes and numbers
+  the controls you can act on by their ref; `background` draws a covered window with
   PrintWindow, also for `screen.ocr` and `screen.find_image`), `screen.ocr` (Windows OCR: lines with
   refs and screen rects and centers; `find` locates text; `rotate` for
   turned text, `vertical` for upright characters in columns),
@@ -381,10 +385,11 @@ The same package; the program tells the system apart by itself. On Linux `system
 
 Turns an Android phone (7.0+, no root) into a device Muse controls: read the UI, tap, swipe, type, screenshots (11+), open apps, clipboard, `file.*`, `code.run`, triggers (element, window, pixel, change, foreground, notification, file); several accounts and the proxy pool as on the PC.
 
-- Install `muse-gadget-android.apk` from the Release; later versions install over it.
+- Install `muse-gadget-android.apk` from the Release; later, update from the app's Update card (checked twice a day, with a notification), or install over it.
 - In the app, in order: 1 permissions (turn on the "Muse Gadget" accessibility service, battery unrestricted, optional all-files access and notifications); 2 save the SDK token (fill an account name first for an extra account); 3 start pairing and add the device from the Muse app on another phone; 4 tap Start. It comes back online after a reboot.
 - Pairing needs real Bluetooth (emulators and cloud phones cannot pair). To move a pairing over instead, tap "import pairing files" and pick `pairing.json` and `sdk_token` from the PC's state folder; it goes online after import. One pairing runs on one device at a time, so stop the PC.
-- If the system turns the accessibility service off, UI reading and taps fail until it is turned back on.
+- If the system turns the accessibility service off, UI reading and taps fail; the notification says so and opens the setting. It also shows online or connecting.
+- Reconnects as soon as the network returns; if the system kills it, an alarm brings it back within 15 minutes.
 
 ## VPS / no Bluetooth
 

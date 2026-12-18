@@ -166,6 +166,18 @@ def test_capture_area_and_save(bridge, tmp_path):
                              "save_path": str(tmp_path / "s.jpg")})
     assert (tmp_path / "s.jpg").read_bytes() == jpeg and "data_b64" not in out
     assert bridge.calls[-1][1]["area"] == {"x": 1, "y": 2, "width": 30, "height": 40}
+    assert bridge.calls[-1][1].get("grid") is None
+
+
+def test_capture_grid_uses_phone_density(bridge):
+    bridge.answers["info"] = {"screen": {"width": 1080, "height": 2400, "density_dpi": 440}}
+    bridge.answers["screenshot"] = lambda args: {"data_b64": "", "scale": 1.0}
+    out = droidcmds.capture({})
+    sent = bridge.calls[-1][1]["grid"]
+    assert sent["cols"] == 9 and out["grid"]["cols"] == 9 and out["grid"]["labels"].startswith("A1-")
+    droidcmds.capture({"x": 900, "y": 0, "width": 500, "height": 300})
+    assert bridge.calls[-1][1]["grid"]["cols"] * bridge.calls[-1][1]["grid"]["cell"] >= 180
+    assert "grid" not in droidcmds.capture({"grid": False})
 
 
 def test_app_and_clipboard_checks(bridge):
@@ -313,3 +325,38 @@ def test_device_names(state):
     assert droidapp.save_device("我的手机", "", "Pixel 8") == {"saved": {"display_name": "我的手机",
                                                                        "model_name": "Pixel 8"}}
     assert droidapp.device()["saved"]["model_name"] == "Pixel 8"
+
+
+# --- staying online and updating ------------------------------------------------
+
+def test_apk_update_checks_and_downloads(state, tmp_path, monkeypatch):
+    from tests.test_updater import fake_get
+    state.mkdir()
+    droidapp.setup(str(state))
+    monkeypatch.setattr(droidapp, "__version__", "0.1.0")
+    apk = b"PK-apk-bytes"
+    get = fake_get(apk, tag="v0.3.0", asset=droidapp.APK_ASSET)
+    out = droidapp.apk_update(str(tmp_path), get=get)
+    assert out["newer"] is True and "path" not in out
+    out = droidapp.apk_update(str(tmp_path), download=True, get=get)
+    assert open(out["path"], "rb").read() == apk
+    assert "error" in droidapp.apk_update(str(tmp_path), get=fake_get(apk, asset="other.zip"))
+    monkeypatch.setattr(droidapp, "__version__", "0.3.0")
+    assert droidapp.apk_update(str(tmp_path), download=True, get=get) == {
+        "current": "0.3.0", "latest": "v0.3.0", "newer": False, "notes": "改进"}
+
+
+def test_poke_cuts_a_retry_wait_short():
+    import asyncio
+    import time
+    from musegadget.service import Service
+
+    service = Service.__new__(Service)
+    service._stop, service._poke = asyncio.Event(), asyncio.Event()
+
+    async def go():
+        asyncio.get_running_loop().call_later(0.05, service.poke)
+        started = time.monotonic()
+        await service._sleep(5)
+        return time.monotonic() - started
+    assert asyncio.run(go()) < 1

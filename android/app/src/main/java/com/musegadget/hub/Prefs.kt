@@ -19,6 +19,10 @@ object Prefs {
     fun wantRunning(c: Context): Boolean = prefs(c).getBoolean("run", false)
     fun setWantRunning(c: Context, v: Boolean) = prefs(c).edit().putBoolean("run", v).apply()
 
+    /** When the app last asked GitHub for a newer release (ms). */
+    fun lastUpdateCheck(c: Context): Long = prefs(c).getLong("update_check", 0)
+    fun setLastUpdateCheck(c: Context, v: Long) = prefs(c).edit().putLong("update_check", v).apply()
+
     /** The Bluetooth name the phone had before pairing renamed it. */
     fun savedBtName(c: Context): String? = prefs(c).getString("bt_name", null)
     fun setSavedBtName(c: Context, v: String?) = prefs(c).edit().putString("bt_name", v).apply()

@@ -32,7 +32,7 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, background, host, browser, coderun, control, device_guide, droid, droidcmds, droidtrig, fileops, imagefind,
+from musegadget import (__version__, background, host, browser, coderun, control, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr, xinput, xscreen, xsession, xsteps,
                         xwindows)
@@ -140,6 +140,7 @@ WINDOWS_SPECS = {
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "save_path": {"type": "string", "description": "Save the JPEG on the PC at this absolute path and return the path instead of the image."},
             "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
+            "grid": grid.SPEC,
             "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},
         },
     },

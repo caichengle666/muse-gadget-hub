@@ -25,7 +25,8 @@ and then width down. The reply carries the image size, the captured
 screen rect (``origin``/``source_width``/``source_height`` in virtual
 desktop pixels) and ``scale`` (image px per screen px), so a point
 read off the image maps back with ``input.mouse``'s ``scale`` +
-``origin_x``/``origin_y`` parameters.
+``origin_x``/``origin_y`` parameters. Unless ``grid=false`` (or the picture
+is saved to a file), a labelled grid sized to the screen is drawn on it.
 """
 
 from __future__ import annotations
@@ -115,6 +116,27 @@ def requested_rect(params: dict, find_window=None) -> dict | None:
     return None
 
 
+def wants_grid(params: dict) -> bool:
+    """Grid on by default; off with grid=false or when the picture is saved to a file."""
+    value = params.get("grid")
+    return not params.get("save_path") if value is None else bool(value)
+
+
+def shrink(image, max_width: int):
+    """(image no wider than max_width, scale)."""
+    width, height, scale = fit_dimensions(image.size[0], image.size[1], max_width)
+    return (image if scale == 1.0 else image.resize((width, height))), scale
+
+
+def add_grid(image, rect: dict, max_width: int, ui_scale: float):
+    """(shrunk image with the grid drawn, scale, grid plan) for a capture of rect."""
+    from musegadget import grid
+    image, scale = shrink(image, max_width)
+    plan = grid.plan(rect["width"], rect["height"], scale, ui_scale)
+    grid.draw(image, plan["cell"] * scale, plan["cols"], plan["rows"])
+    return image, scale, plan
+
+
 def encode_jpeg_capped(image, max_width: int, quality: int,
                        max_bytes: int) -> tuple[bytes, int, int, float, int]:
     """Resize + JPEG-encode a Pillow image under max_bytes.
@@ -172,6 +194,23 @@ def set_dpi_aware() -> None:
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
+
+
+def ui_scale(rect: dict) -> float:
+    """Windows display scaling (1.0 = 100 %) of the monitor under rect's centre."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        point = wintypes.POINT(int(rect["left"] + rect["width"] // 2),
+                               int(rect["top"] + rect["height"] // 2))
+        monitor = ctypes.windll.user32.MonitorFromPoint(point, 2)   # MONITOR_DEFAULTTONEAREST
+        dpi_x, dpi_y = wintypes.UINT(), wintypes.UINT()
+        if ctypes.windll.shcore.GetDpiForMonitor(monitor, 0, ctypes.byref(dpi_x),
+                                                 ctypes.byref(dpi_y)) == 0 and dpi_x.value:
+            return dpi_x.value / 96
+    except Exception:
+        pass
+    return 1.0
 
 
 def _capture_mss(monitor: int, area: dict | None = None):
@@ -272,8 +311,12 @@ def capture(params: dict) -> dict:
     if params.get("marks"):
         from musegadget import marks
         legend, marks_note = marks.mark(image, rect, params)
+    plan, pre = None, 1.0
+    if wants_grid(params):
+        image, pre, plan = add_grid(image, rect, max_width, ui_scale(rect))
     jpeg, width, height, scale, quality_used = encode_jpeg_capped(
         image, max_width, quality, max_bytes)
+    scale *= pre
     log.info("screen.capture %s %dx%d -> %dx%d jpeg %d bytes q%d",
              backend, rect["width"], rect["height"], width, height,
              len(jpeg), quality_used)
@@ -295,6 +338,9 @@ def capture(params: dict) -> dict:
                           "background capture; bring it to the front and capture the screen")
     if legend is not None:
         result["marks"] = legend
+    if plan is not None:
+        from musegadget import grid
+        result["grid"] = grid.legend(plan, scale)
     if marks_note:
         result["note"] = "; ".join(filter(None, [result.get("note"), marks_note]))
     if params.get("save_path"):

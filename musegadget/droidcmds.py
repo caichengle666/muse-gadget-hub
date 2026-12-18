@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import time
 
-from musegadget import droid, raw_input, screen
+from musegadget import droid, grid, raw_input, screen
 from musegadget.droid import DroidError
 
 MAX_NODES = 2000
@@ -102,6 +102,7 @@ SPECS = {
             "height": {"type": "integer", "description": "Area: height."},
             "max_width": {"type": "integer", "description": "Max image width. Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
+            "grid": grid.SPEC,
             "save_path": {"type": "string", "description": "Save the JPEG on the phone at this absolute path and return the path instead."},
         },
     },
@@ -234,8 +235,11 @@ def capture(params: dict) -> dict:
                     "width": int(params["width"]), "height": int(params["height"])}
         except (KeyError, TypeError, ValueError):
             raise DroidError("an area needs x, y, width and height") from None
+    plan = _grid_plan(area, max_width) if screen.wants_grid(params) else None
     shot = droid.call("screenshot", max_width=max_width, quality=quality,
-                      max_bytes=max_bytes, area=area)
+                      max_bytes=max_bytes, area=area, grid=plan)
+    if plan is not None:
+        shot["grid"] = grid.legend(plan, shot["scale"])
     if params.get("save_path"):
         jpeg = base64.b64decode(shot.pop("data_b64"))
         try:
@@ -243,6 +247,21 @@ def capture(params: dict) -> dict:
         except (screen.ScreenError, OSError) as exc:
             raise DroidError(str(exc)) from None
     return shot
+
+
+def _grid_plan(area: dict | None, max_width: int) -> dict:
+    """The grid for the screen (or area, clipped to it), at the phone's own density."""
+    info = droid.call("info")["screen"]
+    sw, sh = int(info["width"]), int(info["height"])
+    if area is None:
+        width, height = sw, sh
+    else:
+        left, top = min(max(area["x"], 0), sw - 1), min(max(area["y"], 0), sh - 1)
+        width, height = min(area["width"], sw - left), min(area["height"], sh - top)
+        if width <= 0 or height <= 0:
+            raise DroidError("the area is outside the screen")
+    return grid.plan(width, height, min(1.0, max_width / width),
+                     (info.get("density_dpi") or 160) / 160)
 
 
 def _point(params: dict, prefix: str = "") -> tuple[int, int] | None:

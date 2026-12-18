@@ -109,6 +109,12 @@ def check(command: str) -> str:
     return claim(current()) if command in ACTIONS else ""
 
 
+def connected() -> dict:
+    """Every registered account and whether its link is up now."""
+    with _lock:
+        return dict(_connected)
+
+
 def health() -> dict:
     """Accounts and who holds control, for device.health (only with several)."""
     with _lock:

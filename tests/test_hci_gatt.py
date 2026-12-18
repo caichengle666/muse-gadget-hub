@@ -136,6 +136,25 @@ def test_send_att_fragments_by_acl_mtu():
     assert flags == [0, 1, 1]
 
 
+def test_send_waits_for_completed_packets(monkeypatch):
+    import threading
+    monkeypatch.setattr(ht, "CREDIT_WAIT_S", 0.05)
+    dev = FakeUsb()
+    logs = []
+    t = ht.HciTransport(dev, logs.append)
+    t.conn_handle, t.acl_buffers = 0x41, 2
+    t._reset_credits()
+    t.send_att(b"\x1b" + b"z" * 60)                       # 3 fragments, 2 buffers
+    assert len(dev.acl_out) == 3 and any("no ACL buffer" in m for m in logs)
+    logs.clear()
+    t._reset_credits()
+    t._handle_event(0x13, struct.pack("<BHH", 1, 0x41, 5))  # more than sent: capped
+    sender = threading.Thread(target=t.send_att, args=(b"\x1b" + b"z" * 30,))
+    sender.start()
+    sender.join(1)
+    assert not logs and len(dev.acl_out) == 5
+
+
 def test_adv_packets():
     adv = ht.build_adv_data(gatt.SETUP_SERVICE_UUID, 0x02)
     assert adv[:3] == b"\x02\x01\x06" and adv.endswith(b"\xff\xff\xff\x02")

@@ -29,7 +29,13 @@ import java.io.File
 
 /** One screen: status and go online, permissions, the SDK token, pairing, the log. */
 class MainActivity : Activity() {
-    private companion object { const val IMPORT_REQUEST = 7 }
+    companion object {
+        private const val IMPORT_REQUEST = 7
+        const val EXTRA_UPDATE = "update"
+    }
+    private lateinit var updateState: TextView
+    private lateinit var updateButton: TextView
+    private var updateTag = ""
     private val main = Handler(Looper.getMainLooper())
     private val ui = Ui(this)
     private lateinit var pill: TextView
@@ -157,6 +163,13 @@ class MainActivity : Activity() {
                 toast("已保存，正在重新上线")
             } else toast("已保存，下次上线生效")
         }, 12)
+
+        val upd = ui.card(col, null, "更新", "从 GitHub 正式发布的版本更新，装的时候系统会让你确认。")
+        updateState = ui.text("当前 v${packageManager.getPackageInfo(packageName, 0).versionName}", 13f, Palette.SUB)
+        ui.add(upd, updateState, 12)
+        updateButton = ui.secondary("检查更新") { updateClicked() }
+        ui.add(upd, updateButton, 10)
+        if (intent?.getBooleanExtra(EXTRA_UPDATE, false) == true || ApkUpdate.due(this)) checkUpdate()
 
         val log = ui.card(col, null, "运行日志")
         logView = ui.text("", 11f, Palette.MONO).apply {
@@ -443,6 +456,52 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         if (pairing) stopPairing("")
         super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_UPDATE, false)) checkUpdate()
+    }
+
+    private fun updateClicked() = if (updateTag.isEmpty()) checkUpdate() else installUpdate()
+
+    private fun checkUpdate() {
+        updateState.text = "正在检查…"
+        Thread {
+            val r = try { ApkUpdate.check(this) } catch (e: Exception) { JSONObject().put("error", e.message) }
+            if (!r.has("error")) Prefs.setLastUpdateCheck(this, System.currentTimeMillis())
+            main.post {
+                when {
+                    r.has("error") -> updateState.text = "检查失败：${r.optString("error")}"
+                    r.optBoolean("newer") -> {
+                        updateTag = r.optString("latest")
+                        updateState.text = "有新版 $updateTag（当前 v${r.optString("current")}）\n" + r.optString("notes").take(300)
+                        updateButton.text = "更新到 $updateTag"
+                    }
+                    else -> updateState.text = "已是最新 v${r.optString("current")}"
+                }
+            }
+        }.start()
+    }
+
+    private fun installUpdate() {
+        if (!ApkUpdate.canInstall(this)) {
+            toast("请允许 Muse Gadget 安装应用，回来再点一次更新")
+            ApkUpdate.askInstallPermission(this)
+            return
+        }
+        updateState.text = "正在下载 $updateTag…"
+        updateButton.isEnabled = false
+        Thread {
+            val r = try { ApkUpdate.check(this, download = true) } catch (e: Exception) { JSONObject().put("error", e.message) }
+            val path = r.optString("path")
+            val error = if (path.isEmpty()) r.optString("error", "没有可装的新版") else
+                try { ApkUpdate.install(this, File(path)); "" } catch (e: Exception) { e.message ?: "安装失败" }
+            main.post {
+                updateButton.isEnabled = true
+                updateState.text = if (error.isEmpty()) "已下载，按系统提示安装；装好后自动重新上线" else "没更新：$error"
+            }
+        }.start()
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
