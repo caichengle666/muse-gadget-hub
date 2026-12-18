@@ -725,6 +725,20 @@ void PlaceLabel(HDC dc, const std::wstring& key, RECT rc, const std::wstring& te
     if (dc || text.empty()) return;
     Label& l = g_labels[key]; l.parent = g_layoutParent; l.rect = rc; l.text = text; l.placed = true;
 }
+// The mirror STATICs must never draw: a plain STATIC repaints itself synchronously on
+// WM_SETTEXT and on its first WM_PAINT, which showed up as white boxes until the parent
+// repainted over them. Text storage goes to DefWindowProc so UI Automation still reads it.
+WNDPROC g_staticProc = nullptr;
+LRESULT CALLBACK LabelSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_PAINT: { PAINTSTRUCT ps{}; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); return 0; }
+        case WM_PRINTCLIENT: case WM_ERASEBKGND: return 1;
+        case WM_NCHITTEST: return HTTRANSPARENT;
+        case WM_SETTEXT: return DefWindowProcW(hwnd, msg, wp, lp);
+        default: break;
+    }
+    return CallWindowProcW(g_staticProc, hwnd, msg, wp, lp);
+}
 void ApplyLabels(HWND parent) {
     for (auto& [key, l] : g_labels) {
         if (l.parent != parent) continue;
@@ -732,17 +746,20 @@ void ApplyLabels(HWND parent) {
         if (!show) { if (l.hwnd && IsWindowVisible(l.hwnd)) ShowWindow(l.hwnd, SW_HIDE); continue; }
         if (!l.hwnd) {
             l.id = g_nextLabelId++;
-            l.hwnd = CreateWindowExW(0, L"STATIC", l.text.c_str(), WS_CHILD | SS_LEFT | SS_NOPREFIX,
+            l.hwnd = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX,
                 l.rect.left, l.rect.top, l.rect.right - l.rect.left, l.rect.bottom - l.rect.top, parent,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(l.id)), g_instance, nullptr);
             if (!l.hwnd) continue;
+            WNDPROC previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(l.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(LabelSubclassProc)));
+            if (!g_staticProc) g_staticProc = previous;
             SetWindowRgn(l.hwnd, CreateRectRgn(0, 0, 0, 0), FALSE);
+            InvalidateRect(parent, &l.rect, FALSE);
         }
         wchar_t current[512]{}; GetWindowTextW(l.hwnd, current, 512);
         if (l.text != current) SetWindowTextW(l.hwnd, l.text.c_str());
         RECT now{}; GetWindowRect(l.hwnd, &now); MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&now), 2);
         if (!EqualRect(&now, &l.rect)) MoveWindow(l.hwnd, l.rect.left, l.rect.top, l.rect.right - l.rect.left, l.rect.bottom - l.rect.top, FALSE);
-        if (!IsWindowVisible(l.hwnd)) ShowWindow(l.hwnd, SW_SHOWNA);
+        if (!IsWindowVisible(l.hwnd)) { ShowWindow(l.hwnd, SW_SHOWNA); InvalidateRect(parent, &l.rect, FALSE); }
     }
 }
 void EnsureVisible(RECT rc);
