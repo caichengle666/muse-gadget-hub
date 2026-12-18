@@ -49,6 +49,9 @@ PRIMARY_FILE = "primary.txt"     # the owner's choice of primary account, one na
 # changes; the account keeps its name (main stays the state dir itself).
 LABELS_FILE = "labels.json"
 MAX_LABEL = 32
+# Per account folder: the name of the Muse it belongs to, as the VM last said
+# ({"muse_name": "小弟"}); the account's default display name.
+MUSE_FILE = "muse.json"
 _ACCOUNT_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 CUSTOM_SERVER_HOSTS_ENV = "MUSEGADGET_CUSTOM_SERVER_HOSTS"
 # mgst_ plus 43 canonical base64url characters, as issued by gadgets.muse.ai.
@@ -155,6 +158,43 @@ def set_account_label(name: str, label: str, root: Path | None = None) -> dict:
     with owner_lock(root):
         save_json(LABELS_FILE, labels, root)
     return labels
+
+
+def muse_name(directory: Path) -> str:
+    """The Muse's name last read for the account in ``directory``; empty when unknown."""
+    try:
+        name = (load_json(MUSE_FILE, directory) or {}).get("muse_name", "")
+    except OSError:
+        return ""
+    if not isinstance(name, str):
+        return ""
+    name = "".join(ch for ch in name if ord(ch) >= 32 and ord(ch) != 127).strip()
+    return name[:64]
+
+
+def save_muse_name(name: str, directory: Path) -> None:
+    """Keep the Muse's name for when the daemon is stopped; only written when it changed."""
+    name = (name or "").strip()
+    if name and name != muse_name(directory):
+        save_json(MUSE_FILE, {"muse_name": name}, directory)
+
+
+def display_names(entries: list) -> dict:
+    """{account: shown} for (account, label, muse name) in account order. The owner's
+    label wins, then the Muse's name, then the account id; a name shown for several
+    accounts gets 1, 2, 3... after it (小弟1, 小弟2), in that order."""
+    base = [(n, (label or "").strip() or (muse or "").strip() or n) for n, label, muse in entries]
+    counts: dict = {}
+    for _, shown in base:
+        counts[shown] = counts.get(shown, 0) + 1
+    seen: dict = {}
+    out = {}
+    for n, shown in base:
+        if counts[shown] > 1:
+            seen[shown] = seen.get(shown, 0) + 1
+            shown = f"{shown}{seen[shown]}"
+        out[n] = shown
+    return out
 
 
 def sdk_token(directory: Path | None = None, use_env: bool = True) -> str | None:

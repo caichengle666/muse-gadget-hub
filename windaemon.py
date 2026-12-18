@@ -154,7 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     for name, directory in paired:
         sdk_token = _sdk_token(name, directory, args)
         ident = identity.load_or_create(directory)
-        control.register(name, primary=name == primary, label=labels.get(name, ""))
+        control.register(name, primary=name == primary, label=labels.get(name, ""),
+                         muse_name=config.muse_name(directory))
         log.info("account %s%s: node_id=%s%s", name,
                  f" ({labels[name]})" if name in labels else "", ident.node_id,
                  " (primary)" if name == primary and len(paired) > 1 else "")

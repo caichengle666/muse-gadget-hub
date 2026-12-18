@@ -34,6 +34,8 @@ _lock = threading.Lock()
 _publish_lock = threading.Lock()   # one snapshot written at a time, in the order taken
 _connected: dict[str, bool] = {}
 _labels: dict[str, str] = {}      # the owner's display names (labels.json); names stay ids
+_muse: dict[str, str] = {}        # each account's Muse name, as its VM said
+_shown_cache: dict[str, str] = {}  # what each account is shown as (config.display_names)
 _primary: str | None = None
 _holder: str | None = None
 _until = 0.0
@@ -42,12 +44,15 @@ _status_sink = None
 clock = time.monotonic
 
 
-def register(name: str, primary: bool = False, label: str = "") -> None:
+def register(name: str, primary: bool = False, label: str = "", muse_name: str = "") -> None:
     global _primary
     with _lock:
         _connected.setdefault(name, False)
         if label and label != name:
             _labels[name] = label
+        if muse_name:
+            _muse[name] = muse_name
+        _refresh_shown()
         _recent.setdefault(name, deque(maxlen=3))
         if primary:
             _primary = name
@@ -60,6 +65,8 @@ def reset() -> None:
         _connected.clear()
         _recent.clear()
         _labels.clear()
+        _muse.clear()
+        _shown_cache.clear()
         _primary = _holder = None
         _until = 0.0
         _status_sink = None
@@ -86,7 +93,24 @@ def set_labels(labels: dict) -> None:
             return
         _labels.clear()
         _labels.update(new)
+        _refresh_shown()
     _publish()
+
+
+def set_muse_name(name: str, muse_name: str) -> None:
+    """The account's VM told its Muse's name."""
+    with _lock:
+        if not muse_name or _muse.get(name) == muse_name:
+            return
+        _muse[name] = muse_name
+        _refresh_shown()
+    _publish()
+
+
+def _refresh_shown() -> None:
+    from musegadget.config import display_names
+    _shown_cache.clear()
+    _shown_cache.update(display_names([(n, _labels.get(n, ""), _muse.get(n, "")) for n in _connected]))
 
 
 def label(name: str | None) -> str:
@@ -96,7 +120,7 @@ def label(name: str | None) -> str:
 
 
 def _shown(name: str | None) -> str:
-    return _labels.get(name, name) if name else ""
+    return _shown_cache.get(name, name) if name else ""
 
 
 def set_connected(name: str, connected: bool) -> None:
@@ -184,7 +208,7 @@ def _snapshot() -> dict:
     left = _until - clock()
     holder = _holder if _holder is not None and left > 0 else None
     return {
-        "accounts": [{"name": n, "label": _labels.get(n, n), "connected": c, "primary": n == _primary,
+        "accounts": [{"name": n, "label": _shown(n), "muse_name": _muse.get(n, ""), "connected": c, "primary": n == _primary,
                       "recent_commands": list(_recent.get(n, ())) }
                      for n, c in _connected.items()],
         "control": {"holder": holder, "left_s": math.ceil(left)} if holder else None,

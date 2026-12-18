@@ -262,10 +262,12 @@ private:
 // ---------------------------------------------------------------------------------------------
 struct Account {
     std::wstring name;   // the account's id: main or its folder under accounts\ (never changes)
-    std::wstring label;  // the owner's display name from labels.json; empty: show the id
-    std::wstring Shown() const { return label.empty() ? name : label; }
-    // For pickers: the label with the id beside it, so two look-alike labels stay apart.
-    std::wstring Choice() const { return label.empty() ? name : label + L"（" + name + L"）"; }
+    std::wstring label;  // the owner's display name from labels.json; empty: none
+    std::wstring muse;   // the Muse's name as its VM last said (muse.json in the account folder)
+    std::wstring shown;  // label, else Muse name, else id; 1, 2, 3... after a name shown twice
+    std::wstring Shown() const { return shown.empty() ? name : shown; }
+    // For pickers: the shown name with the id beside it.
+    std::wstring Choice() const { return Shown() == name ? name : Shown() + L"（" + name + L"）"; }
     bool connected = false, primary = false;
     std::wstring command;
     bool lastOk = false;
@@ -504,6 +506,7 @@ std::vector<std::wstring> PairedNames() {
     }
     std::sort(names.begin(), names.end()); return names;
 }
+std::wstring Trim(std::wstring s);
 AppState ReadState(TaskCache& cache) {
     AppState state; state.valid = true; state.version = ReadProjectVersion(); state.hostname = MachineName();
     const double now = UnixNowSeconds();
@@ -515,7 +518,7 @@ AppState ReadState(TaskCache& cache) {
         const Json* accounts = root.get(L"accounts");
         if (accounts && accounts->kind == Json::Array) for (const auto& item : accounts->array) {
             if (item.kind != Json::Object) continue;
-            Account a; a.name = JsonString(item.get(L"name"), L"Muse 账号");
+            Account a; a.name = JsonString(item.get(L"name"), L"Muse 账号"); a.muse = JsonString(item.get(L"muse_name"));
             a.connected = JsonBool(item.get(L"connected")); a.primary = JsonBool(item.get(L"primary"));
             const Json* recent = item.get(L"recent_commands");
             if (recent && recent->kind == Json::Array && !recent->array.empty()) {
@@ -557,6 +560,16 @@ AppState ReadState(TaskCache& cache) {
     Json labels;
     if (ParseJsonFile(g_stateDir + L"\\labels.json", labels) && labels.kind == Json::Object)
         for (auto& a : state.accounts) { a.label = JsonString(labels.get(a.name.c_str())); if (a.label == a.name) a.label.clear(); }
+    // Same rule as config.display_names: label, else the Muse's name, else the id; duplicates get 1, 2, 3...
+    std::map<std::wstring, int> counts, seen;
+    for (auto& a : state.accounts) {
+        Json muse;
+        const std::wstring dir = a.name == L"main" ? g_stateDir : g_stateDir + L"\\accounts\\" + a.name;
+        if (a.muse.empty() && ParseJsonFile(dir + L"\\muse.json", muse) && muse.kind == Json::Object) a.muse = Trim(JsonString(muse.get(L"muse_name")));
+        a.shown = !Trim(a.label).empty() ? Trim(a.label) : (!a.muse.empty() ? a.muse : a.name);
+        ++counts[a.shown];
+    }
+    for (auto& a : state.accounts) if (counts[a.shown] > 1) a.shown += std::to_wstring(++seen[a.shown]);
     QueryTaskState(cache);
     state.taskKnown = cache.known; state.taskExists = cache.exists; state.taskRunning = cache.running; state.taskElevated = cache.elevated;
     state.running = state.snapshotFresh || state.taskRunning || state.daemonAlive;
@@ -1054,7 +1067,7 @@ int BuildAccounts(HDC dc, int width) {
             if (dc) RoundRectFill(dc, Rc(cx, cy + 18, 4, cardH - 36), c, c, 2, 0);
             Text(dc, a.Shown(), Rc(cx + 22, cy + 18, cardW - 130, 28), C_TEXT, 18, true);
             Badge(dc, Rc(cx + cardW - 20 - 84, cy + 20, 84, 26), state, c);
-            const std::wstring kind = std::wstring(a.primary ? L"主账号" : L"辅助账号") + (a.label.empty() ? L"" : L"（" + a.name + L"）");
+            const std::wstring kind = std::wstring(a.primary ? L"主账号" : L"辅助账号") + (a.Shown() == a.name ? L"" : L"（" + a.name + L"）");
             std::wstring role = a.primary ? kind + L" · 可随时取得键鼠控制权" : kind;
             if (!g_state.controller.empty() && g_state.controller == a.name) role = kind + L" · 正在控制键鼠";
             Text(dc, role, Rc(cx + 22, cy + 54, cardW - 44, 20), C_ACCENT, 13, true);
@@ -2034,8 +2047,8 @@ void RenameAccount() {
     }
     const Account& a = accounts[index];
     DialogState ds; ds.title = L"重命名账号"; ds.okLabel = L"保存";
-    ds.intro = L"只改控制中心、托盘和安卓 App 里显示的名字，账号 ID “" + a.name + L"”和配对都不变，不需要重新配对或重启守护进程。Muse App 里看到的设备名请用“修改设备名称”。";
-    Field name; name.kind = FIELD_TEXT; name.label = L"显示名称（中文可以，最多 32 字，留空恢复为 " + a.name + L"）"; name.value = a.label; name.hint = L"例如 书房电脑";
+    ds.intro = L"默认显示这个账号对应的 Muse 名字，重名时自动加 1、2、3 区分；在这里可以另起一个名字。只改控制中心、托盘和安卓 App 里显示的名字，账号 ID “" + a.name + L"”和配对都不变，不需要重新配对或重启守护进程。Muse App 里看到的设备名请用“修改设备名称”。";
+    Field name; name.kind = FIELD_TEXT; name.label = L"显示名称（中文可以，最多 32 字，留空则用 Muse 的名字" + (a.muse.empty() ? L"" : L" " + a.muse) + L"）"; name.value = a.label; name.hint = L"例如 书房电脑";
     ds.fields.push_back(name);
     std::wstring saved;
     ds.onOk = [&a, &saved](DialogState& d) -> std::wstring {
@@ -2046,7 +2059,7 @@ void RenameAccount() {
         return SaveAccountLabel(a.name, label);
     };
     if (!RunDialog(ds)) return;
-    SetNotice(saved.empty() || saved == a.name ? L"账号 " + a.name + L" 已恢复原名。" : L"账号 " + a.name + L" 已改名为 " + saved + L"。", NOTICE_SUCCESS);
+    SetNotice(saved.empty() || saved == a.name ? L"账号 " + a.name + L" 已恢复默认名字。" : L"账号 " + a.name + L" 已改名为 " + saved + L"。", NOTICE_SUCCESS);
     RequestRefresh(true);
 }
 

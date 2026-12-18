@@ -71,6 +71,8 @@ def accounts() -> list:
     if folder.is_dir():
         names += sorted(p.name for p in folder.iterdir() if p.is_dir())
     labels = config.account_labels(root)
+    shown = config.display_names([(n, labels.get(n, ""), config.muse_name(config.account_dir(n, root)))
+                                  for n in names])
     out = []
     for name in names:
         directory = config.account_dir(name, root)
@@ -79,7 +81,7 @@ def accounts() -> list:
             token = bool(config.sdk_token(directory, use_env=False))
         except ValueError:
             token = False
-        out.append({"name": name, "label": labels.get(name, name), "paired": bool(pairing) and config.pairing_problem(pairing) is None,
+        out.append({"name": name, "label": shown[name], "paired": bool(pairing) and config.pairing_problem(pairing) is None,
                     "node_id": (pairing or {}).get("node_id", ""), "sdk_token": token})
     return out
 

@@ -65,7 +65,7 @@ def export_text(directory: Path, kind: str) -> dict:
 
 def forget(directory: Path) -> dict:
     """Remove an account's pairing (it pairs again as a new device)."""
-    for name in (config.PAIRING_FILE, config.IDENTITY_FILE):
+    for name in (config.PAIRING_FILE, config.IDENTITY_FILE, config.MUSE_FILE):
         try:
             (directory / name).unlink()
         except FileNotFoundError:

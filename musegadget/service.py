@@ -249,6 +249,7 @@ class Service:
         started = time.monotonic()
         self._owner = owner
         self._current = session
+        session.on_muse_name = self._muse_named
         notify.attach(asyncio.get_running_loop(), session, self.account)
         stop = asyncio.Event()
         watcher = asyncio.ensure_future(self._watch_owner(session, stop))
@@ -269,6 +270,14 @@ class Service:
         log.info("session ended: %s after %.0fs",
                  outcome.value, time.monotonic() - started)
         return outcome, lasted
+
+    def _muse_named(self, name: str) -> None:
+        """The VM said its Muse's name: show it as this account's name."""
+        control.set_muse_name(self.account, name)
+        try:
+            config.save_muse_name(name, self.directory or config.account_dir(self.account))
+        except (OSError, ValueError):
+            log.debug("could not keep the Muse's name", exc_info=True)
 
     async def _after_register(self, session: LinkSession) -> None:
         """Once registered: confirm or report a program update."""

@@ -461,3 +461,19 @@ def test_labels_show_in_status_and_refusals():
     assert control.claim("main") == ""
     assert control.claim("work").startswith("refused: account 书房 has control")
     control.reset()
+
+
+def test_accounts_show_their_muse_name_numbered_when_repeated(tmp_path):
+    assert config.display_names([("main", "", "小弟"), ("work", "", "小弟"), ("x", "", "")]) == \
+        {"main": "小弟1", "work": "小弟2", "x": "x"}
+    assert config.display_names([("main", "书房", "小弟"), ("work", "", "小弟")]) == \
+        {"main": "书房", "work": "小弟"}
+    config.save_muse_name("小弟", tmp_path)
+    assert config.muse_name(tmp_path) == "小弟"
+    control.reset()
+    control.register("main", primary=True, muse_name="小弟")
+    control.register("work")
+    control.set_muse_name("work", "小弟")
+    shown = {a["name"]: a["label"] for a in control.status()["accounts"]}
+    assert shown == {"main": "小弟1", "work": "小弟2"}
+    control.reset()

@@ -273,6 +273,9 @@ class LinkSession:
         # The Muse's name, read once after the session registers. None until
         # then, or when the VM doesn't answer with one.
         self.muse_name: str | None = None
+        # Windows port: called with the name once it is read (service.py shows it
+        # as the account's name in the control center).
+        self.on_muse_name = None
 
     async def run(self, stop: asyncio.Event) -> Outcome:
         if self._used:
@@ -544,6 +547,11 @@ class LinkSession:
         elif isinstance(name, str) and name.strip():
             self.muse_name = name
             log.info("the Muse is called %s", printable(name))
+            if self.on_muse_name is not None:
+                try:
+                    self.on_muse_name(name)
+                except Exception:
+                    log.debug("on_muse_name failed", exc_info=True)
         else:
             log.warning("the VM's reply carried no name for the Muse")
 
