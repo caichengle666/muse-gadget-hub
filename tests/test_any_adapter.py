@@ -105,3 +105,10 @@ def test_bt4_controller_answering_0x0c_to_disable_stays_on_legacy(monkeypatch):
     sent.clear()
     transport.advertise("MuseGadget-E37C28")                   # a re-advertise skips the probe
     assert hci_transport.HCI_LE_SET_EXT_ADV_ENABLE not in sent
+
+
+def test_apple_broadcom_vendor_class_counts_as_bluetooth():
+    apple = _usb((0xFF, 1, 1)); apple.idVendor = 0x05AC
+    assert hci_transport.is_bluetooth_usb(apple)
+    other = _usb((0xFF, 1, 1)); other.idVendor = 0x1234          # vendor class elsewhere: not ours
+    assert not hci_transport.is_bluetooth_usb(other)

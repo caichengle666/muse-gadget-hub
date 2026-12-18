@@ -149,14 +149,18 @@ def conn_params_valid(i_min: int, i_max: int, latency: int, timeout: int) -> boo
 
 def is_bluetooth_usb(dev) -> bool:
     """A USB Bluetooth controller by its class codes (E0/01/01, Core Vol 4 Part B),
-    on the device or on any interface of a composite device."""
+    on the device or on any interface of a composite device. Apple and Broadcom
+    chips (05ac:828d) use vendor class FF/01/01, as Linux btusb matches them."""
     try:
-        if (dev.bDeviceClass, dev.bDeviceSubClass, dev.bDeviceProtocol) == (0xE0, 0x01, 0x01):
+        codes = {(0xE0, 0x01, 0x01)}
+        if getattr(dev, "idVendor", None) in (0x05AC, 0x0A5C):
+            codes.add((0xFF, 0x01, 0x01))
+        if (dev.bDeviceClass, dev.bDeviceSubClass, dev.bDeviceProtocol) in codes:
             return True
         for cfg in dev:
             for intf in cfg:
                 if (intf.bInterfaceClass, intf.bInterfaceSubClass,
-                        intf.bInterfaceProtocol) == (0xE0, 0x01, 0x01):
+                        intf.bInterfaceProtocol) in codes:
                     return True
     except Exception:
         return False

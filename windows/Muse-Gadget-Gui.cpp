@@ -2172,6 +2172,7 @@ std::wstring DeviceProperty(HDEVINFO set, SP_DEVINFO_DATA& data, DWORD property)
     if (!SetupDiGetDeviceRegistryPropertyW(set, &data, property, &type, reinterpret_cast<BYTE*>(buffer), sizeof(buffer) - sizeof(wchar_t), nullptr)) return L"";
     return buffer;  // for REG_MULTI_SZ this is the first string
 }
+std::wstring HexId(unsigned value);
 // Every string of a REG_MULTI_SZ device property (compatible ids list several).
 std::vector<std::wstring> DeviceStrings(HDEVINFO set, SP_DEVINFO_DATA& data, DWORD property) {
     std::vector<wchar_t> buffer(4096, L'\0'); DWORD type = 0;
@@ -2183,10 +2184,34 @@ std::vector<std::wstring> DeviceStrings(HDEVINFO set, SP_DEVINFO_DATA& data, DWO
 }
 // A USB Bluetooth controller by its class codes (E0/01/01), whatever driver it has now: after Zadig
 // its setup class is USBDevice and its service WinUSB, so only the compatible ids still say Bluetooth.
+// Broadcom and Apple chips (05ac:828d) report vendor class FF/01/01 instead, as Linux btusb matches them.
 bool HasBluetoothClassCodes(HDEVINFO set, SP_DEVINFO_DATA& data) {
-    for (const auto& id : DeviceStrings(set, data, SPDRP_COMPATIBLEIDS))
-        if (Lower(id).find(L"class_e0&subclass_01&prot_01") != std::wstring::npos) return true;
+    for (const auto& id : DeviceStrings(set, data, SPDRP_COMPATIBLEIDS)) {
+        const std::wstring low = Lower(id);
+        if (low.find(L"class_e0&subclass_01&prot_01") != std::wstring::npos) return true;
+        if (low.find(L"class_ff&subclass_01&prot_01") != std::wstring::npos) {
+            unsigned vid = 0, pid = 0; bool isInterface = false;
+            wchar_t instance[512]{};
+            if (SetupDiGetDeviceInstanceIdW(set, &data, instance, 512, nullptr) && ParseVidPid(instance, vid, pid, isInterface)
+                && (vid == 0x05AC || vid == 0x0A5C)) return true;
+        }
+    }
     return false;
+}
+// Adapters once seen on Windows' Bluetooth driver (bt-adapters.txt in the state dir, one vid:pid per
+// line): after Zadig nothing on the device may say Bluetooth any more, so remember what it was.
+std::set<std::wstring> SeenBluetoothIds() {
+    std::set<std::wstring> ids; std::wstring line;
+    for (wchar_t c : ReadText(g_stateDir + L"\\bt-adapters.txt") + L"\n") {
+        if (c == L'\n' || c == L'\r') { line = Trim(line); if (!line.empty()) ids.insert(Lower(line)); line.clear(); }
+        else line += c;
+    }
+    return ids;
+}
+void SaveSeenBluetoothIds(const std::set<std::wstring>& ids) {
+    std::wstring text; for (const auto& id : ids) text += id + L"\n";
+    CreateDirectoryW(g_stateDir.c_str(), nullptr);
+    WriteUtf8File(g_stateDir + L"\\bt-adapters.txt", text);
 }
 std::vector<BtAdapter> FindBluetoothAdapters() {
     std::vector<BtAdapter> found;
@@ -2202,16 +2227,20 @@ std::vector<BtAdapter> FindBluetoothAdapters() {
         unsigned vid = 0, pid = 0; bool isInterface = false;
         if (ParseVidPid(instance, vid, pid, isInterface) && HasBluetoothClassCodes(set, data)) bluetoothIds.insert({vid, pid});
     }
+    std::set<std::wstring> seen = SeenBluetoothIds(); bool seenChanged = false;
     for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &data); ++i) {
         wchar_t instance[512]{};
         if (!SetupDiGetDeviceInstanceIdW(set, &data, instance, 512, nullptr)) continue;
         unsigned vid = 0, pid = 0; bool isInterface = false;
         if (!ParseVidPid(instance, vid, pid, isInterface) || isInterface) continue;
+        const std::wstring idKey = Lower(HexId(vid) + L":" + HexId(pid));
         const std::wstring service = DeviceProperty(set, data, SPDRP_SERVICE);
         const std::wstring cls = DeviceProperty(set, data, SPDRP_CLASS);
         const KnownAdapter* known = nullptr;
         for (const auto& k : kKnownAdapters) if (k.vid == vid && k.pid == pid) known = &k;
-        const bool bluetooth = Lower(cls) == L"bluetooth" || Lower(service) == L"bthusb" || bluetoothIds.count({vid, pid}) > 0;
+        const bool onWindowsBluetooth = Lower(cls) == L"bluetooth" || Lower(service) == L"bthusb";
+        if (onWindowsBluetooth && seen.insert(idKey).second) seenChanged = true;
+        const bool bluetooth = onWindowsBluetooth || bluetoothIds.count({vid, pid}) > 0 || seen.count(idKey) > 0;
         if (!known && !bluetooth) continue;
         BtAdapter a; a.vid = vid; a.pid = pid; a.instanceId = instance; a.service = service; a.known = known != nullptr;
         a.name = DeviceProperty(set, data, SPDRP_FRIENDLYNAME);
@@ -2227,6 +2256,7 @@ std::vector<BtAdapter> FindBluetoothAdapters() {
         found.push_back(std::move(a));
     }
     SetupDiDestroyDeviceInfoList(set);
+    if (seenChanged) SaveSeenBluetoothIds(seen);
     // Ready adapters first, then the ones winpair knows, then the rest.
     std::stable_sort(found.begin(), found.end(), [](const BtAdapter& l, const BtAdapter& r) {
         return std::make_pair(!l.winusb, !l.known) < std::make_pair(!r.winusb, !r.known);
