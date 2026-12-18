@@ -73,6 +73,9 @@ jobs:
             echo "museKeystorePassword=$PASSWORD"
             echo "museKeyAlias=$ALIAS"
           } >> "$RUNNER_TEMP/signing.properties"
+      - name: Build stamp
+        # device.health "build" on the phone, as in the zips: which commit this APK is.
+        run: python3 -c "import sys; sys.path.insert(0, 'tools'); import make_release; open('musegadget/build.json', 'wb').write(make_release.build_info())"
       - name: Build APK
         working-directory: android
         run: |
