@@ -1809,8 +1809,8 @@ int LayoutDialog(DialogState& ds, bool create) {
         y += h + 14;
     }
     if (create) ds.statusHwnd = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kDialogStatusId, RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 22)});
-    if (create) ds.errorHwnd = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kDialogErrorId, RECT{D(kDialogPad), D(y + 22), D(kDialogPad + innerW), D(y + 44)});
-    y += 44 + 8;
+    if (create) ds.errorHwnd = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kDialogErrorId, RECT{D(kDialogPad), D(y + 22), D(kDialogPad + innerW), D(y + 88)});
+    y += 88 + 8;
     return y + 38 + kDialogPad;
 }
 void SetDialogError(DialogState& ds, const std::wstring& text) { if (ds.errorHwnd) { SetWindowTextW(ds.errorHwnd, text.c_str()); InvalidateRect(ds.errorHwnd, nullptr, TRUE); } }
@@ -2519,8 +2519,14 @@ std::wstring TransferError(const std::wstring& error) {
     if (error.find(L"no saved SDK token") != std::wstring::npos) return L"这个账号没有保存 SDK token。";
     return error;
 }
-std::wstring PythonMissingText() {
-    return L"没找到 Python 或项目文件。请确认已安装 Python 3.10 以上（勾选 Add python.exe to PATH），并在程序目录运行。";
+// Why "python -m musegadget.transfer" gave no result: no Python, or program files older
+// than this control center (an exe copied over a 0.2.4 install has no transfer.py).
+std::wstring PythonMissingText(const std::wstring& raw = L"") {
+    if (!Exists(g_appDir + L"\\musegadget\\transfer.py") || raw.find(L"No module named") != std::wstring::npos)
+        return L"程序目录里的文件比控制中心旧（缺少 musegadget\\transfer.py）。请用最新 Release 的 muse-gadget-windows.zip 整个覆盖程序目录。";
+    if (raw.empty()) return L"没找到 Python。请安装 Python 3.10 以上，安装时勾选 Add python.exe to PATH。";
+    std::wstring tail = raw.size() > 300 ? raw.substr(raw.size() - 300) : raw;
+    return L"Python 运行出错：" + tail;
 }
 std::wstring AccountDir(const std::wstring& name) { return name == L"main" ? g_stateDir : g_stateDir + L"\\accounts\\" + name; }
 
@@ -2574,7 +2580,7 @@ void ExportPairing() {
     for (const auto& job : jobs) {
         Json result; std::wstring raw;
         if (!RunPythonJson(L"--account " + QuoteArg(account) + L" export --kind " + job.first + L" --out " + QuoteArg(job.second), result, raw)) {
-            MessageBoxW(g_hwnd, (PythonMissingText() + L"\n\n" + raw.substr(0, 600)).c_str(), L"导出配对", MB_ICONERROR | MB_OK); return;
+            MessageBoxW(g_hwnd, PythonMissingText(raw).c_str(), L"导出配对", MB_ICONERROR | MB_OK); return;
         }
         if (const Json* error = result.get(L"error")) { MessageBoxW(g_hwnd, (L"导出失败：" + TransferError(JsonString(error))).c_str(), L"导出配对", MB_ICONERROR | MB_OK); return; }
         written += L"\n" + job.second;
@@ -2593,6 +2599,42 @@ void ExportPairing() {
     (void)written;
 }
 
+// Same rules as musegadget.transfer.delete, done here so deleting needs no Python: the main
+// account (the state dir itself) loses pairing, identity and token; another account's folder
+// under accounts\ goes entirely; primary.txt naming the account is cleared. "" or the error.
+bool RemoveTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{}; HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            const std::wstring path = dir + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                if (!RemoveTree(path)) { FindClose(h); return false; }
+            } else {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str()))) { FindClose(h); return false; }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return RemoveDirectoryW(dir.c_str()) != FALSE;
+}
+std::wstring RemoveAccountFiles(const std::wstring& account) {
+    if (account == L"main") {
+        for (const wchar_t* name : {L"pairing.json", L"identity.json", L"sdk_token"}) {
+            const std::wstring path = g_stateDir + L"\\" + name;
+            if (!DeleteFileW(path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return std::wstring(name) + L" 无法删除（错误 " + std::to_wstring(GetLastError()) + L"）";
+        }
+    } else {
+        if (!ValidAccountName(account)) return L"账号名称无效";
+        const std::wstring dir = g_stateDir + L"\\accounts\\" + account;
+        if (!Exists(dir)) return L"找不到这个账号的文件夹";
+        if (!RemoveTree(dir)) return L"文件夹无法完全删除（错误 " + std::to_wstring(GetLastError()) + L"）";
+    }
+    std::wstring primary = Trim(ReadText(g_stateDir + L"\\primary.txt"));
+    if (primary == account) DeleteFileW((g_stateDir + L"\\primary.txt").c_str());
+    return L"";
+}
 void DeleteAccount() {
     if (g_state.accounts.empty()) { SetNotice(L"没有可以删除的账号。", NOTICE_INFO); return; }
     DialogState ds; ds.title = L"删除账号"; ds.okLabel = L"删除";
@@ -2611,15 +2653,10 @@ void DeleteAccount() {
         account = f.options[static_cast<size_t>(f.selected)];
         const std::wstring question = L"确定从这台电脑删除账号 " + account + L" 吗？\n\n它的配对和 SDK token 会被删除，无法撤销（除非之前导出过配对）。";
         if (MessageBoxW(d.hwnd, question.c_str(), L"删除账号", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return L"已取消。";
-        Json result; std::wstring raw;
-        if (!RunPythonJson(L"--account " + QuoteArg(account) + L" delete", result, raw)) return PythonMissingText();
-        if (const Json* error = result.get(L"error")) {
-            const std::wstring text = JsonString(error);
-            if (g_state.running && (text.find(L"Permission") != std::wstring::npos || text.find(L"WinError 32") != std::wstring::npos || text.find(L"WinError 5") != std::wstring::npos))
-                return L"文件正被守护进程占用。请先在设备总览停止守护进程，再删除。";
-            return L"删除失败：" + TransferError(text);
-        }
-        return L"";
+        const std::wstring error = RemoveAccountFiles(account);
+        if (error.empty()) return L"";
+        return g_state.running ? L"删除失败（" + error + L"）：文件可能正被守护进程占用，请先在设备总览停止守护进程再删除。"
+                               : L"删除失败：" + error;
     };
     const bool wasLast = g_state.accounts.size() == 1;
     if (!RunDialog(ds)) return;
@@ -2690,7 +2727,7 @@ void ImportPairing() {
         std::wstring args = L"--account " + QuoteArg(account) + L" import";
         for (const auto& f : files) args += L" " + QuoteArg(f);
         Json result; std::wstring raw;
-        if (!RunPythonJson(args, result, raw)) return PythonMissingText();
+        if (!RunPythonJson(args, result, raw)) return PythonMissingText(raw);
         std::wstring problems;
         if (const Json* results = result.get(L"results"); results && results->kind == Json::Array) {
             for (const Json& r : results->array) {
