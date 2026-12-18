@@ -97,13 +97,13 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
-    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
     ACT_DLG_CHECK_0 = 210,
 };
-enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT, STYLE_CHECK };
+enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT, STYLE_CHECK, STYLE_ADD_TILE };
 enum FieldKind { FIELD_TEXT, FIELD_PASSWORD, FIELD_MULTILINE, FIELD_COMBO, FIELD_CHECK, FIELD_NOTE, FIELD_LOG };
 enum NoticeKind { NOTICE_INFO, NOTICE_SUCCESS, NOTICE_WARNING, NOTICE_ERROR };
 
@@ -1053,7 +1053,16 @@ int BuildAccounts(HDC dc, int width) {
             PlaceLabel(dc, L"acc.card" + std::to_wstring(i), Rc(cx + 16, cy + 14, cardW - 32, cardH - 28),
                        L"账号 " + a.name + L"，" + state + L"，" + role + L"，最近命令 " + (a.command.empty() ? L"暂无" : a.command + L"，" + result));
         }
-        y += static_cast<int>((count + cols - 1) / cols) * (cardH + gap);
+        // A dedicated tile for adding another account, right after the existing ones.
+        if (g_state.HasMain()) {
+            const size_t i = count;
+            const int cx = x + static_cast<int>(i % cols) * (cardW + gap), cy = y + static_cast<int>(i / cols) * (cardH + gap);
+            Place(dc, ACT_ADD_TILE, Rc(cx, cy, cardW, cardH), L"添加 Muse 账号", STYLE_ADD_TILE, C_BG, true, false,
+                  L"添加 Muse 账号：用另一个 Muse 账号控制这台电脑");
+            y += static_cast<int>((count + 1 + cols - 1) / cols) * (cardH + gap);
+        } else {
+            y += static_cast<int>((count + cols - 1) / cols) * (cardH + gap);
+        }
     }
     TextL(dc, L"acc.hint", L"", L"主账号修改后几秒内生效；新增账号后控制中心会自动重启守护进程让它上线。", Rc(x, y + 2, w, 40), C_HINT, 12, false,
           DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
@@ -1397,6 +1406,32 @@ void PaintButton(HDC dc, RECT rc, const Control& c, UINT state) {
             if (focused) {
                 Gp gp(dc); Gdiplus::Pen pen(GpColor(C_ACCENT), static_cast<float>(D(2)));
                 Gdiplus::GraphicsPath path; RoundPath(path, Gdiplus::RectF(b.left - 2.0f * D(1), b.top - 2.0f * D(1), box + 4.0f * D(1), box + 4.0f * D(1)), static_cast<float>(D(6)));
+                gp.g.DrawPath(&pen, &path);
+            }
+            return;
+        }
+        case STYLE_ADD_TILE: {
+            const COLORREF tint = hot ? C_ACCENT : C_SUB;
+            {
+                Gp gp(dc);
+                const float o = static_cast<float>(D(1));
+                Gdiplus::GraphicsPath path; RoundPath(path, Gdiplus::RectF(rc.left + o, rc.top + o, rc.right - rc.left - 2 * o, rc.bottom - rc.top - 2 * o), static_cast<float>(D(12)));
+                Gdiplus::SolidBrush brush(GpColor(hot ? Blend(C_ACCENT, C_BG, 18) : C_BG)); gp.g.FillPath(&brush, &path);
+                Gdiplus::Pen pen(GpColor(hot ? C_ACCENT : C_HINT), static_cast<float>(D(1)) * 1.5f); pen.SetDashStyle(Gdiplus::DashStyleDash);
+                gp.g.DrawPath(&pen, &path);
+            }
+            const int cx = (rc.left + rc.right) / 2, cy = (rc.top + rc.bottom) / 2 - D(16);
+            Ring(dc, cx, cy, D(36), tint, static_cast<float>(D(2)));
+            {
+                Gp gp(dc); Gdiplus::Pen pen(GpColor(tint), static_cast<float>(D(2))); pen.SetStartCap(Gdiplus::LineCapRound); pen.SetEndCap(Gdiplus::LineCapRound);
+                gp.g.DrawLine(&pen, static_cast<float>(cx - D(8)), static_cast<float>(cy), static_cast<float>(cx + D(8)), static_cast<float>(cy));
+                gp.g.DrawLine(&pen, static_cast<float>(cx), static_cast<float>(cy - D(8)), static_cast<float>(cx), static_cast<float>(cy + D(8)));
+            }
+            Text(dc, c.label, RECT{rc.left, cy + D(24), rc.right, cy + D(48)}, hot ? C_ACCENT : C_TEXT, 14, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            Text(dc, L"用另一个 Muse 账号控制这台电脑", RECT{rc.left, cy + D(48), rc.right, cy + D(68)}, C_HINT, 12, false, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (focused) {
+                Gp gp(dc); Gdiplus::Pen pen(GpColor(C_ACCENT), static_cast<float>(D(2))); const float o = static_cast<float>(D(2));
+                Gdiplus::GraphicsPath path; RoundPath(path, Gdiplus::RectF(rc.left + o, rc.top + o, rc.right - rc.left - 2 * o, rc.bottom - rc.top - 2 * o), static_cast<float>(D(11)));
                 gp.g.DrawPath(&pen, &path);
             }
             return;
@@ -2461,7 +2496,7 @@ void Dispatch(Action action) {
         case ACT_RESTART: RestartDaemon(false); break;
         case ACT_REFRESH: RequestRefresh(true); SetNotice(L"正在刷新状态…", NOTICE_INFO, 2500); break;
         case ACT_PAIR_MAIN: PairAccount(false); break;
-        case ACT_PAIR_EXTRA: PairAccount(true); break;
+        case ACT_PAIR_EXTRA: case ACT_ADD_TILE: PairAccount(true); break;
         case ACT_PRIMARY: EditPrimaryAccount(); break;
         case ACT_DEVICE_NAME: EditDeviceNames(); break;
         case ACT_EDIT_PROXY: EditProxy(); break;
