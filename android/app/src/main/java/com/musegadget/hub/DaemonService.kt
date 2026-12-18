@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -42,6 +43,10 @@ class DaemonService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        shown = try { initialState() } catch (e: Exception) {
+            Log.w(TAG, "could not inspect permissions before foreground start", e)
+            STATE_CONNECTING
+        }
         startInForeground()
         if (worker?.isAlive != true) {
             stopping = false
@@ -55,6 +60,16 @@ class DaemonService : Service() {
             alive = true
         }
         return START_STICKY
+    }
+
+    private fun initialState(): String {
+        val permissions = Phone.permissions(this)
+        return when {
+            !permissions.optBoolean("accessibility_enabled", permissions.optBoolean("accessibility")) -> STATE_NO_ACCESSIBILITY
+            !permissions.optBoolean("accessibility_connected", permissions.optBoolean("accessibility")) -> STATE_ACCESSIBILITY_DISCONNECTED
+            !permissions.optBoolean("battery_unrestricted", true) -> STATE_BATTERY_RESTRICTED
+            else -> STATE_CONNECTING
+        }
     }
 
     private fun loop() {
@@ -86,8 +101,11 @@ class DaemonService : Service() {
         while (!stopping) {
             try {
                 val online = Py.call("status").optJSONArray("online")?.length() ?: 0
+                val permissions = Phone.permissions(this)
                 notifyState(when {
-                    MuseAccessibility.instance == null -> STATE_NO_ACCESSIBILITY
+                    !permissions.optBoolean("accessibility_enabled", permissions.optBoolean("accessibility")) -> STATE_NO_ACCESSIBILITY
+                    !permissions.optBoolean("accessibility_connected", permissions.optBoolean("accessibility")) -> STATE_ACCESSIBILITY_DISCONNECTED
+                    !permissions.optBoolean("battery_unrestricted", true) -> STATE_BATTERY_RESTRICTED
                     online > 0 -> STATE_ONLINE
                     else -> STATE_CONNECTING
                 })
@@ -143,7 +161,10 @@ class DaemonService : Service() {
 
     private fun build(state: String): Notification {
         val (text, target) = when (state) {
-            STATE_NO_ACCESSIBILITY -> "无障碍服务被关了，点这里重新打开" to Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            STATE_NO_ACCESSIBILITY -> "无障碍服务已关闭，点此前往设置手动开启" to Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            STATE_ACCESSIBILITY_DISCONNECTED -> "无障碍已开启但服务未连接，点此检查设置" to Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            STATE_BATTERY_RESTRICTED -> "后台电池限制可能导致中断，点此管理" to
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
             STATE_ONLINE -> "在线，你的 Muse 可以操作这台手机" to Intent(this, MainActivity::class.java)
             else -> "正在连接 Muse…" to Intent(this, MainActivity::class.java)
         }
@@ -169,6 +190,8 @@ class DaemonService : Service() {
         private const val STATE_ONLINE = "online"
         private const val STATE_CONNECTING = "connecting"
         private const val STATE_NO_ACCESSIBILITY = "no_accessibility"
+        private const val STATE_ACCESSIBILITY_DISCONNECTED = "accessibility_disconnected"
+        private const val STATE_BATTERY_RESTRICTED = "battery_restricted"
         private const val WATCHDOG_MS = 15 * 60_000L
 
         /** The service is running in this process (the watchdog's check). */
@@ -177,12 +200,18 @@ class DaemonService : Service() {
         private fun watchdog(c: Context): PendingIntent = PendingIntent.getBroadcast(c, 0,
             Intent(c, BootReceiver::class.java).setAction(ACTION_WATCHDOG), PendingIntent.FLAG_IMMUTABLE)
 
-        fun start(c: Context) {
+        fun start(c: Context): Boolean {
             Prefs.setWantRunning(c, true)
-            val intent = Intent(c, DaemonService::class.java)
-            (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).setInexactRepeating(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WATCHDOG_MS, WATCHDOG_MS, watchdog(c))
-            if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(intent) else c.startService(intent)
+            return try {
+                val intent = Intent(c, DaemonService::class.java)
+                (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).setInexactRepeating(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WATCHDOG_MS, WATCHDOG_MS, watchdog(c))
+                if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(intent) else c.startService(intent)
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "system blocked foreground-service start", e)
+                false
+            }
         }
 
         fun stop(c: Context) {

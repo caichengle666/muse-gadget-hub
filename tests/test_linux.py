@@ -58,10 +58,11 @@ def test_linux_health(tmp_path):
 def test_linux_desktop_registers_x_commands():
     specs = Executor(windows=False, desktop=True).specs(node_id="gadget-abcdef", display_name="box")
     assert {"ui.windows", "ui.window", "screen.capture", "input.mouse", "input.keyboard",
-            "input.sequence", "trigger.start", "system.run", "code.run"} <= set(specs)
+            "input.sequence", "ui.tree", "ui.find", "ui.act", "ui.wait", "ui.element_at",
+            "trigger.start", "system.run", "code.run"} <= set(specs)
     assert not [n for n in specs if n.split(".")[0] in ("routine", "browser")]
-    assert "observe" not in specs["input.sequence"]["optional"]
-    assert "ui.tree" not in specs and "SendInput" not in specs["input.mouse"]["description"]
+    assert "observe" in specs["input.sequence"]["optional"]
+    assert "SendInput" not in specs["input.mouse"]["description"]
 
 
 def test_guide_follows_platform(monkeypatch):
@@ -82,7 +83,7 @@ def test_default_executor_follows_host(monkeypatch):
     monkeypatch.setattr(host, "WINDOWS", False)
     monkeypatch.setattr(xsession, "_desktop", [True])
     specs = Executor().specs()
-    assert "ui.tree" not in specs and "screen.capture" in specs
+    assert "ui.tree" in specs and "screen.capture" in specs
 
 
 def test_state_dir_is_var_lib(monkeypatch):

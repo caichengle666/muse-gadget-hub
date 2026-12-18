@@ -23,7 +23,7 @@ ensure_deps() {
     fi
     if [ ! -x "$PY" ]; then
         echo "正在建立 Python 环境..."
-        python3 -m venv "$VENV" || {
+        python3 -m venv --system-site-packages "$VENV" || {
             echo "建环境失败。Ubuntu/Debian 先装：apt install python3-venv"
             return 1
         }

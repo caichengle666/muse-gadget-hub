@@ -164,6 +164,21 @@ def test_all_failed_tries_them_all_again(clean, monkeypatch):
     assert network.failover() == a
 
 
+def test_single_proxy_probe_updates_rtt_without_switching_route(clean, monkeypatch):
+    proxy = "http://only:1"
+    network.apply_proxy(proxy, probe=False)
+    generation = network.generation()
+
+    def measured(entry):
+        entry.latency_ms, entry.error = 23, ""
+
+    monkeypatch.setattr(network, "_probe", measured)
+    statuses = network.probe_current()
+
+    assert network.current() == proxy and network.generation() == generation
+    assert statuses == [{"proxy": proxy, "in_use": True, "latency_ms": 23}]
+
+
 def test_real_probe_times_a_working_proxy(clean):
     proxy = Socks5Server()
     target = socket.create_server(("127.0.0.1", 0))

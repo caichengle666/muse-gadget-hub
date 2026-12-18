@@ -460,15 +460,19 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
     so far. With observe, ``observed`` says what changed on screen."""
     from musegadget import observe
     scale, ox, oy = params.get("scale"), params.get("origin_x") or 0, params.get("origin_y") or 0
+    observe_module = observe
     if params.get("observe") and not host.WINDOWS:
-        raise InputError("observe needs Windows; use screen.capture after the steps")
-    options = observe.parse(params.get("observe"), scale, ox, oy)
+        from musegadget import xsession, xobserve
+        if not xsession.desktop():
+            raise InputError("observe needs a Linux X11 desktop; use screen.capture after the steps")
+        observe_module = xobserve
+    options = observe_module.parse(params.get("observe"), scale, ox, oy)
     steps = parse_steps(params.get("steps"), scale, ox, oy)
     runner = runner or make_runner()
     result = {"steps": len(steps), "completed": True}
     try:
         if options and observer is None:
-            observer = observe.Observer(options)
+            observer = observe_module.Observer(options)
         try:
             runner.run(steps)
         except InputError as exc:

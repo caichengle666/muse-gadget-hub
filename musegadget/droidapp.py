@@ -123,6 +123,26 @@ def import_file(account: str, text: str) -> dict:
     return {"imported": "pairing", "node_id": record["node_id"]}
 
 
+def export_file(account: str, kind: str) -> dict:
+    """Export one credential file for the current account; never log its contents."""
+    directory = _account_dir(account)
+    if kind == "pairing":
+        record = config.load_json(config.PAIRING_FILE, directory)
+        if config.pairing_problem(record) is not None:
+            return {"error": "this account has no valid pairing"}
+        return {"filename": "pairing.json", "mime": "application/json",
+                "text": json.dumps(record, ensure_ascii=False, indent=2) + "\n"}
+    if kind == "token":
+        try:
+            token = config.sdk_token(directory, use_env=False)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if not token:
+            return {"error": "this account has no saved SDK token"}
+        return {"filename": "sdk_token", "mime": "text/plain", "text": token + "\n"}
+    return {"error": "kind must be pairing or token"}
+
+
 def forget(account: str) -> dict:
     """Remove an account's pairing (it pairs again as a new device)."""
     directory = _account_dir(account)
@@ -363,7 +383,7 @@ def save_device(display_name: str = "", model_id: str = "", model_name: str = ""
 
 def status() -> dict:
     """For the app's screen: running, accounts and who holds the controls."""
-    return {"running": running(), "accounts": accounts(), "control": control.health(),
+    return {"running": running(), "accounts": accounts(), "control": control.status(),
             "online": [name for name, up in control.connected().items() if up]}
 
 

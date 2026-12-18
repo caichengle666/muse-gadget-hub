@@ -183,7 +183,9 @@ _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routi
                     imagefind, triggers, background, browser)
 _COMMON_MODULES = (updater, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
-_X_MODULES = (xwindows, xscreen, xinput, xsteps)
+from musegadget import xatspi
+
+_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi)
 
 LINUX_SPECS = {
     "system.run": {
@@ -362,6 +364,18 @@ class Executor:
         return specs
 
     def run(self, command: str, params: dict, timeout_ms: int | None = None) -> dict:
+        started = time.monotonic()
+        result = self._run_command(command, params, timeout_ms)
+        elapsed = int((time.monotonic() - started) * 1000)
+        succeeded = bool(result.get("ok"))
+        payload = result.get("payload")
+        if command == "system.run" and isinstance(payload, dict):
+            succeeded = succeeded and payload.get("exit_code") == 0 and not payload.get("timed_out")
+        control.record_command(control.current(), command, succeeded, elapsed)
+        return result
+
+    def _run_command(self, command: str, params: dict,
+                     timeout_ms: int | None = None) -> dict:
         started = time.monotonic()
         try:
             refused = control.check(command)

@@ -21,7 +21,7 @@ import re
 from musegadget import host
 
 COMMAND = "device.guide"
-MAX_BYTES = 4096
+MAX_BYTES = 2048
 SPEC = {
     "description": "This device's usage guide (Markdown): what it is, its controls and limits.",
     "required": {},
@@ -32,44 +32,20 @@ _LEADING_COMMENT = re.compile(r"\A<!--.*?-->\n*", re.S)
 
 WINDOWS_GUIDE = """# Windows PC gadget
 
-A Windows computer, driven as the signed-in user in that user's
-session. How to get a task done is up to you.
+Runs as the signed-in user. Choose the best route for the task.
 
 Route priority: commands (`system.run`, `file.*`) > accessibility
-(`ui.*`; web pages: `browser.*`) > screen (`screen.*`, `input.*`,
-pixels, coordinates).
+(`ui.*`, web: `browser.*`) > screen, OCR and coordinates.
 
-- `system.run` is PowerShell: anything without its own command.
-- Elements from `ui.*`, lines from `screen.ocr` and matches from
-  `screen.find_image` carry a `ref`; any command that takes a target
-  takes a ref.
-- `input.sequence` and `trigger.*` run steps on the PC itself, with
-  millisecond timing and no round trip to you; triggers also wait for
-  process, file, clipboard and window events. A step's `expect`
-  checks the screen first; `observe` returns only what changed once
-  the screen settles.
-- `routine.*` saves steps on the PC and replays them without you;
-  `code.run` runs Python in the daemon that can `call` any command.
-- `input.post` and `background=true` work on a window that is not in
-  front, without moving the real mouse.
-- `browser.*` needs `browser.start` first. `attach=true` takes over
-  the user's own Chrome/Edge (remote debugging on at
-  chrome://inspect/#remote-debugging, Chrome 144+); the owner must
-  click Allow in the browser each time it reconnects.
-- `device.health`: what may stop GUI work; this guide's
-  `capabilities` is the PC's state now.
-- `device.update` installs the newest GitHub release and restarts
-  (offline ~30 s; rolls back if the new one fails).
-- Commands outside these families are the owner's own.
-- Results carry `duration_ms` (OCR/image find also `capture_ms`).
+- `system.run` uses PowerShell. `ui.*`, OCR and image matches return `ref`s accepted by target commands.
+- `input.sequence` and `trigger.*` run locally; triggers wait for process, file, clipboard or window changes. `expect` checks the screen; `observe` reports settled changes.
+- `routine.*` saves and replays steps. `code.run` runs Python and can call commands.
+- `input.post` and `background=true` act on a non-front window without moving the mouse.
+- Start `browser.*` with `browser.start`. `attach=true` controls your Chrome/Edge via remote debugging (Chrome 144+); click Allow after each reconnect.
+- `device.health` reports current capabilities. `device.update` installs the latest release, restarts and rolls back if startup fails.
+- Owner-defined commands are also available; results include `duration_ms`.
 
-Limits: the owner's guard may refuse a command, with its reason;
-nothing can answer an interactive prompt; work longer than a
-call runs only if started in the background with its output in a
-file. GUI commands need an unlocked screen. Admin windows need the
-daemon elevated. Hidden UI Automation trees: Chrome/Edge/Electron
-need --force-renderer-accessibility at launch, Java apps
-`jabswitch -enable`. Games and canvases have none.
+Limits: the owner's guard may refuse commands; interactive prompts need a person. Run long work in the background with output in a file. GUI needs an unlocked screen; admin windows need an elevated daemon. For hidden UI trees, launch Chrome/Edge/Electron with --force-renderer-accessibility or enable Java with `jabswitch -enable`; games and canvases have no UI tree.
 """
 
 
@@ -109,6 +85,9 @@ done is up to you.
 - Desktop: `ui.windows` / `ui.window` list and arrange windows;
   `screen.capture` sees the screen; `input.mouse` / `input.keyboard`
   act on it like a person (text in any language).
+- With AT-SPI installed, `ui.tree` / `ui.find` read accessible controls
+  and text, `ui.act` can read text, and `input.sequence.observe` reports
+  settled screen changes plus newly exposed text.
 - `input.sequence` and `trigger.*` run steps on the computer itself,
   with millisecond timing and no round trip to you; triggers also wait
   for screen, window, clipboard, process and file changes.
@@ -132,7 +111,8 @@ ANDROID_GUIDE = """# Android phone gadget
 
 An Android phone, driven through its accessibility service. How to get
 a task done is up to you; prefer commands, then accessibility nodes,
-then the screen.
+then the screen. Screenshots can also use a separately authorized
+MediaProjection session.
 
 - `app.list` / `app.start` find and open apps, links and intents.
 - `ui.windows`, `ui.tree`, `ui.find`, `ui.wait` read what is on screen
@@ -151,10 +131,12 @@ then the screen.
 - Commands outside these families are the owner's own.
 - Results carry `duration_ms`.
 
-Limits: screen commands need the screen on and unlocked and the
-accessibility service on; `screen.capture` needs Android 11+; secure
-screens (payments, passwords) capture black and may refuse input; the
-owner's guard may refuse a command, with its reason.
+Limits: UI, touch and keyboard commands need the accessibility service
+on. Without it, `screen.capture` and pixel reads work only after the owner
+authorizes screen recording in the app; this does not enable remote taps.
+Accessibility screenshots need Android 11+; secure screens (payments,
+passwords) capture black and may refuse input; the owner's guard may
+refuse a command, with its reason.
 """
 
 

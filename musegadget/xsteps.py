@@ -29,8 +29,7 @@ SPECS = {
             "pointer step without x/y acts where it matched). A run that stops "
             "returns completed=false, stopped_at and error."
         ),
-        "optional": {k: v for k, v in sequence.SPECS["input.sequence"]["optional"].items()
-                     if k != "observe"},
+        "optional": dict(sequence.SPECS["input.sequence"]["optional"]),
     },
 }
 OPERATIONS = {"input.sequence": sequence.run_sequence}

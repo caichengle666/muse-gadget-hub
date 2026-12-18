@@ -34,7 +34,7 @@ Muse App 设置 > 设备 > 开发者模式里获取 SDK token，或到 https://g
 ## 配对（只做一次）
 
 1. Zadig（Release 压缩包里自带 zadig.exe，也可从 https://zadig.akeo.ie/ 下载）Options > List All Devices，选你的蓝牙适配器，目标驱动 WinUSB，Replace Driver。重启电脑。（接管期间蓝牙键盘耳机断开，配对后可恢复驱动。）
-2. 双击 `Muse-Gadget.bat`，选 1 配对（菜单顶部显示配对、自启、守护进程状态；自动装依赖、自动探测适配器、Intel 自动 `--no-reset`，首次运行隐藏输入 SDK token）。命令行等价：
+2. 执行 `Muse-Gadget.bat menu` 打开数字菜单，选 1 配对（自动装依赖、自动探测适配器、Intel 自动 `--no-reset`，首次运行隐藏输入 SDK token）；也可直接运行 `Muse-Gadget.bat 1`。命令行等价：
    ```powershell
    python -m pip install pyusb libusb-package cryptography websockets
    python .\winpair.py --random-addr
@@ -48,7 +48,9 @@ Muse App 设置 > 设备 > 开发者模式里获取 SDK token，或到 https://g
 ```powershell
 python .\windaemon.py            # 需要代理时加 --proxy http://PROXY_HOST:PORT 或 socks5://HOST:PORT
 ```
-或用 `Muse-Gadget.bat` 菜单：2 启动、3 以管理员启动、4/5 安装普通/管理员开机自启（5 推荐，弹一次 UAC，之后可控制管理员窗口）、6 卸载自启、7 开关守护（在跑就停，没跑就后台启动，装了自启按自启权限开）、8 看最近日志、9 断开系统远程桌面但保持桌面活动。启动或装自启前会先停掉已在运行的守护，避免两个抢同一身份。也可 `Muse-Gadget.bat 5` 直接执行某一项（菜单本体在 `Muse-Gadget.ps1`，bat 只负责启动它）。看到 `registered with the Muse` 设备上线。配对后不用蓝牙，驱动可恢复：设备管理器卸载蓝牙设备、勾选删除驱动、重启，Windows 自动装回原驱动。
+Windows 10/11 x64 双击 `Muse-Gadget.bat` 会打开原生 C++/Win32 主界面，并在托盘保留 Muse 品牌图标。设置页提供与 Android APK 相同的紫、蓝、粉、红、橙、绿、棕、石墨 8 种强调色，以及深色、浅色、跟随 Windows 系统三种背景模式；选择会保存在 `%LOCALAPPDATA%\MuseGadgetWin\ui-theme.ini`。窗口关闭或最小化后收进托盘，托盘左键打开主界面，右键保留状态、守护进程启停和退出。配对/添加账号只在账号页，日志只在设置与工具页，数字管理菜单只保留窗口顶部入口。总览显示连接数、脱敏后的代理地址与可用 RTT、守护 PID/运行时长和最近状态更新时间；侧栏状态、导航及主要操作提供原生 UI Automation 名称，并支持 Tab 键访问。停止守护需二次确认，红色按钮表示停止风险。操作按钮继续调用现有 PowerShell 菜单项，不替换业务后端。数字菜单仍可用 `Muse-Gadget.bat menu` 打开，或用 `Muse-Gadget.bat 5` 直接执行某项；缺少 GUI EXE 时会回退到原 PowerShell 托盘。原生界面源码为 `windows/Muse-Gadget-Gui.cpp`，可用 x64 MinGW-w64 运行 `windows/build-gui.bat` 重建。运行中的守护进程每两秒更新状态与本地诊断快照，并后台每分钟探测当前代理 RTT；快照过期会明确显示状态未知。启动或装自启前会先停掉已在运行的守护，避免两个抢同一身份。看到 `registered with the Muse` 设备上线。配对后不用蓝牙，驱动可恢复：设备管理器卸载蓝牙设备、勾选删除驱动、重启，Windows 自动装回原驱动。
+
+原生界面触发的非交互 PowerShell 操作会隐藏在后台执行，结果记录到状态目录的 `gui-actions.log`；配对、主账号选择、改名和数字菜单等确实需要键盘输入的流程，会先提示再打开临时交互窗口，避免隐藏后卡在输入提示。
 
 Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"display_name": "书房电脑", "model_id": "my-pc", "model_name": "Study PC"}`，重启生效。`display_name` 最多 64 字（`--name` 优先，默认电脑名）；`model_id` 只能小写字母、数字和 `-`；`model_name` 只能英文字符。不写的用默认值（Windows PC / Linux PC / Android phone）。Windows 菜单 13 可以直接改（不改系统机器名），安卓在 App 里改。
 
@@ -128,9 +130,9 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 ## Linux
 
-同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时（云主机的 xrdp、VNC，或本机登录的 Xorg 桌面）还会提供 `ui.windows`、`ui.window`、`screen.capture`、`input.mouse`、`input.keyboard`（能打中文）。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。没人登录桌面时这些命令会说明原因。Wayland 桌面和读界面控件暂不支持。
+同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时还会提供 `ui.windows`、`ui.window`、`screen.capture`、`input.mouse`、`input.keyboard`（能打中文）。安装 AT-SPI 后还可用 `ui.tree`、`ui.find`、`ui.act(action=get_text)` 读取应用暴露的控件和文字，`input.sequence.observe` 可返回画面变化与新出现的无障碍文字。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面仍不支持屏幕控制；没有 AT-SPI 时读取文字的命令会给出安装提示。
 
-- 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、有 BLE 的蓝牙（没有就用下面的蓝牙中继）。
+- 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、有 BLE 的蓝牙（没有就用下面的蓝牙中继）。AT-SPI 是可选项；Ubuntu/Debian 安装：`sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`。若使用隔离 `.venv`，需让它能导入系统的 `python3-pyatspi`（例如创建 venv 时加 `--system-site-packages`）；不装也不影响 X11 截图与坐标输入。
 - 和官方一样以 root 运行，菜单会自己用 sudo 提权：`bash muse-gadget.sh`。1 配对（配对时把蓝牙从系统手里借来，配完自动还回去，不用 Zadig）、2 前台启动、3 安装开机自启（systemd 系统服务，开机不用登录就运行）、4 卸载、5 开关守护进程、6 日志、7 自定义命令文件夹、8 再配对一个账号、9 设定主账号。第一次运行会在程序目录建 `.venv` 并装依赖。
 - 状态目录 `/var/lib/muse-gadget`（只有 root 能读，`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。
 - 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（`--hci 1` 选第二块蓝牙），再 `sudo .venv/bin/python windaemon.py`。
@@ -140,10 +142,12 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 把一台安卓手机（7.0 以上，免 root）变成 Muse 能控制的设备：读屏幕控件、点击、滑动、输入、截图（11 以上）、打开 App、剪贴板、`file.*`、`code.run`、触发器（控件、窗口、像素、区域变化、切到前台、来通知、文件），多账号和代理同电脑版。
 
 - 安装：从 Release 下载 `muse-gadget-android.apk` 装上。以后在 App 的「更新」卡片一键更新（每天自动查两次，有新版会发通知），也可以手动覆盖安装。
-- 打开 App 按顺序：1 权限（开启无障碍服务「Muse Gadget」，电池设为不受限制，可选所有文件访问、通知）；2 填 SDK 令牌并保存（加第二个账号时先填账号名）；3 开始配对，用另一台手机的 Muse App 添加设备，点出现的 MuseGadget-xxxxxx；4 点「启动」。之后开机自动上线。
-- 配对需要手机有真蓝牙（模拟器、云手机配不了）。没蓝牙或想搬过来：在配对卡片点「导入电脑上的配对文件」，选电脑状态目录里的 `pairing.json` 和 `sdk_token`，导入后自动上线。同一份配对只能一台在线，电脑那边要停掉。
-- 无障碍服务被系统关掉时，读界面和点击会失败；通知会提示，点通知去重新打开。通知也显示在线还是正在连接。
-- 网络恢复时立即重连；后台被系统杀掉时，每 15 分钟自动拉起一次。
+- 打开 App 按顺序：1 权限（开启无障碍服务「Muse Gadget」，电池设为不受限制，可选所有文件访问、通知）；部分国产系统还要在厂商设置允许自启动和后台运行；2 填 SDK 令牌并保存（加第二个账号时先填账号名）；3 开始配对，用另一台手机的 Muse App 添加设备，点出现的 MuseGadget-xxxxxx；4 点「启动」。之后开机时会尝试自动上线。
+- 配对需要手机有真蓝牙（模拟器、云手机配不了）。没蓝牙或想搬过来：在配对卡片点「导入电脑上的配对文件」，选电脑状态目录里的 `pairing.json` 和 `sdk_token`，导入后自动上线；也可分别导出当前账号的配对文件和 SDK 令牌，再到另一台设备导入。配对凭据很敏感，请只保存到可信位置；同一份配对只能一台在线，切换设备前先停止旧设备。
+- App 账号列表显示每个账号在线状态、主账号/当前控制者和最近一条命令；命令历史不含参数或返回内容。
+- 首页会区分在线、连接中、恢复中和恢复受限；设为上线后回到 App，如果守护服务已停止会立即尝试恢复，启动被系统拦截时会提示检查电池和厂商后台设置。看门狗也会周期性尝试拉起服务，实际时机受系统限制。
+- 无障碍状态会区分已关闭和已启用但未连接；通知会指向系统设置。Android 不允许 App 静默重新开启无障碍服务，需手动开启。网络恢复时会立即尝试重连。
+- 无障碍未连接时，可在“截图备用”授权一次系统屏幕录制，用于截图和像素读取；这不授予远程触摸权限，点击、滑动、控件树和键盘仍需手动开启无障碍。安全窗口仍可能显示黑屏。
 
 ## VPS / 没蓝牙的机器
 
@@ -235,13 +239,12 @@ Proxies are not passed on to programs `system.run` starts;
 ```powershell
 python .\windaemon.py
 ```
-or use the `Muse-Gadget.bat` menu: 2 start, 3 start as admin, 4/5
+On Windows 10/11 x64, double-click `Muse-Gadget.bat` to open the native C++/Win32 dashboard; the branded tray icon remains available for status, start/stop, opening the dashboard, and exit. Settings offers the same eight accent colors as the Android APK (purple, blue, pink, red, orange, green, brown, and graphite), plus dark, light, and follow-Windows-system appearance modes. Choices persist in `%LOCALAPPDATA%\MuseGadgetWin\ui-theme.ini`. Closing or minimizing the window keeps it in the tray. Pair/add-account appears only on Accounts, logs only under Settings & Tools, and the numbered menu only in the dashboard header. The overview shows online/paired accounts, the redacted proxy and available RTT, daemon PID/runtime, and the latest snapshot time. Native sidebar/status controls and primary actions have UI Automation names and are reachable with Tab; stopping the daemon asks for confirmation. Actions still call the existing PowerShell backend. If the GUI executable is absent, the legacy PowerShell tray is used as a fallback. The numbered menu remains available with `Muse-Gadget.bat menu`; `Muse-Gadget.bat 5` runs an item directly. The menu actions include: 2 start, 3 start as admin, 4/5
 plain/elevated logon autostart (5 recommended: one UAC prompt, then
 it can drive admin windows), 6 remove autostart, 7 toggle the daemon (stop if running, else start
 in the background, at the autostart task's privilege if installed), 8 recent log,
 9 disconnect Remote Desktop but keep the desktop running (tscon to console).
-`Muse-Gadget.bat 5` runs an item directly. Bluetooth is not needed after pairing;
-restore the original driver via Device Manager (uninstall device,
+The dashboard source is `windows/Muse-Gadget-Gui.cpp`; rebuild it with x64 MinGW-w64 and `windows/build-gui.bat`. Bluetooth is not needed after pairing; restore the original driver via Device Manager (uninstall device,
 delete driver, reboot).
 
 Names Muse shows: `device.json` in the state folder, e.g.
@@ -374,9 +377,9 @@ deliberate evasion).
 
 ## Linux
 
-The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop (a cloud host's xrdp or VNC session, or a local Xorg login) it also offers `ui.windows`, `ui.window`, `screen.capture`, `input.mouse` and `input.keyboard` (any language). The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. With nobody on a desktop those commands say so. Wayland desktops and reading UI controls are not supported yet.
+The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop it also offers `ui.windows`, `ui.window`, `screen.capture`, `input.mouse` and `input.keyboard` (any language). Install the optional AT-SPI bindings to use `ui.tree`, `ui.find` and read-only `ui.act(action=get_text)` for controls/text exposed by apps; `input.sequence.observe` can report screen changes and newly exposed accessible text. The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. Wayland screen control is still unsupported; without AT-SPI, text-reading commands return an install hint.
 
-- Needs Python 3.10+, `python3-venv`, and Bluetooth LE (or the relay below).
+- Needs Python 3.10+, `python3-venv`, and Bluetooth LE (or the relay below). Optional AT-SPI on Ubuntu/Debian: `sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`. If the daemon uses an isolated `.venv`, create it with `--system-site-packages` so it can import the system binding; X11 screenshots and coordinate input work without AT-SPI.
 - Runs as root like the official gadget; the menu raises itself with sudo: `bash muse-gadget.sh` — 1 pair (the adapter is borrowed from BlueZ through the kernel's HCI user channel and handed back after, no driver swap), 2 run in the foreground, 3 autostart (systemd system service, runs at boot without a login), 4 remove it, 5 toggle the daemon, 6 log, 7 drop-in folder, 8 pair another account, 9 primary account. The first run makes `.venv` in the program folder.
 - State dir `/var/lib/muse-gadget` (root only; `MUSEGADGET_STATE_DIR` moves it), log `windaemon.log` there.
 - Without the menu: `sudo .venv/bin/python winpair.py --random-addr` (`--hci 1` for a second adapter), then `sudo .venv/bin/python windaemon.py`.
@@ -386,10 +389,12 @@ The same package; the program tells the system apart by itself. On Linux `system
 Turns an Android phone (7.0+, no root) into a device Muse controls: read the UI, tap, swipe, type, screenshots (11+), open apps, clipboard, `file.*`, `code.run`, triggers (element, window, pixel, change, foreground, notification, file); several accounts and the proxy pool as on the PC.
 
 - Install `muse-gadget-android.apk` from the Release; later, update from the app's Update card (checked twice a day, with a notification), or install over it.
-- In the app, in order: 1 permissions (turn on the "Muse Gadget" accessibility service, battery unrestricted, optional all-files access and notifications); 2 save the SDK token (fill an account name first for an extra account); 3 start pairing and add the device from the Muse app on another phone; 4 tap Start. It comes back online after a reboot.
-- Pairing needs real Bluetooth (emulators and cloud phones cannot pair). To move a pairing over instead, tap "import pairing files" and pick `pairing.json` and `sdk_token` from the PC's state folder; it goes online after import. One pairing runs on one device at a time, so stop the PC.
-- If the system turns the accessibility service off, UI reading and taps fail; the notification says so and opens the setting. It also shows online or connecting.
-- Reconnects as soon as the network returns; if the system kills it, an alarm brings it back within 15 minutes.
+- In the app, in order: 1 permissions (turn on the "Muse Gadget" accessibility service, battery unrestricted, optional all-files access and notifications); some manufacturers also require allowing auto-start and background activity in their own settings; 2 save the SDK token (fill an account name first for an extra account); 3 start pairing and add the device from the Muse app on another phone; 4 tap Start. It will attempt to come back online after a reboot.
+- Pairing needs real Bluetooth (emulators and cloud phones cannot pair). To move a pairing over instead, tap "import pairing files" and pick `pairing.json` and `sdk_token` from the PC's state folder; it goes online after import. The app can also export the current account's pairing file and SDK token separately. These are sensitive credentials; save them only in a trusted location, and stop the old device before moving a pairing because one pairing can be online on only one device at a time.
+- The account list shows each account's online state, primary/controller role and latest command; command history excludes arguments and results.
+- The app distinguishes online, connecting, recovering, and blocked states. If the daemon stopped while auto-run is enabled, returning to the app triggers an immediate recovery attempt; a blocked start points to battery and manufacturer background settings. A watchdog also retries periodically, subject to system limits.
+- Accessibility status distinguishes disabled from enabled-but-disconnected; its notification opens system settings. Android does not let the app silently re-enable accessibility, so turn it on manually. Network recovery triggers a reconnect attempt.
+- If accessibility is disconnected, the app can request a user-approved screen-recording session for screenshots and pixel reads. This does not grant remote touch injection: taps, swipes, UI trees and keyboard still require accessibility. Secure windows may remain black.
 
 ## VPS / no Bluetooth
 

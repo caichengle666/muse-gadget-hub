@@ -220,6 +220,24 @@ def test_import_file_takes_token_and_pairing(state):
     assert droidapp.accounts()[0]["sdk_token"] is True
 
 
+def test_export_pairing_and_token_round_trip(state):
+    state.mkdir()
+    droidapp.setup(str(state))
+    record = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1,
+              "node_id": "gadget-928b24", "pairing_id": "p1"}
+    assert droidapp.import_file("", json.dumps(record))["imported"] == "pairing"
+    assert droidapp.import_file("", TOKEN)["imported"] == "token"
+
+    pairing = droidapp.export_file("", "pairing")
+    token = droidapp.export_file("", "token")
+    assert pairing["filename"] == "pairing.json"
+    assert json.loads(pairing["text"]) == record
+    assert token == {"filename": "sdk_token", "mime": "text/plain", "text": TOKEN + "\n"}
+    assert droidapp.import_file("copy", pairing["text"])["imported"] == "pairing"
+    assert droidapp.import_file("copy", token["text"])["imported"] == "token"
+    assert droidapp.export_file("", "unknown")["error"]
+
+
 def test_pair_start_needs_token_and_runs_setup(state, bridge):
     state.mkdir()
     droidapp.setup(str(state))

@@ -3,6 +3,7 @@ package com.musegadget.hub
 import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -15,6 +16,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
@@ -35,9 +37,25 @@ object Phone {
 
     fun permissions(c: Context): JSONObject {
         val pm = c.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val accessibility = c.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val target = ComponentName(c, MuseAccessibility::class.java)
+        val enabledServices = Settings.Secure.getString(
+            c.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ).orEmpty()
+        val accessibilityEnabled = accessibility.isEnabled && enabledServices.split(':').any {
+            ComponentName.unflattenFromString(it) == target
+        }
+        val accessibilityConnected = MuseAccessibility.instance != null
+        val accessibilityScreenshots = Build.VERSION.SDK_INT >= 30 && accessibilityConnected
+        val projectionActive = ProjectionService.instance != null
         val o = JSONObject()
-            .put("accessibility", MuseAccessibility.instance != null)
-            .put("screenshots", Build.VERSION.SDK_INT >= 30)
+            .put("accessibility", accessibilityConnected)
+            .put("accessibility_enabled", accessibilityEnabled)
+            .put("accessibility_connected", accessibilityConnected)
+            .put("accessibility_screenshots", accessibilityScreenshots)
+            .put("media_projection_session_alive", projectionActive)
+            .put("screenshot_available", accessibilityScreenshots || projectionActive)
+            .put("screenshots", accessibilityScreenshots || projectionActive)
             .put("battery_unrestricted", pm.isIgnoringBatteryOptimizations(c.packageName))
         if (Build.VERSION.SDK_INT >= 30) o.put("all_files", Environment.isExternalStorageManager())
         return o

@@ -18,6 +18,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 
 log = logging.getLogger(__name__)
 
@@ -34,6 +35,8 @@ _connected: dict[str, bool] = {}
 _primary: str | None = None
 _holder: str | None = None
 _until = 0.0
+_recent: dict[str, deque] = {}
+_status_sink = None
 clock = time.monotonic
 
 
@@ -41,16 +44,20 @@ def register(name: str, primary: bool = False) -> None:
     global _primary
     with _lock:
         _connected.setdefault(name, False)
+        _recent.setdefault(name, deque(maxlen=3))
         if primary:
             _primary = name
+    _publish()
 
 
 def reset() -> None:
-    global _primary, _holder, _until
+    global _primary, _holder, _until, _status_sink
     with _lock:
         _connected.clear()
+        _recent.clear()
         _primary = _holder = None
         _until = 0.0
+        _status_sink = None
 
 
 def primary() -> str | None:
@@ -63,6 +70,7 @@ def set_primary(name: str) -> None:
         if name in _connected and name != _primary:
             log.info("primary account is now %s", name)
             _primary = name
+    _publish()
 
 
 def set_connected(name: str, connected: bool) -> None:
@@ -71,6 +79,28 @@ def set_connected(name: str, connected: bool) -> None:
         _connected[name] = connected
         if not connected and _holder == name:
             _holder = None      # an account that went away holds nothing
+    _publish()
+
+
+def record_command(account: str | None, command: str, succeeded: bool,
+                   duration_ms: int) -> None:
+    """Keep a short, in-memory history without command arguments or results."""
+    if not account:
+        return
+    with _lock:
+        _recent.setdefault(account, deque(maxlen=3)).appendleft({
+            "command": command[:80], "ok": bool(succeeded),
+            "duration_ms": max(0, int(duration_ms)), "at": int(time.time()),
+        })
+    _publish()
+
+
+def set_status_sink(sink) -> None:
+    """Set an optional local snapshot writer (used by the Windows tray UI)."""
+    global _status_sink
+    with _lock:
+        _status_sink = sink
+    _publish()
 
 
 def current() -> str | None:
@@ -115,15 +145,32 @@ def connected() -> dict:
         return dict(_connected)
 
 
+def status() -> dict:
+    """Accounts, recent command names and the current input controller."""
+    with _lock:
+        left = _until - clock()
+        holder = _holder if _holder is not None and left > 0 else None
+        return {
+            "accounts": [{"name": n, "connected": c, "primary": n == _primary,
+                          "recent_commands": list(_recent.get(n, ())) }
+                         for n, c in _connected.items()],
+            "control": {"holder": holder, "left_s": math.ceil(left)} if holder else None,
+        }
+
+
 def health() -> dict:
     """Accounts and who holds control, for device.health (only with several)."""
     with _lock:
         if len(_connected) < 2:
             return {}
-        left = _until - clock()
-        holder = _holder if _holder is not None and left > 0 else None
-        return {
-            "accounts": [{"name": n, "connected": c, "primary": n == _primary}
-                         for n, c in _connected.items()],
-            "control": {"holder": holder, "left_s": math.ceil(left)} if holder else None,
-        }
+    return status()
+
+
+def _publish() -> None:
+    with _lock:
+        sink = _status_sink
+    if sink is not None:
+        try:
+            sink(status())
+        except Exception:
+            log.debug("could not publish local account status", exc_info=True)

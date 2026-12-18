@@ -39,8 +39,8 @@ object Bridge {
             "gesture" -> service().gesture(a.getJSONArray("strokes"))
             "type" -> service().typeText(a.getString("text"))
             "key" -> service().key(a.getString("key"))
-            "screenshot" -> service().screenshot(a)
-            "pixels" -> service().pixels(a)
+            "screenshot" -> screenshot(a)
+            "pixels" -> pixels(a)
             "events" -> Events.since(a.optLong("after", -1))
             "ble_notify" -> GadgetBle.notify(a.getJSONArray("packets"))
             "ble_disconnect" -> GadgetBle.disconnect(a.optLong("delay_ms", 0))
@@ -50,6 +50,22 @@ object Bridge {
 
     private fun service(): MuseAccessibility = MuseAccessibility.instance
         ?: throw BridgeError("the accessibility service is off: turn on Muse Gadget in Settings > Accessibility")
+
+    private fun screenshot(a: JSONObject): JSONObject {
+        val accessibility = MuseAccessibility.instance
+        if (accessibility != null) try { return accessibility.screenshot(a) } catch (e: BridgeError) {
+            if (ProjectionService.instance == null) throw e
+        }
+        return ProjectionService.screenshot(a)
+    }
+
+    private fun pixels(a: JSONObject): JSONObject {
+        val accessibility = MuseAccessibility.instance
+        if (accessibility != null) try { return accessibility.pixels(a) } catch (e: BridgeError) {
+            if (ProjectionService.instance == null) throw e
+        }
+        return ProjectionService.pixels(a)
+    }
 }
 
 class BridgeError(message: String) : Exception(message)

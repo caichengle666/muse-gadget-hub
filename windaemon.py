@@ -22,11 +22,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import logging.handlers
 import os
 import socket
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -87,7 +90,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.state_dir:
         os.environ[config.STATE_DIR_ENV] = args.state_dir
     state = config.state_dir()
+    daemon_started_at = time.time()
     setup_logging(state, args.verbose)
+    if host.WINDOWS:
+        control.set_status_sink(lambda snapshot: _write_control_status(state, snapshot, daemon_started_at))
     # One DPI mode for the whole process, before any UIA, capture or input
     # call: otherwise ui.* coordinates are scaled until the first screen.capture.
     if host.WINDOWS:
@@ -160,7 +166,9 @@ def main(argv: list[str] | None = None) -> int:
         log.info("keeping the display awake (%s=0 to allow sleep)", session.KEEP_AWAKE_ENV)
     kept.restore()              # trigger.start keep=true ones from last time
     try:
-        asyncio.run(_run_all(services, None if args.primary else (state, names)))
+        asyncio.run(_run_all(services, None if args.primary else (state, names),
+                             status_state=state if host.WINDOWS else None,
+                             daemon_started_at=daemon_started_at))
     except KeyboardInterrupt:
         log.info("stopped")
     finally:
@@ -182,19 +190,107 @@ def _sdk_token(name: str, directory: Path, args) -> str | None:
 
 
 PRIMARY_POLL_S = 2.0
+DAEMON_STATUS_FILE = "daemon-status.json"
 
 
-async def _run_all(services: list, watch: tuple | None = None) -> None:
+def _write_control_status(state: Path, snapshot: dict, daemon_started_at: float | None = None) -> None:
+    data = dict(snapshot)
+    data["updated_at"] = int(time.time())
+    config._make_dir(state)  # files inherit the state directory's restricted ACL
+    fd, temporary = tempfile.mkstemp(prefix=".control-status.", suffix=".tmp", dir=state)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, state / "control-status.json")
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    if daemon_started_at is not None:
+        try:
+            _write_daemon_status(state, daemon_started_at, data["updated_at"])
+        except OSError:
+            log.debug("could not write local daemon diagnostics", exc_info=True)
+
+
+def _write_daemon_status(state: Path, daemon_started_at: float,
+                         updated_at: int | None = None) -> None:
+    """Persist a small, secret-free snapshot for the local Windows dashboard."""
+    proxy = network.current()
+    data = {
+        "schema_version": 1,
+        "updated_at": int(time.time()) if updated_at is None else int(updated_at),
+        "pid": os.getpid(),
+        "started_at": int(daemon_started_at),
+        "version": __version__,
+        "hostname": socket.gethostname(),
+        "proxy": network.shown(proxy) if proxy and proxy != network.DIRECT else "direct",
+        "proxies": network.pool(),
+    }
+    config._make_dir(state)
+    fd, temporary = tempfile.mkstemp(prefix=".daemon-status.", suffix=".tmp", dir=state)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, state / DAEMON_STATUS_FILE)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+async def _watch_control_status(state: Path, daemon_started_at: float | None = None) -> None:
+    next_proxy_probe = 0.0
+    proxy_probe_task = None
+    while True:
+        try:
+            _write_control_status(state, control.status(), daemon_started_at)
+            now = time.monotonic()
+            if (daemon_started_at is not None and network.current() and now >= next_proxy_probe
+                    and (proxy_probe_task is None or proxy_probe_task.done())):
+                next_proxy_probe = now + 60.0
+                proxy_probe_task = asyncio.create_task(asyncio.to_thread(network.probe_current))
+                proxy_probe_task.add_done_callback(_log_proxy_probe_failure)
+        except OSError:
+            log.debug("could not write local account status", exc_info=True)
+        await asyncio.sleep(2)
+
+
+def _log_proxy_probe_failure(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    try:
+        task.result()
+    except Exception:
+        log.debug("could not update proxy latency", exc_info=True)
+
+
+async def _run_all(services: list, watch: tuple | None = None,
+                   status_state: Path | None = None,
+                   daemon_started_at: float | None = None) -> None:
     """Every account's service; with ``watch`` (state dir, account names) and
     several accounts, a change to primary.txt applies at once, no restart."""
     watcher = (asyncio.ensure_future(_watch_primary(*watch))
                if watch is not None and len(watch[1]) > 1 else None)
+    status_watcher = (asyncio.ensure_future(_watch_control_status(status_state, daemon_started_at))
+                      if status_state is not None else None)
     try:
         await asyncio.gather(*(service.run() for service in services))
     finally:
         if watcher is not None:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
+        if status_watcher is not None:
+            status_watcher.cancel()
+            await asyncio.gather(status_watcher, return_exceptions=True)
 
 
 async def _watch_primary(state: Path, names: list) -> None:

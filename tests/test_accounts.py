@@ -1,6 +1,7 @@
 """Several Muse accounts in one daemon: folders, control of input, notify routing."""
 
 import asyncio
+import json
 import logging
 import threading
 
@@ -76,12 +77,84 @@ def test_disconnect_releases_control():
     assert accounts["main"]["primary"] and not accounts["work"]["connected"]
 
 
+def test_status_shows_recent_commands_and_controller():
+    two_accounts()
+    control.set_connected("work", True)
+    control.claim("work")
+    control.record_command("work", "input.mouse", True, 17)
+    state = control.status()
+    accounts = {item["name"]: item for item in state["accounts"]}
+    assert accounts["work"]["connected"] is True
+    assert accounts["main"]["primary"] is True
+    assert accounts["work"]["recent_commands"][0]["command"] == "input.mouse"
+    assert accounts["work"]["recent_commands"][0]["ok"] is True
+    assert "params" not in accounts["work"]["recent_commands"][0]
+    assert state["control"]["holder"] == "work"
+
+
 def test_executor_refuses_actions_for_the_other_account():
     two_accounts()
     control.claim("main")
     with control.acting_as("work"):
         result = Executor().run("input.mouse", {"action": "move", "x": 1, "y": 1})
     assert not result["ok"] and "main has control" in result["error"]
+
+
+def test_executor_records_command_for_current_account():
+    two_accounts()
+    with control.acting_as("work"):
+        result = Executor().run("unsupported.command", {})
+    assert result["ok"] is False
+    recent = {a["name"]: a for a in control.status()["accounts"]}["work"]["recent_commands"]
+    assert recent[0]["command"] == "unsupported.command"
+    assert recent[0]["ok"] is False
+
+
+def test_executor_history_marks_nonzero_shell_exit_as_failure(tmp_path):
+    two_accounts()
+    with control.acting_as("work"):
+        result = Executor(home=str(tmp_path), windows=False).run("system.run", {"command": "exit 7"})
+    assert result["ok"] is True and result["payload"]["exit_code"] == 7
+    recent = {a["name"]: a for a in control.status()["accounts"]}["work"]["recent_commands"]
+    assert recent[0]["ok"] is False
+
+
+def test_windows_tray_status_snapshot_is_persisted(tmp_path):
+    windaemon._write_control_status(tmp_path, {"accounts": [], "control": None})
+    snapshot = config.load_json("control-status.json", tmp_path)
+    assert snapshot["accounts"] == [] and snapshot["control"] is None
+    assert isinstance(snapshot["updated_at"], int)
+
+
+def test_daemon_diagnostics_snapshot_is_atomic_and_redacts_proxy_credentials(tmp_path, monkeypatch):
+    proxy = "socks5h://me:secret-pass@proxy.example:1080"
+    monkeypatch.setattr(windaemon.network, "current", lambda: proxy)
+    monkeypatch.setattr(windaemon.network, "pool", lambda: [
+        {"proxy": windaemon.network.shown(proxy), "in_use": True, "latency_ms": 37}])
+    monkeypatch.setattr(windaemon.socket, "gethostname", lambda: "muse-pc")
+    monkeypatch.setattr(windaemon.os, "getpid", lambda: 4321)
+
+    windaemon._write_daemon_status(tmp_path, 1234.0, updated_at=5678)
+
+    path = tmp_path / windaemon.DAEMON_STATUS_FILE
+    raw = path.read_text(encoding="utf-8")
+    snapshot = json.loads(raw)
+    assert snapshot["schema_version"] == 1
+    assert snapshot["updated_at"] == 5678 and snapshot["started_at"] == 1234
+    assert snapshot["pid"] == 4321 and snapshot["hostname"] == "muse-pc"
+    assert snapshot["proxy"] == "socks5h://me:***@proxy.example:1080"
+    assert snapshot["proxies"][0]["latency_ms"] == 37
+    assert "secret-pass" not in raw
+    assert not list(tmp_path.glob(".daemon-status.*.tmp"))
+
+
+def test_diagnostics_write_failure_does_not_break_control_status(tmp_path, monkeypatch):
+    def fail(*_args):
+        raise OSError("diagnostic file unavailable")
+
+    monkeypatch.setattr(windaemon, "_write_daemon_status", fail)
+    windaemon._write_control_status(tmp_path, {"accounts": [], "control": None}, 1234.0)
+    assert config.load_json("control-status.json", tmp_path)["accounts"] == []
 
 
 def test_trigger_skips_steps_while_another_account_holds(monkeypatch):

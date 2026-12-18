@@ -193,6 +193,15 @@ def _probe(entry: Entry) -> None:
     entry.latency_ms, entry.error = int((time.monotonic() - started) * 1000), ""
 
 
+def probe_current() -> list[dict]:
+    """Measure the active proxy once without changing the live connection."""
+    with _lock:
+        entry = _current
+    if entry is not None:
+        _probe(entry)
+    return pool()
+
+
 def choose(exclude: Entry | None = None) -> str:
     """Time every proxy not sitting out (in parallel) and switch to the fastest."""
     global _current, _generation, _chosen_at

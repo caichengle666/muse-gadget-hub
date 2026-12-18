@@ -2,6 +2,7 @@ package com.musegadget.hub
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -31,6 +33,9 @@ import java.io.File
 class MainActivity : Activity() {
     companion object {
         private const val IMPORT_REQUEST = 7
+        private const val SCREEN_CAPTURE_REQUEST = 8
+        private const val EXPORT_PAIRING_REQUEST = 9
+        private const val EXPORT_TOKEN_REQUEST = 10
         const val EXTRA_UPDATE = "update"
     }
     private lateinit var updateState: TextView
@@ -48,9 +53,13 @@ class MainActivity : Activity() {
     private lateinit var proxy: EditText
     private lateinit var confirm: TextView
     private lateinit var logView: TextView
+    private lateinit var statusDetail: TextView
     private val permRows = mutableMapOf<String, Pair<View, TextView>>()
     private var pairing = false
     private var logOpen = false
+    private var lastRecoveryAttemptMs = 0L
+    private var recoveryStartFailed = false
+    private var pendingExportText: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,17 +76,24 @@ class MainActivity : Activity() {
         permRow(perm, "accessibility", "无障碍服务", "必需：读屏幕、点击、输入") {
             Phone.openSettings(this, Settings.ACTION_ACCESSIBILITY_SETTINGS)
         }
+        ui.add(perm, ui.text("如果服务被系统关闭，Android 要求手动重新开启；App 不能静默代开。", 12f, Palette.SUB), 8)
         permRow(perm, "battery_unrestricted", "电池不受限制", "建议：防止后台被系统杀掉") {
             @Suppress("BatteryLife")
             Phone.openSettings(this, Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, withPackage = true)
         }
-        if (Build.VERSION.SDK_INT >= 33) permRow(perm, "notifications", "通知", "显示在线状态") {
+        permRow(perm, "oem_background", "自启动 / 后台运行", "部分国产系统需在厂商设置允许自启动和后台运行") {
+            Phone.openSettings(this, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, withPackage = true)
+        }
+        if (Build.VERSION.SDK_INT >= 33) permRow(perm, "notifications", "通知", "显示在线、连接及需处理提醒") {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         }
         if (Build.VERSION.SDK_INT >= 30) permRow(perm, "all_files", "所有文件访问", "可选：让 Muse 读写手机文件") {
             Phone.openSettings(this, Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, withPackage = true)
         }
-        permRow(perm, "screenshots", "截图", "安卓 11 及以上自动可用", null)
+        permRow(perm, "screenshots", "截图备用", "无障碍截图不可用时，可授权独立屏幕录制；只支持截图，不支持远程点击") {
+            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+            startActivityForResult(manager.createScreenCaptureIntent(), SCREEN_CAPTURE_REQUEST)
+        }
 
         val acct = ui.card(col, "2", "账号与令牌", "令牌在 Muse App 的开发者设置里，mgst_ 开头。")
         account = ui.field("账号名（留空 = 主账号）")
@@ -125,6 +141,9 @@ class MainActivity : Activity() {
         }, 10)
         ui.add(pair, ui.text("电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget），选 pairing.json 和 sdk_token。" +
             "导入后电脑那边要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
+        ui.add(pair, ui.secondary("导出当前账号配对文件") { confirmExport("pairing") }, 10)
+        ui.add(pair, ui.secondary("导出当前账号 SDK 令牌") { confirmExport("token") }, 8)
+        ui.add(pair, ui.text("配对文件含登录凭据，令牌也可用于账号连接；请只保存到可信位置。导出后可在另一台设备选择这两个文件导入，同一份配对不能同时在线。", 12f, Palette.WARN), 8)
         ui.add(pair, ui.flat("忘记这个账号的配对", Palette.BAD) {
 
             Py.call("forget", account.text.toString().trim())
@@ -159,7 +178,7 @@ class MainActivity : Activity() {
             }
             if (Prefs.wantRunning(this)) {
                 DaemonService.stop(this)
-                main.postDelayed({ DaemonService.start(this); refresh() }, 1500)
+                main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
                 toast("已保存，正在重新上线")
             } else toast("已保存，下次上线生效")
         }, 12)
@@ -249,13 +268,17 @@ class MainActivity : Activity() {
         card.addView(top)
         accountsView = ui.column()
         ui.add(card, accountsView, 16)
+        statusDetail = ui.text("", 12f, Palette.ON_HEAD_SUB)
+        ui.add(card, statusDetail, 8)
         runButton = ui.text("", 16f, Palette.accent.headA, true).apply {
             gravity = Gravity.CENTER; isClickable = true
             background = ui.ripple(ui.round(0xFFFFFFFF.toInt(), 16))
             setPadding(0, ui.dp(15), 0, ui.dp(15))
             setOnClickListener {
-                if (Prefs.wantRunning(this@MainActivity)) DaemonService.stop(this@MainActivity)
-                else DaemonService.start(this@MainActivity)
+                if (Prefs.wantRunning(this@MainActivity) && DaemonService.alive) {
+                    DaemonService.stop(this@MainActivity)
+                    recoveryStartFailed = false
+                } else requestDaemonStart(reportFailure = true)
                 main.postDelayed({ refresh() }, 500)
             }
         }
@@ -281,10 +304,10 @@ class MainActivity : Activity() {
         permRows[key] = dot to state
     }
 
-    private fun showPerm(key: String, ok: Boolean, canOpen: Boolean) {
+    private fun showPerm(key: String, ok: Boolean, canOpen: Boolean, label: String? = null) {
         val (dot, state) = permRows[key] ?: return
         dot.background = ui.round(if (ok) Palette.OK else Palette.WARN, 99)
-        state.text = if (ok) "已开启" else if (canOpen) "去开启" else "不可用"
+        state.text = label ?: if (ok) "已开启" else if (canOpen) "去开启" else "不可用"
         state.setTextColor(if (ok) Palette.OK else if (canOpen) Palette.ON_HEAD else Palette.SUB)
         state.isClickable = !ok && canOpen
         state.background = if (ok) ui.round(0x1A22C55E, 99)
@@ -293,6 +316,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        ensureDaemonRunning(reportFailure = true, force = true)
         main.post(ticker)
     }
 
@@ -309,12 +333,54 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        ensureDaemonRunning()
         val s = try { Py.call("status") } catch (e: Exception) { JSONObject().put("error", e.message) }
         val running = Prefs.wantRunning(this)
-        pill.text = if (running) "● 在线" else "○ 离线"
-        pill.setTextColor(if (running) 0xFF86EFAC.toInt() else 0xFFD4D4E8.toInt())
-        pill.background = ui.round(if (running) 0x3322C55E else 0x22FFFFFF, 99)
-        runButton.text = if (running) "停止" else "启动上线"
+        val serviceAlive = DaemonService.alive
+        val online = s.optJSONArray("online")?.length() ?: 0
+        val p = Phone.permissions(this)
+        val accessibilityEnabled = p.optBoolean("accessibility_enabled", p.optBoolean("accessibility"))
+        val accessibilityConnected = p.optBoolean("accessibility_connected", p.optBoolean("accessibility"))
+        val batteryUnrestricted = p.optBoolean("battery_unrestricted", true)
+        val healthy = running && serviceAlive && accessibilityEnabled && accessibilityConnected && online > 0
+        val blocked = running && !serviceAlive && recoveryStartFailed
+        pill.text = when {
+            !running -> "○ 离线"
+            blocked -> "! 恢复受限"
+            !serviceAlive -> "↻ 恢复中"
+            !accessibilityEnabled -> "! 无障碍关闭"
+            !accessibilityConnected -> "! 无障碍未连"
+            online > 0 -> "● 在线"
+            !batteryUnrestricted -> "! 电池限制"
+            else -> "● 连接中"
+        }
+        pill.setTextColor(when {
+            healthy -> 0xFF86EFAC.toInt()
+            blocked -> Palette.BAD
+            !running -> 0xFFD4D4E8.toInt()
+            else -> 0xFFFFD166.toInt()
+        })
+        pill.background = ui.round(when {
+            healthy -> 0x3322C55E
+            blocked -> 0x33EF4444
+            !running -> 0x22FFFFFF
+            else -> 0x33F59E0B
+        }, 99)
+        runButton.text = when {
+            !running -> "启动上线"
+            serviceAlive -> "停止"
+            else -> "立即恢复"
+        }
+        statusDetail.text = when {
+            !running -> "自动上线已关闭。"
+            blocked -> "系统未接受后台服务启动；检查电池限制和厂商自启动 / 后台运行设置。"
+            !serviceAlive -> "后台守护正在恢复；若持续不在线，请检查电池限制和厂商后台设置。"
+            !accessibilityEnabled -> "无障碍服务已关闭：请手动重新开启，App 不能代为打开。"
+            !accessibilityConnected -> "无障碍已启用但服务未连接：检查设置后返回此页。"
+            !batteryUnrestricted -> "后台服务运行中，但电池优化仍限制后台；部分手机还需单独允许自启动。"
+            online > 0 -> "后台守护运行中 · $online 个账号在线"
+            else -> "后台守护运行中 · 正在连接 Muse"
+        }
         accountsView.removeAllViews()
         val accounts = s.optJSONArray("accounts")
         if (accounts == null || accounts.length() == 0)
@@ -323,19 +389,56 @@ class MainActivity : Activity() {
             val a = accounts.getJSONObject(i)
             val paired = a.getBoolean("paired")
             val hasToken = a.getBoolean("sdk_token")
+            val runtimeAccounts = s.optJSONObject("control")?.optJSONArray("accounts")
+            var runtime: org.json.JSONObject? = null
+            if (runtimeAccounts != null) for (j in 0 until runtimeAccounts.length()) {
+                val candidate = runtimeAccounts.optJSONObject(j)
+                if (candidate?.optString("name") == a.optString("name")) { runtime = candidate; break }
+            }
+            val controlInfo = s.optJSONObject("control")?.optJSONObject("control")
+            val isController = controlInfo?.optString("holder") == a.optString("name")
             val line = ui.row().apply { setPadding(0, ui.dp(3), 0, ui.dp(3)) }
-            line.addView(ui.dot(if (paired && hasToken) Palette.OK else Palette.WARN),
+            val onlineNow = runtime?.optBoolean("connected") == true
+            line.addView(ui.dot(if (onlineNow) Palette.OK else if (paired && hasToken) Palette.WARN else Palette.SUB),
                 LinearLayout.LayoutParams(ui.dp(7), ui.dp(7)).apply { marginEnd = ui.dp(10) })
             line.addView(ui.text(a.getString("name"), 14f, Palette.ON_HEAD, true),
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            line.addView(ui.text(listOf(if (paired) "已配对" else "未配对", if (hasToken) "有令牌" else "缺令牌")
+            val labels = mutableListOf(if (onlineNow) "在线" else "离线",
+                if (runtime?.optBoolean("primary") == true) "主账号" else null,
+                if (isController) "控制中" else null,
+                if (paired) "已配对" else "未配对", if (hasToken) "有令牌" else "缺令牌")
+            line.addView(ui.text(labels.filterNotNull()
                 .joinToString(" · "), 12f, Palette.ON_HEAD_SUB))
             accountsView.addView(line)
+            val recent = runtime?.optJSONArray("recent_commands")
+            val last = recent?.optJSONObject(0)
+            val recentText = if (last == null) "最近命令：暂无" else
+                "最近命令：${last.optString("command")} · ${if (last.optBoolean("ok")) "成功" else "失败"} · ${last.optLong("duration_ms")} ms"
+            accountsView.addView(ui.text(recentText, 11f, Palette.ON_HEAD_SUB).apply {
+                setPadding(ui.dp(17), 0, 0, ui.dp(3))
+            })
         }
-        val p = Phone.permissions(this)
-        showPerm("accessibility", p.getBoolean("accessibility"), true)
-        showPerm("battery_unrestricted", p.getBoolean("battery_unrestricted"), true)
-        showPerm("screenshots", p.getBoolean("screenshots"), false)
+        showPerm("accessibility", accessibilityEnabled && accessibilityConnected, true, when {
+            !accessibilityEnabled -> "去开启"
+            !accessibilityConnected -> "未连接"
+            else -> "已连接"
+        })
+        showPerm("battery_unrestricted", batteryUnrestricted, true)
+        showPerm("oem_background", false, true, "去设置")
+        showPerm("screenshots", p.getBoolean("screenshots"), true, when {
+            p.optBoolean("media_projection_session_alive") -> "录制中"
+            p.optBoolean("accessibility_screenshots") -> "无障碍截图可用"
+            else -> "授权截图"
+        })
+        if (p.optBoolean("media_projection_session_alive")) {
+            permRows["screenshots"]?.second?.apply {
+                text = "停止"
+                isClickable = true
+                setTextColor(Palette.BAD)
+                background = ui.ripple(ui.round(0x22EF4444, 99))
+                setOnClickListener { ProjectionService.stop(this@MainActivity); main.postDelayed({ refresh() }, 500) }
+            }
+        }
         if (p.has("all_files")) showPerm("all_files", p.getBoolean("all_files"), true)
         if (Build.VERSION.SDK_INT >= 33) showPerm("notifications",
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED, true)
@@ -354,6 +457,27 @@ class MainActivity : Activity() {
             if (phase == "paired") main.postDelayed({ stopPairing("配对成功，点上面的启动上线") }, 1500)
         }
         logView.text = tail(File(App.stateDir(this), "muse-gadget.log"), if (logOpen) 200 else 8).ifEmpty { "还没有日志" }
+    }
+
+    private fun ensureDaemonRunning(reportFailure: Boolean = false, force: Boolean = false) {
+        if (!Prefs.wantRunning(this)) {
+            recoveryStartFailed = false
+            return
+        }
+        if (DaemonService.alive) {
+            recoveryStartFailed = false
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastRecoveryAttemptMs < 15_000L) return
+        requestDaemonStart(reportFailure)
+    }
+
+    private fun requestDaemonStart(reportFailure: Boolean) {
+        lastRecoveryAttemptMs = SystemClock.elapsedRealtime()
+        val started = try { DaemonService.start(this) } catch (e: Exception) { false }
+        recoveryStartFailed = !started
+        if (!started && reportFailure) toast("系统拦截了后台服务启动。请检查电池限制和厂商自启动设置。")
     }
 
     private fun setPair(message: String, color: Int) {
@@ -418,6 +542,27 @@ class MainActivity : Activity() {
     @Deprecated("Activity result API needs AndroidX; this app has none")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == SCREEN_CAPTURE_REQUEST) {
+            if (resultCode == RESULT_OK && data != null) {
+                toast(if (ProjectionService.start(this, resultCode, data))
+                    "屏幕录制授权已提交；只可截图，远程点击仍需无障碍服务"
+                    else "系统未能启动屏幕截图服务")
+                main.postDelayed({ refresh() }, 800)
+            } else toast("未授权屏幕截图")
+            return
+        }
+        if (requestCode == EXPORT_PAIRING_REQUEST || requestCode == EXPORT_TOKEN_REQUEST) {
+            val text = pendingExportText
+            pendingExportText = null
+            if (resultCode == RESULT_OK && data?.data != null && text != null) {
+                try {
+                    contentResolver.openOutputStream(data.data!!)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                        ?: throw IllegalStateException("无法打开所选位置")
+                    toast("凭据文件已导出")
+                } catch (e: Exception) { toast("导出失败：${e.message}") }
+            }
+            return
+        }
         if (requestCode != IMPORT_REQUEST || resultCode != RESULT_OK || data == null) return
         val uris = data.clipData?.let { c -> (0 until c.itemCount).map { c.getItemAt(it).uri } } ?: listOfNotNull(data.data)
         val acct = account.text.toString().trim()
@@ -442,7 +587,7 @@ class MainActivity : Activity() {
         toast((if (done.isNotEmpty()) "已导入$done。" else "") + problems.distinct().joinToString("；"))
         if (gotPairing || gotToken) {
             if (Prefs.wantRunning(this)) DaemonService.stop(this)
-            main.postDelayed({ DaemonService.start(this); refresh() }, 1500)
+            main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
         }
         refresh()
     }
@@ -451,6 +596,28 @@ class MainActivity : Activity() {
         val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192)
         while (out.size() < max) { val n = read(buf, 0, minOf(buf.size, max - out.size())); if (n < 0) break; out.write(buf, 0, n) }
         return out.toByteArray()
+    }
+
+    private fun confirmExport(kind: String) {
+        val result = try { Py.call("export_file", account.text.toString().trim(), kind) }
+            catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
+        if (result.has("error")) { toast(result.optString("error")); return }
+        pendingExportText = result.optString("text")
+        val request = if (kind == "pairing") EXPORT_PAIRING_REQUEST else EXPORT_TOKEN_REQUEST
+        val warning = if (kind == "pairing")
+            "pairing.json 含此账号的访问凭据，可代表该配对设备连接。导出后请妥善保管；同一份配对不能在两台设备同时在线。"
+        else "SDK 令牌属于账号凭据。导出后可用于其他设备配对，请只保存到可信位置。"
+        AlertDialog.Builder(this)
+            .setTitle("导出敏感凭据？")
+            .setMessage(warning)
+            .setNegativeButton("取消") { _, _ -> pendingExportText = null }
+            .setPositiveButton("选择保存位置") { _, _ ->
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = result.optString("mime", "application/octet-stream")
+                    putExtra(Intent.EXTRA_TITLE, result.optString("filename"))
+                }, request)
+            }.show()
     }
 
     override fun onDestroy() {

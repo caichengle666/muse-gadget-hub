@@ -107,8 +107,9 @@ def test_runner_per_platform(monkeypatch):
     assert type(sequence.make_runner()) is sequence.Runner
     monkeypatch.setattr(sequence.host, "WINDOWS", False)
     from musegadget import xsteps
+    monkeypatch.setattr(xsteps.xsession, "desktop", lambda: False)
     assert isinstance(sequence.make_runner(), xsteps.XRunner)
-    with pytest.raises(InputError, match="observe needs Windows"):
+    with pytest.raises(InputError, match="observe needs a Linux X11 desktop"):
         sequence.run_sequence({"steps": [{"do": "wait", "ms": 1}], "observe": {"settle_ms": 100}})
 
 

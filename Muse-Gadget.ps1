@@ -1,6 +1,6 @@
 ﻿<#
-  Muse Gadget Windows 菜单：配对、启动、开机自启、停止、日志、保持远程桌面活动。
-  由 Muse-Gadget.bat 调用；Muse-Gadget.ps1 <1-13> 直接执行某一项。
+  Muse Gadget Windows：托盘状态、配对、启动、开机自启、日志、保持远程桌面活动。
+  Muse-Gadget.bat 默认开托盘，传 menu 打开数字菜单；Muse-Gadget.ps1 <1-13> 直达某项。
   本文件须为 UTF-8 带 BOM（Windows PowerShell 5.1 才能正确读中文）。
 #>
 param([string]$Item = "")
@@ -21,9 +21,10 @@ function Test-Admin {
 }
 
 # Not admin: reopen this script elevated on the same item; $false here.
-function Request-Admin([string]$Number) {
+function Request-Admin([string]$Number, [switch]$Hidden) {
     if (Test-Admin) { return $true }
-    Start-Process powershell -Verb RunAs -ArgumentList @(
+    $windowStyle = if ($Hidden) { "Hidden" } else { "Normal" }
+    Start-Process powershell -Verb RunAs -WindowStyle $windowStyle -ArgumentList @(
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", $Number)
     return $false
 }
@@ -38,7 +39,19 @@ function Get-AutostartTask { Get-ScheduledTask -TaskName $TaskName -ErrorAction 
 # 普通权限读不到管理员进程的命令行，所以自启任务的状态也要算上。
 function Test-Running {
     $task = Get-AutostartTask
-    ($task -and $task.State -eq "Running") -or (Get-Daemons).Count -gt 0
+    if ($task -and $task.State -eq "Running") { return $true }
+    if ((Get-Daemons).Count -gt 0) { return $true }
+    try {
+        $file = Join-Path $StateDir "daemon-status.json"
+        if (-not (Test-Path $file)) { return $false }
+        $status = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+        $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$status.updated_at
+        if ($age -lt 0 -or $age -gt 10 -or [int]$status.pid -le 0) { return $false }
+        $process = Get-Process -Id ([int]$status.pid) -ErrorAction SilentlyContinue
+        if (-not $process) { return $false }
+        $expectedStart = [DateTimeOffset]::FromUnixTimeSeconds([long]$status.started_at).UtcDateTime
+        return [Math]::Abs(($process.StartTime.ToUniversalTime() - $expectedStart).TotalSeconds) -le 5
+    } catch { return $false }
 }
 
 function Show-Status {
@@ -49,24 +62,485 @@ function Show-Status {
     Write-Host ("  守护进程：" + $(if (Test-Running) { "运行中" } else { "未运行" }))
 }
 
+function Get-ControlSnapshot {
+    $file = Join-Path $StateDir "control-status.json"
+    if (-not (Test-Path $file)) { return $null }
+    try {
+        $snapshot = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+        $age = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$snapshot.updated_at
+        if ($age -lt 0 -or $age -gt 10) { return $null }
+        return $snapshot
+    } catch { return $null }
+}
+
+function New-MuseRoundedPath([int]$X, [int]$Y, [int]$Width, [int]$Height, [int]$Radius) {
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $diameter = [Math]::Max(2, $Radius * 2)
+    $path.AddArc($X, $Y, $diameter, $diameter, 180, 90)
+    $path.AddArc($X + $Width - $diameter, $Y, $diameter, $diameter, 270, 90)
+    $path.AddArc($X + $Width - $diameter, $Y + $Height - $diameter, $diameter, $diameter, 0, 90)
+    $path.AddArc($X, $Y + $Height - $diameter, $diameter, $diameter, 90, 90)
+    $path.CloseFigure()
+    return $path
+}
+
+function Get-PairedAccountNames {
+    $names = @()
+    if (Test-Path (Join-Path $StateDir "pairing.json")) { $names += "main" }
+    $extra = Join-Path $StateDir "accounts"
+    if (Test-Path $extra) {
+        $accountDirs = @(Get-ChildItem -LiteralPath $extra -Directory | Sort-Object Name)
+        foreach ($accountDir in $accountDirs) {
+            if (Test-Path (Join-Path $accountDir.FullName "pairing.json")) { $names += $accountDir.Name }
+        }
+    }
+    return $names
+}
+
+function Start-Tray {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+    $form.ShowInTaskbar = $false
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $form.ClientSize = [System.Drawing.Size]::new(390, 580)
+    $form.BackColor = [System.Drawing.Color]::FromArgb(13, 15, 20)
+    $form.TopMost = $true
+    $form.add_Shown({ $form.Hide() }.GetNewClosure())
+    $formPath = New-MuseRoundedPath 0 0 390 580 22
+    $form.Region = [System.Drawing.Region]::new($formPath)
+    $formPath.Dispose()
+
+    $trayIconPath = Join-Path $Here "windows\muse-gadget.ico"
+    $ownsTrayIcon = $false
+    if (Test-Path $trayIconPath) {
+        $trayIcon = [System.Drawing.Icon]::new($trayIconPath)
+        $ownsTrayIcon = $true
+    } else {
+        $trayIcon = [System.Drawing.SystemIcons]::Application
+    }
+    $logoBitmap = $trayIcon.ToBitmap()
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $icon = New-Object System.Windows.Forms.NotifyIcon
+    $icon.Icon = $trayIcon
+    $icon.Text = "Muse Gadget · 左键打开面板，右键菜单"
+    $icon.ContextMenuStrip = $menu
+    $icon.Visible = $true
+
+    $makeCard = {
+        param([int]$X, [int]$Y, [int]$Width, [int]$Height, [int]$Radius = 15)
+        $card = New-Object System.Windows.Forms.Panel
+        $card.Location = [System.Drawing.Point]::new($X, $Y)
+        $card.Size = [System.Drawing.Size]::new($Width, $Height)
+        $card.BackColor = [System.Drawing.Color]::FromArgb(23, 26, 33)
+        $card.add_Paint({
+            param($sender, $e)
+            $e.Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $rect = [System.Drawing.Rectangle]::new(0, 0, ($sender.Width - 1), ($sender.Height - 1))
+            $path = New-MuseRoundedPath 0 0 ($sender.Width - 1) ($sender.Height - 1) $Radius
+            $fill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(23, 26, 33))
+            $border = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(38, 43, 53), 1)
+            $e.Graphics.FillPath($fill, $path)
+            $e.Graphics.DrawPath($border, $path)
+            $fill.Dispose()
+            $border.Dispose()
+            $path.Dispose()
+        }.GetNewClosure())
+        return $card
+    }.GetNewClosure()
+
+    $header = New-Object System.Windows.Forms.Panel
+    $header.Location = [System.Drawing.Point]::new(0, 0)
+    $header.Size = [System.Drawing.Size]::new(390, 122)
+    $header.BackColor = [System.Drawing.Color]::FromArgb(49, 46, 129)
+    $header.add_Paint({
+        param($sender, $e)
+        $g = $e.Graphics
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $path = New-MuseRoundedPath 0 0 $sender.Width ($sender.Height + 18) 22
+        $rect = [System.Drawing.Rectangle]::new(0, 0, $sender.Width, ($sender.Height + 18))
+        $brush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+            $rect, [System.Drawing.Color]::FromArgb(49, 46, 129), [System.Drawing.Color]::FromArgb(88, 28, 135), 12)
+        $g.FillPath($brush, $path)
+        $g.DrawImage($logoBitmap, 20, 21, 48, 48)
+        $titleFont = [System.Drawing.Font]::new("Segoe UI", 18, [System.Drawing.FontStyle]::Bold)
+        $subFont = [System.Drawing.Font]::new("Segoe UI", 9.5, [System.Drawing.FontStyle]::Regular)
+        $white = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(248, 248, 255))
+        $soft = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(220, 216, 245))
+        $g.DrawString("Muse Gadget", $titleFont, $white, 82, 23)
+        $g.DrawString("Windows 控制中心", $subFont, $soft, 83, 53)
+        $g.DrawString("多账号连接  ·  实时控制状态", $subFont, $soft, 22, 88)
+        $titleFont.Dispose()
+        $subFont.Dispose()
+        $white.Dispose()
+        $soft.Dispose()
+        $brush.Dispose()
+        $path.Dispose()
+    }.GetNewClosure())
+    [void]$form.Controls.Add($header)
+
+    $statusCard = & $makeCard 16 134 358 70
+    $statusDot = New-Object System.Windows.Forms.Panel
+    $statusDot.Location = [System.Drawing.Point]::new(17, 27)
+    $statusDot.Size = [System.Drawing.Size]::new(12, 12)
+    $statusDot.BackColor = [System.Drawing.Color]::FromArgb(245, 158, 11)
+    $statusDot.add_Paint({
+        param($sender, $e)
+        $e.Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $brush = [System.Drawing.SolidBrush]::new($sender.BackColor)
+        $e.Graphics.FillEllipse($brush, 1, 1, 10, 10)
+        $brush.Dispose()
+    }.GetNewClosure())
+    $daemonLabel = New-Object System.Windows.Forms.Label
+    $daemonLabel.Location = [System.Drawing.Point]::new(38, 12)
+    $daemonLabel.Size = [System.Drawing.Size]::new(300, 24)
+    $daemonLabel.Font = [System.Drawing.Font]::new("Segoe UI", 10.5, [System.Drawing.FontStyle]::Bold)
+    $daemonLabel.ForeColor = [System.Drawing.Color]::FromArgb(241, 242, 245)
+    $daemonLabel.BackColor = [System.Drawing.Color]::Transparent
+    $daemonLabel.Text = "正在读取守护进程状态…"
+    $statusDetails = New-Object System.Windows.Forms.Label
+    $statusDetails.Location = [System.Drawing.Point]::new(38, 38)
+    $statusDetails.Size = [System.Drawing.Size]::new(302, 20)
+    $statusDetails.Font = [System.Drawing.Font]::new("Segoe UI", 8.5)
+    $statusDetails.ForeColor = [System.Drawing.Color]::FromArgb(142, 149, 163)
+    $statusDetails.BackColor = [System.Drawing.Color]::Transparent
+    $statusDetails.Text = ""
+    [void]$statusCard.Controls.Add($statusDot)
+    [void]$statusCard.Controls.Add($daemonLabel)
+    [void]$statusCard.Controls.Add($statusDetails)
+    [void]$form.Controls.Add($statusCard)
+
+    $sectionTitle = New-Object System.Windows.Forms.Label
+    $sectionTitle.Location = [System.Drawing.Point]::new(20, 216)
+    $sectionTitle.Size = [System.Drawing.Size]::new(160, 21)
+    $sectionTitle.Font = [System.Drawing.Font]::new("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $sectionTitle.ForeColor = [System.Drawing.Color]::FromArgb(241, 242, 245)
+    $sectionTitle.BackColor = [System.Drawing.Color]::Transparent
+    $sectionTitle.Text = "账号状态"
+    $accountCountLabel = New-Object System.Windows.Forms.Label
+    $accountCountLabel.Location = [System.Drawing.Point]::new(200, 217)
+    $accountCountLabel.Size = [System.Drawing.Size]::new(170, 20)
+    $accountCountLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+    $accountCountLabel.Font = [System.Drawing.Font]::new("Segoe UI", 8.5)
+    $accountCountLabel.ForeColor = [System.Drawing.Color]::FromArgb(142, 149, 163)
+    $accountCountLabel.BackColor = [System.Drawing.Color]::Transparent
+    [void]$form.Controls.Add($sectionTitle)
+    [void]$form.Controls.Add($accountCountLabel)
+
+    $accountPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $accountPanel.Location = [System.Drawing.Point]::new(16, 240)
+    $accountPanel.Size = [System.Drawing.Size]::new(358, 174)
+    $accountPanel.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+    $accountPanel.WrapContents = $false
+    $accountPanel.AutoScroll = $true
+    $accountPanel.BackColor = [System.Drawing.Color]::FromArgb(13, 15, 20)
+    $accountPanel.Padding = [System.Windows.Forms.Padding]::new(0)
+    $accountPanel.Margin = [System.Windows.Forms.Padding]::new(0)
+    [void]$form.Controls.Add($accountPanel)
+
+    $controllerCard = & $makeCard 16 426 358 58
+    $controllerTitle = New-Object System.Windows.Forms.Label
+    $controllerTitle.Location = [System.Drawing.Point]::new(14, 9)
+    $controllerTitle.Size = [System.Drawing.Size]::new(320, 17)
+    $controllerTitle.Font = [System.Drawing.Font]::new("Segoe UI", 8.5)
+    $controllerTitle.ForeColor = [System.Drawing.Color]::FromArgb(142, 149, 163)
+    $controllerTitle.BackColor = [System.Drawing.Color]::Transparent
+    $controllerTitle.Text = "当前键鼠控制者"
+    $controllerValue = New-Object System.Windows.Forms.Label
+    $controllerValue.Location = [System.Drawing.Point]::new(14, 28)
+    $controllerValue.Size = [System.Drawing.Size]::new(330, 20)
+    $controllerValue.Font = [System.Drawing.Font]::new("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $controllerValue.ForeColor = [System.Drawing.Color]::FromArgb(241, 242, 245)
+    $controllerValue.BackColor = [System.Drawing.Color]::Transparent
+    [void]$controllerCard.Controls.Add($controllerTitle)
+    [void]$controllerCard.Controls.Add($controllerValue)
+    [void]$form.Controls.Add($controllerCard)
+
+    $makeButton = {
+        param([string]$Text, [int]$X, [int]$Width, [System.Drawing.Color]$Color, [System.Drawing.Color]$TextColor)
+        $button = New-Object System.Windows.Forms.Button
+        $button.Location = [System.Drawing.Point]::new($X, 498)
+        $button.Size = [System.Drawing.Size]::new($Width, 42)
+        $button.Text = $Text
+        $button.Font = [System.Drawing.Font]::new("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+        $button.ForeColor = $TextColor
+        $button.BackColor = $Color
+        $button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+        $button.FlatAppearance.BorderSize = 0
+        $button.UseVisualStyleBackColor = $false
+        $button.Region = [System.Drawing.Region]::new((New-MuseRoundedPath 0 0 $Width 42 12))
+        return $button
+    }.GetNewClosure()
+    $primaryButton = & $makeButton "启动守护进程" 16 150 ([System.Drawing.Color]::FromArgb(99, 102, 241)) ([System.Drawing.Color]::White)
+    $menuButton = & $makeButton "数字管理菜单" 176 122 ([System.Drawing.Color]::FromArgb(35, 39, 49)) ([System.Drawing.Color]::FromArgb(220, 222, 230))
+    $logsButton = & $makeButton "日志" 308 66 ([System.Drawing.Color]::FromArgb(35, 39, 49)) ([System.Drawing.Color]::FromArgb(220, 222, 230))
+    [void]$form.Controls.Add($primaryButton)
+    [void]$form.Controls.Add($menuButton)
+    [void]$form.Controls.Add($logsButton)
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Location = [System.Drawing.Point]::new(18, 550)
+    $hint.Size = [System.Drawing.Size]::new(350, 18)
+    $hint.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $hint.Font = [System.Drawing.Font]::new("Segoe UI", 8)
+    $hint.ForeColor = [System.Drawing.Color]::FromArgb(105, 112, 126)
+    $hint.BackColor = [System.Drawing.Color]::Transparent
+    $hint.Text = "左键托盘图标打开面板  ·  右键查看快捷操作"
+    [void]$form.Controls.Add($hint)
+
+    $renderAccounts = {
+        param($Snapshot, $PairedNames)
+        $accountPanel.SuspendLayout()
+        foreach ($oldControl in @($accountPanel.Controls)) { $oldControl.Dispose() }
+        $accountPanel.Controls.Clear()
+        $displayAccounts = @()
+        if ($null -ne $Snapshot -and @($Snapshot.accounts).Count -gt 0) {
+            $displayAccounts = @($Snapshot.accounts)
+        } else {
+            foreach ($name in $PairedNames) {
+                $displayAccounts += [pscustomobject]@{
+                    name = $name; connected = $null; primary = $false; recent_commands = @()
+                }
+            }
+        }
+        if ($displayAccounts.Count -eq 0) {
+            $empty = New-Object System.Windows.Forms.Label
+            $empty.Size = [System.Drawing.Size]::new(340, 68)
+            $empty.Margin = [System.Windows.Forms.Padding]::new(8, 8, 0, 0)
+            $empty.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+            $empty.Font = [System.Drawing.Font]::new("Segoe UI", 9)
+            $empty.ForeColor = [System.Drawing.Color]::FromArgb(142, 149, 163)
+            $empty.Text = "尚未配对账号 · 可从数字管理菜单开始配对"
+            [void]$accountPanel.Controls.Add($empty)
+        }
+        foreach ($account in $displayAccounts) {
+            $accountName = [string]$account.name
+            if (-not $accountName) { $accountName = "Muse 账号" }
+            $cardWidth = [Math]::Max(300, ($accountPanel.ClientSize.Width - 20))
+            $accountCard = & $makeCard 0 0 $cardWidth 74 13
+            $accountCard.Margin = [System.Windows.Forms.Padding]::new(0, 0, 0, 8)
+            $nameLabel = New-Object System.Windows.Forms.Label
+            $nameLabel.Location = [System.Drawing.Point]::new(12, 8)
+            $nameLabel.Size = [System.Drawing.Size]::new(($cardWidth - 118), 21)
+            $nameLabel.Font = [System.Drawing.Font]::new("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+            $nameLabel.ForeColor = [System.Drawing.Color]::FromArgb(241, 242, 245)
+            $nameLabel.BackColor = [System.Drawing.Color]::Transparent
+            $nameLabel.Text = $accountName
+            $badge = New-Object System.Windows.Forms.Label
+            $badge.Location = [System.Drawing.Point]::new(($cardWidth - 88), 8)
+            $badge.Size = [System.Drawing.Size]::new(76, 20)
+            $badge.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+            $badge.Font = [System.Drawing.Font]::new("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
+            $badge.BackColor = [System.Drawing.Color]::FromArgb(56, 61, 72)
+            $badge.ForeColor = [System.Drawing.Color]::FromArgb(190, 195, 205)
+            if ($null -eq $Snapshot) {
+                $badge.Text = "状态未知"
+                $badge.BackColor = [System.Drawing.Color]::FromArgb(62, 49, 30)
+                $badge.ForeColor = [System.Drawing.Color]::FromArgb(245, 158, 11)
+            } elseif ($account.connected) {
+                $badge.Text = "在线"
+                $badge.BackColor = [System.Drawing.Color]::FromArgb(28, 67, 49)
+                $badge.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
+            } else {
+                $badge.Text = "离线"
+                $badge.BackColor = [System.Drawing.Color]::FromArgb(62, 38, 42)
+                $badge.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
+            }
+            $metaLabel = New-Object System.Windows.Forms.Label
+            $metaLabel.Location = [System.Drawing.Point]::new(12, 31)
+            $metaLabel.Size = [System.Drawing.Size]::new(($cardWidth - 24), 15)
+            $metaLabel.Font = [System.Drawing.Font]::new("Segoe UI", 8)
+            $metaLabel.ForeColor = [System.Drawing.Color]::FromArgb(167, 144, 255)
+            $metaLabel.BackColor = [System.Drawing.Color]::Transparent
+            $tags = @()
+            if ($account.primary) { $tags += "主账号" }
+            if ($Snapshot -and $Snapshot.control -and $Snapshot.control.holder -eq $accountName) { $tags += "当前控制者" }
+            if ($tags.Count -eq 0) { $tags += "Muse 设备" }
+            $metaLabel.Text = $tags -join "  ·  "
+            $recentLabel = New-Object System.Windows.Forms.Label
+            $recentLabel.Location = [System.Drawing.Point]::new(12, 51)
+            $recentLabel.Size = [System.Drawing.Size]::new(($cardWidth - 24), 16)
+            $recentLabel.Font = [System.Drawing.Font]::new("Segoe UI", 7.8)
+            $recentLabel.ForeColor = [System.Drawing.Color]::FromArgb(142, 149, 163)
+            $recentLabel.BackColor = [System.Drawing.Color]::Transparent
+            $recent = @($account.recent_commands)
+            if ($null -ne $Snapshot -and $recent.Count -gt 0) {
+                $last = $recent[0]
+                $command = [string]$last.command
+                if ($command.Length -gt 28) { $command = $command.Substring(0, 27) + "…" }
+                $outcome = if ($last.ok) { "成功" } else { "失败" }
+                $recentLabel.Text = "最近：$command  ·  $outcome  ·  $($last.duration_ms) ms"
+            } elseif ($null -eq $Snapshot) {
+                $recentLabel.Text = "最近命令：等待状态同步"
+            } else {
+                $recentLabel.Text = "最近命令：暂无"
+            }
+            [void]$accountCard.Controls.Add($nameLabel)
+            [void]$accountCard.Controls.Add($badge)
+            [void]$accountCard.Controls.Add($metaLabel)
+            [void]$accountCard.Controls.Add($recentLabel)
+            [void]$accountPanel.Controls.Add($accountCard)
+        }
+        $accountPanel.ResumeLayout()
+    }.GetNewClosure()
+
+    $lastSignature = ""
+    $refresh = {
+        $snapshot = Get-ControlSnapshot
+        $names = @(Get-PairedAccountNames)
+        $running = Test-Running
+        $task = Get-AutostartTask
+        $visibleCount = $names.Count
+        if ($null -ne $snapshot -and @($snapshot.accounts).Count -gt 0) { $visibleCount = @($snapshot.accounts).Count }
+        if ($running) {
+            $daemonLabel.Text = "守护进程运行中"
+            $statusDot.BackColor = [System.Drawing.Color]::FromArgb(34, 197, 94)
+        } else {
+            $daemonLabel.Text = "守护进程已停止"
+            $statusDot.BackColor = [System.Drawing.Color]::FromArgb(245, 158, 11)
+        }
+        $autostartText = if ($task) { "开机自启已安装" } else { "开机自启未安装" }
+        $updatedAt = if ($null -ne $snapshot -and $snapshot.updated_at) { [DateTimeOffset]::FromUnixTimeSeconds([long]$snapshot.updated_at).ToLocalTime().ToString("HH:mm:ss") } else { "" }
+        $stateText = if ($null -eq $snapshot -and $running) { "等待首个状态快照" } elseif ($null -eq $snapshot) { "状态快照不可用" } else { "更新于 $updatedAt" }
+        $statusDetails.Text = "$visibleCount 个配对账号  ·  $autostartText  ·  $stateText"
+        $accountCountLabel.Text = if ($visibleCount -eq 1) { "1 个账号" } else { "$visibleCount 个账号" }
+        if ($null -eq $snapshot) {
+            $controllerValue.Text = if ($running) { "等待首个状态快照" } else { "守护进程未运行" }
+        } elseif ($snapshot.control -and $snapshot.control.holder) {
+            $controllerValue.Text = "$($snapshot.control.holder)  ·  剩余 $($snapshot.control.left_s) 秒"
+        } else {
+            $controllerValue.Text = "暂无账号控制鼠标和键盘"
+        }
+        $statusDot.Invalidate()
+        $parts = @("snapshot=$([bool]($null -ne $snapshot))", "names=$($names -join ',')")
+        if ($snapshot) {
+            foreach ($account in @($snapshot.accounts)) {
+                $recent = @($account.recent_commands)
+                $lastCommand = if ($recent.Count -gt 0) { [string]$recent[0].command } else { "" }
+                $lastOk = if ($recent.Count -gt 0) { [string]$recent[0].ok } else { "" }
+                $lastDuration = if ($recent.Count -gt 0) { [string]$recent[0].duration_ms } else { "" }
+                $parts += "$($account.name)|$($account.connected)|$($account.primary)|$lastCommand|$lastOk|$lastDuration"
+            }
+            if ($snapshot.control) { $parts += "controller=$($snapshot.control.holder)" }
+        }
+        $signature = [string]::Join(";", [string[]]$parts)
+        if ($signature -ne $lastSignature) {
+            $lastSignature = $signature
+            & $renderAccounts $snapshot $names
+        }
+        $primaryButton.Text = if ($running) { "停止守护进程" } else { "启动守护进程" }
+    }.GetNewClosure()
+
+    $primaryButton.add_Click({ Switch-Daemon; & $refresh }.GetNewClosure())
+    $menuButton.add_Click({
+        $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" menu"
+        Start-Process powershell.exe -ArgumentList $arguments -WorkingDirectory $Here
+    }.GetNewClosure())
+    $logsButton.add_Click({ if (Test-Path $LogFile) { Start-Process notepad.exe -ArgumentList "`"$LogFile`"" } }.GetNewClosure())
+
+    $openDashboard = {
+        & $refresh
+        $screen = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
+        $area = $screen.WorkingArea
+        $form.Location = [System.Drawing.Point]::new(
+            [Math]::Max($area.Left + 8, $area.Right - $form.Width - 14),
+            [Math]::Max($area.Top + 8, $area.Bottom - $form.Height - 14))
+        if (-not $form.Visible) { $form.Show() }
+        $form.Activate()
+        $form.BringToFront()
+    }.GetNewClosure()
+    $icon.add_MouseClick({
+        param($sender, $e)
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { & $openDashboard }
+    }.GetNewClosure())
+    $form.add_Deactivate({ if ($form.Visible) { $form.Hide() } }.GetNewClosure())
+
+    $refreshTimer = New-Object System.Windows.Forms.Timer
+    $refreshTimer.Interval = 2500
+    $refreshTimer.add_Tick({ if ($form.Visible) { & $refresh } }.GetNewClosure())
+    $refreshTimer.Start()
+
+    $menu.add_Opening({
+        $menu.Items.Clear()
+        $openPanel = [System.Windows.Forms.ToolStripMenuItem]::new("打开 Muse 状态面板")
+        $openPanel.add_Click({ & $openDashboard }.GetNewClosure())
+        [void]$menu.Items.Add($openPanel)
+        [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        $snapshot = Get-ControlSnapshot
+        if ($null -eq $snapshot) {
+            $stale = [System.Windows.Forms.ToolStripMenuItem]::new("离线或状态快照已过期")
+            $stale.Enabled = $false
+            [void]$menu.Items.Add($stale)
+            foreach ($name in @(Get-PairedAccountNames)) {
+                $unknown = [System.Windows.Forms.ToolStripMenuItem]::new("$name · 状态未知")
+                $unknown.Enabled = $false
+                [void]$menu.Items.Add($unknown)
+            }
+        } else {
+            foreach ($account in @($snapshot.accounts)) {
+                $flags = @()
+                if ($account.connected) { $flags += "在线" } else { $flags += "离线" }
+                if ($account.primary) { $flags += "主账号" }
+                if ($snapshot.control -and $snapshot.control.holder -eq $account.name) { $flags += "控制中" }
+                $entry = [System.Windows.Forms.ToolStripMenuItem]::new("$($account.name) · $($flags -join ' · ')")
+                $entry.Enabled = $false
+                [void]$menu.Items.Add($entry)
+                $recent = @($account.recent_commands)
+                if ($recent.Count -gt 0) {
+                    $last = $recent[0]
+                    $outcome = if ($last.ok) { "成功" } else { "失败" }
+                    $item = [System.Windows.Forms.ToolStripMenuItem]::new("最近：$($last.command) · $outcome · $($last.duration_ms) ms")
+                    $item.Enabled = $false
+                    [void]$menu.Items.Add($item)
+                } else {
+                    $item = [System.Windows.Forms.ToolStripMenuItem]::new("最近命令：暂无")
+                    $item.Enabled = $false
+                    [void]$menu.Items.Add($item)
+                }
+            }
+            if ($snapshot.control -and $snapshot.control.holder) {
+                $controller = [System.Windows.Forms.ToolStripMenuItem]::new("鼠标键盘控制者：$($snapshot.control.holder)（$($snapshot.control.left_s) 秒）")
+                $controller.Enabled = $false
+                [void]$menu.Items.Add($controller)
+            }
+        }
+        [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        $toggle = [System.Windows.Forms.ToolStripMenuItem]::new($(if (Test-Running) { "停止守护进程" } else { "启动守护进程" }))
+        $toggle.add_Click({ Switch-Daemon }.GetNewClosure())
+        [void]$menu.Items.Add($toggle)
+        [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        $exit = [System.Windows.Forms.ToolStripMenuItem]::new("退出托盘")
+        $exit.add_Click({ $icon.Visible = $false; $form.Close() }.GetNewClosure())
+        [void]$menu.Items.Add($exit)
+    }.GetNewClosure())
+    $form.add_FormClosed({
+        $refreshTimer.Stop()
+        $refreshTimer.Dispose()
+        $icon.Visible = $false
+        $icon.Dispose()
+        $menu.Dispose()
+        $logoBitmap.Dispose()
+        if ($ownsTrayIcon) { $trayIcon.Dispose() }
+    }.GetNewClosure())
+    [System.Windows.Forms.Application]::Run($form)
+}
+
 # Two daemons with one identity fight over the session: stop any running one.
 function Stop-Daemons {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Get-Daemons | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
-# 菜单 7：在跑就停，没跑就在后台开（装了自启就按自启的权限开）。
-function Switch-Daemon {
+function Start-Daemon {
     $task = Get-AutostartTask
     $elevated = $task -and $task.Principal.RunLevel -eq "Highest"
-    if ($elevated -and -not (Request-Admin "7")) { exit }
     if (Test-Running) {
-        Stop-Daemons
-        Start-Sleep -Seconds 1
-        if (Test-Running) { Write-Host "没停掉，试试以管理员打开菜单再选 7。" -ForegroundColor Red }
-        else { Write-Host "已停止。" -ForegroundColor Green }
+        Write-Host "守护进程已经在运行。" -ForegroundColor Yellow
         return
     }
+    if ($elevated -and -not (Request-Admin "daemon-start" -Hidden)) { return }
     if (-not (Install-Deps)) { return }
     if ($task) {
         Start-ScheduledTask -TaskName $TaskName
@@ -77,7 +551,31 @@ function Switch-Daemon {
         Start-Process $pythonw -WorkingDirectory $Here -WindowStyle Hidden -ArgumentList @(
             "`"$(Join-Path $Here "windaemon.py")`"", "--no-token-prompt")
     }
-    Write-Host "已在后台启动，几秒后上线。再选 7 停止，选 8 看日志。" -ForegroundColor Green
+    Write-Host "已在后台启动，几秒后上线。" -ForegroundColor Green
+}
+
+function Stop-Daemon {
+    if (-not (Test-Running)) {
+        Write-Host "守护进程当前未运行。" -ForegroundColor Yellow
+        return
+    }
+    $task = Get-AutostartTask
+    if ($task -and $task.Principal.RunLevel -eq "Highest" -and -not (Test-Admin)) {
+        if (-not (Request-Admin "daemon-stop" -Hidden)) { return }
+    }
+    Stop-Daemons
+    Start-Sleep -Seconds 1
+    if (Test-Running -and -not (Test-Admin)) {
+        [void](Request-Admin "daemon-stop" -Hidden)
+        return
+    }
+    if (Test-Running) { Write-Host "守护进程仍在运行；可能需要管理员权限。" -ForegroundColor Red }
+    else { Write-Host "守护进程已停止。" -ForegroundColor Green }
+}
+
+# Menu 7 keeps its legacy toggle behavior, while the GUI calls explicit start/stop actions.
+function Switch-Daemon {
+    if (Test-Running) { Stop-Daemon } else { Start-Daemon }
 }
 
 $OcrPackages = @("winrt-runtime", "winrt-Windows.Media.Ocr", "winrt-Windows.Globalization",
@@ -119,7 +617,7 @@ function Invoke-Autostart([switch]$Admin) {
 
 # 远程桌面（RDP）会话一断开，桌面就不再绘制：截图全黑、输入无效。
 # tscon 把当前会话转给本机控制台：远程窗口断开，桌面继续运行。需要管理员。
-function Connect-Console {
+function Connect-Console([switch]$Confirmed) {
     $sid = (Get-Process -Id $PID).SessionId
     $name = [string]$env:SESSIONNAME
     if ($name -like "Console*") {
@@ -130,7 +628,7 @@ function Connect-Console {
     Write-Host "这会断开你的远程桌面窗口，但桌面继续运行，Muse 仍能截图和操作。"
     Write-Host "之后要再看桌面，重新用远程桌面连上即可（会要求输入密码）。"
     Write-Host "注意：转到控制台后分辨率可能变成显卡默认值。"
-    if ((Read-Host "确定要断开吗？输入 y 回车").Trim() -ne "y") { Write-Host "已取消。"; return }
+    if (-not $Confirmed -and (Read-Host "确定要断开吗？输入 y 回车").Trim() -ne "y") { Write-Host "已取消。"; return }
     $tscon = Join-Path $env:SystemRoot "System32\tscon.exe"
     if (-not (Test-Path $tscon)) {
         Write-Host "这台电脑没有 tscon（家庭版没有远程桌面主机功能）。" -ForegroundColor Red
@@ -186,15 +684,21 @@ function Invoke-Item([string]$Number) {
         }
         { $_ -in "2", "3" } {
             if ($Number -eq "3" -and -not (Request-Admin "3")) { exit }
+            if (Test-Running) { Write-Host "守护进程已经在运行；为避免冲突，不会再启动一个实例。" -ForegroundColor Yellow; return }
             if (-not (Install-Deps)) { return }
-            Stop-Daemons
             Write-Host "启动中，看到 registered with the Muse 即在线。Ctrl+C 停止。"
-            python windaemon.py
+            python windaemon.py --no-token-prompt
         }
         "4" { Invoke-Autostart }
-        "5" { if (Request-Admin "5") { Invoke-Autostart -Admin } else { exit } }
+        "5" { if (Request-Admin "5" -Hidden) { Invoke-Autostart -Admin } else { exit } }
         "6" { & (Join-Path $Here "uninstall-autostart.ps1") }
         "7" { Switch-Daemon }
+        "daemon-start" { Start-Daemon }
+        "daemon-stop" { Stop-Daemon }
+        "rdp-confirmed" {
+            if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console -Confirmed; return }
+            if (Request-Admin "rdp-confirmed" -Hidden) { Connect-Console -Confirmed } else { exit }
+        }
         "8" {
             if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 -Encoding UTF8 }
             else { Write-Host "还没有日志（守护进程运行后才有）：$LogFile" }
@@ -251,9 +755,24 @@ function Invoke-Item([string]$Number) {
     }
 }
 
+if ($Item -eq "tray") { Start-Tray; exit }
+if ($Item -eq "menu") { $Item = "" }
+
 if ($Item) {
+    $interactiveItems = @("1", "8", "9", "11", "12", "13")
+    $headlessItems = @("4", "5", "6", "7", "10", "daemon-start", "daemon-stop", "rdp-confirmed")
+    $transcriptStarted = $false
+    if ($Item -in $headlessItems) {
+        New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+        $actionLog = Join-Path $StateDir "gui-actions.log"
+        if ((Test-Path $actionLog) -and (Get-Item $actionLog).Length -gt 2097152) {
+            Move-Item -LiteralPath $actionLog -Destination ($actionLog + ".old") -Force
+        }
+        try { Start-Transcript -Path $actionLog -Append -Force | Out-Null; $transcriptStarted = $true } catch {}
+    }
     Invoke-Item $Item
-    Read-Host "`n按回车关闭" | Out-Null
+    if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
+    if ($Item -in $interactiveItems) { Read-Host "`n按回车关闭" | Out-Null }
     exit
 }
 
