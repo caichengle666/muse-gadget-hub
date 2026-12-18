@@ -14,6 +14,8 @@ class FakeBridge:
         self.answers = answers or {}
 
     def __call__(self, op, args):
+        if op == "windows" and "windows" not in self.answers:
+            return {"windows": []}         # input.* guard lookups: not part of what these check
         self.calls.append((op, args))
         answer = self.answers.get(op, {"done": True})
         return answer(args) if callable(answer) else answer

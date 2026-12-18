@@ -335,3 +335,25 @@ def test_session_bus_falls_back_to_run_user(tmp_path, monkeypatch):
     import os
     assert os.environ["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={bus}"
     assert os.environ["XDG_RUNTIME_DIR"] == str(bus.parent)
+
+
+def test_atspi_tree_says_where_it_stopped_and_continues_by_ref(monkeypatch):
+    desktop = fake_tree()
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
+    tree = xatspi.tree({"window": "Main", "depth": 5, "limit": 1, "include_offscreen": True})
+    under = tree["not_read"]["under"][0]
+    assert under["name"] == "Main window" and under["children_not_read"] == 1 and "ref=" in tree["hint"]
+    again = xatspi.tree({"ref": under["ref"], "depth": 5, "include_offscreen": True})
+    assert again["element"]["children"][0]["name"] == "Save" and not again["more"]
+
+
+def test_atspi_find_nothing_says_why(monkeypatch):
+    from musegadget import xwindows
+    desktop = fake_tree()
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
+    front = {"title": "Telegram", "exe": "telegram-desktop", "foreground": True}
+    monkeypatch.setattr(xwindows, "windows", lambda p: {"windows": [front]})
+    out = xatspi.find({"name": "发送"})
+    assert out["reason"] == "no_tree" and "Telegram" in out["hint"]
+    out = xatspi.find({"window": "Main", "name": "发送"})
+    assert out["reason"] == "no_tree" and out["elements"] == [] and out["element_count"] == 1

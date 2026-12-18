@@ -1353,7 +1353,7 @@ def _why_nothing(params: dict) -> dict:
         info.update(reason="no_tree", hint=f"{name}: {why}; use screen.ocr find=... instead")
         return info
     count = count_elements(root)
-    info["elements"] = count if count < COUNT_CAP else f"{COUNT_CAP}+"
+    info["element_count"] = count if count < COUNT_CAP else f"{COUNT_CAP}+"
     if count <= THIN_TREE:
         info.update(reason="no_tree", hint=(
             f"{name} exposes only {count} accessibility elements: it draws its own UI "

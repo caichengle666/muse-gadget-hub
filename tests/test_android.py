@@ -17,6 +17,8 @@ class FakeBridge:
         self.answers = answers or {}
 
     def __call__(self, op, args):
+        if op == "windows" and "windows" not in self.answers:
+            return {"windows": []}         # input.* guard lookups: not part of what these check
         self.calls.append((op, args))
         answer = self.answers.get(op, {"ok": True})
         return answer(args) if callable(answer) else answer
@@ -169,7 +171,9 @@ def test_capture_area_and_save(bridge, tmp_path):
     assert bridge.calls[-1][1].get("grid") is None
 
 
-def test_capture_grid_uses_phone_density(bridge):
+def test_capture_grid_uses_phone_density(bridge, monkeypatch, tmp_path):
+    from musegadget import screen
+    monkeypatch.setattr(screen, "capture_path", lambda: str(tmp_path / "c.jpg"))
     bridge.answers["info"] = {"screen": {"width": 1080, "height": 2400, "density_dpi": 440}}
     bridge.answers["screenshot"] = lambda args: {"data_b64": "", "scale": 1.0}
     out = droidcmds.capture({})
@@ -178,6 +182,8 @@ def test_capture_grid_uses_phone_density(bridge):
     droidcmds.capture({"x": 900, "y": 0, "width": 500, "height": 300})
     assert bridge.calls[-1][1]["grid"]["cols"] * bridge.calls[-1][1]["grid"]["cell"] >= 180
     assert "grid" not in droidcmds.capture({"grid": False})
+    assert out["saved"].endswith("c.jpg") and "data_b64" not in out     # saved by default
+    assert "data_b64" in droidcmds.capture({"inline": True})
 
 
 def test_app_and_clipboard_checks(bridge):

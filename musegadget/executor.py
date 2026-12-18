@@ -131,10 +131,8 @@ WINDOWS_SPECS = {
     },
     "screen.capture": {
         "description": (
-            "Screenshot of the desktop, a monitor, a window or an area. By default the "
-            "JPEG is saved on the PC and only its path (saved), size and grid come back; "
-            "inline=true returns the picture itself as base64 (capped to fit one control "
-            "message), or file.read image=true shows a saved one later. Returns width/height, scale "
+            "Screenshot of the desktop, a monitor, a window or an area. " + screen.SAVED_DOC +
+            "Returns width/height, scale "
             "(image px per screen px), origin and source_width/source_height; pass "
             "scale+origin to input.mouse to click image coordinates."
         ),
@@ -149,9 +147,7 @@ WINDOWS_SPECS = {
             "max_width": {"type": "integer", "description": "Max image width. Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "save_path": {"type": "string", "description": "Save the JPEG on the PC at this absolute path and return the path instead of the image."},
-            "inline": {"type": "boolean", "description": (
-                "true: return the picture as data_b64. Default false: save it in the state dir's "
-                "captures folder (the newest 20 are kept) and return saved (its path), size and grid.")},
+            "inline": screen.INLINE_SPEC,
             "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
             "grid": grid.SPEC,
             "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},

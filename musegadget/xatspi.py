@@ -50,10 +50,12 @@ SPECS = {
             "depth": {"type": "integer", "description": "Tree depth. Default 4, max 30."},
             "limit": {"type": "integer", "description": "Max elements. Default 300, max 1000."},
             "include_offscreen": {"type": "boolean", "description": "Include elements not currently showing."},
+            "ref": {"type": "integer", "description": "Read under this element (from ui.tree's not_read or ui.find) instead of the window."},
         },
     },
     "ui.find": {
-        "description": "Find Linux UI elements by AT-SPI name/role and return refs, bounds, state and exposed text.",
+        "description": ("Find Linux UI elements by AT-SPI name/role and return refs, bounds, state and exposed text. "
+                        "No match: reason no_tree (the window has no AT-SPI tree: use screen.capture) or not_found, with a hint."),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Window title substring; defaults to foreground."},
@@ -323,10 +325,15 @@ def _matches(params: dict, max_results: int):
 @_serialized
 def tree(params: dict) -> dict:
     pyatspi, desktop = _api()
-    root, root_path = _window_root(params, pyatspi, desktop)
+    if params.get("ref") is not None:
+        root, root_path = _resolve_ref(params["ref"], pyatspi, desktop)
+    else:
+        root, root_path = _window_root(params, pyatspi, desktop)
     max_depth = _int(params.get("depth"), "depth", 0, MAX_DEPTH, 4)
     limit = _int(params.get("limit"), "limit", 1, MAX_TREE_NODES, 300)
     count, more = 0, False
+    cuts: list = []             # (entry, children not read) where the limit stopped it
+    at_depth = [0]
 
     def build(node, path, depth):
         nonlocal count, more
@@ -336,28 +343,91 @@ def tree(params: dict) -> dict:
         out["ref"] = refs.TABLE.add_element(props, 0, props["role"])
         children = []
         if depth < max_depth:
-            for index, child in _children(node):
+            kids = _children(node)
+            for done, (index, child) in enumerate(kids):
                 if count >= limit:
                     more = True
+                    cuts.append((out, len(kids) - done))
                     break
                 child_props = _props(child, pyatspi, path + (index,))
                 if child_props["offscreen"] and not params.get("include_offscreen"):
                     continue
                 children.append(build(child, path + (index,), depth + 1))
+        elif depth == max_depth:
+            at_depth[0] += 1
         if children:
             out["children"] = children
         return out
 
     entry = build(root, root_path, 0)
-    return {"element": entry, "more": more, "backend": "atspi"}
+    result = {"element": entry, "more": more, "node_count": count, "backend": "atspi"}
+    if more:
+        # Same shape as Windows ui.tree: where it stopped, and how to go on.
+        result["not_read"] = {
+            "at_least": sum(n for _, n in cuts),
+            "under": [{"ref": e.get("ref"), "name": e.get("name", ""), "role": e.get("role", ""),
+                       "children_not_read": n} for e, n in cuts[:10]],
+        }
+        result["hint"] = (f"stopped at limit={limit} nodes: continue under one of not_read.under "
+                          "with ui.tree ref=..., lower depth, or raise limit "
+                          f"(max {MAX_TREE_NODES}); ui.find searches every depth")
+    elif at_depth[0] and max_depth < MAX_DEPTH:
+        result["depth_reached"] = (f"{at_depth[0]} elements sit at depth {max_depth}; any children "
+                                   "they have were not read (raise depth, or ui.tree ref=... on one)")
+    return result
 
 
 @_serialized
 def find(params: dict) -> dict:
     limit = _int(params.get("limit"), "limit", 1, MAX_FIND, 20)
     pyatspi, found, more = _matches(params, limit)
-    return {"elements": [_entry(node, pyatspi, path) for node, path, _props_ in found],
-            "more": more, "backend": "atspi"}
+    out = {"elements": [_entry(node, pyatspi, path) for node, path, _props_ in found],
+           "more": more, "backend": "atspi"}
+    if not found:
+        out.update(_why_nothing(params, pyatspi))
+    return out
+
+
+THIN_TREE = 3           # a window with this few elements has no real accessibility tree
+COUNT_CAP = 40
+NO_TREE_FIX = ("it draws its own UI or runs without accessibility (Qt: "
+               "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1, Electron/Chrome: --force-renderer-accessibility); "
+               "use screen.capture and click by coordinates instead")
+
+
+def _why_nothing(params: dict, pyatspi) -> dict:
+    """When ui.find matched nothing: was it not there, or does the window have no
+    accessibility tree to search? Same reason/hint as on Windows."""
+    try:
+        _pyatspi, desktop = _api()
+        root, root_path = _window_root(params, pyatspi, desktop)
+    except Exception:
+        return {}
+    front = None
+    if not params.get("window"):
+        try:
+            from musegadget import xwindows
+            front = next((w for w in xwindows.windows({})["windows"] if w.get("foreground")), None)
+        except Exception:
+            front = None
+    info: dict = {}
+    if front:
+        info["window"] = {"title": front["title"], "exe": front.get("exe", "")}
+        title = front["title"].strip().lower()
+        if title and title not in _name(root).lower():
+            # No AT-SPI frame carries the front window's title: it has no tree here.
+            info.update(reason="no_tree", hint=f"{front['title']!r} exposes no AT-SPI tree: {NO_TREE_FIX}")
+            return info
+    count = sum(1 for _ in _walk(root, root_path, MAX_DEPTH, COUNT_CAP + 1)) - 1
+    info["element_count"] = count if count < COUNT_CAP else f"{COUNT_CAP}+"
+    label = repr(_name(root) or "the window")
+    if count <= THIN_TREE:
+        info.update(reason="no_tree", hint=f"{label} exposes only {count} accessibility elements: {NO_TREE_FIX}")
+    else:
+        info.update(reason="not_found", hint=(
+            f"{label} has an accessibility tree but nothing matched: name is a substring "
+            "match, so check the spelling, look with ui.tree, or add include_offscreen=true"))
+    return info
 
 
 def _resolve_ref(value, pyatspi, desktop):

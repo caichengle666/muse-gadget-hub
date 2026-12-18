@@ -362,7 +362,8 @@ def keyboard(params: dict) -> dict:
 
 def _switches_windows(combo: str) -> bool:
     keys = {k.strip().lower() for k in str(combo).split("+")}
-    return bool(keys & {"win", "lwin", "rwin", "windows", "meta", "super"}) or {"alt", "tab"} <= keys
+    from musegadget import focusguard
+    return focusguard.switches_windows(combo)
 
 
 def cursor(params: dict) -> dict:

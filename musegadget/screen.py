@@ -305,6 +305,32 @@ def _grab_background(params: dict):
 
 
 KEEP_CAPTURES = 20
+# Shared by every platform's screen.capture (Windows, Linux desktop, Android).
+SAVED_DOC = ("By default the JPEG is saved on the device and only its path (saved), bytes, "
+             "size and grid come back; inline=true returns the picture itself as base64 "
+             "(capped to fit one control message), or file.read image=true shows a saved one later. ")
+INLINE_SPEC = {"type": "boolean", "description": (
+    "true: return the picture as data_b64. Default false: save it in the state dir's "
+    "captures folder (the newest 20 are kept) and return saved (its path), size and grid.")}
+
+
+def auto_saves(params: dict) -> bool:
+    return params.get("inline") is not True and not params.get("save_path")
+
+
+def with_grid_default(params: dict) -> dict:
+    """A saved capture keeps its grid unless turned off (save_path alone turns it off)."""
+    return {**params, "grid": params.get("grid", True)} if auto_saves(params) else params
+
+
+def deliver(result: dict, jpeg: bytes, params: dict) -> dict:
+    """Put the JPEG in the result: saved on the device (default) or as data_b64."""
+    if params.get("save_path") or auto_saves(params):
+        result["saved"] = save_jpeg(params.get("save_path") or capture_path(), jpeg)
+        result["bytes"] = len(jpeg)
+    else:
+        result["data_b64"] = base64.b64encode(jpeg).decode("ascii")
+    return result
 
 
 def capture_path(folder=None, now=None, keep: int = KEEP_CAPTURES) -> str:
@@ -324,11 +350,7 @@ def capture_path(folder=None, now=None, keep: int = KEEP_CAPTURES) -> str:
 
 
 def capture(params: dict) -> dict:
-    auto_save = params.get("inline") is not True and not params.get("save_path")
-    if auto_save:
-        # Not the picture itself: saved on the PC, its path and size come back
-        # (file.read image=true shows it later). The grid stays on unless turned off.
-        params = {**params, "grid": params.get("grid", True)}
+    params = with_grid_default(params)
     _monitor, max_width, quality, max_bytes = clamp_params(params)
     image, rect, backend, monitor = grab_image(params)
     legend, marks_note = None, ""
@@ -367,12 +389,7 @@ def capture(params: dict) -> dict:
         result["grid"] = grid.legend(plan, scale)
     if marks_note:
         result["note"] = "; ".join(filter(None, [result.get("note"), marks_note]))
-    if params.get("save_path") or auto_save:
-        result["saved"] = save_jpeg(params.get("save_path") or capture_path(), jpeg)
-        result["bytes"] = len(jpeg)
-    else:
-        result["data_b64"] = base64.b64encode(jpeg).decode("ascii")
-    return result
+    return deliver(result, jpeg, params)
 
 
 def save_jpeg(path, jpeg: bytes) -> str:

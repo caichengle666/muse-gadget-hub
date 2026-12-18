@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import time
 
-from musegadget import droid, grid, raw_input, screen
+from musegadget import droid, focusguard, grid, raw_input, screen
 from musegadget.droid import DroidError
 
 MAX_NODES = 2000
@@ -64,7 +64,8 @@ SPECS = {
         },
     },
     "ui.find": {
-        "description": "Nodes matching text/desc/id/class in every window (or one), with refs.",
+        "description": ("Nodes matching text/desc/id/class in every window (or one), with refs. "
+                        "No match: reason no_tree (the app draws its own UI) or not_found, with a hint."),
         "required": {},
         "optional": {**_MATCH, "max": {"type": "integer", "description": f"Default {DEFAULT_FIND}."}},
     },
@@ -90,8 +91,8 @@ SPECS = {
     },
     "screen.capture": {
         "description": (
-            "Screenshot as base64 JPEG (Android 11+): the screen or an area. Returns "
-            "width/height, scale (image px per screen px) and origin; pass scale+origin "
+            "Screenshot (Android 11+) of the screen or an area. " + screen.SAVED_DOC +
+            "Returns width/height, scale (image px per screen px) and origin; pass scale+origin "
             "to input.touch to tap image coordinates. Secure screens come out black."
         ),
         "required": {},
@@ -104,6 +105,7 @@ SPECS = {
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "grid": grid.SPEC,
             "save_path": {"type": "string", "description": "Save the JPEG on the phone at this absolute path and return the path instead."},
+            "inline": screen.INLINE_SPEC,
         },
     },
     "input.touch": {
@@ -121,6 +123,11 @@ SPECS = {
             "end_y": {"type": "number", "description": "swipe/drag end Y."},
             "duration_ms": {"type": "integer", "description": "Gesture length. Defaults: tap 50, long 800, swipe 300, drag 1500."},
             **_SCALE,
+            "window": {"type": "string", "description": "Touch only if this app (package or title) is at the point."},
+            "check_foreground": {"type": "boolean", "description": (
+                "Default true, like input.keyboard: refuse a touch whose point is not on the app last "
+                "touched or typed into (another app's window or a system dialog came over it). "
+                "window=... touches another app on purpose; false touches anyway.")},
         },
     },
     "input.keyboard": {
@@ -132,6 +139,10 @@ SPECS = {
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
             "keys": {"type": "string", "description": "Key name."},
+            "window": {"type": "string", "description": "Type only if this app (package or title) is in front."},
+            "check_foreground": {"type": "boolean", "description": (
+                "Default true: refuse typing when the app in front is not the one last touched or "
+                "typed into; back/home/recents switch on purpose. false: type anyway.")},
         },
     },
     "app.list": {
@@ -191,7 +202,39 @@ def tree(params: dict) -> dict:
 
 
 def find(params: dict) -> dict:
-    return droid.call("find", max=_int(params, "max", DEFAULT_FIND, 1, MAX_NODES), **_match(params))
+    out = droid.call("find", max=_int(params, "max", DEFAULT_FIND, 1, MAX_NODES), **_match(params))
+    if isinstance(out, dict) and not out.get("nodes"):
+        try:
+            out.update(_why_nothing())
+        except DroidError:
+            pass
+    return out
+
+
+THIN_TREE = 3
+COUNT_CAP = 40
+
+
+def _why_nothing() -> dict:
+    """When ui.find matched nothing: not there, or the app in front has no accessibility
+    tree to search (a game, a Flutter or WebGL view)? Same reason/hint as the desktops."""
+    front = _front(guard_windows())
+    if not front:
+        return {}
+    info = {"window": {"title": front["title"], "exe": front["exe"]}}
+    tree = droid.call("tree", window=front["id"], max_nodes=COUNT_CAP, all=True)
+    count = int(tree.get("count") or len(tree.get("nodes") or []))
+    info["element_count"] = count if count < COUNT_CAP else f"{COUNT_CAP}+"
+    label = repr(front["title"])
+    if count <= THIN_TREE:
+        info.update(reason="no_tree", hint=(
+            f"{label} exposes only {count} accessibility nodes: it draws its own UI (a game, "
+            "Flutter, a canvas); use screen.capture and input.touch by coordinates instead"))
+    else:
+        info.update(reason="not_found", hint=(
+            f"{label} has an accessibility tree but nothing matched: text is a substring "
+            "match, so check the spelling, look with ui.tree, or scroll and try again"))
+    return info
 
 
 def act(params: dict) -> dict:
@@ -224,6 +267,7 @@ def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
 
 
 def capture(params: dict) -> dict:
+    params = screen.with_grid_default(params)
     try:
         _monitor, max_width, quality, max_bytes = screen.clamp_params(params)
     except screen.ScreenError as exc:
@@ -240,10 +284,10 @@ def capture(params: dict) -> dict:
                       max_bytes=max_bytes, area=area, grid=plan)
     if plan is not None:
         shot["grid"] = grid.legend(plan, shot["scale"])
-    if params.get("save_path"):
-        jpeg = base64.b64decode(shot.pop("data_b64"))
+    if params.get("inline") is not True:
+        jpeg = base64.b64decode(shot.pop("data_b64", "") or "")
         try:
-            shot["saved"] = screen.save_jpeg(params["save_path"], jpeg)
+            screen.deliver(shot, jpeg, params)
         except (screen.ScreenError, OSError) as exc:
             raise DroidError(str(exc)) from None
     return shot
@@ -277,6 +321,69 @@ def _point(params: dict, prefix: str = "") -> tuple[int, int] | None:
         raise DroidError(str(exc)) from None
 
 
+TARGET = focusguard.Target()        # the app being worked on (input.* checks it)
+_PASS_THROUGH = ("keyboard", "overlay", "magnifier", "divider")   # never stop a touch on these
+
+
+def guard_windows() -> list[dict]:
+    """The phone's windows, front-most first, as focusguard compares them (an app's
+    windows share its package, so a dialog of the app counts as the app)."""
+    out = []
+    for w in droid.call("windows").get("windows") or []:
+        bounds = list(w.get("bounds") or [0, 0, 0, 0]) + [0, 0, 0, 0]
+        package = w.get("package") or ""
+        out.append({"id": w.get("id"), "title": w.get("title") or package, "exe": package,
+                    "owner": package or w.get("id"), "type": w.get("type"),
+                    "layer": w.get("layer") or 0, "active": bool(w.get("active")),
+                    "rect": {"left": bounds[0], "top": bounds[1],
+                             "right": bounds[2], "bottom": bounds[3]}})
+    out.sort(key=lambda w: -w["layer"])
+    return out
+
+
+def _front(windows: list[dict]) -> dict | None:
+    return next((w for w in windows if w["active"] and w["type"] == "app"), None) \
+        or next((w for w in windows if w["type"] == "app"), None)
+
+
+def _named(windows: list[dict], window) -> dict:
+    needle = str(window).strip().lower()
+    for w in windows:
+        if w["type"] != "keyboard" and (needle in str(w["exe"]).lower()
+                                        or needle in str(w["title"]).lower()):
+            return w
+    raise DroidError(f"no window of an app like {window!r}; ui.windows lists them")
+
+
+def _target(windows: list[dict]) -> dict:
+    owner = TARGET.get().get("owner")
+    return next((w for w in windows if w["owner"] == owner), {}) if owner else {}
+
+
+def check_touch(x: int, y: int, window=None) -> dict | None:
+    """focusguard's click rule on the phone; the window under the point."""
+    windows = guard_windows()
+    under = focusguard.window_at(windows, x, y)
+    if under and under["type"] in _PASS_THROUGH:
+        return under
+    if window:
+        why = focusguard.wrong_window(x, y, under, _named(windows, window))
+    else:
+        why = focusguard.click_refusal(x, y, under, _target(windows), _front(windows), verb="touch")
+    if why:
+        raise DroidError(f"nothing touched: {why}")
+    return under
+
+
+def _remember_at(x: int, y: int) -> None:
+    try:
+        under = focusguard.window_at(guard_windows(), x, y)
+    except DroidError:
+        return
+    if under and under["type"] == "app":
+        TARGET.remember(under)
+
+
 def touch(params: dict) -> dict:
     action = params.get("action") or "tap"
     if action not in _TOUCH:
@@ -307,14 +414,43 @@ def touch(params: dict) -> dict:
         strokes = [{"points": [start], "start_ms": 0, "duration_ms": duration}]
     for stroke in strokes:
         stroke["points"] = [[int(x), int(y)] for x, y in stroke["points"]]
+    seen = {}
+    if params.get("check_foreground", True) is not False or params.get("window"):
+        under = check_touch(start[0], start[1], params.get("window"))
+        if under:
+            seen["window"] = {"title": under["title"], "exe": under["exe"]}
     answer = droid.call("gesture", strokes=strokes)
-    return {"action": action, "x": start[0], "y": start[1], **answer}
+    if action in ("tap", "double", "long"):
+        _remember_at(*start)
+    return {"action": action, "x": start[0], "y": start[1], **seen, **answer}
+
+
+def check_typing(window=None) -> dict | None:
+    """focusguard's typing rule on the phone; the app in front."""
+    windows = guard_windows()
+    front = _front(windows)
+    if window:
+        wanted = _named(windows, window)
+        if not focusguard.same_window(front, wanted):
+            raise DroidError(f"nothing typed: {wanted['title']!r} is not in front "
+                             f"({focusguard.name(front)} is)")
+        TARGET.remember(wanted)
+        return front
+    why = focusguard.typing_refusal(front, _target(windows))
+    if why:
+        raise DroidError(f"nothing typed: {why}")
+    return front
 
 
 def keyboard(params: dict) -> dict:
     text, key = params.get("text"), params.get("keys")
     if (text is None) == (key is None):
         raise DroidError("give text or keys")
+    switching = key is not None and focusguard.switches_windows(key, phone=True)
+    if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
+        check_typing(params.get("window"))
+    if switching:
+        TARGET.clear()          # the next touch or typing picks the new app
     if text is not None:
         if not isinstance(text, str):
             raise DroidError("text must be a string")
@@ -332,6 +468,7 @@ def app_list(params: dict) -> dict:
 def app_start(params: dict) -> dict:
     if not any(params.get(k) for k in ("package", "name", "uri")):
         raise DroidError("give package, name or uri")
+    TARGET.clear()              # the started app becomes the target at the next input
     return droid.call("launch", package=params.get("package") or None,
                       name=params.get("name") or None, uri=params.get("uri") or None)
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 
-from musegadget import xsession
+from musegadget import focusguard, xsession, xwindows
 from musegadget.raw_input import CLICKS, MAX_CLICKS, MAX_SCROLL_NOTCHES, to_screen_point
 from musegadget.xsession import XError
 
@@ -42,14 +42,25 @@ SPECS = {
             "scale": {"type": "number", "description": "screen.capture scale, if x/y are image pixels."},
             "origin_x": {"type": "integer", "description": "screen.capture origin.x."},
             "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
+            "window": {"type": "string", "description": "Click only if this window (title or id) is at the point."},
+            "check_foreground": {"type": "boolean", "description": (
+                "Default true, like input.keyboard: refuse a click whose point is not on the window "
+                "last focused or clicked into (or its own dialogs). window=... clicks another window "
+                "on purpose; false clicks anyway.")},
         },
     },
     "input.keyboard": {
-        "description": "Keyboard on the X desktop to the focused window: type text (any language), or press a key combo such as ctrl+s, alt+f4, super, enter.",
+        "description": (
+            "Keyboard on the X desktop to the focused window: type text (any language), or press "
+            "a key combo such as ctrl+s, alt+f4, super, enter. Refused (nothing typed) when the "
+            "window in front is not the one last focused or clicked into; super and alt+tab "
+            "switch on purpose and make the new front window the target."),
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
             "keys": {"type": "string", "description": "Key combo, +-separated."},
+            "window": {"type": "string", "description": "Type only if this window (title or id) is in front."},
+            "check_foreground": {"type": "boolean", "description": "Default true. false: type anyway."},
         },
     },
 }
@@ -206,9 +217,18 @@ def keyboard(params: dict) -> dict:
     if text and len(text) > MAX_TEXT_CHARS:
         raise XError(f"text too long (max {MAX_TEXT_CHARS} chars)")
     keysyms = parse_combo(combo) if combo else []
+    guard = {}
+    switching = bool(combo) and not text and focusguard.switches_windows(combo)
+    if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
+        try:
+            front = xwindows.check_typing(params.get("window"))
+        except XError as exc:
+            raise XError(f"nothing typed: {exc}") from None
+        if front:
+            guard["foreground"] = {"title": front["title"], "exe": front.get("exe", "")}
 
     def go(d):
-        result = {}
+        result = dict(guard)
         released = release_modifiers(d)
         if released:
             result["released_modifiers"] = released
@@ -226,7 +246,15 @@ def keyboard(params: dict) -> dict:
             kb.restore()
         return result
 
-    return xsession.run(go)
+    result = xsession.run(go)
+    if switching:
+        time.sleep(0.4)
+        front = xwindows.remember_front()
+        if front:
+            result["foreground"] = {"title": front["title"], "exe": front.get("exe", "")}
+            result["note"] = ("the window now in front is the new typing target; "
+                              "check foreground before typing")
+    return result
 
 
 # --- mouse --------------------------------------------------------------------
@@ -317,6 +345,15 @@ def mouse(params: dict) -> dict:
     button = {"right": 3, "middle": 2}.get(action, _BUTTONS[name])
     clicks = 2 if action == "double" else max(1, min(int(params.get("clicks") or 1), MAX_CLICKS))
     dx, dy = int(params.get("dx") or 0), int(params.get("dy") or 0)
+    seen = {}
+    guarded = action in CLICKS + ("drag", "down") and x is not None
+    if guarded and (params.get("check_foreground", True) is not False or params.get("window")):
+        try:
+            under = xwindows.check_click(x, y, params.get("window"))
+        except XError as exc:
+            raise XError(f"nothing clicked: {exc}") from None
+        if under:
+            seen["window"] = {"title": under["title"], "exe": under.get("exe", "")}
 
     def go(d):
         released = release_modifiers(d) if action in CLICKS + ("drag", "down") else []
@@ -341,7 +378,7 @@ def mouse(params: dict) -> dict:
                     for _ in range(notches):
                         _button(d, wheel, True)
                         _button(d, wheel, False)
-        result = {"action": action, "x": x, "y": y}
+        result = {"action": action, "x": x, "y": y, **seen}
         if released:
             result["released_modifiers"] = released
         if end_x is not None:
@@ -350,7 +387,10 @@ def mouse(params: dict) -> dict:
         result["screen"] = _screen(d)
         return result
 
-    return xsession.run(go)
+    result = xsession.run(go)
+    if action in CLICKS + ("down",) and x is not None:
+        xwindows.remember_at(x, y)
+    return result
 
 
 OPERATIONS = {"input.mouse": mouse, "input.keyboard": keyboard}

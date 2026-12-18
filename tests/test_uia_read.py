@@ -352,4 +352,4 @@ def test_find_nothing_says_whether_the_window_has_a_tree(monkeypatch, table):
     assert out["window"]["exe"] == "Telegram.exe"
     root.children = [El(f"项{i}", (9, 10 + i)) for i in range(8)]
     out = uia.ui_find({"name": "发送"})
-    assert out["reason"] == "not_found" and out["elements"] == 8
+    assert out["reason"] == "not_found" and out["element_count"] == 8

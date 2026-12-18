@@ -7,8 +7,10 @@ from __future__ import annotations
 import os
 import time
 
-from musegadget import xsession
+from musegadget import focusguard, xsession
 from musegadget.xsession import XError
+
+TARGET = focusguard.Target()     # the window being worked on (input.* checks it)
 
 ACTIONS = ("focus", "minimize", "maximize", "restore", "close", "move", "topmost", "untopmost")
 
@@ -227,6 +229,108 @@ def windows(params: dict) -> dict:
     return {"windows": xsession.run(_list)}
 
 
+def _owner(d, window) -> int:
+    """The window a dialog/popup is transient for, followed to the top (itself if none)."""
+    current, seen = window, set()
+    while len(seen) < 8:
+        seen.add(int(current.id))
+        try:
+            parent = current.get_wm_transient_for()
+        except Exception:
+            parent = None
+        if parent is None or int(parent.id) in seen or int(parent.id) == d.screen().root.id:
+            break
+        current = parent
+    return int(current.id)
+
+
+def guard_list(d) -> tuple[list[dict], dict | None]:
+    """(windows front-most first, each with its owner; the active one)."""
+    root = d.screen().root
+    ids = _prop(d, root, "_NET_CLIENT_LIST_STACKING")
+    stack = ([d.create_resource_object("window", int(i)) for i in ids]
+             if ids is not None else _client_windows(d))
+    active = _active(d)
+    out, front = [], None
+    for w in reversed(stack):            # stacking order is bottom to top
+        try:
+            item = describe(d, w, active)
+            item["owner"] = _owner(d, w)
+        except Exception:
+            continue
+        out.append(item)
+        if item["foreground"]:
+            front = item
+    return out, front
+
+
+def guard_state(x: int | None = None, y: int | None = None, window=None) -> dict:
+    """What input.*'s check needs, read in one X round: the window in front, the window
+    at (x, y), the target as it is now, and the window ``window`` names."""
+    def go(d):
+        items, front = guard_list(d)
+        target_id = TARGET.get().get("id")
+        state = {"front": front,
+                 "target": next((i for i in items if i["id"] == target_id), None),
+                 "under": focusguard.window_at(items, x, y) if x is not None else None}
+        if window:
+            state["wanted"] = pick(items, {"title": window})
+        return state
+    return xsession.run(go)
+
+
+def check_click(x: int, y: int, window=None) -> dict | None:
+    """focusguard's click rule on this desktop: XError when the point is not on the
+    window being worked on (or ``window``); the window under the point otherwise."""
+    try:
+        state = guard_state(x, y, window)
+    except XError:
+        if window:
+            raise
+        return None
+    if window:
+        why = focusguard.wrong_window(x, y, state["under"], state["wanted"])
+    else:
+        why = focusguard.click_refusal(x, y, state["under"], state["target"] or {}, state["front"])
+    if why:
+        raise XError(why)
+    return state["under"]
+
+
+def check_typing(window=None) -> dict | None:
+    """focusguard's typing rule: XError unless the window in front is the target
+    (or ``window``); the window in front."""
+    state = guard_state(window=window)
+    front = state["front"]
+    if window:
+        if not focusguard.same_program(front, state["wanted"]):
+            raise XError(f"{state['wanted']['title']!r} is not in front ({focusguard.name(front)} "
+                         "is); bring it to front with ui.window action=focus first")
+        TARGET.remember(state["wanted"])
+        return front
+    why = focusguard.typing_refusal(front, state["target"] or {})
+    if why:
+        raise XError(why)
+    return front
+
+
+def remember_front() -> dict | None:
+    """After a switch (alt+tab, super): the window now in front becomes the target."""
+    try:
+        front = guard_state()["front"]
+    except XError:
+        return None
+    TARGET.remember(front)
+    return front
+
+
+def remember_at(x: int, y: int) -> None:
+    try:
+        TARGET.remember(guard_state(x, y)["under"])
+    except XError:
+        pass
+
+
 def pick(items: list[dict], params: dict) -> dict:
     """The window params name by id or title (front-most title match first)."""
     wid, title = params.get("id"), params.get("title")
@@ -356,6 +460,8 @@ def window(params: dict) -> dict:
         return item
 
     item = xsession.run(go)
+    if action in ("focus", "restore", "maximize"):
+        TARGET.remember(item)
     time.sleep(_SETTLE_S)
     after = None
     if action != "close":

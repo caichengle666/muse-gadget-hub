@@ -4,7 +4,6 @@ Windows, so scale + origin feed input.mouse unchanged."""
 
 from __future__ import annotations
 
-import base64
 import logging
 import os
 
@@ -16,8 +15,8 @@ log = logging.getLogger(__name__)
 SPECS = {
     "screen.capture": {
         "description": (
-            "Screenshot as base64 JPEG (capped to fit one control message): the "
-            "desktop, a monitor, a window or an area. Returns width/height, scale "
+            "Screenshot of the desktop, a monitor, a window or an area. " + screen.SAVED_DOC +
+            "Returns width/height, scale "
             "(image px per screen px), origin and source_width/source_height; pass "
             "scale+origin to input.mouse to click image coordinates."
         ),
@@ -33,6 +32,7 @@ SPECS = {
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
             "grid": grid.SPEC,
             "save_path": {"type": "string", "description": "Save the JPEG on the computer at this absolute path and return the path instead of the image."},
+            "inline": screen.INLINE_SPEC,
         },
     },
 }
@@ -129,6 +129,7 @@ def target(d, params: dict) -> tuple[dict, int]:
 
 
 def capture(params: dict) -> dict:
+    params = screen.with_grid_default(params)
     _monitor, max_width, quality, max_bytes = screen.clamp_params(params)
 
     def grab(d):
@@ -161,14 +162,10 @@ def capture(params: dict) -> dict:
     }
     if plan is not None:
         result["grid"] = grid.legend(plan, scale)
-    if params.get("save_path"):
-        try:
-            result["saved"] = screen.save_jpeg(params["save_path"], jpeg)
-        except screen.ScreenError as exc:
-            raise XError(str(exc)) from None
-    else:
-        result["data_b64"] = base64.b64encode(jpeg).decode("ascii")
-    return result
+    try:
+        return screen.deliver(result, jpeg, params)
+    except (screen.ScreenError, OSError) as exc:
+        raise XError(str(exc)) from None
 
 
 OPERATIONS = {"screen.capture": capture}
