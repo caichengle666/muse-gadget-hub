@@ -1026,7 +1026,7 @@ int BuildAccounts(HDC dc, int width) {
     if (count == 0) {
         const int h = 176; Card(dc, Rc(x, y, w, h));
         TextL(dc, L"acc.emptyTitle", L"", L"先配对一个 Muse 账号", Rc(x + 24, y + 26, w - 48, 32), C_TEXT, 20, true);
-        TextL(dc, L"acc.emptyText", L"", L"配对在这里完成：填入 SDK token，然后在手机 Muse App 里添加设备。需要先用 Zadig 把蓝牙适配器切到 WinUSB。",
+        TextL(dc, L"acc.emptyText", L"", L"点“配对主账号”开始：控制中心会先检查蓝牙适配器，需要时引导你用 Zadig 切换为 WinUSB，然后填入 SDK token，在手机 Muse App 里添加设备。",
               Rc(x + 24, y + 70, w - 48, 48), C_SUB, 13, false, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
         TextL(dc, L"acc.emptyHint", L"", L"配对完成后会自动在后台启动守护进程。", Rc(x + 24, y + 128, w - 48, 22), C_ACCENT, 13, true);
         y += h + 16;
@@ -2170,12 +2170,12 @@ bool LaunchZadig(const std::wstring& exe) {
     return ShellExecuteExW(&info) != FALSE;
 }
 // Driver step of pairing. Returns the adapter to pair with, or nothing when the user left.
-bool PrepareAdapter(BtAdapter& chosen) {
+bool PrepareAdapter(BtAdapter& chosen, const std::wstring& title = L"准备蓝牙适配器") {
     std::vector<BtAdapter> adapters = FindBluetoothAdapters();
     if (const BtAdapter* ready = ReadyAdapter(adapters)) { chosen = *ready; return true; }
 
-    DialogState ds; ds.title = L"准备蓝牙适配器"; ds.okLabel = L"继续配对"; ds.okEnabled = false;
-    ds.intro = L"配对需要直接控制蓝牙芯片，要先把蓝牙适配器的驱动切换为 WinUSB（只需一次）。切换期间这台电脑的蓝牙键盘、耳机会断开；配对完成后可以在“设置 › 蓝牙适配器”一键恢复。";
+    DialogState ds; ds.title = title; ds.okLabel = L"继续配对"; ds.okEnabled = false;
+    ds.intro = L"配对需要直接控制蓝牙芯片，要先把蓝牙适配器的驱动切换为 WinUSB（首次配对，或恢复过系统驱动后再添加账号时需要）。切换期间这台电脑的蓝牙键盘、耳机会断开；配对完成后可以在“设置 › 蓝牙适配器”一键恢复。";
     Field list; list.kind = FIELD_NOTE; list.label = L"正在检测蓝牙适配器…"; list.minHeight = 96;
     Field steps; steps.kind = FIELD_NOTE; steps.minHeight = 66;
     ds.fields = {list, steps};
@@ -2347,12 +2347,14 @@ DWORD WINAPI PairThread(LPVOID param) {
 }
 void PairAccount(bool extra) {
     // Step 0: the adapter must be on WinUSB.
+    // Adding an account goes through the same driver step: if the Windows driver was restored
+    // after the first pairing, the adapter is switched to WinUSB again here.
     BtAdapter adapter;
-    if (!PrepareAdapter(adapter)) return;
+    if (!PrepareAdapter(adapter, extra ? L"添加账号：准备蓝牙适配器" : L"配对主账号：准备蓝牙适配器")) return;
     // Step 1: the form.
     DialogState form; form.title = extra ? L"添加 Muse 账号" : L"配对主账号"; form.okLabel = L"开始配对";
-    form.intro = extra ? L"用另一个 Muse 账号控制这台电脑。需要该账号的 SDK token，并用那个账号的手机 Muse App 添加设备。"
-                       : L"把这台电脑配对到你的 Muse 账号。需要先用 Zadig 把蓝牙适配器切到 WinUSB，并在 Muse App 里打开开发者模式。";
+    form.intro = extra ? L"用另一个 Muse 账号控制这台电脑。蓝牙适配器已就绪；需要该账号的 SDK token，并用那个账号的手机 Muse App 添加设备。"
+                       : L"把这台电脑配对到你的 Muse 账号。蓝牙适配器已就绪；请确认 Muse App 已打开开发者模式（设置 › 设备 › 开发者模式 › 允许社群设备）。";
     const bool mainHasToken = !extra && Exists(g_stateDir + L"\\sdk_token");
     if (extra) { Field name; name.kind = FIELD_TEXT; name.label = L"账号名称（字母、数字、- 或 _）"; name.hint = L"例如 work"; form.fields.push_back(name); }
     Field token; token.kind = FIELD_PASSWORD; token.label = L"SDK token（Muse App › 设置 › 设备 › 开发者模式）";
