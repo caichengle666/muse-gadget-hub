@@ -468,9 +468,28 @@ def app_list(params: dict) -> dict:
 def app_start(params: dict) -> dict:
     if not any(params.get(k) for k in ("package", "name", "uri")):
         raise DroidError("give package, name or uri")
-    TARGET.clear()              # the started app becomes the target at the next input
-    return droid.call("launch", package=params.get("package") or None,
-                      name=params.get("name") or None, uri=params.get("uri") or None)
+    out = droid.call("launch", package=params.get("package") or None,
+                     name=params.get("name") or None, uri=params.get("uri") or None)
+    # Like ui.window focus on the desktops: the app just started is the one being
+    # worked on (once it is in front), so input to anything that covers it is refused.
+    TARGET.clear()
+    for _ in range(START_CHECKS):
+        time.sleep(START_POLL_S)
+        try:
+            front = _front(guard_windows())
+        except DroidError:
+            break
+        wanted = params.get("package")
+        if front and (not wanted or front["exe"] == wanted):
+            TARGET.remember(front)
+            if isinstance(out, dict):
+                out["target"] = {"title": front["title"], "exe": front["exe"]}
+            break
+    return out
+
+
+START_CHECKS = 10
+START_POLL_S = 0.2
 
 
 def clipboard_get(_params: dict) -> dict:

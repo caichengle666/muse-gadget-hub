@@ -79,3 +79,11 @@ def test_android_touch_and_typing(phone):
         droidcmds.keyboard({"text": "hi"})
     droidcmds.keyboard({"keys": "home"})                          # switches on purpose
     droidcmds.keyboard({"text": "hi"})                            # no target after home
+
+
+def test_android_app_start_makes_the_app_the_target(phone, monkeypatch):
+    monkeypatch.setattr(droidcmds, "START_POLL_S", 0)
+    out = droidcmds.app_start({"package": "com.android.permissioncontroller"})
+    assert out["target"]["exe"] == "com.android.permissioncontroller"
+    with pytest.raises(DroidError, match="nothing touched"):
+        droidcmds.touch({"x": 50, "y": 300})        # Telegram's part of the screen
