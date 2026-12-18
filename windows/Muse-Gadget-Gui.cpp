@@ -2155,6 +2155,7 @@ const KnownAdapter kKnownAdapters[] = {  // keep in sync with hci_transport.KNOW
     {0x8087, 0x0032, L"Intel Wireless Bluetooth（内置）"},
     {0x0A12, 0x0001, L"CSR8510 蓝牙适配器"},
     {0x2357, 0x0604, L"TP-Link UB500 (RTL8761B)"},
+    {0x05AC, 0x828D, L"Apple Broadcom BCM20702（Mac 内置）"},
     {0x0BDA, 0x8771, L"Realtek RTL8761B 蓝牙适配器"},
 };
 

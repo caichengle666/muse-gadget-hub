@@ -23,7 +23,7 @@ windaemon.py --Noise/WSS--> Muse 云端 <-- 你对话发命令
 ## 要求
 
 - Windows 10/11 或 Linux，Python 3.10+
-- 蓝牙适配器：主板内置蓝牙（多数是内部 USB，如 Intel 8087:0032）或 USB 蓝牙适配器（CSR8510 0a12:0001、TP-Link UB500、Realtek RTL8761B 等，这几种已实机验证）。其他型号不用改代码：自动探测先试已验证的，再按 USB 蓝牙类别码（E0/01/01）找所有蓝牙芯片；控制中心配对时直接传检测到的 ID，也可以用 `--vid/--pid` 指定。要不要发 HCI Reset 按芯片厂商自动决定（读 Read Local Version：英特尔保留驱动加载的固件，不发；其他厂商发，用来清掉 Windows 驱动留下的广播状态），`--no-reset`/`--reset` 可以强制。博通/赛普拉斯芯片如果裸跑不稳定，把对应的 PatchRAM 固件（文件名里带 `VID-PID`，如 `BCM20702A1-05ac-828d.hcd`）放进程序目录或状态目录的 `firmware` 文件夹，配对前会自动加载，也可以用 `--hcd 文件` 指定。
+- 蓝牙适配器：主板内置蓝牙（多数是内部 USB，如 Intel 8087:0032）或 USB 蓝牙适配器（CSR8510 0a12:0001、TP-Link UB500、Realtek RTL8761B、苹果博通 BCM20702 05ac:828d 等，这几种已实机验证）。其他型号不用改代码：自动探测先试已验证的，再按 USB 蓝牙类别码（E0/01/01）找所有蓝牙芯片；控制中心配对时直接传检测到的 ID，也可以用 `--vid/--pid` 指定。要不要发 HCI Reset 按芯片厂商自动决定（读 Read Local Version：英特尔保留驱动加载的固件，不发；其他厂商发，用来清掉 Windows 驱动留下的广播状态），`--no-reset`/`--reset` 可以强制。博通/赛普拉斯芯片如果裸跑不稳定，把对应的 PatchRAM 固件（文件名里带 `VID-PID`，如 `BCM20702A1-05ac-828d.hcd`）放进程序目录或状态目录的 `firmware` 文件夹，配对前会自动加载，也可以用 `--hcd 文件` 指定。
 - Muse App 开启开发者模式：设置 > 设备 > 开发者模式 > 允许社群设备。
 - 实机验证（2026-12-13）：Intel 8087:0032 内置蓝牙 mini PC、CSR8510 0a12:0001 USB 透传到 Windows VPS，两台均配对成功并上线。
 

@@ -136,6 +136,7 @@ KNOWN_ADAPTERS = [
     (0x8087, 0x0032, "Intel Wireless Bluetooth (built-in)"),
     (0x0A12, 0x0001, "CSR8510 dongle"),
     (0x2357, 0x0604, "TP-Link UB500 (RTL8761B)"),
+    (0x05AC, 0x828D, "Apple Broadcom BCM20702 (built into Macs)"),
     (0x0BDA, 0x8771, "Realtek RTL8761B dongle"),
 ]
 
