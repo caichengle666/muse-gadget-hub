@@ -79,6 +79,7 @@ MAX_CHANGE_AREA = 4_000_000
 MAX_FIRE_LINES = 40         # text fires keep the area's lines, this many
 MAX_FIRE_CHARS = 2000
 NOTIFY_GAP_S = 5
+MAX_MESSAGE_CHARS = 3500    # message.send text; the sender's marks fit in notify.MAX_CHARS
 
 SPECS = {
     "trigger.start": {
@@ -957,7 +958,8 @@ class Trigger:
         detail = {"trigger": self.id, "when": self.when, "fire": self.fires, **record}
         if target:
             detail = {"from_account": self.account, "from": control.label(self.account),
-                      "device": _device_name(), **detail}
+                      "device": _device_name(),
+                      "reply_with": f"message.send to_account={self.account}", **detail}
             stop = notify.blocked()
             if "*" in stop or target in stop:
                 return self._target_failed(f"notify: account {target} takes no messages "
@@ -1277,13 +1279,17 @@ def send_message(params: dict) -> dict:
         raise TriggerError(str(exc).replace("notify_account", "to_account")) from None
     if target == source:
         raise TriggerError("to_account is this account itself; name another one")
+    if len(text) > MAX_MESSAGE_CHARS:
+        raise TriggerError(f"text is {len(text)} characters; at most {MAX_MESSAGE_CHARS}")
     wait = notify.message_room(source, target)
     if wait:
         raise TriggerError(wait)
-    detail = {"from_account": source, "from": control.label(source), "device": _device_name()}
-    if not notify.send(notify.compose(text, detail), chat=chat.strip() if chat else None,
-                       account=target):
-        raise TriggerError(f"account {target} ({control.label(target)}) is not connected now")
+    detail = {"from_account": source, "from": control.label(source), "device": _device_name(),
+              "reply_with": f"message.send to_account={source}"}
+    error = notify.send_wait(notify.compose(text, detail), chat.strip() if chat else None, target)
+    if error:
+        notify.unsent(source, target)
+        raise TriggerError(f"account {target} ({control.label(target)}): {error}")
     return {"sent": True, "to_account": target, "to": control.label(target),
             "chat": chat.strip() if chat else "main chat"}
 

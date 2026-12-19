@@ -103,16 +103,34 @@ def message_room(source: str | None, target: str) -> str:
             return (f"too soon: one message to account {target} every {MIN_GAP_S} s; "
                     f"try again in {MIN_GAP_S - (now - last):.0f} s")
     if not pair_room(source, target):
-        return f"hourly cap to account {target} reached ({os.environ.get('MUSEGADGET_NOTIFY_HOURLY') or HOURLY_CAP} an hour)"
+        return f"hourly cap to account {target} reached ({hourly_cap()} an hour)"
     with _lock:
         _last_message[(source, target)] = now
     return ""
 
 
+def hourly_cap() -> int:
+    """MUSEGADGET_NOTIFY_HOURLY when it is a whole number of at least 1, else HOURLY_CAP."""
+    try:
+        cap = int(os.environ.get("MUSEGADGET_NOTIFY_HOURLY") or HOURLY_CAP)
+    except ValueError:
+        return HOURLY_CAP
+    return cap if cap >= 1 else HOURLY_CAP
+
+
+def unsent(source: str | None, target: str) -> None:
+    """message.send could not deliver: give back its place in the limits."""
+    with _lock:
+        _last_message.pop((source, target), None)
+        sent = _pair_sent.get((source, target))
+        if sent:
+            sent.pop()
+
+
 def pair_room(source: str | None, target: str) -> bool:
     """Count one message from ``source`` to ``target``; False past HOURLY_CAP an hour."""
     now = clock()
-    cap = int(os.environ.get("MUSEGADGET_NOTIFY_HOURLY") or HOURLY_CAP)
+    cap = hourly_cap()
     with _lock:
         sent = _pair_sent.setdefault((source, target), collections.deque())
         while sent and now - sent[0] >= 3600:
@@ -166,16 +184,44 @@ def send(message: str, on_error=None, chat: str | None = None,
     if getattr(session, "registered_at", True) is None:
         return False            # connected, not yet registered with Muse
 
-    async def post():
-        try:
-            await asyncio.wait_for(session.send_chat(message, chat), SEND_TIMEOUT_S)
-        except Exception as exc:
-            log.warning("notify failed: %s", type(exc).__name__)
-            if on_error is not None:
-                on_error(f"notify failed: {type(exc).__name__}: {exc}")
-
     try:
-        asyncio.run_coroutine_threadsafe(post(), loop)
+        asyncio.run_coroutine_threadsafe(_post(session, message, chat, on_error), loop)
     except RuntimeError:            # the loop has closed
         return False
     return True
+
+
+async def _post(session, message: str, chat: str | None, on_error=None) -> str:
+    """Post on ``session``; the error text, empty when Muse took it."""
+    try:
+        reply = await asyncio.wait_for(session.send_chat(message, chat), SEND_TIMEOUT_S)
+    except Exception as exc:
+        error = f"notify failed: {type(exc).__name__}: {exc}"
+    else:
+        if not isinstance(reply, dict) or reply.get("ok", True):
+            return ""
+        error = f"notify failed: Muse answered HTTP {reply.get('status')}"
+    log.warning("%s", error)
+    if on_error is not None:
+        on_error(error)
+    return error
+
+
+def send_wait(message: str, chat: str | None, account: str) -> str:
+    """Post now and wait for Muse's answer (from a worker thread, not a session's
+    loop); the error text, empty when it was delivered."""
+    target = _target_for(account)
+    if target is None:
+        return "not connected"
+    loop, session = target
+    if getattr(session, "registered_at", True) is None:
+        return "connected, not yet registered with Muse"
+    try:
+        future = asyncio.run_coroutine_threadsafe(_post(session, message, chat), loop)
+    except RuntimeError:
+        return "not connected"
+    try:
+        return future.result(SEND_TIMEOUT_S + 5)
+    except Exception as exc:                # timed out or cancelled
+        future.cancel()
+        return f"notify failed: {type(exc).__name__}"
