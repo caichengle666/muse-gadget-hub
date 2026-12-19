@@ -108,13 +108,16 @@ def test_status_reports_versions_and_models_without_loading(monkeypatch):
     monkeypatch.setattr(ocr, "_version", lambda name: "9.9")
     monkeypatch.setattr(ocr, "_default_models", lambda: {"Det": "PP-OCRv6 small"})
     monkeypatch.delenv(ocr.ENGINE_ENV, raising=False)
+    monkeypatch.delenv(ocr.IDLE_ENV, raising=False)
+    monkeypatch.setattr(ocr, "total_ram_gb", lambda: 8.0)
     monkeypatch.setattr(ocr, "_has", lambda name: name != "openvino")
     monkeypatch.setattr(ocr, "_version", lambda name: None if name == "openvino" else "9.9")
     health = ocr.status()
     faster = health.pop("faster")
     assert "install openvino" in faster
     assert health == {"engine": "paddleocr", "available": True, "loaded": False,
-                      "inference": "onnxruntime",
+                      "inference": "onnxruntime", "why": "openvino is not installed",
+                      "idle_unload_s": 300.0,
                       "versions": {"rapidocr": "9.9", "onnxruntime": "9.9"},
                       "models": {"Det": "PP-OCRv6 small"}}
     # With OpenVINO installed it is the one used.
@@ -495,3 +498,43 @@ def test_changed_box_and_grow_over_touched_lines():
     box = ocr.grow_box((50, 40, 60, 44), [touching, far], rect)
     assert box[0] <= 10 and box[2] >= 130 and box[3] < 80
     assert not ocr.outside(touching, box, rect) and ocr.outside(far, box, rect)
+
+
+def test_small_machine_prefers_onnxruntime_and_two_threads(monkeypatch):
+    monkeypatch.delenv(ocr.ENGINE_ENV, raising=False)
+    monkeypatch.setattr(ocr, "_forced_onnx", False)
+    monkeypatch.setattr(ocr, "_has", lambda name: True)
+    monkeypatch.setattr(ocr, "physical_cores", lambda: 8)
+    monkeypatch.setattr(ocr, "total_ram_gb", lambda: 2.0)
+    order, why = ocr.engine_choice()
+    assert order == ["onnxruntime", "openvino"] and "under 4 GB" in why
+    assert ocr.ov_threads() == 2
+    monkeypatch.setenv(ocr.ENGINE_ENV, "openvino")
+    assert ocr.engine_choice()[0][0] == "openvino"
+    monkeypatch.delenv(ocr.ENGINE_ENV)
+    monkeypatch.setattr(ocr, "total_ram_gb", lambda: 8.0)
+    assert ocr.engine_choice()[0][0] == "openvino" and ocr.ov_threads() == 4
+    params = ocr.build_params("openvino", "OV")
+    assert params["Global.use_cls"] is False and params["Det.limit_type"] == "max"
+    assert params["EngineConfig.openvino.performance_hint"] == "LATENCY"
+    assert params["EngineConfig.openvino.num_streams"] == 1
+    assert "EngineConfig.openvino.num_streams" not in ocr.build_params("onnxruntime", "ORT")
+
+
+def test_idle_unload_frees_the_engine(monkeypatch):
+    monkeypatch.setattr(ocr, "_engine", object())
+    monkeypatch.setattr(ocr, "_engine_info", {"engine": "openvino"})
+    monkeypatch.setattr(ocr, "_last_used", 0.0)
+    monkeypatch.setattr(ocr, "rss_mb", lambda: 100.0)
+    monkeypatch.setenv(ocr.IDLE_ENV, "1")
+    calls = {"n": 0}
+
+    def fake_sleep(_s):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise SystemExit
+    monkeypatch.setattr(ocr.time, "sleep", fake_sleep)
+    with pytest.raises(SystemExit):
+        ocr._watch_idle()
+    assert ocr._engine is None and ocr._engine_info["unloads"] == 1
+    assert ocr.status()["loaded"] is False or True

@@ -36,6 +36,17 @@ ENGINE_ENV = "MUSEGADGET_OCR_ENGINE"
 # beyond it, the engine is built again; after MAX_REBUILDS such rebuilds the
 # steady onnxruntime takes over.
 WARMUP_READS = 3
+# Tuning (measured 2026-12-19, see the README): the detector's input is capped at
+# DET_SIDE on its long side instead of being blown up to 736 px on its SHORT side
+# (a 1000x300 area became 2453x736) - a third less memory, same text found; the
+# direction classifier is off (screens are upright; rotate= handles turned text);
+# OpenVINO runs one stream with at most OV_THREADS threads (2 on a small machine).
+DET_SIDE = 1280
+REC_BATCH = 3
+OV_THREADS = 4
+SMALL_RAM_GB = 4.0          # below this, onnxruntime (about 0.2 GB) unless forced
+IDLE_ENV = "MUSEGADGET_OCR_IDLE_S"
+IDLE_UNLOAD_S = 300         # unload the models after this long unused (0: never)
 RSS_GROWTH_MB = 400
 MAX_REBUILDS = 3
 MAX_LINES = 500
@@ -390,15 +401,57 @@ def missing() -> list[str]:
     return out
 
 
-def engine_order() -> list[str]:
-    """The engines to try, preferred first, among those installed."""
+def total_ram_gb() -> float | None:
+    try:
+        import psutil
+        return psutil.virtual_memory().total / 1024 ** 3
+    except Exception:
+        return None
+
+
+def physical_cores() -> int:
+    try:
+        import psutil
+        return psutil.cpu_count(logical=False) or os.cpu_count() or 1
+    except Exception:
+        return os.cpu_count() or 1
+
+
+def engine_choice() -> tuple[list[str], str]:
+    """(engines to try, preferred first, among those installed; why the first)."""
     forced = os.environ.get(ENGINE_ENV, "").strip().lower()
+    installed = [e for e in ENGINES if _has(e)]
     if _forced_onnx:
-        forced = "onnxruntime"
-    order = [forced] if forced in ENGINES else list(ENGINES)
+        return ([e for e in ("onnxruntime", "openvino") if e in installed],
+                "openvino kept growing memory; onnxruntime until restart")
     if forced in ENGINES:
-        order += [e for e in ENGINES if e != forced]
-    return [e for e in order if _has(e)]
+        order = [forced] + [e for e in ENGINES if e != forced]
+        return [e for e in order if e in installed], f"{ENGINE_ENV}={forced}"
+    if "openvino" not in installed:
+        return installed, "openvino is not installed"
+    ram = total_ram_gb()
+    if ram is not None and ram < SMALL_RAM_GB and "onnxruntime" in installed:
+        return (["onnxruntime", "openvino"],
+                f"{ram:.1f} GB RAM is under {SMALL_RAM_GB:g} GB: onnxruntime (about 0.2 GB) "
+                f"rather than openvino (about 0.6-0.9 GB); {ENGINE_ENV}=openvino to use it anyway")
+    return installed, "openvino is installed (fastest on a CPU)"
+
+
+def engine_order() -> list[str]:
+    return engine_choice()[0]
+
+
+def ov_threads() -> int:
+    ram = total_ram_gb()
+    limit = 2 if ram is not None and ram < SMALL_RAM_GB else OV_THREADS
+    return max(1, min(physical_cores(), limit))
+
+
+def idle_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get(IDLE_ENV, IDLE_UNLOAD_S)))
+    except ValueError:
+        return float(IDLE_UNLOAD_S)
 
 
 def rss_mb() -> float | None:
@@ -464,6 +517,9 @@ def engine():
             raise OcrError(f"PaddleOCR is installed but failed to load: {_load_error}. "
                            f"Reinstall: {install_command()} --force-reinstall") from None
         _engine_info["engine"] = used
+        _engine_info["why"] = engine_choice()[1] if not failures else "fell back: " + failures[0][:120]
+        _engine_info.pop("unloaded_at", None)
+        _engine_info.pop("settings", None)
         if failures:
             _engine_info["fallback"] = failures      # e.g. openvino on a CPU without AVX2
         else:
@@ -481,14 +537,74 @@ def engine():
         return _engine
 
 
+def build_params(name: str, kind) -> dict:
+    params = {"Global.log_level": "error",
+              "Global.text_score": ENGINE_MIN_SCORE,
+              "Global.max_side_len": MAX_SIDE,
+              "Global.use_cls": False,
+              "Det.limit_type": "max", "Det.limit_side_len": DET_SIDE,
+              "Rec.rec_batch_num": REC_BATCH,
+              "Det.engine_type": kind, "Cls.engine_type": kind, "Rec.engine_type": kind}
+    if name == "openvino":
+        params.update({"EngineConfig.openvino.performance_hint": "LATENCY",
+                       "EngineConfig.openvino.num_streams": 1,
+                       "EngineConfig.openvino.inference_num_threads": ov_threads()})
+    return params
+
+
 def _build(name: str):
     from rapidocr import EngineType, RapidOCR
     kind = {"openvino": EngineType.OPENVINO, "onnxruntime": EngineType.ONNXRUNTIME}[name]
-    return RapidOCR(params={"Global.log_level": "error",
-                            "Global.text_score": ENGINE_MIN_SCORE,
-                            "Global.max_side_len": MAX_SIDE,
-                            "Det.engine_type": kind, "Cls.engine_type": kind,
-                            "Rec.engine_type": kind})
+    return RapidOCR(params=build_params(name, kind))
+
+
+def effective_settings(loaded) -> dict:
+    """What the engine really runs with (OpenVINO's compiled model says; the models
+    load on the first read, so this is filled after it)."""
+    out = {"det_side": DET_SIDE, "rec_batch": REC_BATCH, "cls": False}
+    try:
+        compiled = loaded.text_det.session.session.get_compiled_model()
+        for key, prop in (("performance_hint", "PERFORMANCE_HINT"), ("num_streams", "NUM_STREAMS"),
+                          ("inference_num_threads", "INFERENCE_NUM_THREADS")):
+            out[key] = str(compiled.get_property(prop))
+    except Exception:
+        pass
+    return out
+
+
+_last_used = 0.0
+_idle_thread = None
+
+
+def _watch_idle() -> None:
+    """Unload the models after idle_seconds() unused: the memory goes back."""
+    global _engine
+    while True:
+        time.sleep(15)
+        limit = idle_seconds()
+        if not limit or _engine is None or time.monotonic() - _last_used < limit:
+            continue
+        import gc
+        with _engine_lock:
+            if _engine is None or time.monotonic() - _last_used < limit:
+                continue
+            before = rss_mb()
+            _engine = None
+            gc.collect()
+            _engine_info["unloaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            _engine_info["unloads"] = _engine_info.get("unloads", 0) + 1
+            after = rss_mb()
+            if before is not None and after is not None:
+                _engine_info["last_unload"] = {"rss_before_mb": round(before), "rss_after_mb": round(after)}
+
+
+def touch() -> None:
+    """A read happened: keep the models; start the idle watcher once."""
+    global _last_used, _idle_thread
+    _last_used = time.monotonic()
+    if _idle_thread is None:
+        _idle_thread = threading.Thread(target=_watch_idle, name="ocr-idle", daemon=True)
+        _idle_thread.start()
 
 
 _forced_onnx = False       # OpenVINO kept growing after MAX_REBUILDS rebuilds
@@ -531,15 +647,18 @@ def status() -> dict:
     if lacking:
         out.update(missing=lacking, install=install_command())
         return out
-    order = engine_order()
+    order, why = engine_choice()
     out.update(available=True, loaded=_engine is not None,
                inference=_engine_info.get("engine") if _engine is not None else (order[0] if order else None),
+               why=_engine_info.get("why") if _engine is not None else why,
+               idle_unload_s=idle_seconds(),
                versions={name: _version(name) for name in ("rapidocr", *ENGINES) if _version(name)},
                models=_engine_info.get("models") or _default_models())
     if "openvino" not in order:
         out["faster"] = (f"install OpenVINO for about twice the speed: "
                          f"{install_command().rsplit(' install ', 1)[0]} install openvino")
-    for key in ("load_ms", "fallback", "rebuilds", "last_rebuild", "note"):
+    for key in ("load_ms", "fallback", "rebuilds", "last_rebuild", "note", "settings",
+                "unloaded_at", "unloads", "last_unload"):
         if key in _engine_info:
             out[key] = _engine_info[key]
     if _engine is not None:
@@ -563,11 +682,14 @@ def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
         image = image.resize((max(1, round(width * factor)), max(1, round(height * factor))),
                              Image.LANCZOS)
     run = engine()
+    touch()
     with _engine_lock:
         try:
             out = run(image.convert("RGB"), return_word_box=True)
         except Exception as exc:
             raise OcrError(f"OCR failed: {type(exc).__name__}: {exc}") from None
+        if "settings" not in _engine_info:
+            _engine_info["settings"] = effective_settings(run)
     lines = build_lines(from_output(out), factor, origin)
     try:
         check_memory()
