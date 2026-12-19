@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import enum
 import functools
 import json
@@ -67,6 +68,19 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 HANDSHAKE_TIMEOUT_S = 20
 PING_INTERVAL_S = 20
 MAX_CONCURRENT_INVOKES = 4
+# Commands never run on the event loop's default pool: asyncio.to_thread and
+# getaddrinfo use it to keep connections up, and hung commands must not stall
+# a reconnect. Service gives each account its own pool; a session without one
+# (a call, a test) shares this one.
+_shared_command_pool: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def shared_command_pool() -> concurrent.futures.ThreadPoolExecutor:
+    global _shared_command_pool
+    if _shared_command_pool is None:
+        _shared_command_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=MAX_CONCURRENT_INVOKES, thread_name_prefix="command")
+    return _shared_command_pool
 MAX_INBOUND_MESSAGE = 4 * 1024 * 1024
 RECEIVE_FRAMES_PER_TURN = 32
 RECEIVE_BYTES_PER_TURN = 64 * 1024
@@ -238,7 +252,13 @@ class LinkSession:
         register_device: bool = True,
         owner_guard: Callable[[], bool] | None = None,
         guide_capabilities: Callable[[], dict] | None = None,
+        command_pool: concurrent.futures.Executor | None = None,
     ) -> None:
+        self._command_pool = command_pool
+        # The proxy this session's link went through (network.current() when it
+        # connected); a failover after it ends benches this one, not whatever
+        # another account switched to meanwhile. None: not connected yet.
+        self.proxy_used: str | None = None
         self._url = noise_url(noise_host, vm_id, app_id)
         # Windows port: device.guide also returns this device's live state
         # (protocols/DEVICE.md's optional ``capabilities``), read per call.
@@ -353,6 +373,7 @@ class LinkSession:
     async def _open(self):
         if not self.owned():
             raise ConnectionError("this session's pairing is gone; its bearer isn't sent")
+        self.proxy_used = network.current()
         connect = self._connect
         headers = {"Authorization": f"Bearer {self._token}"}
         if connect is not None:
@@ -371,13 +392,19 @@ class LinkSession:
                 max_size=128 * 1024,
                 ssl=tls.client_context(),
                 create_connection=_owned_connection(self.owned),
-                proxy=network.ws_proxy(),
+                proxy=self._proxy_for_link(),
             )
         except InvalidStatus as exc:
             status = exc.response.status_code
             if status in (401, 403):
                 raise _UpgradeRejected(status) from None
             raise
+
+    def _proxy_for_link(self):
+        """network.ws_proxy(), noting which proxy this session uses."""
+        url = self.proxy_used if self.proxy_used is not None else network.current()
+        self.proxy_used = url
+        return None if not url or url == network.DIRECT else url
 
     async def _handshake(self, ws) -> NoiseTransport:
         if not self.owned():
@@ -959,7 +986,8 @@ class LinkSession:
                 return _NOT_RUN
             return self._run_command(command, params, timeout_ms)
         try:
-            worker = asyncio.get_running_loop().run_in_executor(None, run_owned)
+            worker = asyncio.get_running_loop().run_in_executor(
+                self._command_pool or shared_command_pool(), run_owned)
         except BaseException:
             self._invokes.release()
             raise

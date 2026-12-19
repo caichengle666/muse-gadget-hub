@@ -42,6 +42,10 @@ _holder: str | None = None
 _until = 0.0
 _recent: dict[str, deque] = {}
 _status_sink = None
+# Set by watch_accounts: whether an account is paired on this device now, so a
+# link coming up for one that is not registered (paired again after it was
+# deleted) registers it, and a deleted one's late events never bring it back.
+_paired_check = None
 clock = time.monotonic
 
 
@@ -61,7 +65,8 @@ def register(name: str, primary: bool = False, note: str = "", muse_name: str = 
 
 
 def reset() -> None:
-    global _primary, _holder, _until, _status_sink
+    global _primary, _holder, _until, _status_sink, _paired_check
+    _paired_check = None
     with _lock:
         _connected.clear()
         _recent.clear()
@@ -142,6 +147,15 @@ def unregister(name: str) -> None:
 
 def set_connected(name: str, connected: bool) -> None:
     global _holder
+    if connected and name not in _connected:
+        check = _paired_check
+        try:
+            paired = check is not None and check(name)
+        except Exception:
+            paired = False
+        if not paired:
+            return              # never registered, or deleted meanwhile
+        _register_again(name)
     with _lock:
         if name not in _connected:
             return              # never registered, or deleted meanwhile
@@ -281,26 +295,58 @@ def _still_paired(state, names: list) -> list:
     return out
 
 
+def _register_again(name: str, state=None) -> None:
+    """An account deleted earlier is paired again: show it again (as primary when
+    no account is primary now), with its note and its Muse's name."""
+    from musegadget import config
+    note = muse = ""
+    try:
+        if state is None:
+            state = config.state_dir()
+        note = config.account_notes(state).get(name, "")
+        muse = config.muse_name(config.account_dir(name, state))
+    except (OSError, ValueError):
+        pass
+    with _lock:
+        if name in _connected:
+            return
+        make_primary = _primary is None
+    log.info("account %s is paired again; it shows in the status again", name)
+    register(name, primary=make_primary, note=note, muse_name=muse)
+
+
 async def watch_accounts(state, names: list, follow_file: bool = True, poll_s: float = 2.0) -> None:
     """Apply the owner's changes while the daemon runs, every ``poll_s``: notes.json;
     primary.txt (unless ``follow_file`` is off: a --primary flag); and an account
     deleted on this device leaves the status and the control checks, and when it
     was the primary the next account in order takes over (config.next_account,
-    the same rule the delete itself writes to primary.txt). Every platform runs it."""
+    the same rule the delete itself writes to primary.txt). An account of ``names``
+    paired again (its service keeps waiting for a pairing) comes back. Every
+    platform runs it."""
+    global _paired_check
     from musegadget import config
+    known = list(names)
+
+    def is_paired(name: str) -> bool:
+        return name in known and bool(_still_paired(state, [name]))
+
+    _paired_check = is_paired
     seen = config.primary_account(state)
     live = list(names)
     while True:
         await asyncio.sleep(poll_s)
         set_notes(await asyncio.to_thread(config.account_notes, state))
-        paired = await asyncio.to_thread(_still_paired, state, live)
-        for gone in [n for n in live if n not in paired]:
+        paired = await asyncio.to_thread(_still_paired, state, known)
+        registered = connected()
+        for gone in [n for n in known if n not in paired and n in registered]:
             heir = config.next_account(live, gone, paired) if primary() == gone else ""
             log.info("account %s was deleted; it no longer connects", gone)
             unregister(gone)
             if heir:
                 log.info("primary account %s was deleted; %s is primary now", gone, heir)
                 set_primary(heir)
+        for back in [n for n in paired if n not in registered]:
+            await asyncio.to_thread(_register_again, back, state)
         live = paired
         if not live or not follow_file:
             continue

@@ -239,24 +239,38 @@ def rerank_if_stale() -> str:
     return current()
 
 
-def check() -> str:
-    """After a connection that had been working dropped: keep the proxy if it still answers."""
+def _entry(url: str) -> Entry | None:
+    return next((e for e in _pool if e.url == url), None)
+
+
+def check(used: str | None = None) -> str:
+    """After a connection that had been working dropped: keep the proxy if it still
+    answers. ``used``: the proxy that connection went through; when another
+    account already moved the pool off it, the one now in use is kept."""
     with _lock:
         entry = _current
+        if used is not None and (entry is None or entry.url != used):
+            return current()
     if entry is None or len(_pool) < 2:
         return current()
     _probe(entry)
-    return current() if entry.latency_ms is not None else failover(entry.error)
+    return current() if entry.latency_ms is not None else failover(entry.error, entry.url)
 
 
-def failover(reason: str = "") -> str:
-    """The connection through the current proxy failed or timed out: move on."""
+def failover(reason: str = "", used: str | None = None) -> str:
+    """The connection through ``used`` (default: the current proxy) failed or timed
+    out: bench it and, when it is still the one in use, move on. When another
+    account's failover already switched away from it, the proxy now in use stays."""
     with _lock:
-        failed = _current
+        failed = _current if used is None else _entry(used)
         if failed is None or len(_pool) < 2:
             return current()
         failed.failed_at = time.monotonic()
         failed.latency_ms, failed.error = None, reason or "connection failed"
+        if failed is not _current:
+            log.info("proxy %s failed (%s); already switched to %s", shown(failed.url),
+                     failed.error, shown(current()))
+            return current()
     log.warning("proxy %s failed (%s); trying the others", shown(failed.url), failed.error)
     return choose(exclude=failed)
 

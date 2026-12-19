@@ -26,8 +26,12 @@ all in one process and sharing one executor.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import logging
 import socket
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +58,20 @@ OWNER_POLL_S = 1.0
 # Device access tokens live about 4 hours; rotate at 3.
 TOKEN_REFRESH_AGE_S = 3 * 3600
 TOKEN_RETRY_S = 300
+# Saving rotated tokens: tried this many times, these seconds apart (~30 s in all).
+# Meanwhile the rotated tokens are kept in memory and in the sidecar file.
+SAVE_RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0, 15.0)
+# A refresh refused with 401 unpairs only when it keeps being refused: this many
+# refusals spread over at least this long (a single 401 can be a server hiccup or
+# a token whose rotation was not saved). The Muse removing the device
+# (Outcome.UNPAIRED) unpairs at once.
+REVOKE_401_COUNT = 3
+REVOKE_401_SPAN_S = 600.0
+# A service that crashed is started again after this, doubling up to the max;
+# the other accounts keep running meanwhile.
+RESTART_MIN_S = 5.0
+RESTART_MAX_S = 300.0
+RESTART_HEALTHY_S = 600.0   # running this long before a crash starts the backoff over
 
 
 def select_vm(vms: list[dict], preferred_vm_id: object = None) -> dict | None:
@@ -104,9 +122,25 @@ class Service:
     _invoke_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(MAX_CONCURRENT_INVOKES),
         init=False, repr=False)
+    # Commands run on this account's own threads (as many as it may run at once),
+    # so hung commands never take the default pool that reconnecting needs
+    # (asyncio.to_thread: API calls, proxy timing, DNS).
+    _command_pool: concurrent.futures.ThreadPoolExecutor | None = field(
+        default=None, init=False, repr=False)
+    _rotated: dict | None = field(default=None, init=False, repr=False)   # not saved yet
+    _persist_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    _refresh_401s: list = field(default_factory=list, init=False, repr=False)
+    _last_proxy: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         check_model(self.model_id, self.model_name, self.guide)
+
+    def command_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._command_pool is None:
+            self._command_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=MAX_CONCURRENT_INVOKES,
+                thread_name_prefix=f"command-{self.account}")
+        return self._command_pool
 
     def stop(self) -> None:
         self._stop.set()
@@ -141,9 +175,13 @@ class Service:
                 continue
             pairing = refreshed
 
+            if self._rotated is not None and (self._persist_task is None
+                                              or self._persist_task.done()):
+                self._persist_task = asyncio.ensure_future(self._persist_rotated())
             api = muse_api.api_root(pairing.get("api_url_v2", ""))
             network.set_target(server_hosts.noise_host(pairing.get("noise_host")))
             await asyncio.to_thread(network.rerank_if_stale)
+            api_proxy = network.current()
             vms, status = await asyncio.to_thread(
                 muse_api.fetch_vms_with_status, pairing["access_token"], api)
             if not self._still(config.pairing_owner(pairing)):
@@ -160,7 +198,7 @@ class Service:
                 continue
             token_rejected = False
             if (status is None and quick_switches < len(network.pool())
-                    and await self._failover("Muse API did not answer")):
+                    and await self._failover("Muse API did not answer", used=api_proxy)):
                 quick_switches += 1
                 continue                # another proxy answered: try it right away
             vm = select_vm(vms, pairing.get("preferred_vm_id"))
@@ -177,6 +215,7 @@ class Service:
             if outcome is Outcome.STOPPED:
                 return
             if outcome is Outcome.UNPAIRED:
+                self._rotated = None
                 config.forget_owner(self.directory, pairing=pairing)
                 log.warning("pairing removed; run winpair.py to set up again")
                 continue
@@ -190,7 +229,8 @@ class Service:
                 # A link that never came up moves to the next proxy; one that had
                 # been working keeps its proxy if the proxy still answers.
                 switched = await self._failover(
-                    "" if healthy else "Muse link failed or timed out", keep_if_alive=healthy)
+                    "" if healthy else "Muse link failed or timed out", keep_if_alive=healthy,
+                    used=self._last_proxy)
                 if switched and quick_switches < len(network.pool()):
                     quick_switches += 1
                     healthy = True      # reconnect through the new proxy at once
@@ -201,13 +241,18 @@ class Service:
             await self._sleep(delay)
 
     @staticmethod
-    async def _failover(reason: str, keep_if_alive: bool = False) -> bool:
-        """Let the proxy pool move on after a failure; True when it switched."""
-        before = network.current()
+    async def _failover(reason: str, keep_if_alive: bool = False,
+                        used: str | None = None) -> bool:
+        """Let the proxy pool move on after a failure through ``used`` (the proxy
+        the failed connection went through; None: the current one). True when
+        another proxy than ``used`` is current now: retry through it at once.
+        When another account already moved the pool on, the proxy now in use is
+        left alone and only ``used`` sits out."""
+        before = network.current() if used is None else used
         if keep_if_alive:
-            after = await asyncio.to_thread(network.check)
+            after = await asyncio.to_thread(network.check, before)
         else:
-            after = await asyncio.to_thread(network.failover, reason)
+            after = await asyncio.to_thread(network.failover, reason, before)
         return after != before
 
     def describe(self) -> DeviceDescription:
@@ -243,6 +288,7 @@ class Service:
             invoke_slots=self._invoke_slots,
             owner_guard=lambda: self._still(owner),
             guide_capabilities=self.guide_capabilities,
+            command_pool=self.command_pool(),
         )
         log.info("connecting to %s as %s",
                  vm.get("vm_name") or vm.get("vm_id"), self.identity.node_id)
@@ -266,6 +312,7 @@ class Service:
             watcher.cancel()
             reporter.cancel()
             await asyncio.gather(watcher, reporter, return_exceptions=True)
+        self._last_proxy = session.proxy_used
         lasted = time.monotonic() - (session.registered_at or time.monotonic())
         log.info("session ended: %s after %.0fs",
                  outcome.value, time.monotonic() - started)
@@ -330,6 +377,7 @@ class Service:
             muse_api.api_root(pairing.get("api_url_v2", "")),
             self.sdk_token)
         if tokens:
+            self._refresh_401s.clear()
             rotated = {
                 **pairing,
                 "access_token": tokens["access_token"],
@@ -337,22 +385,97 @@ class Service:
                 "access_token_saved_at": int(time.time()),
                 "pairing_id": config.pairing_owner(pairing),
             }
-            with config.owner_lock(self.directory):
-                if self._pairing() != pairing:
-                    log.warning("pairing changed while its token rotated; "
-                                "not saving the rotated one")
-                    return None
-                config.save_json(config.PAIRING_FILE, rotated, self.directory)
+            # The old refresh token is spent now: from here on only the rotated
+            # one works, so it is never dropped because a save failed.
+            try:
+                with config.owner_lock(self.directory):
+                    if self._pairing() != pairing:
+                        log.warning("pairing changed while its token rotated; "
+                                    "not saving the rotated one")
+                        return None
+                    self._rotated = rotated
+                    self._save_rotated(rotated)
+            except OSError as exc:
+                log.warning("could not save the rotated device token (%s); "
+                            "keeping it and trying again", exc)
+                self._rotated = rotated
+                with contextlib.suppress(OSError):
+                    config.save_json(config.PAIRING_SIDECAR, rotated, self.directory)
+                if self._persist_task is None or self._persist_task.done():
+                    self._persist_task = asyncio.ensure_future(self._persist_rotated())
             log.info("device token rotated")
             return rotated
         if status == 401:
-            config.forget_owner(self.directory, pairing=pairing)
-            log.error("pairing revoked; run winpair.py to set up again")
+            latest = self._pairing()
+            if latest is not None and latest != pairing \
+                    and config.pairing_owner(latest) == config.pairing_owner(pairing):
+                return latest           # newer tokens were saved meanwhile: use them
+            now = time.monotonic()
+            self._refresh_401s.append(now)
+            del self._refresh_401s[:-REVOKE_401_COUNT]
+            if (len(self._refresh_401s) >= REVOKE_401_COUNT
+                    and now - self._refresh_401s[0] >= REVOKE_401_SPAN_S):
+                self._refresh_401s.clear()
+                self._rotated = None
+                config.forget_owner(self.directory, pairing=pairing)
+                log.error("pairing revoked; run winpair.py to set up again")
+                return None
+            log.warning("device token refresh refused (401, %d of %d before unpairing); "
+                        "trying again later", len(self._refresh_401s), REVOKE_401_COUNT)
             return None
         return None if force else pairing
 
+    def _save_rotated(self, rotated: dict) -> None:
+        """Save rotated tokens (under the owner lock): pairing.json, else the
+        sidecar; OSError when pairing.json could not be written."""
+        try:
+            config.save_json(config.PAIRING_FILE, rotated, self.directory)
+        except OSError:
+            with contextlib.suppress(OSError):
+                config.save_json(config.PAIRING_SIDECAR, rotated, self.directory)
+            raise
+        if self._rotated is rotated:
+            self._rotated = None
+        config.delete_json(config.PAIRING_SIDECAR, self.directory)
+
+    async def _persist_rotated(self) -> None:
+        """Retry saving the rotated tokens kept in memory, with backoff."""
+        for delay in SAVE_RETRY_DELAYS_S:
+            await self._sleep_stop_only(delay)
+            rotated = self._rotated
+            if rotated is None:
+                return
+            try:
+                with config.owner_lock(self.directory):
+                    saved = config.load_json(config.PAIRING_FILE, self.directory)
+                    if config.pairing_owner(saved) != config.pairing_owner(rotated):
+                        self._rotated = None    # unpaired or paired again meanwhile
+                        return
+                    if saved == rotated or self._rotated is not rotated:
+                        return
+                    self._save_rotated(rotated)
+                log.info("rotated device token saved")
+                return
+            except OSError as exc:
+                log.warning("saving the rotated device token failed again: %s", exc)
+        log.error("could not save the rotated device token; using it from memory "
+                  "and trying again at the next reconnect")
+
+    async def _sleep_stop_only(self, seconds: float) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._stop.wait(), seconds)
+
     def _pairing(self) -> dict | None:
-        return config.load_json(config.PAIRING_FILE, self.directory)
+        """The pairing in force: the saved one, or the rotated tokens of it this
+        service holds (or wrote to the sidecar) when they could not be saved."""
+        saved = config.load_pairing(self.directory)
+        rotated = self._rotated
+        if (rotated is not None and saved is not None
+                and config.pairing_owner(saved) == config.pairing_owner(rotated)
+                and saved.get("access_token_saved_at", 0)
+                < rotated.get("access_token_saved_at", 0)):
+            return rotated
+        return saved
 
     def _still(self, owner: object) -> bool:
         return config.pairing_is(owner, self.directory)
@@ -365,3 +488,69 @@ class Service:
         finally:
             for w in waits:
                 w.cancel()
+
+
+async def supervise(service: Service) -> None:
+    """Run ``service`` until it stops; when it crashes, log it and start it again
+    after a backoff (5 s doubling to 5 min) without touching the other accounts."""
+    stop = getattr(service, "_stop", None)
+    account = getattr(service, "account", "?")
+    delay = RESTART_MIN_S
+    while stop is None or not stop.is_set():
+        started = time.monotonic()
+        try:
+            await service.run()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if time.monotonic() - started >= RESTART_HEALTHY_S:
+                delay = RESTART_MIN_S
+            log.exception("account %s: the connection loop failed; starting it again in %.0fs",
+                          account, delay)
+        with contextlib.suppress(Exception):
+            control.set_connected(account, False)
+        if stop is None:
+            await asyncio.sleep(delay)
+        else:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), delay)
+        delay = min(delay * 2, RESTART_MAX_S)
+
+
+_crash_log = logging.getLogger("musegadget.crash")
+
+
+def log_uncaught() -> None:
+    """Uncaught exceptions in the main thread and in other threads go to the log
+    (under pythonw there is no stderr to print them on)."""
+    def main_hook(kind, value, tb):
+        if issubclass(kind, KeyboardInterrupt):
+            sys.__excepthook__(kind, value, tb)
+            return
+        _crash_log.critical("uncaught exception", exc_info=(kind, value, tb))
+
+    def thread_hook(args):
+        if args.exc_type is SystemExit:
+            return
+        name = args.thread.name if args.thread is not None else "?"
+        _crash_log.error("uncaught exception in thread %s", name,
+                         exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    sys.excepthook = main_hook
+    threading.excepthook = thread_hook
+
+
+def log_loop_exceptions(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Exceptions the event loop catches (a task nobody awaited) go to the log."""
+    loop = loop or asyncio.get_running_loop()
+
+    def handler(loop, context):
+        exc = context.get("exception")
+        message = context.get("message") or "event loop error"
+        if exc is not None:
+            _crash_log.error("%s", message, exc_info=(type(exc), exc, exc.__traceback__))
+        else:
+            _crash_log.error("%s", message)
+
+    loop.set_exception_handler(handler)

@@ -52,6 +52,8 @@ def setup(state_dir: str, proxy: str = "") -> dict:
         pass
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(name)s: %(message)s",
                         datefmt="%H:%M:%S", handlers=handlers, force=True)
+    from musegadget.service import log_uncaught
+    log_uncaught()      # thread crashes go to the log file, not only logcat
     try:
         network.apply_proxy(proxy, state)
     except network.ProxyError as exc:
@@ -314,11 +316,14 @@ def run(display_name: str) -> dict:
 
 async def _run_all(services: list, state: Path | None = None, names: list | None = None) -> None:
     # gather() must be created inside the loop: the service thread has no current loop.
+    # Each account apart: one that crashes is logged and started again.
+    from musegadget.service import log_loop_exceptions, supervise
+    log_loop_exceptions()
     # Notes, primary.txt and deleted accounts apply while running, as on a PC.
     watcher = (asyncio.ensure_future(control.watch_accounts(state, names))
                if state is not None and names else None)
     try:
-        await asyncio.gather(*(s.run() for s in services))
+        await asyncio.gather(*(supervise(s) for s in services))
     finally:
         if watcher is not None:
             watcher.cancel()
