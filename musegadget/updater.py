@@ -652,6 +652,19 @@ def schedule_restart(helper: Path) -> None:
 # Hooks the daemon calls
 # ---------------------------------------------------------------------------
 
+def mark_started() -> None:
+    """First thing the daemon does: tell the update helper the new version is up,
+    before logging, proxy timing and account checks can use its start window."""
+    try:
+        state = read_state()
+        if state.get("state") == "pending" and state.get("to") == __version__ \
+                and not state.get("started_pid"):
+            state["started_pid"] = os.getpid()
+            _write_state(state)
+    except Exception:
+        pass
+
+
 def on_start() -> bool:
     """A pending update: record that the new version is running. An update cut off
     while it replaced files is undone; True then (the caller starts again, since

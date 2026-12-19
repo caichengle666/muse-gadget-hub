@@ -41,7 +41,10 @@ from pathlib import Path
 TASK_NAME = "MuseGadgetWin"           # Windows autostart task
 SYSTEMD_UNIT = "muse-gadget.service"   # Linux autostart (system unit, root)
 EXIT_WAIT_S = 30
-START_WAIT_S = 60
+START_WAIT_S = 60                     # for the new daemon to write started_pid
+START_WAIT_RUNNING_S = 180            # ...when its process is there but has not written it yet
+VERIFY_S = 15                         # after schtasks /Run: the task must be Running by then
+RUN_TRIES = 2                         # /Run attempts before starting the process directly
 CONFIRM_S = 600                       # the new daemon, while alive, has this long to register
 DEAD_GRACE_S = 5                      # a started daemon gone this long (no newer pid): roll back
 NETWORK_GRACE_S = 600                 # extra wait while the network cannot be reached
@@ -191,18 +194,66 @@ def stop_daemon(pid: int) -> None:
     kill(pid)
 
 
+def task_state() -> str:
+    """The autostart task's state: Running/Ready/Disabled... (Windows), active/
+    activating/inactive/failed (systemd); "" when unknown."""
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                  f"(Get-ScheduledTask -TaskName '{TASK_NAME}').State"],
+                                 capture_output=True, text=True, timeout=30, errors="replace",
+                                 creationflags=0x08000000).stdout.strip()
+        else:
+            out = subprocess.run(["systemctl", "is-active", SYSTEMD_UNIT],
+                                 capture_output=True, text=True, timeout=15).stdout.strip()
+        return out.splitlines()[-1].strip() if out else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def task_running() -> bool:
+    return task_state() in ("Running", "active", "activating")
+
+
 _started = None      # the Popen of a daemon this helper started itself (its exit code)
+_state_file = None   # set by run(): launch() also accepts the new daemon's started_pid
+_launch = {}         # how the last launch went (shown in last_rollback)
 
 
-def launch(state: dict) -> str:
-    """Start the daemon again: through its autostart task when there is one."""
+def _came_up() -> bool:
+    if task_running():
+        return True
+    return bool(_state_file is not None and read(_state_file).get("started_pid"))
+
+
+def launch(state: dict, sleep=time.sleep) -> str:
+    """Start the daemon again: through its autostart task when there is one.
+
+    schtasks /Run answers 0 even when the task ignores it (MultipleInstances
+    IgnoreNew while Task Scheduler still counts the old daemon as running), so
+    the task must show Running within VERIFY_S; else /Run again, then start
+    the process directly."""
     global _started
     _started = None
+    _launch.clear()
     if task_exists():
         argv = (["schtasks", "/Run", "/TN", TASK_NAME] if os.name == "nt"
                 else ["systemctl", "start", SYSTEMD_UNIT])
-        if _quiet(argv) == 0:
-            return "task"
+        for attempt in range(1, RUN_TRIES + 1):
+            _launch.update(launch_via="task", run_tries=attempt)
+            if _quiet(argv) == 0:
+                deadline = time.monotonic() + VERIFY_S
+                while True:
+                    if _came_up():
+                        _launch["task_state"] = task_state()
+                        return "task"
+                    if time.monotonic() >= deadline:
+                        break
+                    sleep(POLL_S)
+            else:
+                sleep(POLL_S)
+        _launch["task_state"] = task_state()
+    _launch["launch_via"] = "process"
     flags = DETACHED if os.name == "nt" else 0
     _started = subprocess.Popen(state["argv"], cwd=state["program_dir"], creationflags=flags,
                      start_new_session=os.name != "nt", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -376,6 +427,10 @@ def failure(state: dict, kind: str, reason: str) -> dict:
     """What device.health shows about a rollback: kind, reason, exit code, log tail."""
     out = {"kind": kind, "reason": reason, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
            "from": state.get("from"), "to": state.get("to")}
+    if _launch:
+        out.update({k: v for k, v in _launch.items() if k != "task_state"})
+        out["task_state_at_launch"] = _launch.get("task_state", "")
+        out["task_state"] = task_state() if task_exists() else ""
     if kind in ("exited", "timeout", "not_started"):
         code = exit_code() if kind != "timeout" else None     # a timed-out one still runs
         if code is not None:
@@ -403,6 +458,13 @@ def roll_back(state_file: Path, reason: str, kind: str = "") -> str:
     return "rolled_back"
 
 
+def still_starting() -> bool:
+    """A daemon process is there (the task runs, or the one started directly lives)."""
+    if _started is not None and _started.poll() is None:
+        return True
+    return task_running()
+
+
 def run(state_file: Path, sleep=time.sleep) -> str:
     state = read(state_file)
     if not state:
@@ -414,11 +476,17 @@ def run(state_file: Path, sleep=time.sleep) -> str:
     problem = install_deps(state)
     if problem:
         return roll_back(state_file, problem, "dependencies")
+    global _state_file
+    _state_file = state_file
     launch(state)       # the new daemon writes to the state file from here on
-    started = wait_for(state_file, lambda s: s.get("started_pid") or s.get("state") == "confirmed",
-                       START_WAIT_S, sleep)
+    up = lambda s: s.get("started_pid") or s.get("state") == "confirmed"     # noqa: E731
+    started = wait_for(state_file, up, START_WAIT_S, sleep)
+    if started is None and still_starting():
+        # A process is there but slow to get going (a slow disk, antivirus): more time.
+        started = wait_for(state_file, up, max(0, START_WAIT_RUNNING_S - START_WAIT_S), sleep)
     if started is None:
-        return roll_back(state_file, f"the new version did not start within {START_WAIT_S} s",
+        waited = START_WAIT_RUNNING_S if still_starting() else START_WAIT_S
+        return roll_back(state_file, f"the new version did not start within {waited} s",
                          "not_started")
     outcome, reason = watch(state_file, float(state.get("confirm_s") or CONFIRM_S), sleep)
     if outcome == "confirmed":

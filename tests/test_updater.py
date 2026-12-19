@@ -1,4 +1,5 @@
 import hashlib
+import os
 import io
 import time
 import json
@@ -761,3 +762,94 @@ def test_token_only_goes_to_the_api(monkeypatch):
     updater._get("https://github.com/x/y/releases/download/v1/a.zip")
     assert sent == [("https://api.github.com/repos/x/y/releases/latest", "Bearer t0k"),
                     ("https://github.com/x/y/releases/download/v1/a.zip", None)]
+
+
+def test_launch_rechecks_an_ignored_run_then_starts_the_process(tmp_path, monkeypatch):
+    runs, popens = [], []
+    monkeypatch.setattr(update_helper, "task_exists", lambda: True)
+    monkeypatch.setattr(update_helper, "_quiet", lambda argv: runs.append(argv) or 0)
+    monkeypatch.setattr(update_helper, "task_state", lambda: "Ready")     # /Run ignored
+    monkeypatch.setattr(update_helper, "VERIFY_S", 0)
+    monkeypatch.setattr(update_helper, "_state_file", None)
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            popens.append(a)
+
+        def poll(self):
+            return None
+    monkeypatch.setattr(update_helper.subprocess, "Popen", FakePopen)
+    via = update_helper.launch({"argv": ["pythonw", "windaemon.py"], "program_dir": str(tmp_path)},
+                               sleep=lambda s: None)
+    assert via == "process" and len(runs) == update_helper.RUN_TRIES and len(popens) == 1
+    assert update_helper._launch["launch_via"] == "process"
+    assert update_helper._launch["task_state"] == "Ready"
+
+
+def test_launch_accepts_a_task_that_runs(tmp_path, monkeypatch):
+    states = iter(["Ready", "Running", "Running"])
+    monkeypatch.setattr(update_helper, "task_exists", lambda: True)
+    monkeypatch.setattr(update_helper, "_quiet", lambda argv: 0)
+    monkeypatch.setattr(update_helper, "task_state", lambda: next(states))
+    monkeypatch.setattr(update_helper, "_state_file", None)
+    monkeypatch.setattr(update_helper.subprocess, "Popen", lambda *a, **k: pytest.fail("popen"))
+    assert update_helper.launch({"argv": ["x"], "program_dir": str(tmp_path)},
+                                sleep=lambda s: None) == "task"
+    assert update_helper._launch == {"launch_via": "task", "run_tries": 1, "task_state": "Running"}
+
+
+def test_helper_gives_a_running_but_slow_daemon_more_time(tmp_path, monkeypatch):
+    state_file = tmp_path / "update.json"
+    update_helper.write(state_file, {"state": "pending", "old_pid": 0, "program_dir": str(tmp_path),
+                                     "backup_dir": str(tmp_path / "b"), "argv": ["x"],
+                                     "confirm_s": 5})
+    waits = []
+    real_wait_for = update_helper.wait_for
+
+    def wait_for(path, test, seconds, sleep=None):
+        waits.append(seconds)
+        if len(waits) == 2:                                    # the extension: it comes up
+            data = update_helper.read(path)
+            data.update(started_pid=7, state="confirmed")
+            update_helper.write(path, data)
+        return real_wait_for(path, test, 0, sleep=lambda s: None)
+    monkeypatch.setattr(update_helper, "launch", lambda state: "task")
+    monkeypatch.setattr(update_helper, "wait_for", wait_for)
+    monkeypatch.setattr(update_helper, "still_starting", lambda: True)
+    assert update_helper.run(state_file, sleep=lambda s: None) == "confirmed"
+    assert waits == [update_helper.START_WAIT_S,
+                     update_helper.START_WAIT_RUNNING_S - update_helper.START_WAIT_S]
+
+
+def test_not_started_rollback_records_how_it_was_launched(tmp_path, monkeypatch):
+    program, backup = tmp_path / "p", tmp_path / "b"
+    program.mkdir()
+    backup.mkdir()
+    state_file = tmp_path / "update.json"
+    update_helper.write(state_file, {"state": "pending", "old_pid": 0, "program_dir": str(program),
+                                     "backup_dir": str(backup), "argv": ["x"], "confirm_s": 0})
+
+    def launch(state):
+        update_helper._launch.clear()
+        update_helper._launch.update(launch_via="process", run_tries=2, task_state="Ready")
+        return "process"
+    monkeypatch.setattr(update_helper, "launch", launch)
+    monkeypatch.setattr(update_helper, "kill", lambda pid: None)
+    monkeypatch.setattr(update_helper, "still_starting", lambda: False)
+    monkeypatch.setattr(update_helper, "task_exists", lambda: True)
+    monkeypatch.setattr(update_helper, "task_state", lambda: "Ready")
+    monkeypatch.setattr(update_helper, "START_WAIT_S", 0)
+    assert update_helper.run(state_file, sleep=lambda s: None) == "rolled_back"
+    rb = update_helper.read(state_file)["rollback"]
+    assert rb["kind"] == "not_started" and rb["launch_via"] == "process" and rb["run_tries"] == 2
+    assert rb["task_state_at_launch"] == "Ready" and rb["task_state"] == "Ready"
+
+
+def test_mark_started_writes_the_pid_at_once(state_dir, monkeypatch):
+    monkeypatch.setattr(updater, "__version__", "9.9.9")
+    updater._write_state({"state": "pending", "to": "9.9.9"})
+    updater.mark_started()
+    assert updater.read_state()["started_pid"] == os.getpid()
+    updater._write_state({"state": "pending", "to": "1.0.0"})          # not this version
+    updater.mark_started()
+    assert "started_pid" not in updater.read_state()

@@ -90,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.state_dir:
         os.environ[config.STATE_DIR_ENV] = args.state_dir
     state = config.state_dir()
+    updater.mark_started()  # before anything slow: the update helper waits for this
     daemon_started_at = time.time()
     setup_logging(state, args.verbose)
     _publish_local_status(state, daemon_started_at)
