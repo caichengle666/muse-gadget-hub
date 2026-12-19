@@ -14,6 +14,7 @@ from musegadget.raw_input import InputError
 from musegadget.xsession import XError
 
 _BUTTONS = {"left": 1, "middle": 2, "right": 3}
+TYPE_CHECK_EVERY = 16       # characters typed between checks for a stop
 
 SPECS = {
     "input.sequence": {
@@ -135,9 +136,15 @@ def _name(keysym: int) -> str:
 
 
 def _type(d, text: str) -> None:
+    from musegadget import inputlock
     kb = xinput._Keyboard(d)
     try:
-        for ch in text.replace("\r\n", "\n"):
+        for count, ch in enumerate(text.replace("\r\n", "\n")):
+            if count % TYPE_CHECK_EVERY == 0 and count:
+                # A sequence past its time limit, or a stopped trigger, stops typing here.
+                why = inputlock.stop_requested()
+                if why:
+                    raise InputError(f"typing stopped ({why}) after {count} of {len(text)} characters")
             if ch != "\r":
                 kb.tap(xinput.char_keysym(ch))
     finally:

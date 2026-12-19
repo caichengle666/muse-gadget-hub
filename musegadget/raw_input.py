@@ -30,7 +30,7 @@ import logging
 import os
 import time
 
-from musegadget import uia
+from musegadget import inputlock, uia
 
 log = logging.getLogger(__name__)
 
@@ -218,6 +218,7 @@ def _send(events: list) -> None:
         raise InputError(str(exc))
 
 
+@inputlock.guarded("input.mouse")
 def mouse(params: dict) -> dict:
     _require_windows()
     action = (params.get("action") or "click").lower()
@@ -299,19 +300,31 @@ def send_mouse(action: str, x=None, y=None, paced: bool = False, **options) -> N
     if action == "drag":
         # Sent in one go, the app sees press, move and release before its
         # drag loop starts, so nothing drops; pace it like a hand would.
-        _send(events[:2])
-        time.sleep(DRAG_HOLD_S)
-        for event in events[2:-3]:
-            _send([event])
-            time.sleep(DRAG_MOVE_S)
-        for event in events[-3:-1]:
-            _send([event])
-            time.sleep(DRAG_DWELL_S / 2)
-        _send(events[-1:])
+        # The release always goes out: a move that fails half way must not
+        # leave the button held down (everything after would be a drag).
+        finished = False
+        try:
+            _send(events[:2])
+            time.sleep(DRAG_HOLD_S)
+            for event in events[2:-3]:
+                _send([event])
+                time.sleep(DRAG_MOVE_S)
+            for event in events[-3:-1]:
+                _send([event])
+                time.sleep(DRAG_DWELL_S / 2)
+            finished = True
+        finally:
+            try:
+                _send(events[-1:])
+            except Exception:
+                if finished:
+                    raise       # only the release failed: say so
+                # else the move's own error is the one to report
     else:
         _send(events)
 
 
+@inputlock.guarded("input.keyboard")
 def keyboard(params: dict) -> dict:
     """Type ``text`` and/or press the ``keys`` combo (in that order)."""
     _require_windows()

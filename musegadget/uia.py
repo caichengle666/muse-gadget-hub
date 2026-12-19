@@ -327,8 +327,38 @@ def _load_uia():
             module.CUIAutomation, interface=module.IUIAutomation)
     except Exception as exc:
         raise UiaError(f"could not create UI Automation client: {exc}")
+    set_timeouts(automation, module)
     _local.uia, _local.module = automation, module
     return automation, module
+
+
+CONNECTION_TIMEOUT_MS = 5_000       # reaching an app's UI Automation provider
+TRANSACTION_TIMEOUT_MS = 15_000     # one call into it (a hung app answers nothing)
+
+
+def set_timeouts(automation, module) -> bool:
+    """Bound how long a call into an unresponsive app can wait (IUIAutomation2,
+    Windows 8 and later); False where the system does not offer it."""
+    interface = getattr(module, "IUIAutomation2", None)
+    if interface is None:
+        return False
+    try:
+        second = automation.QueryInterface(interface)
+        second.ConnectionTimeout = CONNECTION_TIMEOUT_MS
+        second.TransactionTimeout = TRANSACTION_TIMEOUT_MS
+        return True
+    except Exception:
+        return False
+
+
+def com_thread_setup() -> None:
+    """COM for a helper thread calling UI Automation objects (deadline.call):
+    the multithreaded apartment, where UIA's client objects can be called from."""
+    try:
+        import comtypes
+        comtypes.CoInitializeEx(getattr(comtypes, "COINIT_MULTITHREADED", 0))
+    except Exception:
+        pass
 
 
 
@@ -1145,11 +1175,16 @@ TYPE_GAP_S = 0.004      # between chunks: browsers and remote apps drop a flood 
 
 
 def _type_text(text: str, sleep=None, send=None) -> None:
+    from musegadget import inputlock
     sleep, send = sleep or time.sleep, send or _send_input
     events = text_key_events(text)
     # Even chunk size keeps each key's down/up pair together.
     for i in range(0, len(events), TYPE_CHUNK):
         if i:
+            # A sequence past its time limit, or a stopped trigger, stops typing here.
+            why = inputlock.stop_requested()
+            if why:
+                raise UiaError(f"typing stopped ({why}) after {i // 2} of {len(events) // 2} keys")
             sleep(TYPE_GAP_S)
         send(events[i:i + TYPE_CHUNK])
 

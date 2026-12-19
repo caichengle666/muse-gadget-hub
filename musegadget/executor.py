@@ -23,6 +23,7 @@ need no desktop are. Everything runs as the user running the daemon.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, apps, background, host, browser, coderun, control, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind,
+from musegadget import (__version__, apps, background, host, browser, coderun, control, deadline, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind, inputlock,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr, xinput, xscreen, xsession, xsteps,
                         xwindows)
@@ -295,7 +296,8 @@ def handlers(windows: bool, desktop: bool = False, android: bool = False) -> dic
 _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
                 background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
-                coderun.CodeError, xsession.XError, droid.DroidError)
+                coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
+                deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
 
@@ -463,7 +465,10 @@ class Executor:
                 result = self.run_drop_in(self.drop_ins[command], params)
             elif command in self._handlers:
                 try:
-                    result = ok(self._handlers[command](dict(params)))
+                    # One input at a time: keys and clicks of two commands never interleave.
+                    with (inputlock.held(command) if inputlock.needs_lock(command, params)
+                          else contextlib.nullcontext()):
+                        result = ok(self._handlers[command](dict(params)))
                 except _USER_ERRORS as exc:
                     result = error(str(exc))
             else:

@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 
-from musegadget import ocr_layout, refs, screen
+from musegadget import deadline, ocr_layout, refs, screen
 
 log = logging.getLogger(__name__)
 
@@ -707,10 +707,13 @@ _idle_thread = None
 
 
 def _watch_idle() -> None:
-    """Unload the models after idle_seconds() unused: the memory goes back."""
+    """Unload the models after idle_seconds() unused: the memory goes back.
+    Remembered reads (_previous, _cache) older than KEEP_READS_S go every pass,
+    and all of them with the models."""
     global _engine
     while True:
         time.sleep(15)
+        expire_reads()
         limit = idle_seconds()
         if not limit or _engine is None or time.monotonic() - _last_used < limit:
             continue
@@ -720,6 +723,7 @@ def _watch_idle() -> None:
                 continue
             before = rss_mb()
             _engine = None
+            forget_reads()
             gc.collect()
             _engine_info["unloaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
             _engine_info["unloads"] = _engine_info.get("unloads", 0) + 1
@@ -791,7 +795,7 @@ def status() -> dict:
                          f"{MIN_FREE_GB:g} GB RAM is free): "
                          f"{install_command().rsplit(' install ', 1)[0]} install openvino")
     for key in ("load_ms", "fallback", "rebuilds", "last_rebuild", "note", "settings",
-                "unloaded_at", "unloads", "last_unload"):
+                "unloaded_at", "unloads", "last_unload", "stuck_reads", "last_stuck"):
         if key in _engine_info:
             out[key] = _engine_info[key]
     if _engine is not None:
@@ -806,6 +810,30 @@ def status() -> dict:
     return out
 
 
+RECOGNIZE_TIMEOUT_S = 60.0      # one recognition; past it the engine is set aside
+ENGINE_WAIT_S = RECOGNIZE_TIMEOUT_S + 15
+MAX_STUCK_READS = 2             # set-aside engines still running before reads are refused
+_stuck: list = []               # (thread, since) of recognitions that never returned
+
+
+def _stuck_reads() -> list[dict]:
+    now = time.monotonic()
+    _stuck[:] = [(t, since) for t, since in _stuck if t.is_alive()]
+    return [{"seconds": round(now - since)} for _t, since in _stuck]
+
+
+def _set_aside(run, thread) -> None:
+    """A recognition that never returned: drop its engine (the next read loads a
+    fresh one) and keep count of the thread still stuck in it. Called holding
+    _engine_lock."""
+    global _engine
+    if _engine is run:
+        _engine = None
+    _stuck.append((thread, time.monotonic()))
+    _engine_info["stuck_reads"] = _engine_info.get("stuck_reads", 0) + 1
+    _engine_info["last_stuck"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
 def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
     """OCR a Pillow image of the screen area at ``origin``: lines in screen pixels."""
     width, height = image.size
@@ -814,15 +842,32 @@ def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
         from PIL import Image
         image = image.resize((max(1, round(width * factor)), max(1, round(height * factor))),
                              Image.LANCZOS)
+    stuck = _stuck_reads()
+    if len(stuck) >= MAX_STUCK_READS:
+        raise OcrError(f"OCR is stuck: {len(stuck)} earlier reads never returned (the longest "
+                       f"{max(s['seconds'] for s in stuck):g} s); restart the daemon to free them")
     run = engine()
     touch()
-    with _engine_lock:
+    rgb = image.convert("RGB")
+    if not _engine_lock.acquire(timeout=ENGINE_WAIT_S):
+        raise OcrError(f"OCR engine busy for over {ENGINE_WAIT_S:g} s (another read or a model "
+                       "load); try again")
+    try:
+        # On a helper thread with a deadline: an engine that never returns would hold
+        # the lock, and with it every later read, forever.
         try:
-            out = run(image.convert("RGB"), return_word_box=True)
+            out = deadline.call(lambda: run(rgb, return_word_box=True),
+                                RECOGNIZE_TIMEOUT_S, "OCR recognize")
+        except deadline.Stuck as exc:
+            _set_aside(run, exc.thread)
+            raise OcrError(f"OCR did not finish within {RECOGNIZE_TIMEOUT_S:g} s; that engine "
+                           "was set aside and the next read loads a fresh one") from None
         except Exception as exc:
             raise OcrError(f"OCR failed: {type(exc).__name__}: {exc}") from None
         if "settings" not in _engine_info:
             _engine_info["settings"] = effective_settings(run)
+    finally:
+        _engine_lock.release()
     lines = build_lines(from_output(out), factor, origin)
     try:
         check_memory()
@@ -844,8 +889,28 @@ def zoom_param(value) -> float | None:
 
 
 CACHE_SIZE = 8
-_cache = None       # OrderedDict: (pixels hash, how) -> (lines, rect)
+KEEP_READS_S = 120  # remembered reads (and their pixels) older than this are dropped
+_cache = None       # OrderedDict: (pixels hash, how) -> (stored at, (lines, rect))
 _cache_lock = threading.Lock()
+
+
+def expire_reads(now: float | None = None) -> None:
+    """Drop remembered reads older than KEEP_READS_S: _previous holds whole
+    screen areas as pixel arrays, which should not stay for the daemon's life."""
+    now = time.monotonic() if now is None else now
+    with _cache_lock:
+        for table in (_cache, _previous):
+            if not table:
+                continue
+            for key in [k for k, v in table.items() if now - v[0] >= KEEP_READS_S]:
+                del table[key]
+
+
+def forget_reads() -> None:
+    """Drop every remembered read (the models were unloaded)."""
+    global _cache, _previous
+    with _cache_lock:
+        _cache, _previous = None, None
 
 
 def _cached_read(key, compute):
@@ -859,12 +924,15 @@ def _cached_read(key, compute):
         if _cache is None:
             _cache = collections.OrderedDict()
         hit = _cache.get(key)
-        if hit is not None:
+        if hit is not None and time.monotonic() - hit[0] < KEEP_READS_S:
             _cache.move_to_end(key)
-            return (*copy.deepcopy(hit), True)
+            return (*copy.deepcopy(hit[1]), True)
     value = compute()
     with _cache_lock:
-        _cache[key] = copy.deepcopy(value)
+        if _cache is None:
+            _cache = collections.OrderedDict()
+        _cache[key] = (time.monotonic(), copy.deepcopy(value))
+        _cache.move_to_end(key)
         while len(_cache) > CACHE_SIZE:
             _cache.popitem(last=False)
     return (*value, False)
@@ -951,7 +1019,7 @@ PARTIAL_KEEP = 3
 PARTIAL_MAX_SHARE = 0.5     # re-read the whole area when more than this changed
 CHANGE_LEVEL = 24           # a channel moving less than this is not a change
 CHANGE_MARGIN = 8
-_previous = None            # OrderedDict: (rect, zoom) -> (pixels array, lines)
+_previous = None            # OrderedDict: (rect, zoom) -> (stored at, pixels array, lines)
 
 
 def changed_box(before, after, level: int = CHANGE_LEVEL):
@@ -1007,7 +1075,10 @@ def _partial_read(image, rect, zoom, timing):
     with _cache_lock:
         if _previous is None:
             _previous = collections.OrderedDict()
-        before = _previous.get(key)
+        stored = _previous.get(key)
+    before = None
+    if stored is not None and time.monotonic() - stored[0] < KEEP_READS_S:
+        before = stored[1:]
     lines = None
     if before is not None and before[0].shape == pixels.shape:
         box = changed_box(before[0], pixels)
@@ -1040,7 +1111,7 @@ def remember_read(key, pixels, lines) -> None:
     with _cache_lock:
         if _previous is None:
             _previous = collections.OrderedDict()
-        _previous[key] = (pixels, copy.deepcopy(lines))
+        _previous[key] = (time.monotonic(), pixels, copy.deepcopy(lines))
         _previous.move_to_end(key)
         while len(_previous) > PARTIAL_KEEP:
             _previous.popitem(last=False)

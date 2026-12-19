@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 
-from musegadget import raw_input, uia, winmgr
+from musegadget import deadline, raw_input, uia, winmgr
 from musegadget.uia import UiaError
 
 ACTIONS = ("click", "invoke", "type", "get_text", "set_value", "toggle", "select",
@@ -449,8 +449,19 @@ def _invoke(element, props: dict, post=None) -> str:
         post = post or _post_message
         if post(props["hwnd"], BM_CLICK):
             return "invoke (posted)"
-    _need(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke").Invoke()
+    pattern = _need(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke")
+    # Other buttons (WPF, WinUI, Qt...) can block the same way until a dialog
+    # they open is closed: wait at most INVOKE_TIMEOUT_S, then free the command.
+    try:
+        deadline.call(pattern.Invoke, INVOKE_TIMEOUT_S, "UIA Invoke", setup=uia.com_thread_setup)
+    except deadline.Stuck:
+        raise UiaError(f"invoke did not return within {INVOKE_TIMEOUT_S:g} s: the app is busy or "
+                       "showing a modal dialog it opened, so the click most likely happened; "
+                       "check the screen (ui.find, screen.capture) before invoking again") from None
     return "invoke"
+
+
+INVOKE_TIMEOUT_S = 10.0
 
 
 def _post_message(hwnd: int, message: int) -> bool:

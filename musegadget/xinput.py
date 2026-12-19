@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 
-from musegadget import focusguard, xsession, xwindows
+from musegadget import focusguard, inputlock, xsession, xwindows
 from musegadget.raw_input import CLICKS, MAX_CLICKS, MAX_SCROLL_NOTCHES, to_screen_point
 from musegadget.xsession import XError
 
@@ -208,6 +208,7 @@ def release_modifiers(d) -> list[str]:
     return released
 
 
+@inputlock.guarded("input.keyboard")
 def keyboard(params: dict) -> dict:
     text, combo = params.get("text"), params.get("keys") or params.get("key")
     if not text and not combo:
@@ -323,6 +324,7 @@ def _drag(d, button: int, x: int, y: int, end_x: int, end_y: int) -> None:
         _button(d, button, False)
 
 
+@inputlock.guarded("input.mouse")
 def mouse(params: dict) -> dict:
     action = (params.get("action") or "click").lower()
     actions = CLICKS + ("move", "move_by", "down", "up", "drag", "scroll")
