@@ -27,6 +27,7 @@ import logging
 import logging.handlers
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -34,6 +35,72 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+
+# --- an update cut off while replacing files: undone before anything else loads ------
+# Standard library only (plus update_helper, loaded from its file, itself stdlib
+# only): the program's own modules may be a mix of two versions until this ran.
+
+UPDATE_STATE_FILE = "update.json"
+
+
+def early_state_dir(argv: list[str]) -> Path:
+    """The state dir as config.state_dir() will see it, without importing config."""
+    for i, arg in enumerate(argv):
+        if arg == "--state-dir" and i + 1 < len(argv) and argv[i + 1]:
+            return Path(argv[i + 1])
+        if arg.startswith("--state-dir=") and len(arg) > len("--state-dir="):
+            return Path(arg.split("=", 1)[1])
+    override = os.environ.get("MUSEGADGET_STATE_DIR")
+    if override:
+        return Path(override)
+    local = os.environ.get("LOCALAPPDATA")
+    return Path(local) / "MuseGadgetWin" if local else Path("/var/lib/muse-gadget")
+
+
+def _load_update_helper():
+    """musegadget/update_helper.py on its own (not through the package)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_musegadget_early_update_helper", HERE / "musegadget" / "update_helper.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def recover_interrupted_update(state: Path) -> bool:
+    """True when an interrupted update was just undone (start again afresh)."""
+    try:
+        return _load_update_helper().recover_applying(Path(state) / UPDATE_STATE_FILE) is not None
+    except Exception:       # never stop the daemon from starting; on_start tries again
+        return False
+
+
+DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW = 0x00000008, 0x00000200, 0x08000000
+
+
+def restart_process(argv: list[str], windows: bool | None = None, popen=None,
+                    exit_=None, execv=None) -> None:
+    """Replace this process with ``argv``. Windows: os.execv breaks arguments with
+    spaces (C:\\Program Files\\...), so start it detached and exit instead."""
+    windows = os.name == "nt" if windows is None else windows
+    if windows:
+        (popen or subprocess.Popen)(
+            argv, cwd=str(HERE), close_fds=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        (exit_ or os._exit)(0)
+    else:
+        (execv or os.execv)(argv[0], argv)
+
+
+def own_argv(argv: list[str]) -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve()), *argv]
+
+
+if __name__ == "__main__" and recover_interrupted_update(early_state_dir(sys.argv[1:])):
+    restart_process(own_argv(sys.argv[1:]))
+
 
 from musegadget import (__version__, capabilities, commands, config, control, host, kept,  # noqa: E402
                         guard, identity, network, session, triggers, updater)
@@ -90,6 +157,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.state_dir:
         os.environ[config.STATE_DIR_ENV] = args.state_dir
     state = config.state_dir()
+    if recover_interrupted_update(state):   # before proxy, pairing and logging setup
+        restart_process(own_argv(sys.argv[1:] if argv is None else list(argv)))
+        return 0                            # (only reached when restart is faked)
     updater.mark_started()  # before anything slow: the update helper waits for this
     daemon_started_at = time.time()
     setup_logging(state, args.verbose)
@@ -136,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("an interrupted update was undone; starting again")
         restart = updater.restart_argv()
         logging.shutdown()
-        os.execv(restart[0], restart)
+        restart_process(restart)
+        return 0
     log.info("musegadget (%s) %s: state=%s proxy=%s", host.name(), __version__, state,
              network.shown(proxy) or "(none, direct)")
     for entry in network.pool():

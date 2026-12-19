@@ -389,11 +389,15 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
           info: dict | None = None) -> tuple[list[str], list[str]]:
     """Copy the new files in, backing up what is replaced or removed; (created, skipped).
 
-    The state says ``applying`` before the first file changes. Any failure on a
-    file the program needs puts everything back before raising."""
-    if backup.exists():
-        shutil.rmtree(backup)
-    backup.mkdir(parents=True)
+    The state says ``applying`` before the first file changes. Each backup goes
+    in through a temporary file and is listed once complete (a full disk leaves
+    no partial backup to restore). Any failure on a file the program needs puts
+    everything back before raising; what could not be put back is reported."""
+    try:
+        update_helper.start_backup(backup)
+    except OSError as exc:
+        raise UpdateError(f"could not prepare the backup folder: "
+                          f"{getattr(exc, 'strerror', None) or exc} (nothing changed)") from None
     for rel in names:           # left by an earlier update that renamed a locked file aside
         try:
             (program / rel).with_name(Path(rel).name + ".old").unlink(missing_ok=True)
@@ -411,13 +415,17 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
               "reported": True}
     _write_state(record)
     skipped: list[str] = []
+    step, current = "replace", ""
     try:
         for rel in names:
             source, target = staging / rel, program / rel
+            current = rel
             if target.exists():
                 if update_helper.same_file(source, target):
                     continue
-                _copy(target, backup / rel)
+                step = "back up"
+                update_helper.backup_file(target, backup, rel)
+            step = "replace"
             try:
                 update_helper.replace_file(source, target)
             except OSError as exc:
@@ -426,20 +434,29 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
                 log.warning("update: %s is in use and was not replaced: %s", rel, exc)
                 skipped.append(rel)
         for rel in stale:
-            _copy(program / rel, backup / rel)
+            current, step = rel, "back up"
+            update_helper.backup_file(program / rel, backup, rel)
+            step = "remove"
             (program / rel).unlink()
     except Exception as exc:
-        update_helper.restore(record)
-        reason = (f"could not replace {getattr(exc, 'filename', None) or 'a file'}: "
-                  f"{getattr(exc, 'strerror', None) or exc} (nothing changed)")
-        _write_state({**record, "state": "failed", "reason": reason})
+        problems = update_helper.restore(record)
+        what = current or getattr(exc, "filename", None) or "a file"
+        reason = f"could not {step} {what}: {getattr(exc, 'strerror', None) or exc}"
+        reason += f" ({restore_outcome(problems)})"
+        failed = {**record, "state": "failed", "reason": reason}
+        if problems:
+            failed["restore_problems"] = problems[:20]
+        _write_state(failed)
         raise UpdateError(reason) from None
     return created, skipped
 
 
-def _copy(source: Path, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
+def restore_outcome(problems: list[str]) -> str:
+    """How putting the old files back went, for the reason a failed update gives."""
+    if not problems:
+        return "nothing changed"
+    shown = "; ".join(problems[:3]) + ("; ..." if len(problems) > 3 else "")
+    return f"partly restored: {len(problems)} files could not be restored ({shown})"
 
 
 def _now() -> str:
@@ -657,8 +674,10 @@ def mark_started() -> None:
     before logging, proxy timing and account checks can use its start window."""
     try:
         state = read_state()
-        if state.get("state") == "pending" and state.get("to") == __version__ \
-                and not state.get("started_pid"):
+        mine = ((state.get("state") == "pending" and state.get("to") == __version__)
+                # the restored version after a rollback: the helper checks it came up
+                or (state.get("state") == "rolled_back" and state.get("from") == __version__))
+        if mine and not state.get("started_pid"):
             state["started_pid"] = os.getpid()
             _write_state(state)
     except Exception:
@@ -670,21 +689,12 @@ def on_start() -> bool:
     while it replaced files is undone; True then (the caller starts again, since
     what it loaded may be a mix of both versions)."""
     try:
-        state = read_state()
-        pid = int(state.get("pid") or 0)
-        if state.get("state") == "applying" and (pid == os.getpid()
-                                                 or not update_helper.alive(pid)):
-            problems = update_helper.restore(state)
-            state.update(state="rolled_back", reported=False,
-                         reason="the update was interrupted while replacing files",
-                         rollback={"kind": "interrupted", "at": _now(),
-                                   "reason": "the update was interrupted while replacing files",
-                                   "from": state.get("from"), "to": state.get("to")})
-            if problems:
-                state["restore_problems"] = problems[:20]
-            _write_state(state)
-            log.warning("an interrupted update was undone (%s)", "; ".join(problems) or "ok")
+        undone = update_helper.recover_applying(state_path())
+        if undone is not None:
+            log.warning("an interrupted update was undone (%s)",
+                        "; ".join(undone.get("restore_problems") or []) or "ok")
             return True
+        state = read_state()
         if state.get("state") == "pending" and state.get("to") == __version__:
             state["started_pid"] = os.getpid()
             _write_state(state)
@@ -718,6 +728,10 @@ def _report(send) -> None:
         code = (state.get("rollback") or {}).get("exit_code")
         if code is not None:
             text += f"（退出码 {code}）"
+        problems = state.get("restore_problems") or []
+        if problems:
+            text += (f"。只部分恢复（partly restored）：{len(problems)} 个文件未能恢复："
+                     + "；".join(problems[:3]) + ("……" if len(problems) > 3 else ""))
         text += "。详情见 device.health 的 last_rollback。"
     elif state.get("state") == "confirmed":
         text = None
@@ -738,9 +752,14 @@ def last_rollback(state: dict) -> dict:
     """The newest rollback this state knows of: its own, else the one carried
     from the update before it."""
     if state.get("state") == "rolled_back":
-        return state.get("rollback") or {"kind": "failed", "reason": state.get("reason", ""),
-                                         "from": state.get("from"), "to": state.get("to"),
-                                         "at": state.get("at")}
+        out = dict(state.get("rollback") or {"kind": "failed", "reason": state.get("reason", ""),
+                                             "from": state.get("from"), "to": state.get("to"),
+                                             "at": state.get("at")})
+        if state.get("restore_problems") and not out.get("restore_problems"):
+            out["restore_problems"] = state["restore_problems"]
+        if state.get("relaunch"):
+            out.setdefault("relaunch", state["relaunch"])
+        return out
     return state.get("previous_rollback") or {}
 
 
@@ -749,7 +768,8 @@ def health() -> dict:
     state = read_state()
     if not state:
         return {"last_update": {}, "last_rollback": {}}
-    last = {k: state.get(k) for k in ("state", "from", "to", "at", "confirmed_at", "reason")
+    last = {k: state.get(k) for k in ("state", "from", "to", "at", "confirmed_at", "reason",
+                                      "restore_problems")
             if state.get(k) is not None}
     return {"last_update": last, "last_rollback": last_rollback(state)}
 

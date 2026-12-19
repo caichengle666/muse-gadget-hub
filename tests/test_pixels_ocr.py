@@ -553,7 +553,7 @@ def test_check_install_runs_pip_for_missing_packages_in_background(tmp_path, mon
         calls.append(argv)
         installed["openvino"] = True
         return ocr.subprocess.CompletedProcess(argv, 0, "", "")
-    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    monkeypatch.setattr(ocr, "_pip_run", lambda argv, started=None: fake_run(argv))
     jobs = []
     out = ocr.check_install(tmp_path, run=jobs.append)
     assert out["state"] == "installing" and out["missing"] == ["openvino"] and not calls
@@ -567,8 +567,8 @@ def test_check_install_waits_an_hour_after_a_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(ocr, "_auto", {})
     monkeypatch.setenv(ocr.AUTO_ENV, "1")
     monkeypatch.setattr(ocr, "_has", lambda name: name != "openvino")
-    monkeypatch.setattr(ocr.subprocess, "run",
-                        lambda argv, **kw: ocr.subprocess.CompletedProcess(argv, 1, "", "no network"))
+    monkeypatch.setattr(ocr, "_pip_run",
+                        lambda argv, started=None: ocr.subprocess.CompletedProcess(argv, 1, "", "no network"))
     jobs = []
     ocr.check_install(tmp_path, run=jobs.append, now=lambda: 1000.0)
     jobs[0]()

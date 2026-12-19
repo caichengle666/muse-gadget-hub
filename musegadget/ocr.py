@@ -405,6 +405,8 @@ def missing() -> list[str]:
 AUTO_ENV = "MUSEGADGET_OCR_AUTOINSTALL"   # 0: never; 1: also on Linux (default: Windows)
 AUTO_RETRY_S = 3600                         # a failed install is tried again after this
 AUTO_TIMEOUT_S = 1800
+AUTO_STALE_S = 2700                         # an "installing" marker older than this is left over
+AUTO_LOCK_WAIT_S = 900                      # waiting for another pip (an update's) to finish
 AUTO_FILE = "ocr-install.json"
 _auto = {}                                  # what the last check did (shown in status)
 
@@ -422,10 +424,53 @@ def lacking_packages() -> list[str]:
     return [name for name in PACKAGES if not _has(name)]
 
 
-def check_install(state_dir, run=None, now=time.time) -> dict:
-    """Every daemon start: install the OCR packages that are missing, in the
-    background. A failure is not retried for AUTO_RETRY_S (across restarts)."""
+def _pip_run(argv: list[str], started=None) -> subprocess.CompletedProcess:
+    """pip, telling ``started`` its pid first (the marker and pip.lock name it: it
+    keeps running when the daemon restarts meanwhile)."""
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                            creationflags=0x08000000 if os.name == "nt" else 0)
+    if started is not None:
+        started(proc.pid)
+    try:
+        out, err = proc.communicate(timeout=AUTO_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _write_marker(path: str, record: dict) -> None:
     import json
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def install_running(last: dict, now=time.time) -> bool:
+    """The marker names a pip install (this or an earlier daemon's) still running."""
+    from musegadget import update_helper
+    pid = int(last.get("installing") or 0)
+    try:
+        age = now() - float(last.get("at") or 0)
+    except (TypeError, ValueError):
+        return False
+    return bool(pid) and age < AUTO_STALE_S and update_helper.alive(pid)
+
+
+def check_install(state_dir, run=None, now=time.time, sleep=time.sleep) -> dict:
+    """Every daemon start: install the OCR packages that are missing, in the
+    background. A failure is not retried for AUTO_RETRY_S (across restarts).
+
+    One pip at a time across processes: ocr-install.json says {"installing": pid}
+    before pip starts (a restart meanwhile does not start a second one while that
+    pid lives and is younger than AUTO_STALE_S), and pip.lock in the state dir is
+    shared with the update helper's dependency install."""
+    import json
+    from musegadget import update_helper
     _auto.clear()
     if not auto_install_wanted():
         _auto.update(state="off")
@@ -440,32 +485,43 @@ def check_install(state_dir, run=None, now=time.time) -> dict:
             last = json.load(handle)
     except (OSError, ValueError):
         last = {}
+    if install_running(last, now):
+        _auto.update(state="installing_elsewhere", missing=lacking, pid=int(last["installing"]))
+        return dict(_auto)
     if last.get("ok") is False and now() - float(last.get("at") or 0) < AUTO_RETRY_S:
         _auto.update(state="failed_recently", missing=lacking, last=last)
         return dict(_auto)
     _auto.update(state="installing", missing=lacking, started=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    marking = {"installing": os.getpid(), "daemon": os.getpid(), "at": now(), "packages": lacking}
+    _write_marker(marker, marking)          # before pip: a restart meanwhile sees it
 
     def install():
+        if not update_helper.pip_lock_wait(state_dir, "ocr", AUTO_LOCK_WAIT_S, sleep):
+            _write_marker(marker, last)     # nothing ran: as it was, tried at the next start
+            _auto.update(state="pip_busy", holder=update_helper.pip_lock_holder(state_dir))
+            log.info("OCR packages: another pip is running; trying at the next start")
+            return
         python = install_command().split('" -m pip', 1)[0].strip('"')
         argv = [python, "-m", "pip", "install", "--disable-pip-version-check",
                 "--no-warn-script-location", *lacking]
+
+        def started(pid):
+            _write_marker(marker, {**marking, "installing": pid})
+            update_helper.pip_lock_note(state_dir, pid)
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=AUTO_TIMEOUT_S,
-                                  encoding="utf-8", errors="replace",
-                                  creationflags=0x08000000 if os.name == "nt" else 0)
-            ok, detail = done.returncode == 0, (done.stderr or done.stdout)[-500:]
-        except (OSError, subprocess.SubprocessError) as exc:
-            ok, detail = False, f"{type(exc).__name__}: {exc}"[:500]
+            try:
+                done = _pip_run(argv, started)
+                ok, detail = done.returncode == 0, (done.stderr or done.stdout)[-500:]
+            except (OSError, subprocess.SubprocessError) as exc:
+                ok, detail = False, f"{type(exc).__name__}: {exc}"[:500]
+        finally:
+            update_helper.pip_lock_release(state_dir)
         still = lacking_packages()
         ok = ok and not still
         record = {"ok": ok, "at": now(), "packages": lacking}
         if not ok:
             record["error"] = detail
-        try:
-            with open(marker, "w", encoding="utf-8") as handle:
-                json.dump(record, handle, ensure_ascii=False)
-        except OSError:
-            pass
+        _write_marker(marker, record)
         _auto.update(state="installed" if ok else "failed", finished=time.strftime("%Y-%m-%dT%H:%M:%S"),
                      **({} if ok else {"error": detail, "missing": still}))
         (log.info if ok else log.warning)("OCR packages %s: %s", "installed" if ok else "install failed",

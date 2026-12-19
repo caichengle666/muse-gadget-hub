@@ -787,11 +787,13 @@ def test_launch_rechecks_an_ignored_run_then_starts_the_process(tmp_path, monkey
 
 
 def test_launch_accepts_a_task_that_runs(tmp_path, monkeypatch):
-    states = iter(["Ready", "Running", "Running"])
+    # Running with nothing of the old daemon left: a new one slow to write its pid.
+    states = iter(["Running", "Running"])
     monkeypatch.setattr(update_helper, "task_exists", lambda: True)
     monkeypatch.setattr(update_helper, "_quiet", lambda argv: 0)
     monkeypatch.setattr(update_helper, "task_state", lambda: next(states))
     monkeypatch.setattr(update_helper, "_state_file", None)
+    monkeypatch.setattr(update_helper, "VERIFY_S", 0)
     monkeypatch.setattr(update_helper.subprocess, "Popen", lambda *a, **k: pytest.fail("popen"))
     assert update_helper.launch({"argv": ["x"], "program_dir": str(tmp_path)},
                                 sleep=lambda s: None) == "task"

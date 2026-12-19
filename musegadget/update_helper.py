@@ -21,6 +21,16 @@ daemon has exited, before starting the new one. It saves ``pip freeze``
 first; a rollback reinstalls those pinned versions (best effort: packages
 the new release added stay, which the old version ignores).
 
+Coming up means a NEW daemon wrote ``started_pid`` (not the old pid, and alive).
+The autostart task showing Running is not enough: children the old daemon
+left behind (a browser it started) keep the task Running, and with
+MultipleInstances IgnoreNew Task Scheduler then ignores /Run. Such
+leftovers are ended (never this helper or what it started) and the daemon
+is started again. A rollback's launch is checked the same way.
+
+pip: one at a time across processes. ``pip.lock`` in the state dir names the
+process running pip; the daemon's background OCR install takes it too.
+
 Timing: the new daemon gets ``confirm_s`` (10 minutes) to register while
 it is alive; if it exits first the old version is put back at once. At
 the deadline, a network that cannot be reached is not the new version's
@@ -29,6 +39,7 @@ fault, so it gets up to ``NETWORK_GRACE_S`` more.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shutil
@@ -163,14 +174,102 @@ def wait_gone(pid: int, seconds: float, sleep=time.sleep, is_alive=alive) -> boo
     return True
 
 
-def kill(pid: int) -> None:
-    if not pid or not alive(pid):
-        return
+# --- processes -----------------------------------------------------------------
+
+def process_table() -> dict:
+    """{pid: parent pid} of every process (psutil when installed, else the OS)."""
+    try:
+        import psutil
+        return {p.info["pid"]: int(p.info.get("ppid") or 0)
+                for p in psutil.process_iter(["pid", "ppid"])}
+    except Exception:
+        pass
+    table = {}
     if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
-                       capture_output=True, creationflags=0x08000000)
-    else:
-        os.kill(pid, 9)
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "Get-CimInstance Win32_Process | ForEach-Object "
+                 "{ \"$($_.ProcessId) $($_.ParentProcessId)\" }"],
+                capture_output=True, text=True, timeout=30, errors="replace",
+                creationflags=0x08000000).stdout
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                table[int(parts[0])] = int(parts[1])
+        return table
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return {}
+    for entry in entries:
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat", "rb") as handle:
+                    stat = handle.read().decode("utf-8", "replace")
+                table[int(entry)] = int(stat.rsplit(")", 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                pass
+    return table
+
+
+def descendants(pid: int, table: dict, skip=()) -> list:
+    """Children, grandchildren... of ``pid`` (parents first); a pid in ``skip``
+    and everything under it is left out."""
+    children = {}
+    for child, parent in table.items():
+        if child != parent:
+            children.setdefault(parent, []).append(child)
+    out, queue, seen = [], list(children.get(pid, [])), {pid}
+    while queue:
+        child = queue.pop(0)
+        if child in seen or child in skip:
+            continue
+        seen.add(child)
+        out.append(child)
+        queue.extend(children.get(child, []))
+    return out
+
+
+def tree(pid: int, table: dict | None = None) -> list:
+    """``pid`` (when alive) and its descendants. This helper, and everything it
+    started (pip, a daemon it launched), is never in it, even though the helper
+    itself is a child of the old daemon."""
+    me = os.getpid()
+    if not pid or pid == me:
+        return []
+    table = process_table() if table is None else table
+    return ([pid] if alive(pid) else []) + descendants(pid, table, skip={me})
+
+
+def leftovers(pid: int, table: dict | None = None) -> list:
+    """What is still running of an old daemon: itself, or children it left behind."""
+    return [p for p in tree(pid, table) if alive(p)]
+
+
+def _terminate(pid: int) -> None:
+    """One process (no /T: that could reach this helper, a child of the old daemon)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                           timeout=30, creationflags=0x08000000)
+        else:
+            os.kill(pid, 9)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def kill(pid: int) -> list:
+    """End ``pid`` and the processes it started, never this helper or its own children.
+    The killed pids."""
+    if not pid:
+        return []
+    victims = tree(pid)
+    for victim in victims[:1] + victims[:0:-1]:     # the parent first, then deepest first
+        _terminate(victim)
+    return victims
 
 
 def _quiet(argv: list[str]) -> int:
@@ -215,44 +314,62 @@ def task_running() -> bool:
     return task_state() in ("Running", "active", "activating")
 
 
+def end_task() -> None:
+    """Stop the autostart task's instance (one Task Scheduler still counts as running)."""
+    _quiet(["schtasks", "/End", "/TN", TASK_NAME] if os.name == "nt"
+           else ["systemctl", "stop", SYSTEMD_UNIT])
+
+
 _started = None      # the Popen of a daemon this helper started itself (its exit code)
-_state_file = None   # set by run(): launch() also accepts the new daemon's started_pid
+_state_file = None   # set by run() and roll_back(): where a new daemon writes started_pid
 _launch = {}         # how the last launch went (shown in last_rollback)
+_old = 0             # the daemon that ran before the launch (its leftovers block the task)
 
 
-def _came_up() -> bool:
-    if task_running():
-        return True
-    return bool(_state_file is not None and read(_state_file).get("started_pid"))
+def _poll(test, seconds: float, sleep=time.sleep):
+    """``test()`` every POLL_S for ``seconds`` (counted in polls); its first true answer."""
+    polls = max(0, int(seconds / POLL_S)) + 1
+    for n in range(polls):
+        found = test()
+        if found:
+            return found
+        if n < polls - 1:
+            sleep(POLL_S)
+    return None
 
 
-def launch(state: dict, sleep=time.sleep) -> str:
-    """Start the daemon again: through its autostart task when there is one.
+def excluded(state: dict) -> set:
+    """Pids that are not a new daemon: the old one and any that already failed."""
+    pids = {int(state.get("old_pid") or 0), *(int(p) for p in state.get("failed_pids") or [])}
+    return pids - {0}
 
-    schtasks /Run answers 0 even when the task ignores it (MultipleInstances
-    IgnoreNew while Task Scheduler still counts the old daemon as running), so
-    the task must show Running within VERIFY_S; else /Run again, then start
-    the process directly."""
+
+def new_pid(exclude=(), is_alive=None) -> int:
+    """A NEW daemon's started_pid (not excluded, not this helper, alive); 0 when none."""
+    if _state_file is None:
+        return 0
+    pid = int(read(_state_file).get("started_pid") or 0)
+    if not pid or pid in exclude or pid == os.getpid():
+        return 0
+    return pid if (is_alive or alive)(pid) else 0
+
+
+def _came_up(exclude=()) -> bool:
+    """Only a new daemon's pid counts: a Running task may be the old one's leftovers."""
+    return bool(new_pid(exclude))
+
+
+def clear_leftovers(old_pid: int, extra=()) -> list:
+    """End the autostart task's instance and what the old daemon left running."""
+    end_task()
+    killed = []
+    for pid in (old_pid, *extra):
+        killed += (kill(pid) or []) if pid else []
+    return killed
+
+
+def start_process(state: dict) -> str:
     global _started
-    _started = None
-    _launch.clear()
-    if task_exists():
-        argv = (["schtasks", "/Run", "/TN", TASK_NAME] if os.name == "nt"
-                else ["systemctl", "start", SYSTEMD_UNIT])
-        for attempt in range(1, RUN_TRIES + 1):
-            _launch.update(launch_via="task", run_tries=attempt)
-            if _quiet(argv) == 0:
-                deadline = time.monotonic() + VERIFY_S
-                while True:
-                    if _came_up():
-                        _launch["task_state"] = task_state()
-                        return "task"
-                    if time.monotonic() >= deadline:
-                        break
-                    sleep(POLL_S)
-            else:
-                sleep(POLL_S)
-        _launch["task_state"] = task_state()
     _launch["launch_via"] = "process"
     flags = DETACHED if os.name == "nt" else 0
     _started = subprocess.Popen(state["argv"], cwd=state["program_dir"], creationflags=flags,
@@ -261,8 +378,94 @@ def launch(state: dict, sleep=time.sleep) -> str:
     return "process"
 
 
+def launch(state: dict, sleep=time.sleep) -> str:
+    """Start the daemon again: through its autostart task when there is one.
+
+    schtasks /Run answers 0 even when the task ignores it (MultipleInstances
+    IgnoreNew while Task Scheduler still counts the old daemon, or children it
+    left behind, as running), so a NEW started_pid must appear within VERIFY_S.
+    A task Running only because of the old daemon's leftovers is ended, the
+    leftovers killed, and /Run tried again; then the process is started directly.
+    A task Running with no leftovers is a new daemon slow to start: "task", and
+    the caller waits for its pid."""
+    global _started, _old
+    _started = None
+    _launch.clear()
+    exclude = excluded(state)
+    _old = int(state.get("old_pid") or 0)
+    if task_exists():
+        argv = (["schtasks", "/Run", "/TN", TASK_NAME] if os.name == "nt"
+                else ["systemctl", "start", SYSTEMD_UNIT])
+        for attempt in range(1, RUN_TRIES + 1):
+            _launch.update(launch_via="task", run_tries=attempt)
+            if _quiet(argv) == 0:
+                if _poll(lambda: _came_up(exclude), VERIFY_S, sleep):
+                    _launch["task_state"] = task_state()
+                    return "task"
+                if task_running():
+                    left = [p for pid in exclude for p in leftovers(pid)]
+                    if not left:
+                        _launch["task_state"] = task_state()
+                        return "task"
+                    _launch["leftovers_ended"] = _launch.get("leftovers_ended", 0) + len(left)
+                    clear_leftovers(0, extra=sorted(exclude))
+            else:
+                sleep(POLL_S)
+        _launch["task_state"] = task_state()
+        if task_running():          # still held by something of the old daemon
+            clear_leftovers(0, extra=sorted(exclude))
+    return start_process(state)
+
+
+BACKUP_LIST = "backed-up.txt"         # in the backup folder: the files fully backed up
+PART_SUFFIX = ".part"
+
+
+def start_backup(backup: Path) -> None:
+    """A new, empty backup folder whose list says nothing is backed up yet."""
+    if backup.exists():
+        shutil.rmtree(backup)
+    backup.mkdir(parents=True)
+    (backup / BACKUP_LIST).write_text("", encoding="utf-8")
+
+
+def backup_file(source: Path, backup: Path, rel: str) -> None:
+    """Copy ``source`` to backup/rel through a temporary file and os.replace, then
+    add rel to the list. A copy cut short (disk full) leaves nothing behind and
+    is not listed, so restore never puts a partial file back."""
+    target = backup / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}{PART_SUFFIX}")
+    try:
+        shutil.copy2(source, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    with open(backup / BACKUP_LIST, "a", encoding="utf-8") as handle:
+        handle.write(Path(rel).as_posix() + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def backed_up(backup: Path) -> list | None:
+    """The files fully backed up (a last line cut short is not one); None for a
+    backup without a list (an older version made it: every file in it counts)."""
+    try:
+        text = (backup / BACKUP_LIST).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return []
+    lines = text.split("\n")[:-1]          # complete lines only
+    return list(dict.fromkeys(line for line in lines if line.strip()))
+
+
 def restore(state: dict) -> list[str]:
-    """Put the backed-up files back and remove the ones the update added."""
+    """Put the fully backed-up files back and remove the ones the update added."""
     program, backup = Path(state["program_dir"]), Path(state["backup_dir"])
     problems = []
     for rel in state.get("created", []):
@@ -270,14 +473,51 @@ def restore(state: dict) -> list[str]:
             (program / rel).unlink(missing_ok=True)
         except OSError as exc:
             problems.append(f"{rel}: {exc}")
-    for path in sorted(backup.rglob("*")):
-        if path.is_file() and path != backup / FREEZE_FILE:
-            rel = path.relative_to(backup)
-            try:
-                replace_file(path, program / rel)
-            except OSError as exc:
-                problems.append(f"{rel}: {exc}")
+    listed = backed_up(backup)
+    if listed is None:
+        listed = [p.relative_to(backup).as_posix() for p in sorted(backup.rglob("*"))
+                  if p.is_file() and p.name not in (FREEZE_FILE, BACKUP_LIST)
+                  and not p.name.endswith(PART_SUFFIX)]
+    for rel in listed:
+        source = backup / rel
+        if not source.is_file():
+            problems.append(f"{rel}: its backup is missing")
+            continue
+        try:
+            replace_file(source, program / rel)
+        except OSError as exc:
+            problems.append(f"{rel}: {exc}")
     return problems
+
+
+INTERRUPTED = "the update was interrupted while replacing files"
+
+
+def _now() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def recover_applying(state_file: Path, is_alive=None) -> dict | None:
+    """An update cut off while it replaced files (its process is gone): put the
+    backup back and mark it rolled back. The new state, or None when there was
+    nothing to undo. Standard library only: the daemon calls it before it
+    imports anything else of the program."""
+    state = read(state_file)
+    if state.get("state") != "applying":
+        return None
+    pid = int(state.get("pid") or 0)
+    if pid != os.getpid() and (is_alive or alive)(pid):
+        return None             # still being applied
+    problems = restore(state)
+    details = {"kind": "interrupted", "at": _now(), "reason": INTERRUPTED,
+               "from": state.get("from"), "to": state.get("to")}
+    state.update(state="rolled_back", reported=False, reason=INTERRUPTED, rollback=details,
+                 started_pid=None)
+    if problems:
+        state["restore_problems"] = problems[:20]
+        details["restore_problems"] = problems[:20]
+    write(state_file, state)
+    return state
 
 
 # --- dependencies ------------------------------------------------------------
@@ -295,11 +535,112 @@ def _pip(python: str, args: list[str], timeout: float = PIP_TIMEOUT_S):
         return subprocess.CompletedProcess(args, -1, "", str(exc))
 
 
-def install_deps(state: dict, pip=_pip) -> str:
+PIP_LOCK = "pip.lock"                 # in the state dir: who runs pip now
+PIP_LOCK_STALE_S = 2700               # 45 min: a lock this old is left over
+PIP_LOCK_WAIT_S = 600                 # the helper waits this long for another pip
+
+
+def _lock_file(lock_dir) -> Path:
+    return Path(lock_dir) / PIP_LOCK
+
+
+def pip_lock_holder(lock_dir, now=time.time, is_alive=None) -> dict:
+    """The live holder of pip.lock ({"pid", "pip", "at", "by"}); {} when free or stale."""
+    path = _lock_file(lock_dir)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+        mtime = path.stat().st_mtime
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        data, mtime = {}, now()
+    try:
+        at = float(data.get("at") or mtime)
+    except (TypeError, ValueError):
+        at = mtime
+    is_alive = is_alive or alive
+    if now() - at > PIP_LOCK_STALE_S:
+        return {}
+    if not any(is_alive(int(data.get(k) or 0)) for k in ("pid", "pip")):
+        return {}
+    return data
+
+
+def pip_lock_take(lock_dir, by: str, now=time.time, is_alive=None) -> bool:
+    """Take pip.lock for this process (an O_EXCL file; a stale one is taken over)."""
+    path = _lock_file(lock_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(3):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if pip_lock_holder(lock_dir, now, is_alive):
+                return False
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump({"pid": os.getpid(), "at": now(), "by": by}, out)
+        return True
+    return False
+
+
+def pip_lock_note(lock_dir, pip_pid: int) -> None:
+    """Record the pip process itself: it outlives a daemon restarted meanwhile."""
+    path = _lock_file(lock_dir)
+    data = read(path)
+    if int(data.get("pid") or 0) == os.getpid():
+        data["pip"] = pip_pid
+        write(path, data)
+
+
+def pip_lock_release(lock_dir) -> None:
+    path = _lock_file(lock_dir)
+    if int(read(path).get("pid") or 0) == os.getpid():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def pip_lock_wait(lock_dir, by: str, seconds: float, sleep=time.sleep) -> bool:
+    return bool(_poll(lambda: pip_lock_take(lock_dir, by), seconds, sleep))
+
+
+def _with_pip_lock(lock_dir, by: str, action, sleep=time.sleep):
+    """``action()`` holding pip.lock. Another pip (the daemon's optional OCR
+    install, retried at a later start) gets PIP_LOCK_WAIT_S, then that pip
+    process is ended and the lock taken over."""
+    if lock_dir is None:
+        return action()
+    if not pip_lock_wait(lock_dir, by, PIP_LOCK_WAIT_S, sleep):
+        pid = int(pip_lock_holder(lock_dir).get("pip") or 0)
+        if pid and pid != os.getpid():
+            kill(pid)          # the pip only: never the daemon that started it
+        try:
+            _lock_file(lock_dir).unlink()
+        except OSError:
+            pass
+        pip_lock_take(lock_dir, by)
+    try:
+        return action()
+    finally:
+        pip_lock_release(lock_dir)
+
+
+def install_deps(state: dict, pip=_pip, lock_dir=None, sleep=time.sleep) -> str:
     """The new requirements, installed now that the old daemon is gone; "" or the error."""
     deps = state.get("deps") or {}
     if not deps:
         return ""
+    return _with_pip_lock(lock_dir, "update", lambda: _install_deps(state, deps, pip), sleep)
+
+
+def _install_deps(state: dict, deps: dict, pip) -> str:
     python, backup = deps["python"], Path(state["backup_dir"])
     frozen = pip(python, ["freeze"])
     if frozen.returncode == 0:
@@ -314,13 +655,14 @@ def install_deps(state: dict, pip=_pip) -> str:
     return ""
 
 
-def restore_deps(state: dict, pip=_pip) -> list[str]:
+def restore_deps(state: dict, pip=_pip, lock_dir=None, sleep=time.sleep) -> list[str]:
     """Back to the versions pip had before the update (best effort)."""
     deps = state.get("deps") or {}
     frozen = Path(state.get("backup_dir") or ".") / FREEZE_FILE
     if not deps or not frozen.is_file():
         return []
-    done = pip(deps["python"], ["install", "--no-warn-script-location", "-r", str(frozen)])
+    done = _with_pip_lock(lock_dir, "update", lambda: pip(
+        deps["python"], ["install", "--no-warn-script-location", "-r", str(frozen)]), sleep)
     return [] if done.returncode == 0 else ["dependencies: " + (done.stderr or done.stdout)[-300:]]
 
 
@@ -441,45 +783,79 @@ def failure(state: dict, kind: str, reason: str) -> dict:
     return out
 
 
-def roll_back(state_file: Path, reason: str, kind: str = "") -> str:
+def roll_back(state_file: Path, reason: str, kind: str = "", sleep=time.sleep) -> str:
+    global _state_file
+    _state_file = state_file
     state = read(state_file)
     if state.get("state") == "confirmed":
         return "confirmed"
     details = failure(state, kind or "failed", reason)      # before the old version logs again
-    stop_daemon(int(state.get("started_pid") or 0))
-    problems = restore(state) + restore_deps(state)
+    failed = int(state.get("started_pid") or 0)
+    stop_daemon(failed)
+    problems = restore(state) + restore_deps(state, lock_dir=state_file.parent, sleep=sleep)
     state.update(state="rolled_back", reported=False, started_pid=None, reason=reason,
-                 rollback=details)
+                 rollback=details,
+                 failed_pids=sorted({*(int(p) for p in state.get("failed_pids") or []), failed} - {0}))
     if problems:
         state["restore_problems"] = problems[:20]
         details["restore_problems"] = problems[:20]
     write(state_file, state)
-    launch(state)
+    relaunch(state_file, state, sleep)
     return "rolled_back"
 
 
+def relaunch(state_file: Path, state: dict, sleep=time.sleep) -> bool:
+    """Start the restored version and check, like the update's own launch, that a
+    NEW daemon wrote its pid: the task showing Running is not enough. Recorded
+    as ``relaunch`` in the state; True when it came up."""
+    exclude = excluded(state)
+    via = launch(state)
+    pid = _poll(lambda: new_pid(exclude), START_WAIT_S, sleep)
+    if not pid and via == "task":
+        if still_starting():
+            pid = _poll(lambda: new_pid(exclude), max(0, START_WAIT_RUNNING_S - START_WAIT_S), sleep)
+        if not pid:     # the task never brought it up: clear what holds it, start it directly
+            clear_leftovers(0, extra=sorted(exclude))
+            via = start_process(state)
+            pid = _poll(lambda: new_pid(exclude), START_WAIT_S, sleep)
+    outcome = {"via": via, "came_up": bool(pid), "at": _now()}
+    if pid:
+        outcome["pid"] = pid
+    current = read(state_file) or state
+    current["relaunch"] = outcome
+    write(state_file, current)
+    return bool(pid)
+
+
 def still_starting() -> bool:
-    """A daemon process is there (the task runs, or the one started directly lives)."""
+    """A NEW daemon process is there: the one started directly lives, or the task
+    runs while nothing of the old daemon does (its leftovers keep a task Running)."""
     if _started is not None and _started.poll() is None:
         return True
-    return task_running()
+    if not task_running():
+        return False
+    return not leftovers(_old)
 
 
 def run(state_file: Path, sleep=time.sleep) -> str:
     state = read(state_file)
     if not state:
         return "no state"
+    global _state_file
+    _state_file = state_file
     if not wait_gone(int(state.get("old_pid") or 0), EXIT_WAIT_S, sleep):
         kill(int(state["old_pid"]))
     if state.get("state") == "applying":      # files were being replaced when it stopped
-        return roll_back(state_file, "the update was interrupted while replacing files", "interrupted")
-    problem = install_deps(state)
+        return roll_back(state_file, INTERRUPTED, "interrupted", sleep=sleep)
+    problem = install_deps(state, lock_dir=state_file.parent, sleep=sleep)
     if problem:
-        return roll_back(state_file, problem, "dependencies")
-    global _state_file
-    _state_file = state_file
+        return roll_back(state_file, problem, "dependencies", sleep=sleep)
     launch(state)       # the new daemon writes to the state file from here on
-    up = lambda s: s.get("started_pid") or s.get("state") == "confirmed"     # noqa: E731
+    exclude = excluded(state)
+
+    def up(s):
+        pid = int(s.get("started_pid") or 0)
+        return (pid and pid not in exclude) or s.get("state") == "confirmed"
     started = wait_for(state_file, up, START_WAIT_S, sleep)
     if started is None and still_starting():
         # A process is there but slow to get going (a slow disk, antivirus): more time.
@@ -487,11 +863,11 @@ def run(state_file: Path, sleep=time.sleep) -> str:
     if started is None:
         waited = START_WAIT_RUNNING_S if still_starting() else START_WAIT_S
         return roll_back(state_file, f"the new version did not start within {waited} s",
-                         "not_started")
+                         "not_started", sleep=sleep)
     outcome, reason = watch(state_file, float(state.get("confirm_s") or CONFIRM_S), sleep)
     if outcome == "confirmed":
         return "confirmed"
-    return roll_back(state_file, reason, "exited" if "exited" in reason else "timeout")
+    return roll_back(state_file, reason, "exited" if "exited" in reason else "timeout", sleep=sleep)
 
 
 if __name__ == "__main__":
