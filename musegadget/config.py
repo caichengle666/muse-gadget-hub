@@ -36,6 +36,10 @@ STATE_DIR_ENV = "MUSEGADGET_STATE_DIR"
 LINUX_STATE_DIR = "/var/lib/muse-gadget"
 IDENTITY_FILE = "identity.json"
 PAIRING_FILE = "pairing.json"
+# Rotated tokens written beside pairing.json when pairing.json itself could not
+# be replaced (a virus scanner or backup holding it); load_pairing() prefers it
+# while it is newer and names the same pairing.
+PAIRING_SIDECAR = PAIRING_FILE + ".new"
 SDK_TOKEN_ENV = "MUSEGADGET_SDK_TOKEN"
 SDK_TOKEN_FILE = "sdk_token"
 OWNER_LOCK_FILE = ".owner.lock"
@@ -267,6 +271,13 @@ def load_json(name: str, directory: Path | None = None) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+# Paths whose ACL this process already restricted: save_json replaces a file
+# in place (it inherits the folder's ACL), so icacls runs once per path, not on
+# every save (each run is a process, and token rotation, notes and triggers save often).
+_acl_done: set = set()
+CREATE_NO_WINDOW = 0x08000000   # icacls is a console program: no window under pythonw
+
+
 def _restrict_acl(path: Path) -> None:
     """Windows: drop inherited ACLs, grant only the current user. Best effort."""
     if os.name != "nt":
@@ -277,12 +288,24 @@ def _restrict_acl(path: Path) -> None:
     if not user:
         return
     grant = f"{user}:(OI)(CI)F" if path.is_dir() else f"{user}:F"
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
-            check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=15, check=False, creationflags=CREATE_NO_WINDOW,
         )
+
+
+def _restrict_acl_once(path: Path, created: bool) -> None:
+    """_restrict_acl for a file just created, or not yet restricted by this process."""
+    key = str(path)
+    if not created and key in _acl_done:
+        return
+    try:
+        _restrict_acl(path)
+    except Exception:       # best effort: a slow icacls must never fail a save
+        logging.getLogger(__name__).debug("could not restrict %s", path, exc_info=True)
+    _acl_done.add(key)
 
 
 def _make_dir(directory: Path) -> None:
@@ -298,6 +321,7 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
     directory = directory or state_dir()
     _make_dir(directory)
     path = directory / name
+    created = not path.exists()
     tmp = directory / f".{name}.{secrets.token_hex(8)}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -309,7 +333,7 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    _restrict_acl(path)
+    _restrict_acl_once(path, created)
 
 
 @contextlib.contextmanager
@@ -393,22 +417,46 @@ def pairing_is(owner: object, directory: Path | None = None) -> bool:
         return False
 
 
+# What an unpairing removes from an account's folder. For the main account
+# that folder is the state dir itself (notes, primary.txt, kept triggers,
+# update state, device names, logs, other accounts), so nothing else is ever
+# swept. The identity and SDK token stay (KEEP_FILES): pairing again reuses them.
+PAIRING_OWNED_FILES = (PAIRING_FILE, PAIRING_SIDECAR, MUSE_FILE)
+
+
 def forget_owner(directory: Path | None = None, *, pairing: dict | None = None) -> bool:
-    """Unpair: remove the pairing (and owner files) unless paired again meanwhile."""
+    """Unpair: remove the pairing (and its Muse's name) unless paired again meanwhile."""
     directory = directory or state_dir()
     if not directory.is_dir():
         return True
     with owner_lock(directory):
-        if pairing is not None and load_json(PAIRING_FILE, directory) != pairing:
+        # Its owner, not its tokens: rotated tokens kept only in memory (their
+        # save failed) still name the pairing saved here.
+        if pairing is not None and pairing_owner(load_json(PAIRING_FILE, directory)) \
+                != pairing_owner(pairing):
             return False
-        for entry in directory.iterdir():
-            if entry.name in KEEP_FILES or entry.name == PAIRING_FILE:
-                continue
-            if entry.is_file():
-                with contextlib.suppress(OSError):
-                    entry.unlink()
-        delete_json(PAIRING_FILE, directory)
+        for name in PAIRING_OWNED_FILES:
+            delete_json(name, directory)
     return True
+
+
+def load_pairing(directory: Path | None = None) -> dict | None:
+    """pairing.json, or the sidecar of rotated tokens beside it when that names
+    the same pairing and is newer (pairing.json could not be replaced then)."""
+    main = load_json(PAIRING_FILE, directory)
+    if main is None:
+        return None
+    try:
+        side = load_json(PAIRING_SIDECAR, directory)
+    except OSError:
+        return main
+    if not isinstance(side, dict) or pairing_problem(side) is not None:
+        return main
+    if pairing_owner(side) != pairing_owner(main):
+        return main
+    if side.get("access_token_saved_at", 0) > main.get("access_token_saved_at", 0):
+        return side
+    return main
 
 
 DEVICE_KEYS = ("display_name", "model_id", "model_name")

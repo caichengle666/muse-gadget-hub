@@ -106,7 +106,7 @@ from musegadget import (__version__, capabilities, commands, config, control, ho
                         guard, identity, network, session, triggers, updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
-from musegadget.service import Service  # noqa: E402
+from musegadget.service import Service, log_loop_exceptions, log_uncaught, supervise  # noqa: E402
 from token_wizard import ensure_sdk_token  # noqa: E402
 
 log = logging.getLogger("windaemon")
@@ -163,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     updater.mark_started()  # before anything slow: the update helper waits for this
     daemon_started_at = time.time()
     setup_logging(state, args.verbose)
+    log_uncaught()      # under pythonw there is no stderr: crashes go to the log file
     _publish_local_status(state, daemon_started_at)
     # One DPI mode for the whole process, before any UIA, capture or input
     # call: otherwise ui.* coordinates are scaled until the first screen.capture.
@@ -371,8 +372,11 @@ async def _run_all(services: list, watch: tuple | None = None,
                if watch is not None else None)
     status_watcher = (asyncio.ensure_future(_watch_control_status(status_state, daemon_started_at))
                       if status_state is not None else None)
+    log_loop_exceptions()
     try:
-        await asyncio.gather(*(service.run() for service in services))
+        # Each account apart: one that crashes is logged and started again
+        # (service.supervise) while the others stay connected.
+        await asyncio.gather(*(supervise(service) for service in services))
     finally:
         if watcher is not None:
             watcher.cancel()
