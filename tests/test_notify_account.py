@@ -265,17 +265,33 @@ def test_queued_notify_reports_an_http_refusal(loop):
     assert done.wait(2) and "HTTP 500" in errors[0]
 
 
-def test_kept_trigger_whose_account_was_deleted_runs_and_tells_its_creator(monkeypatch):
+def test_kept_trigger_whose_account_was_deleted_ends_at_restart(monkeypatch):
+    sent = capture(monkeypatch)
+    monkeypatch.setattr(triggers, "make_condition", lambda params: Script([]))
+    monkeypatch.setattr(triggers.sequence, "make_runner", lambda: FakeRunner())
+    entry = {"id": "k9", "account": "main", "params": {
+        "when": "window", "window": "a", "notify": "x", "notify_account": "dev1"}}
+    kept.remember(entry["id"], entry["params"], "main")
+    control.unregister("dev1")
+    monkeypatch.setattr(kept, "_closed", False)
+    kept._attempt(entry)
+    assert not any(e["id"] == "k9" for e in kept.load()) and not kept.waiting()
+    listed = triggers.list_triggers({"id": "k9"})["ended_at_restart"][0]
+    assert listed["ended_because"] == "notify_account deleted" and listed["told"] is True
+    assert sent[-1][0] == "main" and "notify_account deleted" in sent[-1][2]
+    kept._ended.clear()
+
+
+def test_kept_trigger_whose_account_is_offline_at_fire_tells_its_creator(monkeypatch):
     sent = capture(monkeypatch, ok=False)
     monkeypatch.setattr(triggers, "make_condition", lambda params: Script([True]))
     monkeypatch.setattr(triggers.sequence, "make_runner", lambda: FakeRunner())
-    control.unregister("dev1")
+    control.set_connected("dev1", False)
     with control.acting_as("main"):
-        trigger = triggers.start_kept({"id": "k9", "params": {
+        trigger = triggers.start_kept({"id": "k8", "params": {
             "when": "window", "window": "a", "interval_ms": 20, "max_fires": 1,
             "notify": "x", "notify_account": "dev1"}})
     trigger.thread.join(5)
-    assert "no longer on this device" in trigger.status()["last_error"]
+    assert "dev1 is not connected" in trigger.status()["last_error"]
     assert [s[0] for s in sent] == ["dev1", "main"]
-    assert '"not_delivered_to":"dev1"' in sent[1][2]
-    kept.forget("k9")
+    kept.forget("k8")

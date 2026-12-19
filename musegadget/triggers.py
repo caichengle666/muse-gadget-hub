@@ -1132,8 +1132,10 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
     if notify_account not in (None, ""):
         if not notify_text:
             raise TriggerError("notify_account needs notify")
-        if restoring:   # saved as an id; whether it is there is checked at each fire
+        if restoring:   # the account must still be paired; online is checked at each fire
             notify_account = str(notify_account).strip()
+            if notify_account not in _paired_accounts():
+                raise AccountGone(f"notify_account {notify_account} is no longer on this device")
         else:
             try:
                 notify_account = notify.resolve_account(notify_account, control.current())
@@ -1148,6 +1150,19 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
                    runner=runner, notify_text=notify_text or None,
                    notify_chat=notify_chat.strip() if notify_chat else None,
                    notify_account=notify_account, notify_gap_s=notify_gap, kept_=keep)
+
+
+class AccountGone(TriggerError):
+    """A kept trigger's notify_account was deleted: it ends for good."""
+
+
+def _paired_accounts() -> set:
+    from musegadget import config
+    try:
+        found = {name for name, _ in config.accounts()}
+    except (OSError, ValueError):
+        found = set()
+    return found | set(control.connected())
 
 
 def _device_name() -> str:
@@ -1226,10 +1241,13 @@ def list_triggers(params: dict) -> dict:
         found = list(_triggers.values())
     if params.get("id"):
         found = [t for t in found if t.id == params["id"]]
-        if not found:
+        if not found and not any(e["id"] == params["id"] for e in kept.ended_at_restore()):
             raise TriggerError(f"no trigger {params['id']!r}")
     out = {"triggers": [t.status() for t in found],
            "running": sum(t.state == "running" for t in found)}
+    gone = [e for e in kept.ended_at_restore() if not params.get("id") or e["id"] == params["id"]]
+    if gone:
+        out["ended_at_restart"] = gone
     pending = [w for w in kept.waiting() if not params.get("id") or w["id"] == params["id"]]
     if pending:
         out["waiting"] = pending

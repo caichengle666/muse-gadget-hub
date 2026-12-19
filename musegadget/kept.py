@@ -136,12 +136,58 @@ def _attempt(entry: dict) -> None:
     try:
         with control.acting_as(entry.get("account")):
             triggers.start_kept(entry, quiet=fails > 0)
+    except triggers.AccountGone as exc:
+        _gone_for_good(entry, str(exc))
     except Exception as exc:
         with _lock:
             fails = _failures[entry["id"]] = fails + 1
         error = str(exc) if isinstance(exc, triggers.TriggerError) else \
             f"{type(exc).__name__}: {exc}"
         _schedule(entry, error, fails)
+
+
+_ended: list = []           # kept triggers ended at restore, shown by trigger.list
+MAX_ENDED = 10
+
+
+def _gone_for_good(entry: dict, error: str) -> None:
+    """The trigger cannot run again (its notify_account was deleted): forget it,
+    show it in trigger.list and tell the account that made it."""
+    from musegadget import notify
+    forget(entry["id"])
+    params = entry.get("params", {})
+    status = {"id": entry["id"], "when": params.get("when"), "state": "failed", "kept": True,
+              "ended_because": "notify_account deleted", "last_error": error}
+    with _lock:
+        _ended[:] = (_ended + [status])[-MAX_ENDED:]
+    log.warning("kept trigger %s ended: %s", entry["id"], error)
+    if params.get("notify"):
+        message = notify.compose(params["notify"], {
+            "trigger": entry["id"], "when": params.get("when"), "state": "failed",
+            "ended_because": "notify_account deleted", "error": error})
+        _tell(status, message, entry.get("account"), TELL_TRIES)
+
+
+TELL_TRIES = 20             # at daemon start the account may not be connected yet:
+TELL_EVERY_S = 30           # try every 30 s for 10 minutes
+
+
+def _tell(status: dict, message: str, account: str | None, left: int) -> None:
+    from musegadget import notify
+    status["told"] = notify.send(message, account=account)
+    if status["told"] or left <= 1:
+        return
+    with _lock:
+        if _closed:
+            return
+    timer = threading.Timer(TELL_EVERY_S, _tell, (status, message, account, left - 1))
+    timer.daemon = True
+    timer.start()
+
+
+def ended_at_restore() -> list[dict]:
+    with _lock:
+        return [dict(s) for s in _ended]
 
 
 def restore() -> int:
