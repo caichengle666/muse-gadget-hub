@@ -120,3 +120,48 @@ def wrong_window(x: int, y: int, under: dict | None, wanted: dict) -> str:
     if same_window(under, wanted):
         return ""
     return f"at ({x}, {y}) is {name(under)}, not {wanted.get('title')!r}"
+
+
+# ---------------------------------------------------------------------------
+# input.keyboard keys: one combo, a comma list, or a JSON list (every platform)
+# ---------------------------------------------------------------------------
+
+KEYS_EXAMPLE = ('keys is a combo like "ctrl+s" or "enter", several in order like '
+                '"ctrl+a, delete", or a list like ["ctrl+a", "delete"] (["ctrl", "s"] is ctrl+s)')
+MODIFIERS = frozenset({"ctrl", "control", "shift", "alt", "win", "cmd", "super", "meta", "lwin", "rwin"})
+MAX_PRESSES = 50
+
+
+class KeysError(ValueError):
+    """keys in a shape input.keyboard does not take."""
+
+
+def key_presses(value) -> list[str]:
+    """The combos to press, in order: "ctrl+s" -> ["ctrl+s"]; "ctrl+a, delete" and
+    ["ctrl+a", "delete"] -> both; ["ctrl", "s"] (modifiers then one key) -> ["ctrl+s"]."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise KeysError(KEYS_EXAMPLE)
+        parts = [p.strip() for p in text.split(",")]
+        # "," alone or "ctrl+," is the comma key, not a separator.
+        if len(parts) > 1 and all(parts) and not text.endswith("+,"):
+            presses = parts
+        else:
+            presses = [text]
+    elif isinstance(value, (list, tuple)):
+        if not value or not all(isinstance(v, str) and v.strip() for v in value):
+            raise KeysError(KEYS_EXAMPLE)
+        presses = [v.strip() for v in value]
+        if (len(presses) > 1 and not any("+" in p for p in presses)
+                and all(p.lower() in MODIFIERS for p in presses[:-1])):
+            presses = ["+".join(presses)]
+    else:
+        raise KeysError(KEYS_EXAMPLE)
+    if len(presses) > MAX_PRESSES:
+        raise KeysError(f"at most {MAX_PRESSES} key presses at once")
+    return presses
+
+
+def any_switches(presses: list[str], phone: bool = False) -> bool:
+    return any(switches_windows(p, phone) for p in presses)

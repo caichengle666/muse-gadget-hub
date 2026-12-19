@@ -280,6 +280,7 @@ def mouse(params: dict) -> dict:
     if end_x is not None:
         result["end_x"], result["end_y"] = end_x, end_y
     result["cursor"] = cursor({})["cursor"]
+    _add_foreground(result)
     return result
 
 
@@ -321,10 +322,17 @@ def keyboard(params: dict) -> dict:
         raise InputError("text must be a string")
     if text and len(text) > uia.MAX_TEXT_CHARS:
         raise InputError(f"text too long (max {uia.MAX_TEXT_CHARS} chars)")
+    from musegadget import focusguard
+    try:
+        presses = focusguard.key_presses(combo) if combo else []
+        codes = [uia.parse_key_combo(p) for p in presses]      # all checked before any is pressed
+    except (focusguard.KeysError, uia.UiaError) as exc:
+        raise InputError(f"{exc}" if isinstance(exc, focusguard.KeysError)
+                         else f"{exc}; {focusguard.KEYS_EXAMPLE}") from None
     result = {}
     # Combos that switch or open windows on purpose (win+r, alt+tab) need no check;
     # the window they bring up becomes the one being worked on.
-    switching = bool(combo) and not text and _switches_windows(combo)
+    switching = bool(presses) and not text and focusguard.any_switches(presses)
     if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
         from musegadget import winmgr
         try:
@@ -340,9 +348,12 @@ def keyboard(params: dict) -> dict:
         if text:
             uia._type_text(text)
             result["typed"] = len(text)
-        if combo:
-            uia._press_keys(uia.parse_key_combo(combo))
-            result["pressed"] = combo
+        for i, vks in enumerate(codes):
+            if i:
+                time.sleep(0.03)
+            uia._press_keys(vks)
+        if presses:
+            result["pressed"] = presses[0] if len(presses) == 1 else presses
     except uia.UiaError as exc:
         raise InputError(str(exc))
     if switching:
@@ -357,7 +368,20 @@ def keyboard(params: dict) -> dict:
                                   "check foreground before typing")
         except Exception:
             pass
+    else:
+        _add_foreground(result)
     return result
+
+
+def _add_foreground(result: dict) -> None:
+    """The window in front after acting (its title names the document being typed into)."""
+    try:
+        from musegadget import winmgr
+        front = winmgr.foreground_info()
+    except Exception:
+        return
+    if front:
+        result["foreground"] = {"title": front["title"], "exe": front.get("exe", ""), "hwnd": front["hwnd"]}
 
 
 def _switches_windows(combo: str) -> bool:

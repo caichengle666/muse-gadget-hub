@@ -339,3 +339,109 @@ def test_paddle_reads_rendered_text():
     assert 100 <= line["match"]["rect"]["left"] < 400 and 50 <= line["rect"]["top"] < 120
     assert ocr.status()["loaded"] is True and ocr.status()["models"]["Rec"].startswith("PP-OCR")
     assert ocr.recognize(Image.new("RGB", (300, 100), "white"), {"left": 0, "top": 0}) == []
+
+
+def test_region_forms_and_errors():
+    want = {"left": 10, "top": 20, "width": 300, "height": 40}
+    assert ocr.region_param("10,20,300,40") == want
+    assert ocr.region_param([10, 20, 300, 40]) == want
+    assert ocr.region_param({"x": 10, "y": 20, "width": 300, "height": 40}) == want
+    assert ocr.region_param({"left": 10, "top": 20, "w": 300, "h": 40}) == want
+    assert ocr.region_param(None) is None
+    for bad in ("10,20,300", [1, 2, 0, 4], "a,b,c,d", 7):
+        with pytest.raises(ocr.OcrError, match="region must be"):
+            ocr.region_param(bad)
+    with pytest.raises(ocr.OcrError, match="not both"):
+        ocr.area_params({"region": "1,2,3,4", "x": 1, "y": 2, "width": 3, "height": 4})
+    area, region, relative = ocr.area_params({"region": "1,2,3,4"})
+    assert region is None and (area["x"], area["y"], area["width"], area["height"]) == (1, 2, 3, 4)
+    area, region, relative = ocr.area_params({"region": "1,2,3,4", "window": "记事本"})
+    assert relative and region["left"] == 1 and area["window"] == "记事本" and "x" not in area
+
+
+def test_region_inside_a_window_maps_back_to_screen(monkeypatch):
+    from PIL import Image
+    window = {"left": 500, "top": 300, "width": 400, "height": 200}
+    seen = {}
+    monkeypatch.setattr(ocr, "grab", lambda area: (Image.new("RGB", (400, 200), "white"), dict(window)))
+    monkeypatch.setattr(ocr, "engine", lambda: None)
+
+    def recognize(image, origin, zoom=None):
+        seen["size"], seen["origin"] = image.size, dict(origin)
+        return [{"text": "保存", "score": 0.99, "rect": {"left": origin["left"] + 5, "top": origin["top"] + 2,
+                 "width": 30, "height": 14}, "center": {"x": 0, "y": 0}, "words": []}]
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    lines, rect = ocr.read_area({"window": "记事本", "region": [20, 10, 100, 50], "cache": False})
+    assert seen["size"] == (100, 50)
+    assert rect == {"left": 520, "top": 310, "width": 100, "height": 50}
+    assert lines[0]["rect"]["left"] == 525          # screen pixels, ready to click
+    # A region running past the window is cut to it; one wholly outside is refused.
+    _lines, rect = ocr.read_area({"window": "记事本", "region": "350,150,500,500", "cache": False})
+    assert rect == {"left": 850, "top": 450, "width": 50, "height": 50}
+    with pytest.raises(ocr.OcrError, match="outside the window"):
+        ocr.read_area({"window": "记事本", "region": "900,10,10,10", "cache": False})
+
+
+def test_only_the_changed_part_is_read_again(monkeypatch):
+    from PIL import Image, ImageDraw
+    rect = {"left": 100, "top": 50, "width": 600, "height": 400}
+    shot = {"image": Image.new("RGB", (600, 400), "white")}
+    monkeypatch.setattr(ocr, "grab", lambda area: (shot["image"].copy(), dict(rect)))
+    monkeypatch.setattr(ocr, "engine", lambda: None)
+    calls = []
+
+    def line(text, left, top):
+        r = {"left": left, "top": top, "width": 80, "height": 16}
+        return {"text": text, "score": 0.9, "rect": r, "center": {"x": left + 40, "y": top + 8},
+                "words": [{"text": text, "rect": r, "score": 0.9}]}
+
+    def recognize(image, origin, zoom=None):
+        calls.append((image.size, dict(origin), zoom))
+        if image.size == (600, 400):
+            return [line("标题", 120, 70), line("旧状态", 120, 300)]
+        return [line("新状态", origin["left"] + 8, origin["top"] + 8)]
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    ocr._cache, ocr._previous = None, None
+    first = {}
+    ocr.read_area({}, first)
+    assert len(calls) == 1 and "partial" not in first
+    # Same pixels: no recognition at all.
+    again = {}
+    ocr.read_area({}, again)
+    assert again.get("cached") and len(calls) == 1
+    # The status line changes: only a strip around it is read again.
+    shot["image"] = shot["image"].copy()
+    ImageDraw.Draw(shot["image"]).rectangle((25, 252, 95, 262), fill="black")
+    timing = {}
+    lines, _ = ocr.read_area({}, timing)
+    assert len(calls) == 2
+    size, origin, zoom = calls[-1]
+    assert size[0] * size[1] < 600 * 400 * 0.5
+    assert zoom == ocr.zoom_for(600, 400, ocr.MAX_SIDE)        # same scale as a whole read
+    assert timing["partial"]["top"] == origin["top"] and timing["lines_kept"] == 1
+    assert [l["text"] for l in lines] == ["标题", "新状态"]
+    # A change over most of the area: the whole area is read.
+    shot["image"] = Image.new("RGB", (600, 400), "gray")
+    timing = {}
+    ocr.read_area({}, timing)
+    assert calls[-1][0] == (600, 400) and "partial" not in timing
+    # cache=false always reads the whole area.
+    ocr.read_area({"cache": False})
+    assert calls[-1][0] == (600, 400)
+
+
+def test_changed_box_and_grow_over_touched_lines():
+    import numpy
+    a = numpy.zeros((100, 200, 3), dtype=numpy.uint8)
+    b = a.copy()
+    assert ocr.changed_box(a, b) is None
+    b[40:44, 50:60] = 10            # below the change level: not a change
+    assert ocr.changed_box(a, b) is None
+    b[40:44, 50:60] = 200
+    assert ocr.changed_box(a, b) == (50, 40, 60, 44)
+    rect = {"left": 0, "top": 0, "width": 200, "height": 100}
+    touching = {"rect": {"left": 10, "top": 38, "width": 120, "height": 10}}
+    far = {"rect": {"left": 10, "top": 80, "width": 50, "height": 10}}
+    box = ocr.grow_box((50, 40, 60, 44), [touching, far], rect)
+    assert box[0] <= 10 and box[2] >= 130 and box[3] < 80
+    assert not ocr.outside(touching, box, rect) and ocr.outside(far, box, rect)

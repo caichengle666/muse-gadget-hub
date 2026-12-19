@@ -273,6 +273,11 @@ struct Account {
     std::wstring command;
     bool lastOk = false;
     int durationMs = 0;
+    std::wstring lastError;   // why the last command failed (start of the daemon's error)
+    std::wstring Outcome() const {  // 成功 · 12 ms / 失败 · 0 ms · reason
+        return std::wstring(lastOk ? L"成功" : L"失败") + L"  ·  " + std::to_wstring(durationMs) + L" ms"
+            + (!lastOk && !lastError.empty() ? L"  ·  " + lastError : L"");
+    }
 };
 struct BtAdapter {
     unsigned vid = 0, pid = 0;
@@ -525,6 +530,7 @@ AppState ReadState(TaskCache& cache) {
             if (recent && recent->kind == Json::Array && !recent->array.empty()) {
                 const Json& last = recent->array.front(); a.command = JsonString(last.get(L"command")); a.lastOk = JsonBool(last.get(L"ok"));
                 a.durationMs = static_cast<int>(JsonNumber(last.get(L"duration_ms")));
+                a.lastError = JsonString(last.get(L"error"));
             }
             state.accounts.push_back(std::move(a));
         }
@@ -1024,12 +1030,13 @@ int BuildHome(HDC dc, int width) {
         if (anyCommand && dc) FillRect(dc, Rc(x + leftW + gap + 20, cy - 8, rightW - 40, 1), C_LINE);
         anyCommand = true;
         const COLORREF c = a.lastOk ? C_GREEN : C_RED;
-        const std::wstring result = std::wstring(a.lastOk ? L"成功" : L"失败") + L"  ·  " + std::to_wstring(a.durationMs) + L" ms";
+        const std::wstring result = a.Outcome();
         if (dc) Circle(dc, D(x + leftW + gap + 26), D(cy + 11) - g_scrollPx, D(8), c);
         Text(dc, a.command, Rc(x + leftW + gap + 40, cy, rightW - 60, 22), C_TEXT, 14, true);
         Text(dc, a.Shown() + L"  ·  " + result, Rc(x + leftW + gap + 40, cy + 22, rightW - 60, 18), C_SUB, 12);
         PlaceLabel(dc, L"home.cmd" + std::to_wstring(cmdIndex++), Rc(x + leftW + gap + 20, cy, rightW - 40, 40),
-                   L"最近命令 " + a.command + L"，账号 " + a.Shown() + L"，" + (a.lastOk ? L"成功" : L"失败") + L"，" + std::to_wstring(a.durationMs) + L" 毫秒");
+                   L"最近命令 " + a.command + L"，账号 " + a.Shown() + L"，" + (a.lastOk ? L"成功" : L"失败") + L"，" + std::to_wstring(a.durationMs) + L" 毫秒"
+                   + (!a.lastOk && !a.lastError.empty() ? L"，原因 " + a.lastError : L""));
         cy += rowH; if (cy > y + cardH - 40) break;
     }
     if (!anyCommand) TextL(dc, L"home.cmdEmpty", L"", L"暂无命令记录", Rc(x + leftW + gap + 20, rowY, rightW - 40, 22), C_SUB, 13);
@@ -1078,7 +1085,8 @@ int BuildAccounts(HDC dc, int width) {
             Text(dc, L"最近命令", Rc(cx + 22, cy + 96, 80, 20), C_HINT, 12);
             Text(dc, a.command.empty() ? L"暂无" : a.command, Rc(cx + 100, cy + 96, cardW - 122, 20), C_TEXT, 13, true);
             const std::wstring result = a.command.empty() ? L"收到命令后显示执行结果"
-                : (a.lastOk ? L"执行成功" : L"执行失败") + std::wstring(L" · ") + std::to_wstring(a.durationMs) + L" ms";
+                : (a.lastOk ? L"执行成功" : L"执行失败") + std::wstring(L" · ") + std::to_wstring(a.durationMs) + L" ms"
+                  + (!a.lastOk && !a.lastError.empty() ? L" · " + a.lastError : L"");
             Text(dc, result, Rc(cx + 100, cy + 118, cardW - 122, 18), a.command.empty() ? C_HINT : (a.lastOk ? C_GREEN : C_RED), 12);
             PlaceLabel(dc, L"acc.card" + std::to_wstring(i), Rc(cx + 16, cy + 14, cardW - 32, cardH - 28),
                        L"账号 " + a.Shown() + (a.note.empty() ? L"" : L"，备注 " + a.note) + L"，" + state + L"，" + role + L"，最近命令 " + (a.command.empty() ? L"暂无" : a.command + L"，" + result));

@@ -153,7 +153,12 @@ SPECS = {
 
 
 class BrowserError(Exception):
-    """A browser.* command could not be carried out."""
+    """A browser.* command could not be carried out. ``reason`` is a short code
+    (browser.start puts it first in the message: "not_installed: ...")."""
+
+    def __init__(self, message: str = "", reason: str = "") -> None:
+        super().__init__(f"{reason}: {message}" if reason else message)
+        self.reason = reason
 
 
 class DialogOpen(BrowserError):
@@ -574,16 +579,20 @@ def _candidates(which: str) -> list[str]:
 def find_browser(which: str | None, exists=os.path.isfile) -> tuple[str, str]:
     """(name, exe path) of the browser to start."""
     order = [which] if which else ["chrome", "edge"]
+    looked = []
     for name in order:
         if name not in ("chrome", "edge"):
             raise BrowserError("browser must be chrome or edge")
         for path in _candidates(name):
+            looked.append(path)
             if exists(path):
                 return name, path
         found = shutil.which("chrome" if name == "chrome" else "msedge")
         if found:
             return name, found
-    raise BrowserError(f"{which or 'Chrome or Edge'} is not installed")
+    other = " or give browser=edge" if which == "chrome" else (" or give browser=chrome" if which == "edge" else "")
+    raise BrowserError(f"{which or 'Chrome or Edge'} is not installed (looked in "
+                       f"{'; '.join(looked) or 'PATH'}); install it{other}", "not_installed")
 
 
 def profile_dir(name) -> Path:
@@ -601,12 +610,97 @@ def launch_args(exe: str, port: int, profile: Path, url: str | None) -> list[str
     return args + ([url] if url else [])
 
 
+def port_owner(port: int) -> str:
+    """The program listening on this TCP port on 127.0.0.1, best effort: "chrome.exe (pid 1234)"."""
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,
+                                 timeout=5, errors="replace", creationflags=0x08000000).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(f":{port}"):
+                    pid = int(parts[4])
+                    task = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                          capture_output=True, text=True, timeout=5, errors="replace",
+                                          creationflags=0x08000000).stdout.strip()
+                    name = task.split(",")[0].strip('"') if task.startswith('"') else ""
+                    return f"{name or 'pid'} (pid {pid})"
+        else:
+            out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            if 'users:(("' in out:
+                name = out.split('users:(("', 1)[1].split('"', 1)[0]
+                pid = out.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in out else "?"
+                return f"{name} (pid {pid})"
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def port_state(port: int) -> str:
+    """free (nothing listens), browser (a debugging port) or other (another program)."""
+    try:
+        version(port)
+        return "browser"
+    except BrowserError:
+        pass
+    import socket
+    try:
+        socket.create_connection((HOST, port), timeout=1.0).close()
+    except OSError:
+        return "free"
+    return "other"
+
+
+def profile_in_use(profile: Path) -> bool:
+    """A browser already runs on this profile (it would take our launch over and
+    ignore the debugging port)."""
+    if os.name == "nt":
+        lock = profile / "lockfile"
+        if not lock.exists():
+            return False
+        try:
+            with open(lock, "a"):
+                return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    lock = profile / "SingletonLock"
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return False
+    try:
+        pid = int(target.rsplit("-", 1)[1])
+        os.kill(pid, 0)
+        return True
+    except (IndexError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+
+
 def _launch(params: dict, port: int, url: str | None, spawn, sleep) -> None:
     which = str(params.get("browser") or "").lower() or None
     name, exe = find_browser(which)
     profile = profile_dir(params.get("profile"))
+    profile_name = profile.name
+    state = port_state(port)
+    if state == "other":
+        owner = port_owner(port)
+        raise BrowserError(f"port {port} is taken by {owner or 'another program'}, not a browser; "
+                           f"give another port (port={port + 1}) or close that program", "port_in_use")
+    if profile_in_use(profile):
+        raise BrowserError(f"{name} is already running on profile {profile_name!r} without debugging "
+                           f"port {port} (opened outside browser.start, or with another port); close that "
+                           f"{name.capitalize()} window (ui.window action=close) and run browser.start again, "
+                           f"or give another profile", "profile_in_use")
     profile.mkdir(parents=True, exist_ok=True)
-    (spawn or _spawn)(launch_args(exe, port, profile, url))
+    try:
+        process = (spawn or _spawn)(launch_args(exe, port, profile, url))
+    except OSError as exc:
+        raise BrowserError(f"could not start {exe}: {exc}", "launch_failed") from None
     deadline = time.monotonic() + START_WAIT_S
     while True:
         sleep(0.25)
@@ -614,9 +708,22 @@ def _launch(params: dict, port: int, url: str | None, spawn, sleep) -> None:
             version(port)
             return
         except BrowserError:
+            code = process.poll() if hasattr(process, "poll") else None
+            # Chrome hands a launch to a running instance and exits 0 at once.
+            if code not in (None, 0):
+                raise BrowserError(f"{name} exited with code {code} right after starting "
+                                   f"({exe}); start it by hand once to see what it says",
+                                   "launch_failed") from None
             if time.monotonic() > deadline:
-                raise BrowserError(f"{name} started but its debugging port {port} never answered; "
-                                   "another browser using that profile may hold it") from None
+                if profile_in_use(profile):
+                    raise BrowserError(
+                        f"{name} is running on profile {profile_name!r} but debugging port {port} "
+                        f"never answered: it was already open without the port; close that window "
+                        f"and run browser.start again", "profile_in_use") from None
+                raise BrowserError(f"{name} started but debugging port {port} did not answer within "
+                                   f"{START_WAIT_S} s; check that no policy disables remote debugging "
+                                   f"(chrome://policy), or try browser=edge / another port",
+                                   "port_timeout") from None
 
 
 def start(params: dict, spawn=None, sleep=time.sleep) -> dict:
@@ -650,9 +757,9 @@ def start(params: dict, spawn=None, sleep=time.sleep) -> dict:
     return result
 
 
-def _spawn(args: list[str]) -> None:
+def _spawn(args: list[str]):
     flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0   # DETACHED_PROCESS | NEW_PROCESS_GROUP
-    subprocess.Popen(args, creationflags=flags, close_fds=True,
+    return subprocess.Popen(args, creationflags=flags, close_fds=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

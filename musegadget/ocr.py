@@ -48,13 +48,18 @@ _AREA = {
     "y": {"type": "integer", "description": "Area: top edge."},
     "width": {"type": "integer", "description": "Area: width."},
     "height": {"type": "integer", "description": "Area: height."},
+    "region": {"type": "string", "description": (
+        "Area as one value: \"x,y,width,height\", [x, y, width, height] or {x, y, width, height}. "
+        "With window it is relative to the window's top-left corner (a part of that window); "
+        "without, virtual-desktop pixels. Rects in the reply are always screen pixels.")},
 }
 
 _SPEC = {
     "description": (
         "Read the text on screen with PaddleOCR (Chinese and English). Returns lines with "
         "ref, text, score (0-1 confidence), rect and center in screen pixels; find keeps only "
-        "lines containing that text. Turned text needs rotate; vertical columns of upright "
+        "lines containing that text. Reading only a window (window=) or a part of the screen "
+        "(region=) is much faster than the whole screen. Turned text needs rotate; vertical columns of upright "
         "characters need vertical=true. Optional component: without it the error says how to install."
     ),
     "required": {},
@@ -68,7 +73,9 @@ _SPEC = {
             f"Drop lines scored below this (0-1). Default 0: every line the models kept (score >= {ENGINE_MIN_SCORE}).")},
         "cache": {"type": "boolean", "description": (
             "Default true: an area whose pixels have not changed since a recent read is "
-            "answered from memory (cached=true, no recognition). false: always recognize.")},
+            "answered from memory (cached=true, no recognition); when only part of the same "
+            "area changed, only that part is read again (partial=the re-read rect) and the "
+            "other lines are kept. false: always recognize the whole area.")},
         "words": {"type": "boolean", "description": "Also return each word's rect and score. Default false."},
         "zoom": {"type": "number", "description": "Resize before reading, 0.5-4 (rects stay in screen pixels). Default: long side to about 1280 px (a small area at most 2x); give 1 or more for tiny text on a big area."},
         "rotate": {"type": "integer", "description": "The text is turned this many degrees clockwise: 90, 180 or 270."},
@@ -518,6 +525,161 @@ def grab(area: dict):
         raise OcrError(str(exc)) from None
 
 
+def region_param(value) -> dict | None:
+    """region as {left, top, width, height}: "x,y,w,h", [x, y, w, h] or an object."""
+    if value in (None, "", [], {}):
+        return None
+    try:
+        if isinstance(value, str):
+            parts = [int(float(p)) for p in value.replace(";", ",").replace(" ", ",").split(",") if p]
+        elif isinstance(value, (list, tuple)):
+            parts = [int(v) for v in value]
+        elif isinstance(value, dict):
+            parts = [int(value[a] if a in value else value[b]) for a, b in
+                     (("x", "left"), ("y", "top"), ("width", "w"), ("height", "h"))]
+        else:
+            parts = []
+    except (KeyError, TypeError, ValueError):
+        parts = []
+    if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+        raise OcrError('region must be x,y,width,height with a positive size, e.g. '
+                       '"100,200,600,300", [100, 200, 600, 300] or {"x": 100, "y": 200, '
+                       '"width": 600, "height": 300}')
+    return {"left": parts[0], "top": parts[1], "width": parts[2], "height": parts[3]}
+
+
+def crop_region(image, rect: dict, region: dict, relative: bool):
+    """(image, rect) cut to ``region`` (relative to rect's corner, or screen pixels)."""
+    left = region["left"] + (rect["left"] if relative else 0)
+    top = region["top"] + (rect["top"] if relative else 0)
+    x0, y0 = max(left, rect["left"]), max(top, rect["top"])
+    x1 = min(left + region["width"], rect["left"] + rect["width"])
+    y1 = min(top + region["height"], rect["top"] + rect["height"])
+    if x1 <= x0 or y1 <= y0:
+        where = "the window" if relative else "the screen"
+        raise OcrError(f"region is outside {where} ({rect['width']}x{rect['height']} at "
+                       f"{rect['left']},{rect['top']})")
+    box = (x0 - rect["left"], y0 - rect["top"], x1 - rect["left"], y1 - rect["top"])
+    return image.crop(box), {"left": x0, "top": y0, "width": x1 - x0, "height": y1 - y0}
+
+
+def area_params(params: dict) -> tuple[dict, dict | None, bool]:
+    """(what to grab, region to cut from it, region relative to a window)."""
+    region = region_param(params.get("region"))
+    area = {k: v for k, v in params.items() if k not in ("rotate", "vertical", "grid", "region")}
+    if region is None:
+        return area, None, False
+    if any(params.get(k) is not None for k in ("x", "y", "width", "height")):
+        raise OcrError("give region or x/y/width/height, not both")
+    if params.get("window") not in (None, ""):
+        return area, region, True
+    # Plain screen pixels: grab just that rectangle.
+    area.update({"x": region["left"], "y": region["top"],
+                 "width": region["width"], "height": region["height"]})
+    return area, None, False
+
+
+# Partial re-reads: the last pixels and lines of each area, so a read where only
+# part of the area changed recognizes just that part.
+PARTIAL_KEEP = 3
+PARTIAL_MAX_SHARE = 0.5     # re-read the whole area when more than this changed
+CHANGE_LEVEL = 24           # a channel moving less than this is not a change
+CHANGE_MARGIN = 8
+_previous = None            # OrderedDict: (rect, zoom) -> (pixels array, lines)
+
+
+def changed_box(before, after, level: int = CHANGE_LEVEL):
+    """(x0, y0, x1, y1) around the pixels that changed between two same-size
+    arrays (height x width x channels), or None when none did."""
+    import numpy
+    diff = numpy.abs(before.astype(numpy.int16) - after.astype(numpy.int16))
+    if diff.ndim == 3:
+        diff = diff.max(axis=2)
+    mask = diff >= level
+    rows = numpy.flatnonzero(mask.any(axis=1))
+    if rows.size == 0:
+        return None
+    cols = numpy.flatnonzero(mask.any(axis=0))
+    return int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
+
+
+def grow_box(box, lines: list[dict], rect: dict, margin: int = CHANGE_MARGIN):
+    """The changed box (image pixels) grown by a margin and over every old line it
+    touches, so a line is either kept whole or read again whole."""
+    width, height = rect["width"], rect["height"]
+    x0, y0, x1, y1 = (max(0, box[0] - margin), max(0, box[1] - margin),
+                      min(width, box[2] + margin), min(height, box[3] + margin))
+    while True:
+        grown = (x0, y0, x1, y1)
+        for line in lines:
+            r = line["rect"]
+            lx0, ly0 = r["left"] - rect["left"], r["top"] - rect["top"]
+            lx1, ly1 = lx0 + r["width"], ly0 + r["height"]
+            if lx0 < x1 and lx1 > x0 and ly0 < y1 and ly1 > y0:
+                x0, y0 = max(0, min(x0, lx0 - margin)), max(0, min(y0, ly0 - margin))
+                x1, y1 = min(width, max(x1, lx1 + margin)), min(height, max(y1, ly1 + margin))
+        if (x0, y0, x1, y1) == grown:
+            return grown
+
+
+def outside(line: dict, box, rect: dict) -> bool:
+    r = line["rect"]
+    lx0, ly0 = r["left"] - rect["left"], r["top"] - rect["top"]
+    return (lx0 + r["width"] <= box[0] or lx0 >= box[2]
+            or ly0 + r["height"] <= box[1] or ly0 >= box[3])
+
+
+def _partial_read(image, rect, zoom, timing):
+    """Lines for this area, recognizing only what changed since its last read;
+    None when there is no usable earlier read."""
+    import collections
+    import copy
+    import numpy
+    global _previous
+    key = (tuple(sorted(rect.items())), zoom)
+    pixels = numpy.asarray(image.convert("RGB"))
+    with _cache_lock:
+        if _previous is None:
+            _previous = collections.OrderedDict()
+        before = _previous.get(key)
+    lines = None
+    if before is not None and before[0].shape == pixels.shape:
+        box = changed_box(before[0], pixels)
+        if box is None:
+            lines = copy.deepcopy(before[1])
+            timing["cached"] = True
+        else:
+            box = grow_box(box, before[1], rect)
+            share = (box[2] - box[0]) * (box[3] - box[1]) / float(rect["width"] * rect["height"])
+            if share <= PARTIAL_MAX_SHARE:
+                # Same scale as the whole area would get, so text reads the same.
+                factor = zoom_for(rect["width"], rect["height"], MAX_SIDE, zoom)
+                part = recognize(image.crop(box), {"left": rect["left"] + box[0],
+                                                   "top": rect["top"] + box[1]}, factor)
+                kept = [line for line in copy.deepcopy(before[1]) if outside(line, box, rect)]
+                lines = sorted(kept + part, key=lambda l: (l["rect"]["top"], l["rect"]["left"]))
+                timing["partial"] = {"left": rect["left"] + box[0], "top": rect["top"] + box[1],
+                                     "width": box[2] - box[0], "height": box[3] - box[1]}
+                timing["lines_kept"] = len(kept)
+    if lines is None:
+        lines = recognize(image, rect, zoom)
+    remember_read(key, pixels, lines)
+    return lines
+
+
+def remember_read(key, pixels, lines) -> None:
+    import collections
+    import copy
+    global _previous
+    with _cache_lock:
+        if _previous is None:
+            _previous = collections.OrderedDict()
+        _previous[key] = (pixels, copy.deepcopy(lines))
+        _previous.move_to_end(key)
+        while len(_previous) > PARTIAL_KEEP:
+            _previous.popitem(last=False)
+
+
 def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dict]:
     """OCR the screen area the params name; (lines, rect)."""
     zoom = zoom_param(params.get("zoom"))
@@ -528,19 +690,28 @@ def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dic
     vertical = bool(params.get("vertical"))
     if vertical and degrees:
         raise OcrError("give rotate or vertical, not both")
+    area, region, relative = area_params(params)
     engine()            # not installed: say so before capturing anything
-    area = {k: v for k, v in params.items() if k not in ("rotate", "vertical", "grid")}
     started = time.perf_counter()
     image, rect = grab(area)
+    if region is not None:
+        image, rect = crop_region(image, rect, region, relative)
     if timing is not None:
         timing["capture_ms"] = int((time.perf_counter() - started) * 1000)
     if params.get("cache", True) is False:
         return _recognize_area(image, rect, zoom, degrees, vertical)
     key = (pixels_key(image), tuple(sorted(rect.items())), zoom, degrees, vertical)
-    lines, rect, hit = _cached_read(
-        key, lambda: _recognize_area(image, rect, zoom, degrees, vertical))
-    if timing is not None and hit:
-        timing["cached"] = True
+    scratch: dict = {}
+    if degrees or vertical:
+        compute = lambda: _recognize_area(image, rect, zoom, degrees, vertical)  # noqa: E731
+    else:
+        compute = lambda: (_partial_read(image, rect, zoom, scratch), rect)      # noqa: E731
+    lines, rect, hit = _cached_read(key, compute)
+    if timing is not None:
+        if hit:
+            timing["cached"] = True
+        else:
+            timing.update(scratch)
     return lines, rect
 
 

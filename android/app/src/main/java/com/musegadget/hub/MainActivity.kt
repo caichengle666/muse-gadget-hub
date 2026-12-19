@@ -506,7 +506,8 @@ class MainActivity : Activity() {
             val recent = runtime?.optJSONArray("recent_commands")
             val last = recent?.optJSONObject(0)
             val recentText = if (last == null) "最近命令：暂无" else
-                "最近命令：${last.optString("command")} · ${if (last.optBoolean("ok")) "成功" else "失败"} · ${last.optLong("duration_ms")} ms"
+                "最近命令：${last.optString("command")} · ${if (last.optBoolean("ok")) "成功" else "失败"} · ${last.optLong("duration_ms")} ms" +
+                    (if (!last.optBoolean("ok") && last.optString("error").isNotEmpty()) " · ${last.optString("error")}" else "")
             accountsView.addView(ui.text(recentText, 11f, Palette.ON_HEAD_SUB).apply {
                 setPadding(ui.dp(17), 0, 0, ui.dp(3))
             })

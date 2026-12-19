@@ -40,6 +40,7 @@ Route priority: commands (`system.run`, `file.*`) > accessibility
 - `system.run` uses PowerShell. `ui.*`, OCR and image matches return `ref`s accepted by target commands.
 - `input.sequence` and `trigger.*` run locally; triggers wait for process, file, clipboard or window changes. `expect` checks the screen; `observe` reports settled changes.
 - `routine.*` replays saved steps; `code.run` runs Python calling commands; `input.post`/`background=true` act on a back window.
+- `app.start` opens a program or file and returns the window in front: check its title before typing.
 - Start `browser.*` with `browser.start`. `attach=true` controls your Chrome/Edge via remote debugging (Chrome 144+); click Allow after each reconnect.
 - `device.health` reports current capabilities. `device.update` installs the latest release, restarts and rolls back if startup fails.
 - Owner commands also exist; results include `duration_ms`.

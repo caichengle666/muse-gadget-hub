@@ -417,6 +417,7 @@ function Start-Tray {
                 if ($command.Length -gt 28) { $command = $command.Substring(0, 27) + "…" }
                 $outcome = if ($last.ok) { "成功" } else { "失败" }
                 $recentLabel.Text = "最近：$command  ·  $outcome  ·  $($last.duration_ms) ms"
+                if (-not $last.ok -and $last.error) { $recentLabel.Text += "  ·  $($last.error)" }
             } elseif ($null -eq $Snapshot) {
                 $recentLabel.Text = "最近命令：等待状态同步"
             } else {
@@ -536,7 +537,8 @@ function Start-Tray {
                 if ($recent.Count -gt 0) {
                     $last = $recent[0]
                     $outcome = if ($last.ok) { "成功" } else { "失败" }
-                    $item = [System.Windows.Forms.ToolStripMenuItem]::new("最近：$($last.command) · $outcome · $($last.duration_ms) ms")
+                    $why = if (-not $last.ok -and $last.error) { " · $($last.error)" } else { "" }
+                    $item = [System.Windows.Forms.ToolStripMenuItem]::new("最近：$($last.command) · $outcome · $($last.duration_ms) ms$why")
                     $item.Enabled = $false
                     [void]$menu.Items.Add($item)
                 } else {

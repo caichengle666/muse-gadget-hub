@@ -191,15 +191,20 @@ def stop_daemon(pid: int) -> None:
     kill(pid)
 
 
+_started = None      # the Popen of a daemon this helper started itself (its exit code)
+
+
 def launch(state: dict) -> str:
     """Start the daemon again: through its autostart task when there is one."""
+    global _started
+    _started = None
     if task_exists():
         argv = (["schtasks", "/Run", "/TN", TASK_NAME] if os.name == "nt"
                 else ["systemctl", "start", SYSTEMD_UNIT])
         if _quiet(argv) == 0:
             return "task"
     flags = DETACHED if os.name == "nt" else 0
-    subprocess.Popen(state["argv"], cwd=state["program_dir"], creationflags=flags,
+    _started = subprocess.Popen(state["argv"], cwd=state["program_dir"], creationflags=flags,
                      start_new_session=os.name != "nt", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True)
     return "process"
@@ -325,15 +330,74 @@ def watch(state_file: Path, seconds: float, sleep=time.sleep, is_alive=None,
         sleep(POLL_S)
 
 
-def roll_back(state_file: Path, reason: str) -> str:
+# --- why it failed ------------------------------------------------------------
+
+LOG_TAIL_LINES = 20
+LOG_LINE_CHARS = 300
+
+
+def exit_code() -> int | None:
+    """The failed daemon's exit code: from the process this helper started, else
+    the autostart task's last result; None when it is still running or unknown."""
+    if _started is not None:
+        return _started.poll()
+    try:
+        if os.name == "nt":
+            # Locale-independent (schtasks prints translated column names).
+            out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                  f"(Get-ScheduledTaskInfo -TaskName '{TASK_NAME}').LastTaskResult"],
+                                 capture_output=True, text=True, timeout=30, errors="replace",
+                                 creationflags=0x08000000).stdout.strip()
+            return int(out) if out.lstrip("-").isdigit() else None
+        out = subprocess.run(["systemctl", "show", "-p", "ExecMainStatus", "--value", SYSTEMD_UNIT],
+                             capture_output=True, text=True, timeout=15).stdout.strip()
+        return int(out) if out else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def log_tail(path, lines: int = LOG_TAIL_LINES) -> list[str]:
+    """The last lines of the daemon's log (what the new version said before it failed)."""
+    if not path:
+        return []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 64 * 1024))
+            text = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    out = [line[:LOG_LINE_CHARS] for line in text.splitlines()[1 if size > 64 * 1024 else 0:] if line.strip()]
+    return out[-lines:]
+
+
+def failure(state: dict, kind: str, reason: str) -> dict:
+    """What device.health shows about a rollback: kind, reason, exit code, log tail."""
+    out = {"kind": kind, "reason": reason, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+           "from": state.get("from"), "to": state.get("to")}
+    if kind in ("exited", "timeout", "not_started"):
+        code = exit_code() if kind != "timeout" else None     # a timed-out one still runs
+        if code is not None:
+            out["exit_code"] = code
+        tail = log_tail(state.get("log_file"))
+        if tail:
+            out["log_tail"] = tail
+    return out
+
+
+def roll_back(state_file: Path, reason: str, kind: str = "") -> str:
     state = read(state_file)
     if state.get("state") == "confirmed":
         return "confirmed"
+    details = failure(state, kind or "failed", reason)      # before the old version logs again
     stop_daemon(int(state.get("started_pid") or 0))
     problems = restore(state) + restore_deps(state)
-    state.update(state="rolled_back", reported=False, started_pid=None, reason=reason)
+    state.update(state="rolled_back", reported=False, started_pid=None, reason=reason,
+                 rollback=details)
     if problems:
         state["restore_problems"] = problems[:20]
+        details["restore_problems"] = problems[:20]
     write(state_file, state)
     launch(state)
     return "rolled_back"
@@ -346,19 +410,20 @@ def run(state_file: Path, sleep=time.sleep) -> str:
     if not wait_gone(int(state.get("old_pid") or 0), EXIT_WAIT_S, sleep):
         kill(int(state["old_pid"]))
     if state.get("state") == "applying":      # files were being replaced when it stopped
-        return roll_back(state_file, "the update was interrupted while replacing files")
+        return roll_back(state_file, "the update was interrupted while replacing files", "interrupted")
     problem = install_deps(state)
     if problem:
-        return roll_back(state_file, problem)
+        return roll_back(state_file, problem, "dependencies")
     launch(state)       # the new daemon writes to the state file from here on
     started = wait_for(state_file, lambda s: s.get("started_pid") or s.get("state") == "confirmed",
                        START_WAIT_S, sleep)
     if started is None:
-        return roll_back(state_file, "the new version did not start")
+        return roll_back(state_file, f"the new version did not start within {START_WAIT_S} s",
+                         "not_started")
     outcome, reason = watch(state_file, float(state.get("confirm_s") or CONFIRM_S), sleep)
     if outcome == "confirmed":
         return "confirmed"
-    return roll_back(state_file, reason)
+    return roll_back(state_file, reason, "exited" if "exited" in reason else "timeout")
 
 
 if __name__ == "__main__":

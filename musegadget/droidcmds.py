@@ -140,7 +140,7 @@ SPECS = {
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
-            "keys": {"type": "string", "description": "Key name."},
+            "keys": {"type": "string", "description": "Key name; several in order with commas (\"back, home\") or as a list."},
             "window": {"type": "string", "description": "Type only if this app (package or title) is in front."},
             "check_foreground": {"type": "boolean", "description": (
                 "Default true: refuse typing when the app in front is not the one last touched or "
@@ -459,7 +459,17 @@ def keyboard(params: dict) -> dict:
     text, key = params.get("text"), params.get("keys")
     if (text is None) == (key is None):
         raise DroidError("give text or keys")
-    switching = key is not None and focusguard.switches_windows(key, phone=True)
+    keys = []
+    if key is not None:
+        try:
+            keys = [k.lower() for k in focusguard.key_presses(key)]
+        except focusguard.KeysError as exc:
+            raise DroidError(f"{exc}; phone keys: {', '.join(_KEYS)}") from None
+        bad = [k for k in keys if k not in _KEYS]
+        if bad:
+            raise DroidError(f"keys must be one of {', '.join(_KEYS)} (got {bad[0]!r}); "
+                             f"several in order: [\"back\", \"home\"]")
+    switching = focusguard.any_switches(keys, phone=True)
     if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
         check_typing(params.get("window"))
     if switching:
@@ -468,10 +478,12 @@ def keyboard(params: dict) -> dict:
         if not isinstance(text, str):
             raise DroidError("text must be a string")
         return droid.call("type", text=text)
-    key = str(key).strip().lower()
-    if key not in _KEYS:
-        raise DroidError(f"keys must be one of {', '.join(_KEYS)}")
-    return droid.call("key", key="backspace" if key == "delete" else key)
+    result = {}
+    for k in keys:
+        result = droid.call("key", key="backspace" if k == "delete" else k)
+    if len(keys) > 1 and isinstance(result, dict):
+        result = {**result, "pressed": keys}
+    return result
 
 
 def app_list(params: dict) -> dict:

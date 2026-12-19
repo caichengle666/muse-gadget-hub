@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 HOLD_S = 60.0
 ACTIONS = frozenset({
     "input.keyboard", "input.mouse", "input.sequence", "input.post",
-    "ui.act", "ui.window", "routine.run",
+    "ui.act", "ui.window", "routine.run", "app.start",
     "browser.input", "browser.navigate", "browser.dialog",
 })
 
@@ -151,16 +151,22 @@ def set_connected(name: str, connected: bool) -> None:
     _publish()
 
 
+ERROR_CHARS = 200
+
+
 def record_command(account: str | None, command: str, succeeded: bool,
-                   duration_ms: int) -> None:
-    """Keep a short, in-memory history without command arguments or results."""
+                   duration_ms: int, error: str = "") -> None:
+    """Keep a short, in-memory history without command arguments or results;
+    a failure keeps the start of its error so the tray and GUI can say why."""
     if not account:
         return
+    entry = {"command": command[:80], "ok": bool(succeeded),
+             "duration_ms": max(0, int(duration_ms)), "at": int(time.time())}
+    if not succeeded and error:
+        text = " ".join(str(error).split())
+        entry["error"] = text if len(text) <= ERROR_CHARS else text[:ERROR_CHARS - 1] + "…"
     with _lock:
-        _recent.setdefault(account, deque(maxlen=3)).appendleft({
-            "command": command[:80], "ok": bool(succeeded),
-            "duration_ms": max(0, int(duration_ms)), "at": int(time.time()),
-        })
+        _recent.setdefault(account, deque(maxlen=3)).appendleft(entry)
     _publish()
 
 

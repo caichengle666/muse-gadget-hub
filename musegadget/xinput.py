@@ -58,7 +58,7 @@ SPECS = {
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
-            "keys": {"type": "string", "description": "Key combo, +-separated."},
+            "keys": {"type": "string", "description": "Key combo, +-separated (ctrl+s, enter); several in order with commas (\"ctrl+a, delete\"). A list [\"ctrl+a\", \"delete\"] is taken too."},
             "window": {"type": "string", "description": "Type only if this window (title or id) is in front."},
             "check_foreground": {"type": "boolean", "description": "Default true. false: type anyway."},
         },
@@ -216,9 +216,15 @@ def keyboard(params: dict) -> dict:
         raise XError("text must be a string")
     if text and len(text) > MAX_TEXT_CHARS:
         raise XError(f"text too long (max {MAX_TEXT_CHARS} chars)")
-    keysyms = parse_combo(combo) if combo else []
+    try:
+        presses = focusguard.key_presses(combo) if combo else []
+        combos = [parse_combo(p) for p in presses]       # all checked before any is pressed
+    except focusguard.KeysError as exc:
+        raise XError(str(exc)) from None
+    except XError as exc:
+        raise XError(f"{exc}; {focusguard.KEYS_EXAMPLE}") from None
     guard = {}
-    switching = bool(combo) and not text and focusguard.switches_windows(combo)
+    switching = bool(presses) and not text and focusguard.any_switches(presses)
     if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
         try:
             front = xwindows.check_typing(params.get("window"))
@@ -239,9 +245,10 @@ def keyboard(params: dict) -> dict:
                     if ch != "\r":
                         kb.tap(char_keysym(ch))
                 result["typed"] = len(text)
-            if keysyms:
+            for keysyms in combos:
                 kb.combo(keysyms)
-                result["pressed"] = combo
+            if presses:
+                result["pressed"] = presses[0] if len(presses) == 1 else presses
         finally:
             kb.restore()
         return result

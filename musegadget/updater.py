@@ -604,7 +604,10 @@ def _update(out: dict, release: dict, current: str, get, run, restart,
     created, skipped = apply(staging, names, program, backup, info)
     state = {**info, "state": "pending", "at": _now(), "program_dir": str(program),
              "backup_dir": str(backup), "created": created, "skipped": skipped,
-             "reported": False}
+             "reported": False, "log_file": str(config.state_dir() / LOG_FILE)}
+    earlier = last_rollback(read_state())
+    if earlier:
+        state["previous_rollback"] = earlier      # a retry that works still shows why the last one failed
     _write_state(state)
     (restart or schedule_restart)(helper)
     log.info("update %s -> %s applied; restarting", current, version)
@@ -660,7 +663,10 @@ def on_start() -> bool:
                                                  or not update_helper.alive(pid)):
             problems = update_helper.restore(state)
             state.update(state="rolled_back", reported=False,
-                         reason="the update was interrupted while replacing files")
+                         reason="the update was interrupted while replacing files",
+                         rollback={"kind": "interrupted", "at": _now(),
+                                   "reason": "the update was interrupted while replacing files",
+                                   "from": state.get("from"), "to": state.get("to")})
             if problems:
                 state["restore_problems"] = problems[:20]
             _write_state(state)
@@ -696,6 +702,10 @@ def _report(send) -> None:
     elif state.get("state") == "rolled_back":
         text = (f"更新到 {state.get('to')} 失败，已退回 {__version__}："
                 f"{state.get('reason', '')}")
+        code = (state.get("rollback") or {}).get("exit_code")
+        if code is not None:
+            text += f"（退出码 {code}）"
+        text += "。详情见 device.health 的 last_rollback。"
     elif state.get("state") == "confirmed":
         text = None
     else:
@@ -708,13 +718,27 @@ def _report(send) -> None:
     _write_state(state)
 
 
+LOG_FILE = "windaemon.log"      # the daemon's log in the state dir (Windows and Linux)
+
+
+def last_rollback(state: dict) -> dict:
+    """The newest rollback this state knows of: its own, else the one carried
+    from the update before it."""
+    if state.get("state") == "rolled_back":
+        return state.get("rollback") or {"kind": "failed", "reason": state.get("reason", ""),
+                                         "from": state.get("from"), "to": state.get("to"),
+                                         "at": state.get("at")}
+    return state.get("previous_rollback") or {}
+
+
 def health() -> dict:
-    """The last update, for device.health."""
+    """The last update and the last rollback (with why), for device.health."""
     state = read_state()
     if not state:
-        return {}
-    return {"last_update": {k: state.get(k) for k in ("state", "from", "to", "at", "reason")
-                            if state.get(k) is not None}}
+        return {"last_update": {}, "last_rollback": {}}
+    last = {k: state.get(k) for k in ("state", "from", "to", "at", "confirmed_at", "reason")
+            if state.get(k) is not None}
+    return {"last_update": last, "last_rollback": last_rollback(state)}
 
 
 def run_update(params: dict) -> dict:

@@ -32,7 +32,7 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, background, host, browser, coderun, control, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind,
+from musegadget import (__version__, apps, background, host, browser, coderun, control, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr, xinput, xscreen, xsession, xsteps,
                         xwindows)
@@ -190,7 +190,7 @@ WINDOWS_SPECS = {
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
-            "keys": {"type": "string", "description": "Key combo, +-separated."},
+            "keys": {"type": "string", "description": "Key combo, +-separated (ctrl+s, enter); several in order with commas (\"ctrl+a, delete\"). A list [\"ctrl+a\", \"delete\"] is taken too."},
             "window": {"type": "string", "description": "Type only if this window (title, exe or hwnd) is in front."},
             "check_foreground": {"type": "boolean", "description": (
                 "Default true: refuse to type when the window in front is not the one last focused "
@@ -203,7 +203,7 @@ WINDOWS_SPECS = {
 
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
-                    imagefind, triggers, background, browser)
+                    imagefind, triggers, background, browser, apps)
 _COMMON_MODULES = (updater, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget import xatspi
@@ -294,7 +294,7 @@ def handlers(windows: bool, desktop: bool = False, android: bool = False) -> dic
 # Listed together because modules call each other (screen -> winmgr).
 _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.InputError,
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
-                background.BackgroundError, browser.BrowserError, updater.UpdateError,
+                background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
                 coderun.CodeError, xsession.XError, droid.DroidError)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
@@ -423,9 +423,13 @@ class Executor:
         elapsed = int((time.monotonic() - started) * 1000)
         succeeded = bool(result.get("ok"))
         payload = result.get("payload")
+        why = result.get("error") or ""
         if command == "system.run" and isinstance(payload, dict):
             succeeded = succeeded and payload.get("exit_code") == 0 and not payload.get("timed_out")
-        control.record_command(control.current(), command, succeeded, elapsed)
+            if not succeeded and not why:
+                why = ("timed out" if payload.get("timed_out")
+                       else f"exit code {payload.get('exit_code')}")
+        control.record_command(control.current(), command, succeeded, elapsed, why)
         return result
 
     def _run_command(self, command: str, params: dict,
@@ -471,8 +475,10 @@ class Executor:
         except Exception as exc:
             log.exception("%s failed", command)
             return error(f"{type(exc).__name__}: {exc}")
-        log.info("%s %s in %d ms", command,
-                 "ok" if result.get("ok") else "failed", elapsed)
+        if result.get("ok"):
+            log.info("%s ok in %d ms", command, elapsed)
+        else:
+            log.info("%s failed in %d ms: %s", command, elapsed, str(result.get("error", ""))[:300])
         return result
 
     def check_guard(self, command: str, params: dict) -> str:
