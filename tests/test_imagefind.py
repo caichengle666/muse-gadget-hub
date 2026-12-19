@@ -146,15 +146,17 @@ def test_vertical_columns_become_rows_right_to_left():
 
 def test_read_area_reads_turned_and_vertical_text(monkeypatch):
     shot = Image.fromarray(vertical_picture().astype("uint8")).convert("RGB")
-    monkeypatch.setattr(ocr.screen, "grab_image", lambda params: (shot, {"left": 5, "top": 6, "width": 300, "height": 300}, "mss", None))
+    monkeypatch.setattr(ocr, "grab", lambda params: (shot, {"left": 5, "top": 6, "width": 300, "height": 300}))
+    monkeypatch.setattr(ocr, "engine", lambda: None)
     seen = []
 
-    def recognize(image, origin, language, zoom):
+    def recognize(image, origin, zoom):
         seen.append((image.size, origin))
-        return [{"text": "x", "words": [{"text": "x", "rect": {"left": 0, "top": 0, "width": 10, "height": 10}}]}], "zh-Hans-CN"
+        return [{"text": "x", "score": 0.9, "words": [{"text": "x", "score": 0.9, "rect": {"left": 0, "top": 0, "width": 10, "height": 10}}]}]
     monkeypatch.setattr(ocr, "recognize", recognize)
     timing = {}
-    lines, _rect, _used = ocr.read_area({"rotate": 90}, timing)
+    lines, _rect = ocr.read_area({"rotate": 90}, timing)
+    assert lines[0]["score"] == 0.9 and lines[0]["words"][0]["score"] == 0.9
     assert isinstance(timing["capture_ms"], int)
     assert seen[-1] == ((300, 300), {"left": 0, "top": 0}) and lines[0]["rect"]["left"] == 5 + 290
     ocr.read_area({"vertical": True})

@@ -82,8 +82,9 @@ done is up to you.
   services, network, scripts). Programs it starts open on the desktop.
 - `file.*` reads, writes and lists files in place.
 - Desktop: `ui.windows` / `ui.window` list and arrange windows;
-  `screen.capture` sees the screen; `input.mouse` / `input.keyboard`
-  act on it like a person (text in any language).
+  `screen.capture` sees the screen, `screen.ocr` reads its text;
+  `input.mouse` / `input.keyboard` act on it like a person (text in
+  any language).
 - With AT-SPI installed, `ui.tree` / `ui.find` / `ui.wait` /
   `ui.element_at` read accessible controls and text, `ui.act` reads,
   clicks, focuses and types into them (refs also work in steps), and

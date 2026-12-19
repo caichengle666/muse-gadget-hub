@@ -1,21 +1,23 @@
-"""``screen.ocr``: read the text on screen with Windows' built-in OCR.
+"""``screen.ocr``: read the text on screen with PaddleOCR.
 
 Games, custom-drawn programs, pictures and remote-desktop windows show no
 UI Automation tree; OCR turns their pixels into lines of text with screen
-coordinates, so Muse can read them and click a word without guessing from
-a compressed screenshot.
+coordinates and a confidence score, so Muse can read them and click a word
+without guessing from a compressed screenshot.
 
-Uses Windows.Media.Ocr (offline, part of Windows 10/11) through the
-``winrt`` Python packages, imported lazily. WinRT runs in its own
-apartment, which must not clash with the comtypes apartment of the UI
-Automation threads, so every recognition runs on one dedicated thread.
+The PaddleOCR models (PP-OCR, Chinese + English) run on onnxruntime through
+the ``rapidocr`` package. It is about 240 MB installed, so it is optional:
+nothing imports it until the first read, which loads the models once and
+keeps them in memory. Without it, screen.ocr says how to install it.
+Windows and Linux (X desktop) read the same way.
 """
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
+import importlib.util
 import logging
+import os
+import sys
 import threading
 import time
 
@@ -23,14 +25,17 @@ from musegadget import ocr_layout, refs, screen
 
 log = logging.getLogger(__name__)
 
-PACKAGES = ("winrt-runtime winrt-Windows.Media.Ocr winrt-Windows.Globalization "
-            "winrt-Windows.Graphics.Imaging winrt-Windows.Storage.Streams "
-            "winrt-Windows.Foundation winrt-Windows.Foundation.Collections")
+PACKAGES = ("rapidocr", "onnxruntime")
 MAX_LINES = 500
 DEFAULT_LINES = 200
-TIMEOUT_S = 30
-# Small text reads far better enlarged; areas up to this many pixels get 2x.
-ZOOM_MAX_PIXELS = 1_000_000
+TIMEOUT_S = 60
+# Small text reads better enlarged; areas up to this many pixels get 2x.
+ZOOM_MAX_PIXELS = 300_000
+# Longest side handed to the models; RapidOCR's own default (2000) would
+# shrink a 4K screen and lose small text.
+MAX_SIDE = 4096
+# Lines the models score below this are dropped; min_score filters above it.
+ENGINE_MIN_SCORE = 0.3
 
 _AREA = {
     "monitor": {"type": "integer", "description": "0 = whole virtual desktop (default), 1..n = one monitor."},
@@ -42,34 +47,38 @@ _AREA = {
     "height": {"type": "integer", "description": "Area: height."},
 }
 
-SPECS = {
-    "screen.ocr": {
-        "description": (
-            "Read the text on screen with Windows' built-in OCR. Returns lines with "
-            "ref, text, rect and center in screen pixels; find keeps only lines "
-            "containing that text. Turned text needs rotate; vertical columns of upright "
-            "characters need vertical=true."
-        ),
-        "required": {},
-        "optional": {
-            **_AREA,
-            "find": {"type": "string", "description": (
-                "Only lines containing this text (case- and space-insensitive). With no exact hit, "
-                "near misses come back (fuzzy, read_as, edits): OCR misreads like 接囗 for 接口.")},
-            "fuzzy": {"type": "boolean", "description": "false: exact matches only. Default true."},
-            "cache": {"type": "boolean", "description": (
-                "Default true: an area whose pixels have not changed since a recent read is "
-                "answered from memory (cached=true, no 0.5 s recognition). false: always recognize.")},
-            "language": {"type": "string", "description": "BCP-47 tag such as zh-Hans-CN or en-US. Default: the user's languages."},
-            "words": {"type": "boolean", "description": "Also return each word's rect. Default false."},
-            "zoom": {"type": "number", "description": "Enlarge before reading, 0.5-4. Default 2 for areas up to 1 Mpx, else 1."},
-            "rotate": {"type": "integer", "description": "The text is turned this many degrees clockwise: 90, 180 or 270."},
-            "vertical": {"type": "boolean", "description": "Upright characters in top-to-bottom columns; lines come back one per column, right to left."},
-            "max_lines": {"type": "integer", "description": "Default 200, max 500."},
-        },
-        "timeout_ms": (TIMEOUT_S + 15) * 1000,
+_SPEC = {
+    "description": (
+        "Read the text on screen with PaddleOCR (Chinese and English). Returns lines with "
+        "ref, text, score (0-1 confidence), rect and center in screen pixels; find keeps only "
+        "lines containing that text. Turned text needs rotate; vertical columns of upright "
+        "characters need vertical=true. Optional component: without it the error says how to install."
+    ),
+    "required": {},
+    "optional": {
+        **_AREA,
+        "find": {"type": "string", "description": (
+            "Only lines containing this text (case- and space-insensitive). With no exact hit, "
+            "near misses come back (fuzzy, read_as, edits): OCR misreads like 接囗 for 接口.")},
+        "fuzzy": {"type": "boolean", "description": "false: exact matches only. Default true."},
+        "min_score": {"type": "number", "description": (
+            f"Drop lines scored below this (0-1). Default 0: every line the models kept (score >= {ENGINE_MIN_SCORE}).")},
+        "cache": {"type": "boolean", "description": (
+            "Default true: an area whose pixels have not changed since a recent read is "
+            "answered from memory (cached=true, no recognition). false: always recognize.")},
+        "words": {"type": "boolean", "description": "Also return each word's rect and score. Default false."},
+        "zoom": {"type": "number", "description": "Enlarge before reading, 0.5-4. Default 2 for areas up to 0.3 Mpx, else 1."},
+        "rotate": {"type": "integer", "description": "The text is turned this many degrees clockwise: 90, 180 or 270."},
+        "vertical": {"type": "boolean", "description": "Upright characters in top-to-bottom columns; lines come back one per column, right to left."},
+        "max_lines": {"type": "integer", "description": "Default 200, max 500."},
     },
+    "timeout_ms": (TIMEOUT_S + 15) * 1000,
 }
+
+SPECS = {"screen.ocr": _SPEC}
+# Linux X desktop: no PrintWindow, so no background reads.
+LINUX_SPECS = {"screen.ocr": {**_SPEC, "optional": {
+    k: v for k, v in _SPEC["optional"].items() if k != "background"}}}
 
 
 class OcrError(Exception):
@@ -96,8 +105,8 @@ def is_wide_punct(char: str) -> bool:
 def join_words(words: list[str]) -> str:
     """Line text from OCR words: spaces only where the script uses them.
 
-    Windows OCR returns Chinese one character per word, so a plain join
-    would read 中 文 字.
+    OCR returns Chinese one character per word, so a plain join would
+    read 中 文 字.
     """
     text = ""
     for word in words:
@@ -209,20 +218,6 @@ def zoom_for(width: int, height: int, limit: int, wanted: float | None = None) -
     return min(float(wanted), limit / biggest)
 
 
-def capability_hint(tag: str) -> str:
-    """The Windows capability that adds OCR for a language tag (zh-Hans-CN -> zh-CN)."""
-    parts = tag.split("-")
-    if len(parts) == 3:                 # language-Script-REGION
-        parts = [parts[0], parts[2]]
-    if len(parts) == 2 and len(parts[1]) == 4:      # zh-Hans / zh-Hant, no region
-        parts = [parts[0], {"hans": "CN", "hant": "TW"}.get(parts[1].lower(), parts[1])]
-    if len(parts) == 1:
-        return ("Get-WindowsCapability -Online -Name 'Language.OCR*' lists them; add one "
-                "(admin) with Add-WindowsCapability -Online -Name <its Name>")
-    name = f"Language.OCR~~~{parts[0].lower()}-{parts[1].upper()}~0.0.1.0"
-    return f"Add it (admin): Add-WindowsCapability -Online -Name '{name}'"
-
-
 def to_screen(box: tuple[float, float, float, float], factor: float, origin: dict) -> dict:
     """An OCR box on the resized image -> screen pixels."""
     x, y, w, h = box
@@ -232,26 +227,71 @@ def to_screen(box: tuple[float, float, float, float], factor: float, origin: dic
             "width": max(1, round(w / factor)), "height": max(1, round(h / factor))}
 
 
-def build_lines(raw_lines: list[list[tuple[str, tuple]]], factor: float, origin: dict) -> list[dict]:
-    """[[(word, box), ...] per line] -> lines with text, rect, center and words."""
+def quad_box(points) -> tuple[float, float, float, float]:
+    """A detector's four corners -> (x, y, w, h) around them."""
+    xs = [float(p[0]) for p in points]
+    ys = [float(p[1]) for p in points]
+    return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
+
+
+def line_score(words: list[dict]) -> float | None:
+    """A line rebuilt from words (turned or vertical text) scores as its weakest word."""
+    scores = [w["score"] for w in words if w.get("score") is not None]
+    return min(scores) if scores else None
+
+
+def build_lines(raw_lines: list[tuple], factor: float, origin: dict) -> list[dict]:
+    """[(line text, score, [(word, box, score), ...]), ...] -> lines with text, score,
+    rect, center and words, in screen pixels."""
     lines = []
-    for raw in raw_lines:
-        words = [{"text": text, "rect": to_screen(box, factor, origin)}
-                 for text, box in raw if text]
+    for text, score, raw in raw_lines:
+        words = [{"text": word, "rect": to_screen(box, factor, origin), "score": round(float(s), 3)}
+                 for word, box, s in raw if word]
         if not words:
             continue
-        line = {"text": join_words([w["text"] for w in words]),
-                **with_center(union([w["rect"] for w in words]))}
-        line["words"] = words
-        lines.append(line)
+        lines.append({"text": text or join_words([w["text"] for w in words]),
+                      "score": round(float(score), 3),
+                      **with_center(union([w["rect"] for w in words])), "words": words})
     return lines
 
 
+def from_output(out) -> list[tuple]:
+    """RapidOCR's result -> build_lines input. Word boxes are used when they spell
+    the line; otherwise the line is one word over its own box."""
+    texts = list(getattr(out, "txts", None) or ())
+    scores = list(getattr(out, "scores", None) or ())
+    boxes = list(getattr(out, "boxes", None) if getattr(out, "boxes", None) is not None else ())
+    words = list(getattr(out, "word_results", None) or ())
+    if len(words) != len(texts):
+        words = [()] * len(texts)
+    raw = []
+    for text, score, box, parts in zip(texts, scores, boxes, words):
+        items = [(w[0], quad_box(w[2]), w[1]) for w in (parts or ()) if w and w[0]]
+        if _squash("".join(w[0] for w in items)) != _squash(text):
+            items = [(text, quad_box(box), score)]
+        raw.append((text, score, items))
+    return raw
+
+
+def score_param(value) -> float:
+    if value in (None, ""):
+        return 0.0
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        raise OcrError("min_score must be a number from 0 to 1") from None
+    if not 0 <= score <= 1:
+        raise OcrError("min_score must be a number from 0 to 1")
+    return score
+
+
 def select(lines: list[dict], find: str | None, words: bool, max_lines: int,
-           fuzzy: bool = True) -> dict:
+           fuzzy: bool = True, min_score: float = 0.0) -> dict:
     """The reply: lines (filtered by ``find``), each with or without its words. When
     no line holds ``find`` exactly, the near misses (OCR misread a character or two)
     come back instead, closest first, each marked fuzzy with what OCR read."""
+    if min_score:
+        lines = [line for line in lines if (line.get("score") or 0) >= min_score]
     out = []
     for line in lines:
         entry = {k: v for k, v in line.items() if k != "words"}
@@ -297,167 +337,122 @@ def add_refs(lines: list[dict], find: str | None, table=None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Windows layer
+# The engine: loaded on first use, then kept
 # ---------------------------------------------------------------------------
 
-_pool: concurrent.futures.ThreadPoolExecutor | None = None
-_pool_lock = threading.Lock()
+_engine = None
+_engine_lock = threading.Lock()     # loading, and one recognition at a time
+_engine_info: dict = {}
+_load_error: str | None = None
 
 
-def _init_thread() -> None:
-    import ctypes
-    try:    # RO_INIT_MULTITHREADED; S_FALSE (already) is fine
-        ctypes.windll.combase.RoInitialize(1)
-    except Exception:
-        pass
+def install_command() -> str:
+    """pip for the Python this daemon runs on (python.exe, not the windowless pythonw.exe)."""
+    python = sys.executable
+    folder, name = os.path.split(python)
+    if name.lower() == "pythonw.exe" and os.path.exists(os.path.join(folder, "python.exe")):
+        python = os.path.join(folder, "python.exe")
+    return f'"{python}" -m pip install ' + " ".join(PACKAGES)
 
 
-def _worker() -> concurrent.futures.ThreadPoolExecutor:
-    global _pool
-    with _pool_lock:
-        if _pool is None:
-            _pool = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="ocr", initializer=_init_thread)
-        return _pool
+def missing() -> list[str]:
+    importlib.invalidate_caches()       # installed while the daemon runs: no restart needed
+    return [name for name in PACKAGES if importlib.util.find_spec(name) is None]
 
 
-def _modules():
+def _models(cfg) -> dict:
+    """{"Det": "PP-OCRv6 small", ...}; the loaded config holds enums, the file plain text."""
+    def plain(value) -> str:
+        return str(getattr(value, "value", value))
+    return {part: f"{plain(cfg[part]['ocr_version'])} {plain(cfg[part]['model_type'])}"
+            for part in ("Det", "Cls", "Rec") if part in cfg}
+
+
+def _default_models() -> dict:
+    """The models rapidocr will load, read off its config without importing it."""
     try:
-        from winrt.windows.globalization import Language
-        from winrt.windows.graphics.imaging import (BitmapAlphaMode, BitmapPixelFormat,
-                                                    SoftwareBitmap)
-        from winrt.windows.media.ocr import OcrEngine
-        from winrt.windows.storage.streams import DataWriter
-    except ImportError:
-        raise OcrError("Windows OCR needs the winrt packages; run: python -m pip install "
-                       + PACKAGES) from None
-    return Language, BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap, OcrEngine, DataWriter
-
-
-def _available(OcrEngine) -> list[str]:
-    try:
-        return [lang.language_tag for lang in OcrEngine.available_recognizer_languages]
+        import yaml
+        spec = importlib.util.find_spec("rapidocr")
+        path = os.path.join(list(spec.submodule_search_locations)[0], "config.yaml")
+        with open(path, encoding="utf-8") as f:
+            return _models(yaml.safe_load(f))
     except Exception:
-        return []
+        return {}
 
 
-_engines: dict = {}     # language -> OcrEngine, only touched on the OCR thread
+def _version(name: str) -> str | None:
+    from importlib import metadata
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
 
 
-def _engine(language: str | None):
-    """The engine for ``language``; one with no pack installed falls back to
-    the user's languages (any installed engine reads Latin letters and
-    digits), and ocr() says so in its note."""
-    if language in _engines:
-        return _engines[language]
-    Language, _a, _f, _s, OcrEngine, _w = _modules()
-    engine = None
-    if language:
+def engine():
+    """The RapidOCR engine, loading the models the first time."""
+    global _engine, _load_error
+    if _engine is not None:
+        return _engine
+    with _engine_lock:
+        if _engine is not None:
+            return _engine
+        lacking = missing()
+        if lacking:
+            raise OcrError(f"screen.ocr needs PaddleOCR (optional, about 240 MB; missing: "
+                           f"{', '.join(lacking)}). Install it on this computer, then use "
+                           f"screen.ocr again (no restart): {install_command()}")
+        started = time.perf_counter()
         try:
-            lang = Language(language)
+            from rapidocr import RapidOCR
+            loaded = RapidOCR(params={"Global.log_level": "error",
+                                      "Global.text_score": ENGINE_MIN_SCORE,
+                                      "Global.max_side_len": MAX_SIDE})
+        except Exception as exc:
+            _load_error = f"{type(exc).__name__}: {exc}"
+            raise OcrError(f"PaddleOCR is installed but failed to load: {_load_error}. "
+                           f"Reinstall: {install_command()} --force-reinstall") from None
+        try:
+            models = _models({part: dict(getattr(loaded.cfg, part)) for part in ("Det", "Cls", "Rec")})
         except Exception:
-            raise OcrError(f"not a language tag: {language!r} (e.g. zh-Hans-CN, en-US)") from None
-        if OcrEngine.is_language_supported(lang):
-            engine = OcrEngine.try_create_from_language(lang)
-    if engine is None:
-        engine = OcrEngine.try_create_from_user_profile_languages()
-    if engine is None:
-        for tag in _available(OcrEngine):
-            engine = OcrEngine.try_create_from_language(Language(tag))
-            if engine is not None:
-                break
-    if engine is None:
-        raise OcrError("Windows has no OCR language pack installed. "
-                       + capability_hint(language or "en-US"))
-    if not language or same_language(language, engine.recognizer_language.language_tag):
-        _engines[language] = engine     # a fallback is looked up again: the pack may arrive
-    return engine
+            models = _default_models()
+        _engine_info.update(models=models, load_ms=int((time.perf_counter() - started) * 1000))
+        _load_error = None
+        _engine = loaded
+        return _engine
 
 
-def same_language(wanted: str, used: str) -> bool:
-    """en-US asked, en-US used; zh asked, zh-Hans-CN used: the same."""
-    wanted, used = wanted.lower(), (used or "").lower()
-    return used == wanted or used.startswith(wanted + "-") or wanted.startswith(used + "-")
+def status() -> dict:
+    """For device.health and the guide's capabilities; never loads the models."""
+    out: dict = {"engine": "paddleocr", "available": False}
+    lacking = missing()
+    if lacking:
+        out.update(missing=lacking, install=install_command())
+        return out
+    out.update(available=True, loaded=_engine is not None,
+               versions={name: _version(name) for name in PACKAGES},
+               models=_engine_info.get("models") or _default_models())
+    if "load_ms" in _engine_info:
+        out["load_ms"] = _engine_info["load_ms"]
+    if _load_error:
+        out["error"] = _load_error
+    return out
 
 
-def fallback_note(wanted: str | None, used: str) -> str | None:
-    if not wanted or same_language(wanted, used):
-        return None
-    return (f"no OCR language pack for {wanted}; read with {used} instead, which "
-            f"reads Latin letters and digits too. " + capability_hint(wanted))
-
-
-def max_dimension() -> int:
-    OcrEngine = _modules()[4]
-    try:
-        return int(OcrEngine.max_image_dimension) or 2600
-    except Exception:
-        return 2600
-
-
-async def _recognize(bgra: bytes, width: int, height: int, language: str | None):
-    _l, BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap, _o, DataWriter = _modules()
-    engine = _engine(language)
-    writer = DataWriter()
-    try:
-        writer.write_bytes(bgra)
-    except TypeError:       # older projections want a sequence, not a buffer
-        writer.write_bytes(list(bgra))
-    bitmap = SoftwareBitmap.create_copy_from_buffer(
-        writer.detach_buffer(), BitmapPixelFormat.BGRA8, width, height,
-        BitmapAlphaMode.PREMULTIPLIED)
-    result = await engine.recognize_async(bitmap)
-    lines = []
-    for line in result.lines:
-        words = []
-        for word in line.words:
-            box = word.bounding_rect
-            words.append((word.text, (box.x, box.y, box.width, box.height)))
-        lines.append(words)
-    return lines, engine.recognizer_language.language_tag
-
-
-def languages(timeout_s: float = 3) -> list[str] | None:
-    """Installed OCR language tags; None when Windows OCR is unavailable."""
-    def read():
-        try:
-            OcrEngine = _modules()[4]
-        except OcrError:
-            return None
-        return _available(OcrEngine)
-    try:
-        return _worker().submit(read).result(timeout=timeout_s)
-    except concurrent.futures.TimeoutError:
-        return None
-
-
-def recognize(image, origin: dict, language: str | None = None,
-              zoom: float | None = None) -> tuple[list[dict], str]:
-    """OCR a Pillow image of the screen area at ``origin``; (lines, language used)."""
+def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
+    """OCR a Pillow image of the screen area at ``origin``: lines in screen pixels."""
     width, height = image.size
-    future = _worker().submit(_run, image, width, height, language, zoom)
-    try:
-        raw, used, factor = future.result(timeout=TIMEOUT_S)
-    except concurrent.futures.TimeoutError:
-        raise OcrError(f"OCR took longer than {TIMEOUT_S} s") from None
-    return build_lines(raw, factor, origin), used
-
-
-def _run(image, width: int, height: int, language: str | None, zoom: float | None):
-    factor = zoom_for(width, height, max_dimension(), zoom)
+    factor = zoom_for(width, height, MAX_SIDE, zoom)
     if factor != 1.0:
         from PIL import Image
         image = image.resize((max(1, round(width * factor)), max(1, round(height * factor))),
                              Image.LANCZOS)
-    w, h = image.size
-    bgra = image.convert("RGBA").tobytes("raw", "BGRA")
-    try:
-        raw, used = asyncio.run(_recognize(bgra, w, h, language))
-    except OcrError:
-        raise
-    except Exception as exc:
-        raise OcrError(f"Windows OCR failed: {type(exc).__name__}: {exc}") from None
-    return raw, used, factor
+    run = engine()
+    with _engine_lock:
+        try:
+            out = run(image.convert("RGB"), return_word_box=True)
+        except Exception as exc:
+            raise OcrError(f"OCR failed: {type(exc).__name__}: {exc}") from None
+    return build_lines(from_output(out), factor, origin)
 
 
 def zoom_param(value) -> float | None:
@@ -473,14 +468,14 @@ def zoom_param(value) -> float | None:
 
 
 CACHE_SIZE = 8
-_cache: "collections.OrderedDict" = None      # (pixels hash, how) -> (lines, rect, language)
+_cache = None       # OrderedDict: (pixels hash, how) -> (lines, rect)
 _cache_lock = threading.Lock()
 
 
 def _cached_read(key, compute):
-    """Recognition is ~0.5 s for a screen; the same pixels read the same way give the
-    same lines, so a repeat (a wait loop, a second find on an unchanged screen) is
-    answered from memory. (lines, rect, language, from_cache)."""
+    """The same pixels read the same way give the same lines, so a repeat (a wait
+    loop, a second find on an unchanged screen) is answered from memory.
+    (lines, rect, from_cache)."""
     import collections
     import copy
     global _cache
@@ -504,8 +499,24 @@ def pixels_key(image) -> str:
     return hashlib.blake2b(image.tobytes(), digest_size=16).hexdigest() + f"{image.size}{image.mode}"
 
 
-def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dict, str]:
-    """OCR the screen area the params name; (lines, rect, language)."""
+def grab(area: dict):
+    """(Pillow image, screen rect): the bare pixels, never the labelled grid
+    screen.capture draws, which OCR would read as text."""
+    if os.name == "nt":
+        try:
+            image, rect, _backend, _monitor = screen.grab_image(area)
+        except screen.ScreenError as exc:
+            raise OcrError(str(exc)) from None
+        return image, rect
+    from musegadget import xscreen, xsession
+    try:
+        return xscreen.grab_image(area)
+    except (xsession.XError, screen.ScreenError) as exc:
+        raise OcrError(str(exc)) from None
+
+
+def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dict]:
+    """OCR the screen area the params name; (lines, rect)."""
     zoom = zoom_param(params.get("zoom"))
     try:
         degrees = ocr_layout.rotation_param(params.get("rotate"))
@@ -514,26 +525,23 @@ def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dic
     vertical = bool(params.get("vertical"))
     if vertical and degrees:
         raise OcrError("give rotate or vertical, not both")
-    area = {k: v for k, v in params.items() if k not in ("rotate", "vertical")}
+    engine()            # not installed: say so before capturing anything
+    area = {k: v for k, v in params.items() if k not in ("rotate", "vertical", "grid")}
     started = time.perf_counter()
-    try:
-        image, rect, _backend, _monitor = screen.grab_image(area)
-    except screen.ScreenError as exc:
-        raise OcrError(str(exc)) from None
+    image, rect = grab(area)
     if timing is not None:
         timing["capture_ms"] = int((time.perf_counter() - started) * 1000)
-    language = params.get("language") or None
     if params.get("cache", True) is False:
-        return _recognize_area(image, rect, language, zoom, degrees, vertical)
-    key = (pixels_key(image), tuple(sorted(rect.items())), language, zoom, degrees, vertical)
-    lines, rect, used, hit = _cached_read(
-        key, lambda: _recognize_area(image, rect, language, zoom, degrees, vertical))
+        return _recognize_area(image, rect, zoom, degrees, vertical)
+    key = (pixels_key(image), tuple(sorted(rect.items())), zoom, degrees, vertical)
+    lines, rect, hit = _cached_read(
+        key, lambda: _recognize_area(image, rect, zoom, degrees, vertical))
     if timing is not None and hit:
         timing["cached"] = True
-    return lines, rect, used
+    return lines, rect
 
 
-def _recognize_area(image, rect, language, zoom, degrees, vertical):
+def _recognize_area(image, rect, zoom, degrees, vertical):
     if vertical:
         import numpy
         try:
@@ -541,15 +549,13 @@ def _recognize_area(image, rect, language, zoom, degrees, vertical):
                 numpy.asarray(image.convert("L"), dtype=numpy.float32))
         except ocr_layout.LayoutError as exc:
             raise OcrError(str(exc)) from None
-        lines, used = recognize(rows, {"left": 0, "top": 0}, language, zoom)
-        return ocr_layout.map_vertical(lines, slots, row_h, rect), rect, used
+        lines = recognize(rows, {"left": 0, "top": 0}, zoom)
+        return ocr_layout.map_vertical(lines, slots, row_h, rect), rect
     if degrees:
         upright = ocr_layout.turn_upright(image, degrees)
-        lines, used = recognize(upright, {"left": 0, "top": 0}, language, zoom)
-        return (ocr_layout.unturn_lines(lines, degrees, image.size[0], image.size[1], rect),
-                rect, used)
-    lines, used = recognize(image, rect, language, zoom)
-    return lines, rect, used
+        lines = recognize(upright, {"left": 0, "top": 0}, zoom)
+        return ocr_layout.unturn_lines(lines, degrees, image.size[0], image.size[1], rect), rect
+    return recognize(image, rect, zoom), rect
 
 
 def ocr(params: dict) -> dict:
@@ -557,15 +563,15 @@ def ocr(params: dict) -> dict:
     if find is not None and (not isinstance(find, str) or not find.strip()):
         raise OcrError("find must be non-empty text")
     max_lines = max(1, min(int(params.get("max_lines") or DEFAULT_LINES), MAX_LINES))
+    min_score = score_param(params.get("min_score"))
     timing: dict = {}
-    lines, rect, used = read_area(params, timing)
+    started = time.perf_counter()
+    lines, rect = read_area(params, timing)
+    if not timing.get("cached"):
+        timing["ocr_ms"] = int((time.perf_counter() - started) * 1000) - timing.get("capture_ms", 0)
     result = select(lines, find, bool(params.get("words")), max_lines,
-                    fuzzy=params.get("fuzzy", True) is not False)
+                    fuzzy=params.get("fuzzy", True) is not False, min_score=min_score)
     add_refs(result["lines"], find)
-    result["language"] = used
-    note = fallback_note(params.get("language") or None, used)
-    if note:
-        result["note"] = note
     result["area"] = rect
     result.update(timing)
     return result

@@ -24,7 +24,7 @@ PIXEL_THRESHOLD = 24        # a pixel changed when a channel moved more than thi
 PAD = 8
 MAX_AREA = 16_000_000
 _KEYS = {"x", "y", "width", "height", "window", "settle_ms", "timeout_ms",
-         "image", "text", "language", "max_width", "full"}
+         "image", "text", "max_width", "full"}
 
 
 def _whole(value, key: str, low: int, high: int, default: int) -> int:
@@ -68,7 +68,6 @@ def parse(raw, scale=None, origin_x=0, origin_y=0, find_window=None) -> dict | N
         "image": raw.get("image", True) is not False,
         "text": bool(raw.get("text")),
         "full": bool(raw.get("full")),
-        "language": raw.get("language") or None,
         "max_width": _whole(raw.get("max_width"), "max_width", 64, screen.MAX_MAX_WIDTH,
                             screen.DEFAULT_MAX_WIDTH),
     }
@@ -159,7 +158,7 @@ class Observer:
                             "origin": {"x": screen_rect["left"], "y": screen_rect["top"]},
                             "data_b64": base64.b64encode(jpeg).decode("ascii")}
         if self.options["text"]:
-            out["lines"] = _ocr(image, screen_rect, self.options["language"])
+            out["lines"] = _ocr(image, screen_rect)
         return out
 
 
@@ -170,11 +169,11 @@ def _to_image(data: bytes, width: int, height: int, crop: dict):
                        crop["top"] + crop["height"]))
 
 
-def _ocr(image, rect: dict, language) -> list[dict] | dict:
+def _ocr(image, rect: dict) -> list[dict] | dict:
     from musegadget import ocr
     try:
-        lines, _used = ocr.recognize(image, rect, language)
+        lines = ocr.recognize(image, rect)
     except ocr.OcrError as exc:
         return {"error": str(exc)}
     ocr.add_refs(lines, None)
-    return [{k: line[k] for k in ("text", "rect", "center", "ref") if k in line} for line in lines]
+    return [{k: line[k] for k in ("text", "score", "rect", "center", "ref") if k in line} for line in lines]

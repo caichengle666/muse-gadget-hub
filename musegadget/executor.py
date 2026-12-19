@@ -245,6 +245,7 @@ LINUX_SPECS.update(triggers.LINUX_SPECS)     # process/file need no desktop
 LINUX_DESKTOP_SPECS = dict(LINUX_SPECS)
 for _module in _X_MODULES:
     LINUX_DESKTOP_SPECS.update(_module.SPECS)
+LINUX_DESKTOP_SPECS.update(ocr.LINUX_SPECS)
 
 # An Android phone (the app embeds this daemon): no program updates (the
 # APK updates itself), no root shell.
@@ -285,7 +286,7 @@ def handlers(windows: bool, desktop: bool = False, android: bool = False) -> dic
     elif android:
         modules = _ANDROID_MODULES
     else:
-        modules = _COMMON_MODULES + (triggers,) + (_X_MODULES if desktop else ())
+        modules = _COMMON_MODULES + (triggers,) + (_X_MODULES + (ocr,) if desktop else ())
     return {name: handler for module in modules
             for name, handler in getattr(module, "OPERATIONS", {}).items()}
 
@@ -715,6 +716,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     else:
         health.update(xsession.facts())
     if not android:
+        health["ocr"] = ocr.status()
         health.update(updater.health())
     if len(network.pool()) > 1:
         health["proxies"] = network.pool()

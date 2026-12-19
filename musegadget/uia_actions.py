@@ -352,27 +352,26 @@ OCR_SETTLE_S = 0.3      # let the app paint what was typed before reading the sc
 
 
 def _ocr_area(props: dict):
-    """(lines, language) OCR read off the element's on-screen box; None if it cannot."""
+    """Lines OCR read off the element's on-screen box; None if it cannot."""
     entry = uia.serialize_element(props)
     box = entry["rect"]
     if entry["offscreen"] or box["width"] < 4 or box["height"] < 4:
         return None
     try:
         from musegadget import ocr
-        lines, _rect, used = ocr.read_area({"x": box["left"], "y": box["top"],
+        lines, _rect = ocr.read_area({"x": box["left"], "y": box["top"],
                                             "width": box["width"], "height": box["height"]})
     except Exception:
         return None             # no OCR on this PC, or the area is off screen
-    return lines, used
+    return lines
 
 
 def _ocr_text(props: dict) -> dict:
-    got = _ocr_area(props)
-    if got is None:
+    lines = _ocr_area(props)
+    if lines is None:
         return {}
-    lines, used = got
     return {"text": "\n".join(line["text"] for line in lines)[:uia.MAX_TEXT_CHARS],
-            "source": "ocr", "language": used}
+            "source": "ocr"}
 
 
 def squash(text: str) -> str:
@@ -388,7 +387,7 @@ def _ocr_verify(props: dict, text: str) -> dict:
     got = _ocr_area(props)
     if got is None:
         return {"verified": None}
-    seen = "\n".join(line["text"] for line in got[0])
+    seen = "\n".join(line["text"] for line in got)
     out = {"verified": squash(text) in squash(seen), "verified_by": "ocr"}
     if not out["verified"]:
         out["note"] = "OCR does not see the text there (it may have gone elsewhere, or been misread)"

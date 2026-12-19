@@ -146,7 +146,7 @@ def test_observer_waits_for_still_screen_and_reports_change():
         clock["t"] += 0.1
     options = {"area": {"left": 100, "top": 200, "width": 20, "height": 20},
                "settle_s": 0.25, "timeout_s": 3, "image": True, "text": False,
-               "full": False, "language": None, "max_width": 1280}
+               "full": False, "max_width": 1280}
     obs = observe.Observer(options, grab=grab, clock=lambda: clock["t"], sleep=sleep)
     out = obs.report()
     assert out["settled"] and out["changed"]
@@ -159,7 +159,7 @@ def test_observer_nothing_changed_returns_no_image():
     clock = {"t": 0.0}
     options = {"area": {"left": 0, "top": 0, "width": 10, "height": 10},
                "settle_s": 0.1, "timeout_s": 1, "image": True, "text": False,
-               "full": False, "language": None, "max_width": 1280}
+               "full": False, "max_width": 1280}
     obs = observe.Observer(options, grab=lambda *_: frame(10, 10), clock=lambda: clock["t"],
                            sleep=lambda s: clock.__setitem__("t", clock["t"] + 0.05))
     assert obs.report() == {"settled": True, "settle_ms": 100, "changed": False}

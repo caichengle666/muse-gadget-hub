@@ -70,10 +70,13 @@ def test_zoom_and_mapping_back_to_screen():
 
 
 def test_build_and_select_lines():
-    raw = [[("开", (0, 0, 20, 20)), ("始", (20, 0, 20, 20))], [], [("Exit", (0, 40, 60, 20))]]
+    raw = [("开始", 0.98, [("开", (0, 0, 20, 20), 0.99), ("始", (20, 0, 20, 20), 0.97)]),
+           ("", 0.5, []), ("Exit", 0.9, [("Exit", (0, 40, 60, 20), 0.9)])]
     lines = ocr.build_lines(raw, 2.0, {"left": 100, "top": 100})
     assert [l["text"] for l in lines] == ["开始", "Exit"]
     assert lines[0]["center"] == {"x": 110, "y": 105}
+    assert lines[0]["score"] == 0.98 and lines[0]["words"][1]["score"] == 0.97
+    assert ocr.select(lines, None, words=False, max_lines=10, min_score=0.95)["count"] == 1
     picked = ocr.select(lines, "始", words=False, max_lines=10)
     assert picked["count"] == 1 and "words" not in picked["lines"][0]
     assert picked["lines"][0]["match"]["center"] == {"x": 115, "y": 105}
@@ -81,18 +84,49 @@ def test_build_and_select_lines():
     assert capped["truncated"] and len(capped["lines"]) == 1 and capped["lines"][0]["words"]
 
 
-def test_ocr_checks_find_and_needs_windows():
+def test_ocr_checks_params_and_says_how_to_install(monkeypatch):
     with pytest.raises(OcrError, match="find"):
         ocr.ocr({"find": "  "})
-    with pytest.raises(OcrError, match="Windows"):
+    with pytest.raises(OcrError, match="min_score"):
+        ocr.ocr({"min_score": 2})
+    monkeypatch.setattr(ocr, "_engine", None)
+    monkeypatch.setattr(ocr, "missing", lambda: ["onnxruntime"])
+    monkeypatch.setattr(ocr.screen, "grab_image", lambda area: pytest.fail("captured anyway"))
+    with pytest.raises(OcrError, match=r"needs PaddleOCR .*missing: onnxruntime.*pip install rapidocr onnxruntime"):
         ocr.ocr({})
+    health = ocr.status()
+    assert health["available"] is False and "pip install" in health["install"]
 
 
-def test_capability_hint_names_the_asked_language():
-    assert "Language.OCR~~~en-US~0.0.1.0" in ocr.capability_hint("en-US")
-    assert "Language.OCR~~~zh-CN~0.0.1.0" in ocr.capability_hint("zh-Hans-CN")
-    assert "Language.OCR~~~zh-TW~0.0.1.0" in ocr.capability_hint("zh-Hant")
-    assert "Get-WindowsCapability" in ocr.capability_hint("en")
+def test_status_reports_versions_and_models_without_loading(monkeypatch):
+    monkeypatch.setattr(ocr, "_engine", None)
+    monkeypatch.setattr(ocr, "missing", lambda: [])
+    monkeypatch.setattr(ocr, "_version", lambda name: "9.9")
+    monkeypatch.setattr(ocr, "_default_models", lambda: {"Det": "PP-OCRv6 small"})
+    health = ocr.status()
+    assert health == {"engine": "paddleocr", "available": True, "loaded": False,
+                      "versions": {"rapidocr": "9.9", "onnxruntime": "9.9"},
+                      "models": {"Det": "PP-OCRv6 small"}}
+
+
+class _Out:
+    txts = ("百度一下 Go", "热搜")
+    scores = (0.97, 0.41)
+    boxes = [[[0, 0], [100, 0], [100, 20], [0, 20]], [[0, 30], [40, 30], [40, 50], [0, 50]]]
+    word_results = ((("百度一下", 0.99, [[0, 0], [80, 0], [80, 20], [0, 20]]),
+                     ("Go", 0.95, [[84, 0], [100, 0], [100, 20], [84, 20]])),
+                    (("热", 0.4, [[0, 30], [20, 30], [20, 50], [0, 50]]),))   # does not spell 热搜
+
+
+def test_rapidocr_output_becomes_lines_with_scores():
+    lines = ocr.build_lines(ocr.from_output(_Out()), 2.0, {"left": 10, "top": 0})
+    assert [(l["text"], l["score"]) for l in lines] == [("百度一下 Go", 0.97), ("热搜", 0.41)]
+    assert lines[0]["words"][1] == {"text": "Go", "rect": {"left": 52, "top": 0, "width": 8, "height": 10},
+                                    "score": 0.95}
+    assert lines[1]["words"] == [{"text": "热搜", "rect": {"left": 10, "top": 15, "width": 20, "height": 10},
+                                  "score": 0.41}]          # line box when the words do not spell it
+    empty = type("Empty", (), {"txts": None, "scores": None, "boxes": None, "word_results": None})()
+    assert ocr.from_output(empty) == []
 
 
 # ---------------------------------------------------------------------------
@@ -201,40 +235,11 @@ def test_dxgi_refuses_off_windows():
         dxgi.Duplicator(0, 0, 1, 1)
 
 
-def test_missing_language_falls_back_to_an_installed_one(monkeypatch):
-    class Lang:
-        def __init__(self, tag):
-            self.language_tag = tag
-
-    class Engine:
-        def __init__(self, tag):
-            self.recognizer_language = Lang(tag)
-
-    class OcrEngine:
-        available_recognizer_languages = [Lang("zh-Hans-CN")]
-        is_language_supported = staticmethod(lambda lang: lang.language_tag == "zh-Hans-CN")
-        try_create_from_language = staticmethod(lambda lang: Engine(lang.language_tag))
-        try_create_from_user_profile_languages = staticmethod(lambda: None)
-
-    monkeypatch.setattr(ocr, "_modules", lambda: (Lang, None, None, None, OcrEngine, None))
-    monkeypatch.setattr(ocr, "_engines", {})
-    engine = ocr._engine("en-US")
-    assert engine.recognizer_language.language_tag == "zh-Hans-CN"
-    note = ocr.fallback_note("en-US", "zh-Hans-CN")
-    assert "read with zh-Hans-CN" in note and "Language.OCR~~~en-US" in note
-    assert ocr.fallback_note("zh", "zh-Hans-CN") is None
-    assert ocr.fallback_note(None, "zh-Hans-CN") is None
-    OcrEngine.available_recognizer_languages = []
-    monkeypatch.setattr(ocr, "_engines", {})
-    with pytest.raises(ocr.OcrError, match="no OCR language pack installed"):
-        ocr._engine("en-US")
-
-
 def test_find_falls_back_to_near_misses():
     """OCR read 接囗 for 接口 (2026-12-18): find returns it as a near miss."""
-    raw = [[("网络", (0, 0, 40, 20)), ("接囗", (40, 0, 40, 20))],
-           [("设置", (0, 40, 40, 20))],
-           [("Pr0xy", (0, 80, 50, 20)), ("settings", (50, 80, 80, 20))]]
+    raw = [("网络接囗", 0.9, [("网络", (0, 0, 40, 20), 0.9), ("接囗", (40, 0, 40, 20), 0.9)]),
+           ("设置", 0.9, [("设置", (0, 40, 40, 20), 0.9)]),
+           ("Pr0xy settings", 0.9, [("Pr0xy", (0, 80, 50, 20), 0.9), ("settings", (50, 80, 80, 20), 0.9)])]
     lines = ocr.build_lines(raw, 1.0, {"left": 0, "top": 0})
     hit = ocr.select(lines, "接口", words=False, max_lines=10)
     assert hit["fuzzy"] and hit["count"] == 1 and "near misses" in hit["note"]
@@ -252,17 +257,18 @@ def test_unchanged_pixels_are_not_recognized_twice(monkeypatch):
     from PIL import Image
     shots = {"image": Image.new("RGB", (40, 20), "white")}
     rect = {"left": 0, "top": 0, "width": 40, "height": 20}
-    monkeypatch.setattr(ocr.screen, "grab_image", lambda area: (shots["image"], rect, "gdi", 0))
+    monkeypatch.setattr(ocr, "grab", lambda area: (shots["image"], rect))
+    monkeypatch.setattr(ocr, "engine", lambda: None)
     runs = []
 
-    def recognize(image, origin, language=None, zoom=None):
+    def recognize(image, origin, zoom=None):
         runs.append(1)
-        return ocr.build_lines([[("确定", (0, 0, 20, 20))]], 1.0, origin), "zh-Hans-CN"
+        return ocr.build_lines([("确定", 0.9, [("确定", (0, 0, 20, 20), 0.9)])], 1.0, origin)
     monkeypatch.setattr(ocr, "recognize", recognize)
     ocr._cache = None
     first, second = {}, {}
     ocr.read_area({}, first)
-    lines, _rect, _lang = ocr.read_area({}, second)
+    lines, _rect = ocr.read_area({}, second)
     assert len(runs) == 1 and second.get("cached") and not first.get("cached")
     lines[0]["text"] = "changed by the caller"                  # the cache keeps its own copy
     assert ocr.read_area({})[0][0]["text"] == "确定"
@@ -298,3 +304,34 @@ def test_image_store_keeps_the_newest_and_expires():
     assert store.ids() == [b, c]
     now[0] = 61
     assert store.ids() == []
+
+
+def test_ocr_reads_bare_pixels_never_the_grid(monkeypatch):
+    """screen.capture draws a labelled grid by default; OCR would read its labels."""
+    from PIL import Image
+    seen = {}
+    rect = {"left": 0, "top": 0, "width": 40, "height": 20}
+    monkeypatch.setattr(ocr.os, "name", "nt")
+    monkeypatch.setattr(ocr.screen, "grab_image",
+                        lambda area: seen.update(area) or (Image.new("RGB", (40, 20)), rect, "mss", 0))
+    monkeypatch.setattr(ocr.screen, "add_grid", lambda *a, **k: pytest.fail("grid drawn for OCR"))
+    monkeypatch.setattr(ocr, "engine", lambda: None)
+    monkeypatch.setattr(ocr, "recognize", lambda image, origin, zoom=None: [])
+    ocr.read_area({"grid": True, "x": 0, "y": 0, "width": 40, "height": 20, "cache": False})
+    assert "grid" not in seen
+
+
+@pytest.mark.skipif(__import__("importlib").util.find_spec("rapidocr") is None
+                    or __import__("importlib").util.find_spec("onnxruntime") is None,
+                    reason="PaddleOCR (rapidocr, onnxruntime) not installed")
+def test_paddle_reads_rendered_text():
+    from PIL import Image, ImageDraw, ImageFont
+    image = Image.new("RGB", (600, 120), "white")
+    ImageDraw.Draw(image).text((20, 30), "Account settings 2026", fill="black",
+                               font=ImageFont.load_default(size=32))
+    lines = ocr.recognize(image, {"left": 100, "top": 50})
+    line = ocr.select(lines, "settings", words=True, max_lines=5)["lines"][0]
+    assert line["text"].replace(" ", "") == "Accountsettings2026" and line["score"] > 0.8
+    assert 100 <= line["match"]["rect"]["left"] < 400 and 50 <= line["rect"]["top"] < 120
+    assert ocr.status()["loaded"] is True and ocr.status()["models"]["Rec"].startswith("PP-OCR")
+    assert ocr.recognize(Image.new("RGB", (300, 100), "white"), {"left": 0, "top": 0}) == []

@@ -82,7 +82,7 @@ SPECS = {
             "scale": {"type": "number", "description": "screen.capture scale, if step x/y are image pixels."},
             "origin_x": {"type": "integer", "description": "screen.capture origin.x."},
             "origin_y": {"type": "integer", "description": "screen.capture origin.y."},
-            "observe": {"type": "object", "description": "Look after the steps: area x/y/width/height or window (default whole screen), settle_ms (250), timeout_ms (3000), image (true), text (OCR, false), full (whole area, not just the change), language, max_width."},
+            "observe": {"type": "object", "description": "Look after the steps: area x/y/width/height or window (default whole screen), settle_ms (250), timeout_ms (3000), image (true), text (OCR, false), full (whole area, not just the change), max_width."},
         },
         "timeout_ms": MAX_TOTAL_WAIT_MS + 30_000,
     },

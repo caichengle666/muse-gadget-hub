@@ -623,10 +623,6 @@ function Switch-Daemon {
     if (Test-Running) { Stop-Daemon } else { Start-Daemon }
 }
 
-$OcrPackages = @("winrt-runtime", "winrt-Windows.Media.Ocr", "winrt-Windows.Globalization",
-    "winrt-Windows.Graphics.Imaging", "winrt-Windows.Storage.Streams",
-    "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections")
-
 function Install-Deps {
     if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
         Write-Host "没找到 Python。去 python.org 装 3.11 以上，安装时勾选 Add python.exe to PATH。" -ForegroundColor Red
@@ -639,15 +635,6 @@ function Install-Deps {
         if ($LASTEXITCODE -ne 0) {
             Write-Host "依赖安装失败，看上面的报错。" -ForegroundColor Red
             return $false
-        }
-    }
-    # 屏幕识字（screen.ocr）是可选的：装不上只是这个功能不可用，不影响其他功能。
-    python -c "import winrt.windows.media.ocr" 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "正在安装屏幕识字组件..."
-        python -m pip install --no-warn-script-location --disable-pip-version-check $OcrPackages
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "屏幕识字组件安装失败，识字功能暂不可用，其他功能正常。" -ForegroundColor Yellow
         }
     }
     return $true

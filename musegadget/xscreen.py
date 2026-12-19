@@ -130,6 +130,15 @@ def target(d, params: dict) -> tuple[dict, int]:
         raise XError(str(exc)) from None
 
 
+def grab_image(params: dict):
+    """(Pillow image, screen rect) for the area params name, bare pixels (no grid)."""
+    def grab(d):
+        rect, _monitor = target(d, params)
+        image = _grab_mss(rect)
+        return (image if image is not None else _grab_xlib(d, rect)), rect
+    return xsession.run(grab)
+
+
 def capture(params: dict) -> dict:
     if params.get("image_id"):
         try:

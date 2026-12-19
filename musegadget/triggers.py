@@ -119,7 +119,6 @@ SPECS = {
             "class_name": {"type": "string", "description": "element: class substring; foreground/shown: window class substring."},
             "inside_class": {"type": "string", "description": "element: its own or an ancestor's class substring."},
             "text": {"type": "string", "description": "text: what OCR must find; clipboard: what the new content must contain."},
-            "language": {"type": "string", "description": "text: OCR language, e.g. zh-Hans-CN."},
             "zoom": {"type": "number", "description": "text: OCR zoom as for screen.ocr."},
             "rotate": {"type": "integer", "description": "text: as for screen.ocr."},
             "vertical": {"type": "boolean", "description": "text: as for screen.ocr."},
@@ -159,7 +158,7 @@ SPECS = {
 
 
 _LINUX_ONLY_ON_WINDOWS = ("name", "automation_id", "control_type", "inside_class",
-                          "language", "zoom", "rotate", "vertical")
+                          "zoom", "rotate", "vertical")
 _LINUX_WHEN = "pixel/change/window/image/process/file/clipboard/foreground/shown"
 LINUX_SPECS = {
     "trigger.start": {
@@ -474,7 +473,6 @@ class Text:
             raise TriggerError("text needs text (what OCR must find)")
         self.needle = needle
         self.area = area_of(params, find_window)
-        self.language = params.get("language") or None
         self.layout = {k: params[k] for k in ("rotate", "vertical") if params.get(k)}
         from musegadget import ocr_layout
         try:
@@ -486,7 +484,7 @@ class Text:
         try:
             self.zoom = ocr.zoom_param(params.get("zoom"))
             if read is None:
-                ocr._modules()          # fail now, not on every check
+                ocr.engine()            # fail now (not installed), not on every check
         except ocr.OcrError as exc:
             raise TriggerError(str(exc)) from None
         self.read = read or self._read
@@ -497,8 +495,7 @@ class Text:
         if self.area:
             area = {"x": self.area["left"], "y": self.area["top"],
                     "width": self.area["width"], "height": self.area["height"]}
-        lines, _rect, _used = ocr.read_area({**area, **self.layout, "language": self.language,
-                                             "zoom": self.zoom})
+        lines, _rect = ocr.read_area({**area, **self.layout, "zoom": self.zoom})
         return lines
 
     def check(self):

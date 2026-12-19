@@ -77,10 +77,10 @@ def unturn_lines(lines: list[dict], degrees: int, width: int, height: int,
     from musegadget import ocr
     out = []
     for line in lines:
-        words = [{"text": w["text"], "rect": unturn_rect(w["rect"], degrees, width, height, origin)}
+        words = [{**w, "rect": unturn_rect(w["rect"], degrees, width, height, origin)}
                  for w in line["words"]]
-        out.append({"text": line["text"], **ocr.with_center(ocr.union([w["rect"] for w in words])),
-                    "words": words})
+        out.append({"text": line["text"], "score": line.get("score", ocr.line_score(words)),
+                    **ocr.with_center(ocr.union([w["rect"] for w in words])), "words": words})
     return out
 
 
@@ -201,12 +201,11 @@ def map_vertical(lines: list[dict], slots: list, row_h: int, origin: dict) -> li
                 continue
             box = ocr.union(covered)
             per_row.setdefault(row, []).append(
-                (a, {"text": word["text"],
-                     "rect": {**box, "left": box["left"] + origin["left"],
-                              "top": box["top"] + origin["top"]}}))
+                (a, {**word, "rect": {**box, "left": box["left"] + origin["left"],
+                                      "top": box["top"] + origin["top"]}}))
     out = []
     for row in sorted(per_row):
         words = [w for _a, w in sorted(per_row[row], key=lambda item: item[0])]
         out.append({"text": ocr.join_words([w["text"] for w in words]),
-                    **ocr.with_center(ocr.union([w["rect"] for w in words])), "words": words})
+                    "score": ocr.line_score(words), **ocr.with_center(ocr.union([w["rect"] for w in words])), "words": words})
     return out

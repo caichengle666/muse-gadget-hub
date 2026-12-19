@@ -38,6 +38,8 @@ def read() -> dict:
             if xsession.desktop():
                 from musegadget import xatspi
                 out["accessibility"] = xatspi.availability()    # ui.* through AT-SPI
+                from musegadget import ocr
+                out["ocr"] = ocr.status()
         except Exception as exc:
             log.debug("capabilities.accessibility: %s", exc)
         return out
@@ -48,7 +50,7 @@ def read() -> dict:
         "displays": _displays,
         "foreground": _foreground,
         "keyboard": _keyboard,
-        "ocr_languages": ocr.languages,
+        "ocr": ocr.status,
         "triggers_running": lambda: triggers.list_triggers({})["running"],
         "keep_awake": session.awake,
     }

@@ -210,3 +210,12 @@ def test_registration_reports_the_real_platform(monkeypatch):
     monkeypatch.setattr(host, "WINDOWS", False)
     monkeypatch.setattr(host, "ANDROID", True)
     assert desc.register_params()["platform"] == "android"
+
+
+def test_linux_desktop_has_screen_ocr_without_background():
+    from musegadget import executor
+    spec = executor.command_specs(False, desktop=True)["screen.ocr"]
+    assert "background" not in spec["optional"] and "min_score" in spec["optional"]
+    assert "screen.ocr" in executor.handlers(False, desktop=True)
+    assert "screen.ocr" not in executor.handlers(False)
+    assert "screen.ocr" not in executor.command_specs(False, android=True)

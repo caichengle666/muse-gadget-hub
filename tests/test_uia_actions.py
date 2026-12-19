@@ -368,7 +368,7 @@ def test_get_text_and_type_fall_back_to_ocr_on_a_canvas(monkeypatch):
     monkeypatch.setattr(uia, "release_modifiers", lambda: [])
     monkeypatch.setattr(uia_actions.time, "sleep", lambda s: None)
     screen = {"lines": [{"text": "Hello  World"}]}
-    monkeypatch.setattr(uia_actions, "_ocr_area", lambda props: (screen["lines"], "zh-Hans-CN"))
+    monkeypatch.setattr(uia_actions, "_ocr_area", lambda props: screen["lines"])
     got = uia_actions.ui_act({"action": "get_text", "name": "x"})
     assert got["text"] == "Hello  World" and got["source"] == "ocr"
     typed = uia_actions.ui_act({"action": "type", "name": "x", "text": "hello world"})

@@ -65,7 +65,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 - `system.run {command, cwd?, timeout_ms?}` 执行 PowerShell
 - `file.read` / `file.write` / `file.list` 读写文件、列目录：`file.write` 可以直接传 `text`（存成 UTF-8），二进制用 `data_b64`；时间是带时区的本地时间
 - `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?, grid?}` 截图，默认只放在守护进程内存里、不落盘，返回 `image_id`、`bytes`、尺寸和 `scale/origin/source_width/source_height`；要看图用 `screen.capture image_id=...` 取回 base64，取完即释放（`keep=true` 保留）；内存里最多留最新 8 张、每张最多 10 分钟，重启即清空；`inline=true` 直接返回 base64 JPEG（三个平台一样）；明确传 `save_path` 才写文件；图上默认画编号格子（行 A–Z、列 1 起，`grid=false` 关掉，存文件时不画），格子大小按这块屏幕的分辨率和系统缩放自动算（整屏约一个按钮大，截小区域格子更细），返回 `grid.cell` 是图上每格多少像素；安卓、Linux 也一样；`marks=true` 把前台窗口（或 `window`）里能操作的控件框出来、标上编号（就是 `ui.act` 用的 `ref`），返回 `marks` 列出编号、名字和类型；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
-- `screen.ocr {window?|x,y,width,height?, find?, language?, words?}` 用 Windows 自带 OCR 读屏幕文字，返回每行的编号 `ref`、文字、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；小字可缩小区域或用 `zoom`（0.5–4，默认小区域 2 倍）放大后再识别。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它（依赖 winrt 包，菜单启动时会自动尝试安装，装不上不影响其他功能；系统需有对应 OCR 语言包；指定的语言没装时改用已装的语言识别（也认英文字母和数字），返回 `note` 说明怎么装）
+- `screen.ocr {window?|x,y,width,height?, find?, min_score?, words?}` 用 PaddleOCR（RapidOCR + onnxruntime，PP-OCR 中英文模型）读屏幕文字，返回每行的编号 `ref`、文字、置信度 `score`（0–1）、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），`words=true` 时每个字/词也带矩形和 `score`；`min_score` 去掉低于它的行（模型本身丢掉 0.3 以下的）。文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置，没有完全一样的就返回最接近的几行（`fuzzy`、`read_as`）。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；小字可缩小区域或用 `zoom`（0.5–4，默认 0.3 百万像素以内的小区域 2 倍）放大后再识别。识别的是原始屏幕像素，不带 `screen.capture` 的编号格子。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它。Windows 和 Linux 桌面都有。PaddleOCR 是可选组件（装好约 240 MB，默认不装）：没装时 `screen.ocr` 直接报错并给出安装命令（用守护进程自己的 Python 跑 `-m pip install rapidocr onnxruntime`，装完不用重启）；第一次识别才加载模型（约 0.5–2 秒），之后常驻内存。`device.health` 的 `ocr` 报告是否可用、是否已加载、rapidocr/onnxruntime 版本和模型版本。弱 CPU 整屏约 3–4 秒，普通电脑约 1 秒；同一画面重复识别直接用缓存（`cached=true`），结果另带 `ocr_ms`
 - `screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, 区域?}` 以图找图：在屏幕上按原始分辨率找一小块图片（先缩小粗找、再原尺寸精确定位，按亮度比较，换了颜色的同形状也能找到），返回每处的编号 `ref`、矩形、中心点和相似度 `score`（0–1，默认 0.85 以上才算），最像的在前。模板可以是现在从屏幕上截的一块（`template_rect`，加 `save_as` 存下来以后用名字调）、存过的名字，或电脑上的图片文件路径；`list=true` 列出存过的模板（存在状态目录的 templates 里）。纯色模板会被拒绝（那种用像素触发）
 - `input.post {action, window?, x?, y? | ref?, text?, keys?, notches?}` 后台输入：给窗口投递窗口消息，不把它调到前台、不动真鼠标键盘，你同时用电脑也不冲突。鼠标动作（click/double/right/middle/move/down/up/scroll）发给坐标下最深的子窗口（先移过去再按），文字和按键发给该窗口当前有焦点的控件；带 `ref` 不给 `window` 时用找到那个控件的窗口。默认前后各画一次窗口比较，返回 `window_changed` 说明窗口有没有变化。读真实键盘鼠标状态的程序（多数游戏、部分自绘控件）不认；Ctrl/Shift 组合键多数程序不认（返回 `note`）
 - `input.mouse {action, x, y, ...}` 原始鼠标（click/double/right/middle/down/up/drag/scroll，带上截图的 `scale/origin_x/origin_y` 就能直接点图片坐标）；`input.keyboard {text?, keys?}` 输入文字或按组合键（`ctrl+s`、`win+r`）。动作按人手的节奏发送：点击前光标先停一下、按键按住片刻，拖放到目标上会停留再松开，长文字分小段输入；执行前如果发现 Shift/Ctrl/Alt/Win 被卡住会先松开（返回 `released_modifiers`）。`ui.act` 点经典 Win32 按钮时改为投递点击消息，打开模态对话框（另存为、提示框）也不会卡住；`ui.window` focus 返回 `foreground` 说明窗口是否真的到了前台
@@ -82,7 +82,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 - `trigger.start {when, ..., steps?}` 在电脑上盯着屏幕，条件一满足就在毫秒级执行动作，不用等云端往返：`pixel`（某点变成某颜色，不给颜色就是变了）、`change`（区域画面变化，默认平均差超过 20 才算；开始时和每次触发的动作做完后，等画面静止 0.25 秒再取基准（一直在动最多等 1 秒），动作自己造成、还在渲染的变化不会再触发）、`element`（控件出现）、`window`（窗口出现）、`text`（OCR 读到文字，也认 `rotate`/`vertical`）、`image`（模板图片出现，参数同 `screen.find_image`，默认每 100 毫秒查一次，读屏走 DXGI）；`gone=true` 反过来触发。事件类条件报告两次检查之间发生的所有事，不会漏，每件事都触发（受 `cooldown_ms` 限制）：`process`（按 `exe` 名称，子串或通配符，有进程启动；`gone=true` 是结束）、`file`（`path` 文件夹或单个文件有新增/删除/修改/改名，可加 `recursive`、`pattern`、`events`；系统通知，一次变化太多时报 `overflow`）、`clipboard`（剪贴板变了，带上文字、文件列表或是否图片；`text` 只在包含它时触发）、`foreground`/`shown`（有窗口到前台/新出现，系统事件钩子，可按 `window`、`exe`、`class_name` 过滤，动作作用在窗口中心）。带 `notify`（一段文字）时，每次触发都会以这台设备的名义在 Muse 主聊天里发一条消息（`notify_chat` 给对话 id 就发到那个侧边聊天，`trigger.list` 的 `notify_to` 显示发往哪里），附上触发详情（最多每 5 秒一条，中间没发出去的次数会在下一条里注明），触发器出错停止时也会发；没连上 Muse 时发不出去，`last_error` 会说明。默认每次变成满足时触发一次（`fire=edge`），`fire=level` 满足期间持续触发；不写 x/y 的动作作用在匹配位置。后台运行到 `max_fires`、`duration_ms`（默认 60 秒，最长 1 小时）或 `trigger.stop`；`wait=true` 等结束再返回。`trigger.list` 看检查次数、触发次数、每次检查耗时和最近几次触发（`text` 触发会带上区域里所有识别到的行）；`pixel`/`change` 优先用 DXGI 桌面复制读屏（画面没变时几乎零开销），不可用时自动退回 GDI，`capture` / `capture_note` 字段说明用的哪种及原因；设环境变量 `MUSE_GADGET_CAPTURE=gdi` 可强制 GDI。`keep=true` 不限时长，保存在电脑上，守护进程启动时（包括开机自启后）自动接着盯，直到 `trigger.stop` 或到 `max_fires`；暂时启动不了（窗口还没开、锁屏）就每隔 30 秒到 10 分钟重试一次，这期间 `trigger.list` 的 `waiting` 里能看到它；最多同时 8 个
 - `browser.*` 用调试协议（CDP）直接操作 Chrome/Edge 网页，不走无障碍接口。`browser.start` 两种接法：默认用单独的配置目录（状态目录里的 browser-profiles，可多个，登录状态会保留）带调试端口启动浏览器，端口上已有浏览器就直接用（Chrome 136 起默认配置目录不允许开调试端口，所以用单独目录）；`attach=true` 接管你正在用的 Chrome/Edge（你自己的配置和登录状态）：先在浏览器里打开 chrome://inspect/#remote-debugging（Edge 是 edge://inspect/#remote-debugging）开启远程调试（Chrome 144 起），守护进程读浏览器用户数据目录里的 DevToolsActivePort 连上去，浏览器会弹「Allow remote debugging?」，要在 60 秒内点允许，连接期间顶部显示「受自动化软件控制」。守护进程只保持一条连接，所有 browser.* 命令共用，只在浏览器关闭或撤销后的下一条命令才重连（重连又要点一次允许）；之后的命令都用 browser.start 接上的那个浏览器。`browser.tabs` 列出（当前看的标签页排第一）/打开/关闭/切换标签页；`browser.eval` 在页面里执行 JavaScript 并返回结果（Promise 会等）；`browser.navigate` 打开网址或后退/前进/刷新，等到新页面加载完；`browser.input` 发可信的鼠标键盘事件（click/double/right/hover/type/keys/scroll），浏览器在后台、被挡住都能用，按选择器（CSS、`//` XPath、`text=` 按文字）找元素时会等它出现、滚到中间、位置稳定，被别的元素挡住就报出挡住的是谁（`force=true` 照点），输入后读回核对，点击打开了新页面或弹框会在返回里说明；`browser.screenshot` 截标签页（后台也行）；页面弹出 alert/confirm/prompt 时其他命令会报告，用 `browser.dialog` 回答。只连本机 127.0.0.1，不走系统代理，不允许网页连调试端口
 - `device.health` 查看主机名、系统版本、内存、磁盘，守护进程是否以管理员身份运行（`elevated`，为 true 才能操作管理员窗口），会话（`session`：本机控制台 console / 系统远程桌面 rdp / 其他，是否断开、是否锁屏，截图黑屏或输入无效时 `note` 说明原因），DPI 缩放（`dpi`），无障碍接口看到的顶层窗口数（`uia`），以及是否在防止息屏（`keep_awake`）
-- `device.guide` 除了说明文字，还现场附带 `capabilities`：本地时间、是否管理员、会话状态、各显示器的位置和缩放、前台窗口、前台窗口的输入语言和输入法是否打开/是否中文模式、已装的 OCR 语言、正在运行的触发器数。每次调用现读，读不到的项不写
+- `device.guide` 除了说明文字，还现场附带 `capabilities`：本地时间、是否管理员、会话状态、各显示器的位置和缩放、前台窗口、前台窗口的输入语言和输入法是否打开/是否中文模式、OCR 是否可用、正在运行的触发器数。每次调用现读，读不到的项不写
 - 每条命令的结果都带 `duration_ms`（这条命令在电脑上的总用时，毫秒）；`screen.ocr`、`screen.find_image` 另带 `capture_ms`（其中截屏的用时）
 
 ## 自定义命令
@@ -105,7 +105,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 - 守护进程启动时读一次，改完要重启守护进程。写错的文件跳过，原因记在日志里，不影响启动；命令太多、注册消息超过 256 KB 时多出来的会被跳过。
 - 这个文件夹里的东西等于让 Muse 直接执行的程序：只放你自己写的、信得过的。
 
-窗口参数都可以填标题子串或 hwnd。限制：屏幕须解锁；管理员窗口需要守护进程以管理员运行。守护进程运行期间会让显示器保持常亮（不按任何键，设环境变量 `MUSE_GADGET_KEEP_AWAKE=0` 可关闭）。用系统远程桌面连的电脑，关掉远程窗口桌面就停了：要断开又让 Muse 继续用，选菜单 9（把会话转给本机控制台，需要管理员）。没装 comtypes、mss 或 winrt 时，只有对应的命令报错。
+窗口参数都可以填标题子串或 hwnd。限制：屏幕须解锁；管理员窗口需要守护进程以管理员运行。守护进程运行期间会让显示器保持常亮（不按任何键，设环境变量 `MUSE_GADGET_KEEP_AWAKE=0` 可关闭）。用系统远程桌面连的电脑，关掉远程窗口桌面就停了：要断开又让 Muse 继续用，选菜单 9（把会话转给本机控制台，需要管理员）。没装 comtypes、mss 或 PaddleOCR（rapidocr、onnxruntime）时，只有对应的命令报错。
 
 ## 拦截规则（可选）
 
@@ -134,7 +134,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 ## Linux
 
-同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时还会提供 `ui.windows`、`ui.window`、`screen.capture`、`input.mouse`、`input.keyboard`（能打中文）。安装 AT-SPI 后还可用 `ui.tree`、`ui.find`、`ui.wait`、`ui.element_at` 读取应用暴露的控件和文字，`ui.act` 能读文字（get_text）、点击（click）、聚焦（focus）、改写（set_text）和输入（type），这些 ref 也能在 `input.sequence`/触发器步骤里直接点；以 root/systemd 运行时会自动找到桌面用户的 D-Bus 会话（也可用 `MUSEGADGET_DBUS_ADDRESS` 指定），`input.sequence.observe` 可返回画面变化与新出现的无障碍文字。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面仍不支持屏幕控制；没有 AT-SPI 时读取文字的命令会给出安装提示。
+同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时还会提供 `ui.windows`、`ui.window`、`screen.capture`、`screen.ocr`（需装可选的 PaddleOCR，同 Windows）、`input.mouse`、`input.keyboard`（能打中文）。安装 AT-SPI 后还可用 `ui.tree`、`ui.find`、`ui.wait`、`ui.element_at` 读取应用暴露的控件和文字，`ui.act` 能读文字（get_text）、点击（click）、聚焦（focus）、改写（set_text）和输入（type），这些 ref 也能在 `input.sequence`/触发器步骤里直接点；以 root/systemd 运行时会自动找到桌面用户的 D-Bus 会话（也可用 `MUSEGADGET_DBUS_ADDRESS` 指定），`input.sequence.observe` 可返回画面变化与新出现的无障碍文字。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面仍不支持屏幕控制；没有 AT-SPI 时读取文字的命令会给出安装提示。
 
 - 下载：Release 里的 `muse-gadget-linux.zip`（只含 Linux 需要的文件，没有 exe、PowerShell 脚本和 Zadig），解压后运行。
 - 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、有 BLE 的蓝牙（没有就用下面的蓝牙中继）。AT-SPI 是可选项；Ubuntu/Debian 安装：`sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`。若使用隔离 `.venv`，需让它能导入系统的 `python3-pyatspi`（例如创建 venv 时加 `--system-site-packages`）；不装也不影响 X11 截图与坐标输入。
@@ -300,9 +300,16 @@ PowerShell). `device.guide` describes them to Muse.
   resolution and scaling, finer on a small area, with `grid.cell` its
   size in image px, on Android and Linux too; `marks` boxes and numbers
   the controls you can act on by their ref; `background` draws a covered window with
-  PrintWindow, also for `screen.ocr` and `screen.find_image`), `screen.ocr` (Windows OCR: lines with
-  refs and screen rects and centers; `find` locates text; `rotate` for
-  turned text, `vertical` for upright characters in columns),
+  PrintWindow, also for `screen.ocr` and `screen.find_image`), `screen.ocr` (PaddleOCR via RapidOCR on
+  onnxruntime, Chinese + English, Windows and Linux desktops: lines with
+  refs, a 0-1 `score`, screen rects and centers; `min_score` drops weak
+  lines; `find` locates text, near misses when nothing matches exactly;
+  `rotate` for turned text, `vertical` for upright characters in columns;
+  reads the bare pixels, never the capture grid. Optional, about 240 MB:
+  without it the error gives the install command, `<daemon's python> -m
+  pip install rapidocr onnxruntime`, no restart needed; models load on
+  the first read and stay in memory; `device.health` `ocr` reports
+  availability, versions and models),
   `screen.find_image` (template matching at full resolution: a template
   cut from the screen now, saved by name, or an image file; matches with
   refs, rects and scores), `input.mouse`,
@@ -383,7 +390,7 @@ PowerShell). `device.guide` describes them to Muse.
   allow sleep; menu item 9 hands an RDP session to the console)
 - `device.guide` also returns live `capabilities`: local time,
   elevation, session, monitors and scale, the foreground window, its
-  input language and IME state, installed OCR languages, running triggers
+  input language and IME state, whether OCR is available, running triggers
 - every result carries `duration_ms` (time on the PC); `screen.ocr` and
   `screen.find_image` also `capture_ms`
 
@@ -415,7 +422,7 @@ deliberate evasion).
 
 ## Linux
 
-The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop it also offers `ui.windows`, `ui.window`, `screen.capture`, `input.mouse` and `input.keyboard` (any language). Install the optional AT-SPI bindings to use `ui.tree`, `ui.find`, `ui.wait` and `ui.element_at` for controls/text exposed by apps, and `ui.act` to read (get_text), click, focus, replace (set_text) or type into them; their refs also work in `input.sequence`/trigger steps. Run as root/systemd, the daemon finds the desktop user's D-Bus session by itself (`MUSEGADGET_DBUS_ADDRESS` overrides); `input.sequence.observe` can report screen changes and newly exposed accessible text. The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. Wayland screen control is still unsupported; without AT-SPI, text-reading commands return an install hint.
+The same package; the program tells the system apart by itself. On Linux `system.run` is bash, plus `file.*`, `code.run`, `device.health`, `device.update`, several accounts, the proxy pool, the guard and drop-in commands; with an X11 desktop it also offers `ui.windows`, `ui.window`, `screen.capture`, `screen.ocr` (optional PaddleOCR, as on Windows), `input.mouse` and `input.keyboard` (any language). Install the optional AT-SPI bindings to use `ui.tree`, `ui.find`, `ui.wait` and `ui.element_at` for controls/text exposed by apps, and `ui.act` to read (get_text), click, focus, replace (set_text) or type into them; their refs also work in `input.sequence`/trigger steps. Run as root/systemd, the daemon finds the desktop user's D-Bus session by itself (`MUSEGADGET_DBUS_ADDRESS` overrides); `input.sequence.observe` can report screen changes and newly exposed accessible text. The program finds the desktop in use and its cookie by itself, and programs `system.run` starts open on it; set `MUSEGADGET_DISPLAY` (e.g. `:10`) and `MUSEGADGET_XAUTHORITY` to pick one. Wayland screen control is still unsupported; without AT-SPI, text-reading commands return an install hint.
 
 - Download `muse-gadget-linux.zip` from the Release (Linux files only: no .exe, PowerShell scripts or Zadig) and unpack it.
 - Needs Python 3.10+, `python3-venv`, and Bluetooth LE (or the relay below). Optional AT-SPI on Ubuntu/Debian: `sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`. If the daemon uses an isolated `.venv`, create it with `--system-site-packages` so it can import the system binding; X11 screenshots and coordinate input work without AT-SPI.

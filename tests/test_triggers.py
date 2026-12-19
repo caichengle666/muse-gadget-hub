@@ -272,8 +272,11 @@ def test_threads_are_daemons():
     trigger.thread.join(2)
 
 
-def test_text_trigger_fails_fast_without_ocr():
-    with pytest.raises(TriggerError, match="winrt"):
+def test_text_trigger_fails_fast_without_ocr(monkeypatch):
+    from musegadget import ocr
+    monkeypatch.setattr(ocr, "_engine", None)
+    monkeypatch.setattr(ocr, "missing", lambda: ["rapidocr"])
+    with pytest.raises(TriggerError, match="PaddleOCR"):
         triggers.build({"when": "text", "text": "开始"})
 
 

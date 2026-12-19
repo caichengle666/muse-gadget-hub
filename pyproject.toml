@@ -14,10 +14,9 @@ dependencies = ['pyusb; sys_platform == "win32"', 'libusb-package; sys_platform 
                 'python-xlib; sys_platform == "linux"']
 
 [project.optional-dependencies]
-# screen.ocr and text triggers; everything else works without them.
-ocr = ["winrt-runtime", "winrt-Windows.Media.Ocr", "winrt-Windows.Globalization",
-       "winrt-Windows.Graphics.Imaging", "winrt-Windows.Storage.Streams",
-       "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections"]
+# screen.ocr and text triggers (PaddleOCR models on onnxruntime, ~240 MB);
+# everything else works without them.
+ocr = ["rapidocr", "onnxruntime"]
 
 [tool.setuptools]
 py-modules = ["winpair", "windaemon", "hcibridge", "gatt", "hci_transport", "hci_linux", "token_wizard"]
