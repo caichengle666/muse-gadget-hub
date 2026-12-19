@@ -603,11 +603,26 @@ def _picture_grab():
     return xwatch.grab_picture
 
 
+WAIT_SLICE_S = 0.2      # an event check waits in slices this long, so stop is quick
+
+
 class _Event:
     """Base of event conditions: each check takes what happened since the last."""
     rebases = False
     events = True
     wait_s = 0.0            # set by build: a check may wait this long for an event
+    stop_event: threading.Event | None = None   # set by Trigger: ends a wait early
+
+    def _drain(self, drain) -> list:
+        """``drain(wait)`` until something comes, wait_s runs out or the trigger
+        is stopped; never blocks longer than WAIT_SLICE_S at a time."""
+        deadline = time.monotonic() + self.wait_s
+        while True:
+            left = deadline - time.monotonic()
+            stopping = self.stop_event is not None and self.stop_event.is_set()
+            got = drain(min(left, WAIT_SLICE_S) if left > 0 and not stopping else 0.0)
+            if got or stopping or left <= WAIT_SLICE_S:
+                return got
 
     @staticmethod
     def _no_gone(params: dict, when: str) -> None:
@@ -678,7 +693,7 @@ class File(_Event):
 
     def check(self):
         from musegadget import events
-        raw = self.watch.drain(self.wait_s)
+        raw = self._drain(self.watch.drain)
         for action, message in raw:
             if action == "error":
                 raise TriggerError(message)
@@ -767,7 +782,7 @@ class WindowEvent(_Event):
 
     def check(self):
         hits, seen = [], set()
-        for kind, hwnd, _when in self.queue.drain(self.wait_s):
+        for kind, hwnd, _when in self._drain(self.queue.drain):
             if kind != self.kind or hwnd in seen:
                 continue
             seen.add(hwnd)
@@ -850,6 +865,11 @@ class Trigger:
         self.target_down = False                # told the creator its target is unreachable
         self.kept = kept_
         self.announce_failure = True
+        if getattr(condition, "events", False):
+            try:
+                condition.stop_event = self.stop_event
+            except AttributeError:
+                pass
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self.loop, name=f"trigger-{self.id}", daemon=True)
@@ -964,13 +984,22 @@ class Trigger:
             if "*" in stop or target in stop:
                 return self._target_failed(f"notify: account {target} takes no messages "
                                            "from other accounts")
-            if not notify.pair_room(self.account, target):
+            connected = control.connected()
+            if not connected.get(target):       # offline: spend no hourly slot on it
+                return self._target_failed(self._unreachable(target, connected))
+            slot = notify.pair_slot(self.account, target)
+            if slot is None:
                 self.notify_held += 1
                 self.error = f"notify: hourly cap to account {target} reached"
                 return False
         if self.notify_held:
             detail["fires_not_sent"] = self.notify_held
-        sent = notify.send(notify.compose(self.notify_text, detail), self._notify_failed,
+        on_error = self._notify_failed
+        if target:
+            def on_error(text, slot=slot):
+                notify.refund_pair(self.account, target, slot)
+                self._notify_failed(text)
+        sent = notify.send(notify.compose(self.notify_text, detail), on_error,
                            self.notify_chat, target or self.account)
         if sent:
             self.last_notify, self.notify_held = now, 0
@@ -978,12 +1007,16 @@ class Trigger:
             self.target_down = False
             return True
         if target:
-            gone = target not in control.connected()
-            return self._target_failed(f"notify: account {target} "
-                                       + ("is no longer on this device" if gone else "is not connected"))
+            notify.refund_pair(self.account, target, slot)
+            return self._target_failed(self._unreachable(target, control.connected()))
         self.notify_held += 1       # mentioned in the next one that goes out
         self.error = "notify: not connected to Muse"
         return False
+
+    @staticmethod
+    def _unreachable(target: str, connected: dict) -> str:
+        return f"notify: account {target} " + (
+            "is no longer on this device" if target not in connected else "is not connected")
 
     def _target_failed(self, error: str) -> bool:
         """Another account could not be reached: note it and tell the creator once."""
@@ -1078,36 +1111,25 @@ def _prune() -> None:
 
 def build(params: dict, condition=None, trigger_id: str | None = None,
           restoring: bool = False) -> Trigger:
-    """Check every parameter and make the trigger (not yet started)."""
+    """Check every parameter and make the trigger (not yet started).
+
+    Every plain parameter is checked before the condition and the steps are
+    made (they hold watches, readers and threads), and whatever was made is
+    closed again if the trigger cannot be built after all.
+    """
     when = str(params.get("when") or "").lower()
-    condition = condition or make_condition(params)
-    steps = runner = None
     defaults, lowest = DEFAULT_INTERVAL_MS, MIN_INTERVAL_MS
     if host.ANDROID:
         from musegadget import droidtrig
         defaults, lowest = droidtrig.DEFAULT_INTERVAL_MS, droidtrig.MIN_INTERVAL_MS
-        runner = droidtrig.Runner()
-        if params.get("steps") not in (None, "", "[]", []):
-            steps = droidtrig.parse_steps(params["steps"], params.get("scale"),
-                                          params.get("origin_x") or 0, params.get("origin_y") or 0)
-    elif params.get("steps") not in (None, "", "[]", []):
-        if not host.WINDOWS and not _x_desktop():
-            raise TriggerError("steps need a desktop (X11), and this computer has none; "
-                               "leave steps out and use notify")
-        try:
-            steps = sequence.parse_steps(params["steps"], params.get("scale"),
-                                         params.get("origin_x") or 0, params.get("origin_y") or 0,
-                                         allow_match=True)
-        except InputError as exc:
-            raise TriggerError(str(exc)) from None
     fire = str(params.get("fire") or "edge").lower()
     if fire not in ("edge", "level"):
         raise TriggerError("fire must be edge or level")
-    interval = _number(params, "interval_ms", lowest[when], 60_000, defaults[when])
+    # An unknown when is refused by make_condition below, with the choices.
+    interval = _number(params, "interval_ms", lowest.get(when, 1), 60_000,
+                       defaults.get(when, 100))
     cooldown = _number(params, "cooldown_ms", 0, MAX_DURATION_MS, 100 if fire == "level" else 0)
     max_fires = _number(params, "max_fires", 1, 1_000_000, None)
-    if getattr(condition, "events", False):
-        condition.wait_s = interval / 1000
     keep = bool(params.get("keep"))
     if keep and params.get("wait"):
         raise TriggerError("keep=true runs until trigger.stop; leave wait off")
@@ -1116,9 +1138,6 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
     if params.get("wait") and duration > MAX_WAIT_MS:
         raise TriggerError(f"wait=true allows duration_ms up to {MAX_WAIT_MS}; "
                            "leave wait off and read trigger.list instead")
-    if trigger_id is None:
-        with _lock:
-            trigger_id = kept.next_id() if keep else f"t{next(_ids)}"
     notify_text = params.get("notify")
     if notify_text is not None and (not isinstance(notify_text, str) or not notify_text.strip()):
         raise TriggerError("notify must be the text to send")
@@ -1145,11 +1164,70 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
         notify_account = None
     gap = _number(params, "notify_gap_ms", int(notify.MIN_GAP_S * 1000), MAX_DURATION_MS, None)
     notify_gap = gap / 1000 if gap else None
-    return Trigger(trigger_id, when, condition, steps, interval_s=interval / 1000, fire=fire,
-                   cooldown_s=cooldown / 1000, max_fires=max_fires, duration_s=duration / 1000,
-                   runner=runner, notify_text=notify_text or None,
-                   notify_chat=notify_chat.strip() if notify_chat else None,
-                   notify_account=notify_account, notify_gap_s=notify_gap, kept_=keep)
+    has_steps = params.get("steps") not in (None, "", "[]", [])
+    if has_steps and not host.ANDROID and not host.WINDOWS and not _x_desktop():
+        raise TriggerError("steps need a desktop (X11), and this computer has none; "
+                           "leave steps out and use notify")
+
+    reserved = None
+    if trigger_id is None:
+        if keep:
+            trigger_id = reserved = kept.reserve_id()
+        else:
+            with _lock:
+                trigger_id = f"t{next(_ids)}"
+    steps = runner = None
+    try:
+        condition = condition or make_condition(params)
+        if host.ANDROID:
+            from musegadget import droidtrig
+            runner = droidtrig.Runner()
+            if has_steps:
+                steps = droidtrig.parse_steps(params["steps"], params.get("scale"),
+                                              params.get("origin_x") or 0,
+                                              params.get("origin_y") or 0)
+        elif has_steps:
+            try:
+                steps = sequence.parse_steps(params["steps"], params.get("scale"),
+                                             params.get("origin_x") or 0,
+                                             params.get("origin_y") or 0, allow_match=True)
+            except InputError as exc:
+                raise TriggerError(str(exc)) from None
+        if getattr(condition, "events", False):
+            condition.wait_s = interval / 1000
+        return Trigger(trigger_id, when, condition, steps, interval_s=interval / 1000, fire=fire,
+                       cooldown_s=cooldown / 1000, max_fires=max_fires,
+                       duration_s=duration / 1000, runner=runner,
+                       notify_text=notify_text or None,
+                       notify_chat=notify_chat.strip() if notify_chat else None,
+                       notify_account=notify_account, notify_gap_s=notify_gap, kept_=keep)
+    except BaseException:
+        if reserved:
+            kept.release(reserved)
+        _close_parts(condition, steps)
+        raise
+
+
+def _close_parts(condition, steps) -> None:
+    """Free what a trigger that will not run holds: its steps and its condition's
+    watch, readers or subscription."""
+    try:
+        sequence.close_steps(steps)
+    except Exception:
+        log.exception("closing a trigger's steps failed")
+    close = getattr(condition, "close", None)
+    if close:
+        try:
+            close()
+        except Exception:
+            log.exception("closing a trigger's condition failed")
+
+
+def discard(trigger: "Trigger") -> None:
+    """A built trigger that will not be started: free it (and its reserved id)."""
+    if trigger.kept:
+        kept.release(trigger.id)
+    _close_parts(trigger.condition, trigger.steps)
 
 
 class AccountGone(TriggerError):
@@ -1182,10 +1260,7 @@ def _launch(trigger: Trigger) -> None:
     with _lock:
         running = sum(t.state == "running" for t in _triggers.values())
         if running >= MAX_RUNNING:
-            sequence.close_steps(trigger.steps)
-            close = getattr(trigger.condition, "close", None)
-            if close:
-                close()
+            _close_parts(trigger.condition, trigger.steps)
             raise TriggerError(f"{running} triggers already running (max {MAX_RUNNING}); "
                                "trigger.stop one first")
         _prune()
@@ -1210,11 +1285,15 @@ def start(params: dict) -> dict:
     trigger = build(params)
     if trigger.notify_account:      # saved as the account id, not the name typed
         params = {**params, "notify_account": trigger.notify_account}
-    if trigger.kept:        # saved first: it may end before start() returns
-        kept.remember(trigger.id, _saved_params(trigger, params), trigger.account)
+    try:
+        if trigger.kept:        # saved first: it may end before start() returns
+            kept.remember(trigger.id, _saved_params(trigger, params), trigger.account)
+    except BaseException:
+        discard(trigger)
+        raise
     try:
         _launch(trigger)
-    except TriggerError:
+    except BaseException:
         if trigger.kept:
             kept.forget(trigger.id)
         raise
@@ -1257,23 +1336,44 @@ def list_triggers(params: dict) -> dict:
 def stop(params: dict, reason: str = "trigger.stop") -> dict:
     with _lock:
         found = list(_triggers.values())
-    dropped = []
+    dropped, forgotten = [], []
+    ending = reason == "trigger.stop"       # shutdown keeps kept triggers saved
     if params.get("all"):
         found = [t for t in found if t.state == "running"]
-        if reason == "trigger.stop":
+        if ending:
             dropped = [kept.drop(tid) for tid in kept.waiting_ids()]
     elif params.get("id"):
-        found = [t for t in found if t.id == params["id"]]
+        tid = params["id"]
+        found = [t for t in found if t.id == tid]
+        saved = kept.is_saved(tid)
+        held = kept.drop(tid)       # cancels a pending retry (and forgets it)
+        if ending and (saved or held or any(t.kept for t in found)):
+            # A kept trigger that failed and waits to retry is still listed but
+            # not running: forget it here, or its retry would start it again.
+            kept.forget(tid)
+            forgotten.append(tid)
         if not found:
-            held = kept.drop(params["id"])
+            if held is None and saved and ending:
+                held = {"id": tid, "state": "stopped", "kept": True,
+                        "ended_because": "trigger.stop"}
             if held is None:
-                raise TriggerError(f"no trigger {params['id']!r}")
+                raise TriggerError(f"no trigger {tid!r}")
             dropped = [held]
     else:
         raise TriggerError("give id, or all=true")
     for trigger in found:
         trigger._end("stopped", reason)     # before the thread sees the stop
         trigger.stop_event.set()
+    if forgotten or (ending and dropped):
+        # A retry that was already starting when we forgot it: stop it too.
+        gone = set(forgotten) | {d["id"] for d in dropped if d}
+        with _lock:
+            late = [t for t in _triggers.values()
+                    if t.id in gone and t.state == "running" and t not in found]
+        for trigger in late:
+            trigger._end("stopped", reason)
+            trigger.stop_event.set()
+        found += late
     for trigger in found:
         if trigger.thread is not None:
             trigger.thread.join(2)

@@ -293,5 +293,7 @@ def test_kept_trigger_whose_account_is_offline_at_fire_tells_its_creator(monkeyp
             "notify": "x", "notify_account": "dev1"}})
     trigger.thread.join(5)
     assert "dev1 is not connected" in trigger.status()["last_error"]
-    assert [s[0] for s in sent] == ["dev1", "main"]
+    # offline is seen before sending: nothing goes to dev1, no hourly slot is spent
+    assert [s[0] for s in sent] == ["main"]
+    assert not notify._pair_sent.get(("main", "dev1"))
     kept.forget("k8")
