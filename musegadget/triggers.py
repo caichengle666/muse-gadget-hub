@@ -990,6 +990,8 @@ class Trigger:
                 return self._target_failed(f"notify: account {target} takes no messages "
                                            "from other accounts")
             connected = control.connected()
+            if target not in connected and _account_deleted(target):
+                return self._target_gone(target)        # deleted: nothing to wait for
             if not connected.get(target):       # offline: spend no hourly slot on it
                 return self._target_failed(self._unreachable(target, connected))
             slot = notify.pair_slot(self.account, target)
@@ -1033,6 +1035,14 @@ class Trigger:
                 "trigger": self.id, "when": self.when, "fire": self.fires,
                 "not_delivered_to": self.notify_account, "error": error}),
                 account=self.account)
+        return False
+
+    def _target_gone(self, target: str) -> bool:
+        """The account it notifies was deleted: end now (a kept one is forgotten) and say so."""
+        error = f"notify: account {target} was deleted from this device; trigger ended"
+        self._end("failed", "account_gone", error)
+        if self.kept:
+            kept.forget(self.id)
         return False
 
     def _notify_failed(self, text: str) -> None:
@@ -1237,6 +1247,15 @@ def discard(trigger: "Trigger") -> None:
 
 class AccountGone(TriggerError):
     """A kept trigger's notify_account was deleted: it ends for good."""
+
+
+def _account_deleted(name: str) -> bool:
+    """True only when the paired accounts were read and ``name`` is not among them."""
+    from musegadget import config
+    try:
+        return name not in {n for n, _ in config.accounts()}
+    except (OSError, ValueError):
+        return False
 
 
 def _paired_accounts() -> set:

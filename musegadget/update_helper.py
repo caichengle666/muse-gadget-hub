@@ -827,6 +827,22 @@ def relaunch(state_file: Path, state: dict, sleep=time.sleep) -> bool:
     return bool(pid)
 
 
+LAUNCH_FILE = "update-launch.json"     # beside the state: how the update's new daemon was started
+
+
+def record_launch(state_file: Path, state: dict, started: dict) -> None:
+    """How the new version came up (task or direct, /Run tries, leftovers ended, its pid),
+    in a file of its own: the new daemon writes the state file from here on."""
+    record = {**_launch, "came_up": True, "to": state.get("to"), "at": _now()}
+    pid = int((started or {}).get("started_pid") or 0)
+    if pid:
+        record["pid"] = pid
+    try:
+        write(state_file.with_name(LAUNCH_FILE), record)
+    except OSError:
+        pass
+
+
 def still_starting() -> bool:
     """A NEW daemon process is there: the one started directly lives, or the task
     runs while nothing of the old daemon does (its leftovers keep a task Running)."""
@@ -864,6 +880,7 @@ def run(state_file: Path, sleep=time.sleep) -> str:
         waited = START_WAIT_RUNNING_S if still_starting() else START_WAIT_S
         return roll_back(state_file, f"the new version did not start within {waited} s",
                          "not_started", sleep=sleep)
+    record_launch(state_file, state, started)
     outcome, reason = watch(state_file, float(state.get("confirm_s") or CONFIRM_S), sleep)
     if outcome == "confirmed":
         return "confirmed"

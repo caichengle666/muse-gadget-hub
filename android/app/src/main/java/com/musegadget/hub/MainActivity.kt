@@ -827,8 +827,8 @@ class MainActivity : Activity() {
                     r.has("error") -> updateState.text = "检查失败：${r.optString("error")}"
                     r.optBoolean("newer") -> {
                         updateTag = r.optString("latest")
-                        updateState.text = "有新版 $updateTag（当前 v${r.optString("current")}）\n" + r.optString("notes").take(300)
-                        updateButton.text = "更新到 $updateTag"
+                        updateState.text = "有新版 v$updateTag（当前 v${r.optString("current")}）\n" + r.optString("notes").take(300)
+                        updateButton.text = "更新到 v$updateTag"
                     }
                     else -> updateState.text = "已是最新 v${r.optString("current")}"
                 }
@@ -842,7 +842,7 @@ class MainActivity : Activity() {
             ApkUpdate.askInstallPermission(this)
             return
         }
-        updateState.text = "正在下载 $updateTag…"
+        updateState.text = "正在下载 v$updateTag…"
         updateButton.isEnabled = false
         Thread {
             val r = try { ApkUpdate.check(this, download = true) } catch (e: Exception) { JSONObject().put("error", e.message) }

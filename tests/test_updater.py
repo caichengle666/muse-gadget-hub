@@ -70,7 +70,7 @@ def test_version_tuple():
 def test_check_only_changes_nothing(state_dir, monkeypatch):
     monkeypatch.setattr(updater, "__version__", "0.1.0")
     out = updater.update({"check_only": True}, get=fake_get(make_zip(RELEASE_FILES)))
-    assert out == {"current": "0.1.0", "latest": "v0.2.0", "newer": True,
+    assert out == {"current": "0.1.0", "latest": "0.2.0", "newer": True,
                    "published": "2026-12-15", "notes": "改进"}
     assert not state_dir.exists()
 

@@ -387,7 +387,7 @@ def apk_update(folder: str, download: bool = False, get=None) -> dict:
         release = updater.fetch_release(get=get, assets=(APK_ASSET,))
         newer = (not updater.is_prerelease(release["tag"])     # never auto-offer a pre-release
                  and updater.version_tuple(release["tag"]) > updater.version_tuple(__version__))
-        out = {"current": __version__, "latest": release["tag"], "newer": newer,
+        out = {"current": __version__, "latest": updater.plain_version(release["tag"]), "newer": newer,
                "notes": release["notes"]}
         if download and newer:
             out["path"] = str(updater.download(release, Path(folder) / APK_ASSET, get))

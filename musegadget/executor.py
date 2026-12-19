@@ -33,7 +33,7 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, apps, background, host, browser, coderun, control, deadline, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind, inputlock,
+from musegadget import (__version__, apps, clipboard, background, host, browser, coderun, control, deadline, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind, inputlock,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr, xinput, xscreen, xsession, xsteps,
                         xwindows)
@@ -204,12 +204,12 @@ WINDOWS_SPECS = {
 
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
-                    imagefind, triggers, background, browser, apps)
+                    imagefind, triggers, background, browser, apps, clipboard)
 _COMMON_MODULES = (updater, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget import xatspi
 
-_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi)
+_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard)
 
 LINUX_SPECS = {
     "system.run": {
@@ -297,6 +297,7 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
                 background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
+                clipboard.ClipboardError,
                 deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
@@ -730,9 +731,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     if daemon:
         health["daemon"] = daemon
     from musegadget import deadline
-    stuck = deadline.stuck()
-    if stuck:                   # calls that hit their deadline and are still blocked
-        health["stuck_calls"] = stuck
+    health["stuck_calls"] = deadline.stuck()    # calls past their deadline, still blocked
     if not android:
         health["ocr"] = ocr.status()
         health["find_image"] = {"engine": imagefind.backend()}

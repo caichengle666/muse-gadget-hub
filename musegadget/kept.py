@@ -24,7 +24,7 @@ FILE = "triggers.json"
 PICTURES_DIR = "kept-templates"
 RETRY_S = 30.0
 RETRY_MAX_S = 600.0
-ENDS = ("trigger.stop", "max_fires")     # reasons that end a kept trigger for good
+ENDS = ("trigger.stop", "max_fires", "account_gone")     # reasons that end a kept trigger for good
 
 _lock = threading.RLock()
 _waiting: dict[str, dict] = {}           # id -> {"entry", "error", "due", "timer"}

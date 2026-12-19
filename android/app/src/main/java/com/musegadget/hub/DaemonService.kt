@@ -162,7 +162,7 @@ class DaemonService : Service() {
     private fun notifyUpdate(tag: String) {
         val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java)
             .putExtra(MainActivity.EXTRA_UPDATE, true), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val n = builder().setContentTitle("Muse Gadget 有新版 $tag").setContentText("点这里更新")
+        val n = builder().setContentTitle("Muse Gadget 有新版 v$tag").setContentText("点这里更新")
             .setSmallIcon(R.drawable.ic_stat_muse).setContentIntent(open).setAutoCancel(true).build()
         try {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(Alerts.ID_UPDATE, n)

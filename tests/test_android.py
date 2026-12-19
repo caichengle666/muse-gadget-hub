@@ -366,7 +366,7 @@ def test_apk_update_checks_and_downloads(state, tmp_path, monkeypatch):
     assert "error" in droidapp.apk_update(str(tmp_path), get=fake_get(apk, asset="other.zip"))
     monkeypatch.setattr(droidapp, "__version__", "0.3.0")
     assert droidapp.apk_update(str(tmp_path), download=True, get=get) == {
-        "current": "0.3.0", "latest": "v0.3.0", "newer": False, "notes": "改进"}
+        "current": "0.3.0", "latest": "0.3.0", "newer": False, "notes": "改进"}
 
 
 def test_poke_cuts_a_retry_wait_short():

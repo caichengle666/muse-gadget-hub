@@ -215,9 +215,21 @@ def _without_api(version: str | None, get, assets: tuple) -> dict:
     raise UpdateError(f"release {tag} has none of {', '.join(assets)}")
 
 
+def tag_name(version: str) -> str:
+    """The release tag for a version written either way: 0.2.9rc4 and v0.2.9rc4 -> v0.2.9rc4."""
+    version = str(version).strip()
+    return version if version[:1] in ("v", "V") else f"v{version}"
+
+
+def plain_version(tag: str) -> str:
+    """A tag as the version it holds, the way __version__ is written: v0.2.9rc4 -> 0.2.9rc4."""
+    tag = str(tag).strip()
+    return tag[1:] if tag[:1] in ("v", "V") else tag
+
+
 def fetch_release(version: str | None = None, get=_get, assets: tuple = ASSETS,
                   sleep=time.sleep) -> dict:
-    which = f"tags/{version}" if version else "latest"
+    which = f"tags/{tag_name(version)}" if version else "latest"
     release = None
     for attempt in (1, 2):
         try:
@@ -574,11 +586,11 @@ def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic)
     # published without that mark is still skipped unless asked for by version= (the opt-in).
     skipped = not params.get("version") and is_prerelease(release["tag"])
     newer = not skipped and version_tuple(release["tag"]) > version_tuple(current)
-    out = {"current": current, "latest": release["tag"], "newer": newer,
+    out = {"current": current, "latest": plain_version(release["tag"]), "newer": newer,
            "published": release["published"], "notes": release["notes"]}
     if skipped:
-        out["note"] = (f"{release['tag']} is a pre-release; not installed unless asked for "
-                       f"with version={release['tag']}")
+        out["note"] = (f"{plain_version(release['tag'])} is a pre-release; not installed unless "
+                       f"asked for with version={plain_version(release['tag'])}")
     if params.get("check_only"):
         return out
     if skipped:
@@ -785,6 +797,9 @@ def health() -> dict:
     last = {k: state.get(k) for k in ("state", "from", "to", "at", "confirmed_at", "reason",
                                       "restore_problems")
             if state.get(k) is not None}
+    launch = update_helper.read(state_path().with_name(update_helper.LAUNCH_FILE))
+    if launch and launch.get("to") == state.get("to"):
+        last["relaunch"] = launch       # how this update's new version was started
     return {"last_update": last, "last_rollback": last_rollback(state)}
 
 
