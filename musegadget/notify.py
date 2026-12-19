@@ -129,6 +129,11 @@ def unsent(source: str | None, target: str) -> None:
 
 def pair_room(source: str | None, target: str) -> bool:
     """Count one message from ``source`` to ``target``; False past HOURLY_CAP an hour."""
+    return pair_slot(source, target) is not None
+
+
+def pair_slot(source: str | None, target: str) -> float | None:
+    """Like pair_room, but the slot taken (its time, for refund_pair); None past the cap."""
     now = clock()
     cap = hourly_cap()
     with _lock:
@@ -136,9 +141,25 @@ def pair_room(source: str | None, target: str) -> bool:
         while sent and now - sent[0] >= 3600:
             sent.popleft()
         if len(sent) >= cap:
-            return False
+            return None
         sent.append(now)
-        return True
+        return now
+
+
+def refund_pair(source: str | None, target: str, slot: float | None = None) -> None:
+    """A message counted by pair_slot was not delivered: give back that one slot
+    in the hourly cap (and nothing else, unlike unsent)."""
+    with _lock:
+        sent = _pair_sent.get((source, target))
+        if not sent:
+            return
+        if slot is None:
+            sent.pop()
+            return
+        for index in range(len(sent) - 1, -1, -1):
+            if sent[index] == slot:
+                del sent[index]
+                return
 
 
 def attach(loop: asyncio.AbstractEventLoop, session, account: str | None = None) -> None:

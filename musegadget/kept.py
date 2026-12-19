@@ -29,6 +29,7 @@ ENDS = ("trigger.stop", "max_fires")     # reasons that end a kept trigger for g
 _lock = threading.RLock()
 _waiting: dict[str, dict] = {}           # id -> {"entry", "error", "due", "timer"}
 _failures: dict[str, int] = {}
+_reserved: set[str] = set()              # ids handed out by reserve_id, not yet saved
 _closed = False
 clock = time.monotonic
 
@@ -60,11 +61,26 @@ def picture_path(trigger_id: str) -> Path:
 
 def next_id() -> str:
     with _lock:
-        used = {e["id"] for e in load()} | set(_waiting)
+        used = {e["id"] for e in load()} | set(_waiting) | _reserved
         n = 1
         while f"k{n}" in used:
             n += 1
         return f"k{n}"
+
+
+def reserve_id() -> str:
+    """A free id, held until remember() saves it or release() gives it back, so
+    two keep=true starts at once never get the same one."""
+    with _lock:
+        trigger_id = next_id()
+        _reserved.add(trigger_id)
+        return trigger_id
+
+
+def release(trigger_id: str) -> None:
+    """The start that reserved ``trigger_id`` failed before it was saved."""
+    with _lock:
+        _reserved.discard(trigger_id)
 
 
 def remember(trigger_id: str, params: dict, account: str | None) -> None:
@@ -72,10 +88,20 @@ def remember(trigger_id: str, params: dict, account: str | None) -> None:
     with _lock:
         entries = [e for e in load() if e["id"] != trigger_id] + [entry]
         _save(entries)
+        _reserved.discard(trigger_id)
+
+
+def is_saved(trigger_id: str) -> bool:
+    with _lock:
+        return any(e["id"] == trigger_id for e in load())
 
 
 def forget(trigger_id: str) -> None:
     with _lock:
+        _reserved.discard(trigger_id)
+        held = _waiting.pop(trigger_id, None)
+        if held:
+            held["timer"].cancel()      # no retry of a trigger that is gone
         entries = load()
         if any(e["id"] == trigger_id for e in entries):
             _save([e for e in entries if e["id"] != trigger_id])
@@ -112,6 +138,8 @@ def _schedule(entry: dict, error: str | None, fails: int) -> None:
     with _lock:
         if _closed:
             return
+        if not any(e["id"] == entry["id"] for e in load()):
+            return                       # stopped (forgotten) meanwhile: no retry
         old = _waiting.pop(entry["id"], None)
         if old:
             old["timer"].cancel()
@@ -136,6 +164,13 @@ def _attempt(entry: dict) -> None:
     try:
         with control.acting_as(entry.get("account")):
             triggers.start_kept(entry, quiet=fails > 0)
+        if not is_saved(entry["id"]):
+            # trigger.stop came while it was starting: it must not run on.
+            try:
+                triggers.stop({"id": entry["id"]})
+            except triggers.TriggerError:
+                pass
+            return
     except triggers.AccountGone as exc:
         _gone_for_good(entry, str(exc))
     except Exception as exc:
