@@ -25,9 +25,9 @@ from musegadget import ocr_layout, refs, screen
 
 log = logging.getLogger(__name__)
 
-PACKAGES = ("rapidocr", "onnxruntime")
-# Inference engines, fastest first: OpenVINO when installed (about twice as fast on
-# a CPU), else onnxruntime. MUSEGADGET_OCR_ENGINE=onnxruntime|openvino forces one.
+PACKAGES = ("rapidocr", "onnxruntime", "openvino")   # one install: both engines
+# Inference engines, fastest first: OpenVINO when installed and memory allows (about
+# 3.7x as fast on an x86 CPU, measured 2026-12-19), else onnxruntime. MUSEGADGET_OCR_ENGINE=onnxruntime|openvino forces one.
 ENGINES = ("openvino", "onnxruntime")
 ENGINE_ENV = "MUSEGADGET_OCR_ENGINE"
 # OpenVINO may keep memory after big images (openvino#11939). Its first reads take
@@ -44,7 +44,7 @@ WARMUP_READS = 3
 DET_SIDE = 1280
 REC_BATCH = 3
 OV_THREADS = 4
-SMALL_RAM_GB = 4.0          # below this, onnxruntime (about 0.2 GB) unless forced
+MIN_FREE_GB = 1.5           # available RAM at load below this: onnxruntime (about 0.2 GB)
 IDLE_ENV = "MUSEGADGET_OCR_IDLE_S"
 IDLE_UNLOAD_S = 300         # unload the models after this long unused (0: never)
 RSS_GROWTH_MB = 400
@@ -401,10 +401,11 @@ def missing() -> list[str]:
     return out
 
 
-def total_ram_gb() -> float | None:
+def free_ram_gb() -> float | None:
+    """Available RAM now (checked at every load: first use, after an idle unload)."""
     try:
         import psutil
-        return psutil.virtual_memory().total / 1024 ** 3
+        return psutil.virtual_memory().available / 1024 ** 3
     except Exception:
         return None
 
@@ -429,12 +430,13 @@ def engine_choice() -> tuple[list[str], str]:
         return [e for e in order if e in installed], f"{ENGINE_ENV}={forced}"
     if "openvino" not in installed:
         return installed, "openvino is not installed"
-    ram = total_ram_gb()
-    if ram is not None and ram < SMALL_RAM_GB and "onnxruntime" in installed:
+    free = free_ram_gb()
+    if free is not None and free < MIN_FREE_GB and "onnxruntime" in installed:
         return (["onnxruntime", "openvino"],
-                f"{ram:.1f} GB RAM is under {SMALL_RAM_GB:g} GB: onnxruntime (about 0.2 GB) "
-                f"rather than openvino (about 0.6-0.9 GB); {ENGINE_ENV}=openvino to use it anyway")
-    return installed, "openvino is installed (fastest on a CPU)"
+                f"{free:.1f} GB RAM free is under {MIN_FREE_GB:g} GB: onnxruntime (about 0.2 GB) "
+                f"rather than openvino (about 0.65 GB); {ENGINE_ENV}=openvino to use it anyway")
+    free_text = f", {free:.1f} GB RAM free" if free is not None else ""
+    return installed, f"openvino is installed{free_text}"
 
 
 def engine_order() -> list[str]:
@@ -442,9 +444,7 @@ def engine_order() -> list[str]:
 
 
 def ov_threads() -> int:
-    ram = total_ram_gb()
-    limit = 2 if ram is not None and ram < SMALL_RAM_GB else OV_THREADS
-    return max(1, min(physical_cores(), limit))
+    return max(1, min(physical_cores(), OV_THREADS))
 
 
 def idle_seconds() -> float:
@@ -654,8 +654,9 @@ def status() -> dict:
                idle_unload_s=idle_seconds(),
                versions={name: _version(name) for name in ("rapidocr", *ENGINES) if _version(name)},
                models=_engine_info.get("models") or _default_models())
-    if "openvino" not in order:
-        out["faster"] = (f"install OpenVINO for about twice the speed: "
+    if not _has("openvino"):
+        out["faster"] = (f"install OpenVINO for about 3.7x the speed (used when "
+                         f"{MIN_FREE_GB:g} GB RAM is free): "
                          f"{install_command().rsplit(' install ', 1)[0]} install openvino")
     for key in ("load_ms", "fallback", "rebuilds", "last_rebuild", "note", "settings",
                 "unloaded_at", "unloads", "last_unload"):

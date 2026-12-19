@@ -96,7 +96,7 @@ def test_ocr_checks_params_and_says_how_to_install(monkeypatch):
     monkeypatch.setattr(ocr, "_engine", None)
     monkeypatch.setattr(ocr, "missing", lambda: ["onnxruntime"])
     monkeypatch.setattr(ocr.screen, "grab_image", lambda area: pytest.fail("captured anyway"))
-    with pytest.raises(OcrError, match=r"needs PaddleOCR .*missing: onnxruntime.*pip install rapidocr onnxruntime"):
+    with pytest.raises(OcrError, match=r"needs PaddleOCR .*missing: onnxruntime.*pip install rapidocr onnxruntime openvino"):
         ocr.ocr({})
     health = ocr.status()
     assert health["available"] is False and "pip install" in health["install"]
@@ -109,7 +109,7 @@ def test_status_reports_versions_and_models_without_loading(monkeypatch):
     monkeypatch.setattr(ocr, "_default_models", lambda: {"Det": "PP-OCRv6 small"})
     monkeypatch.delenv(ocr.ENGINE_ENV, raising=False)
     monkeypatch.delenv(ocr.IDLE_ENV, raising=False)
-    monkeypatch.setattr(ocr, "total_ram_gb", lambda: 8.0)
+    monkeypatch.setattr(ocr, "free_ram_gb", lambda: None)
     monkeypatch.setattr(ocr, "_has", lambda name: name != "openvino")
     monkeypatch.setattr(ocr, "_version", lambda name: None if name == "openvino" else "9.9")
     health = ocr.status()
@@ -500,20 +500,22 @@ def test_changed_box_and_grow_over_touched_lines():
     assert not ocr.outside(touching, box, rect) and ocr.outside(far, box, rect)
 
 
-def test_small_machine_prefers_onnxruntime_and_two_threads(monkeypatch):
+def test_openvino_only_with_15_gb_free(monkeypatch):
     monkeypatch.delenv(ocr.ENGINE_ENV, raising=False)
     monkeypatch.setattr(ocr, "_forced_onnx", False)
     monkeypatch.setattr(ocr, "_has", lambda name: True)
     monkeypatch.setattr(ocr, "physical_cores", lambda: 8)
-    monkeypatch.setattr(ocr, "total_ram_gb", lambda: 2.0)
+    monkeypatch.setattr(ocr, "free_ram_gb", lambda: 1.2)
     order, why = ocr.engine_choice()
-    assert order == ["onnxruntime", "openvino"] and "under 4 GB" in why
-    assert ocr.ov_threads() == 2
+    assert order == ["onnxruntime", "openvino"] and "under 1.5 GB" in why
     monkeypatch.setenv(ocr.ENGINE_ENV, "openvino")
     assert ocr.engine_choice()[0][0] == "openvino"
     monkeypatch.delenv(ocr.ENGINE_ENV)
-    monkeypatch.setattr(ocr, "total_ram_gb", lambda: 8.0)
-    assert ocr.engine_choice()[0][0] == "openvino" and ocr.ov_threads() == 4
+    monkeypatch.setattr(ocr, "free_ram_gb", lambda: 3.0)
+    order, why = ocr.engine_choice()
+    assert order[0] == "openvino" and "3.0 GB RAM free" in why and ocr.ov_threads() == 4
+    monkeypatch.setattr(ocr, "_has", lambda name: name != "openvino")
+    assert ocr.engine_choice()[0] == ["onnxruntime"]
     params = ocr.build_params("openvino", "OV")
     assert params["Global.use_cls"] is False and params["Det.limit_type"] == "max"
     assert params["EngineConfig.openvino.performance_hint"] == "LATENCY"

@@ -17,11 +17,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "muse-gadget-hub"
       VALUE "FileDescription", "Muse Gadget Hub"
-      VALUE "FileVersion", "0.2.8rc3"
+      VALUE "FileVersion", "0.2.8"
       VALUE "InternalName", "Muse-Gadget-Gui"
       VALUE "OriginalFilename", "Muse-Gadget-Gui.exe"
       VALUE "ProductName", "Muse Gadget Hub"
-      VALUE "ProductVersion", "0.2.8rc3"
+      VALUE "ProductVersion", "0.2.8"
     END
   END
   BLOCK "VarFileInfo"
