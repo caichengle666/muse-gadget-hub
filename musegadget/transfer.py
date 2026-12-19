@@ -39,6 +39,7 @@ def import_text(directory: Path, text: str) -> dict:
                     and config.pairing_owner(saved) != config.pairing_owner(record)):
                 return {"error": "already paired"}
             config.save_json(config.PAIRING_FILE, record, directory)
+            (Path(directory) / config.PAIRING_SIDECAR).unlink(missing_ok=True)
     except (OSError, ValueError) as exc:
         return {"error": str(exc)}
     return {"imported": "pairing", "node_id": record["node_id"]}
@@ -47,7 +48,7 @@ def import_text(directory: Path, text: str) -> dict:
 def export_text(directory: Path, kind: str) -> dict:
     """One credential file of an account; its contents are never logged."""
     if kind == "pairing":
-        record = config.load_json(config.PAIRING_FILE, directory)
+        record = config.load_pairing(directory)      # newest tokens, sidecar included
         if config.pairing_problem(record) is not None:
             return {"error": "this account has no valid pairing"}
         return {"filename": "pairing.json", "mime": "application/json",
@@ -65,7 +66,8 @@ def export_text(directory: Path, kind: str) -> dict:
 
 def forget(directory: Path) -> dict:
     """Remove an account's pairing (it pairs again as a new device)."""
-    for name in (config.PAIRING_FILE, config.IDENTITY_FILE, config.MUSE_FILE):
+    for name in (config.PAIRING_FILE, config.PAIRING_SIDECAR, config.IDENTITY_FILE,
+                 config.MUSE_FILE):
         try:
             (directory / name).unlink()
         except FileNotFoundError:

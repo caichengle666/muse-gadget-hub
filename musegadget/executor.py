@@ -729,6 +729,10 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     daemon = daemon_process()
     if daemon:
         health["daemon"] = daemon
+    from musegadget import deadline
+    stuck = deadline.stuck()
+    if stuck:                   # calls that hit their deadline and are still blocked
+        health["stuck_calls"] = stuck
     if not android:
         health["ocr"] = ocr.status()
         health["find_image"] = {"engine": imagefind.backend()}

@@ -1270,7 +1270,14 @@ def _launch(trigger: Trigger) -> None:
                                "trigger.stop one first")
         _prune()
         _triggers[trigger.id] = trigger
-    trigger.start()
+    try:
+        trigger.start()
+    except BaseException:       # no thread: nothing will ever close its parts
+        with _lock:
+            if _triggers.get(trigger.id) is trigger:
+                del _triggers[trigger.id]
+        _close_parts(trigger.condition, trigger.steps)
+        raise
 
 
 def _saved_params(trigger: Trigger, params: dict) -> dict:
