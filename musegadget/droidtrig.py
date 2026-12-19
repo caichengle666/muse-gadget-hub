@@ -63,7 +63,7 @@ SPECS = {
         "required": {"when": {"type": "string", "description": "/".join(CONDITIONS) + "."}},
         "optional": {
             "steps": {"type": "array", "description": "Step objects: {do, x, y, end_x, end_y, duration_ms, keys, text, ms, repeat, gap_ms}."},
-            **{k: _START["optional"][k] for k in ("notify", "notify_chat")},
+            **{k: _START["optional"][k] for k in ("notify", "notify_chat", "notify_account", "notify_gap_ms")},
             "x": {"type": "integer", "description": "pixel point, or area left edge (screen px)."},
             "y": {"type": "integer", "description": "pixel point, or area top edge."},
             "width": {"type": "integer", "description": "Area width."},

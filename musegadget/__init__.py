@@ -14,7 +14,7 @@
 
 """Linux Device SDK."""
 
-__version__ = "0.2.8"
+__version__ = "0.2.9rc1"
 
 
 def build_info() -> dict:

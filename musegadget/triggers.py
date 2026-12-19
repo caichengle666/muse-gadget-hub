@@ -100,7 +100,9 @@ SPECS = {
         "optional": {
             "steps": {"type": "array", "description": "Step objects as for input.sequence."},
             "notify": {"type": "string", "description": "Send this text, with the fire's details, to you as a chat message from this device each time it fires (at most every 5 s) and if it fails."},
-            "notify_chat": {"type": "string", "description": "Chat session id the notify messages go to. Default: the main chat."},
+            "notify_chat": {"type": "string", "description": "Chat session id the notify messages go to. Default: the main chat (of notify_account when given)."},
+            "notify_account": {"type": "string", "description": "Send notify to another account paired on this device (its id, e.g. dev1, or the name it is shown as) instead of back to you; it lands in that account's main chat or its notify_chat. Unknown or offline: refused now, with the choices. Marked with who sent it; default at most every 30 s, and at most 60 an hour from you to that account."},
+            "notify_gap_ms": {"type": "integer", "description": "Least time between notify messages. Default 5000, or 30000 with notify_account; at least 5000."},
             "x": {"type": "integer", "description": "pixel point, or area left edge (virtual-desktop px)."},
             "y": {"type": "integer", "description": "pixel point, or area top edge."},
             "width": {"type": "integer", "description": "Area width."},
@@ -809,6 +811,7 @@ class Trigger:
                  interval_s: float, fire: str, cooldown_s: float,
                  max_fires: int | None, duration_s: float, runner=None,
                  notify_text: str | None = None, notify_chat: str | None = None,
+                 notify_account: str | None = None, notify_gap_s: float | None = None,
                  kept_: bool = False, clock=time.perf_counter) -> None:
         self.id, self.when, self.condition, self.steps = trigger_id, when, condition, steps
         self.interval_s, self.fire, self.cooldown_s = interval_s, fire, cooldown_s
@@ -827,6 +830,10 @@ class Trigger:
         self.notified = self.notify_held = 0
         self.last_notify: float | None = None
         self.account = control.current()     # whose Muse started it
+        self.notify_account = notify_account if notify_account != self.account else None
+        self.notify_gap_s = notify_gap_s if notify_gap_s is not None else (
+            notify.CROSS_GAP_S if self.notify_account else NOTIFY_GAP_S)
+        self.target_down = False                # told the creator its target is unreachable
         self.kept = kept_
         self.announce_failure = True
 
@@ -930,21 +937,48 @@ class Trigger:
     def _notify_fire(self, record: dict) -> bool:
         """Tell Muse about this fire, unless one went out less than NOTIFY_GAP_S ago."""
         now = self.clock()
-        if self.last_notify is not None and now - self.last_notify < NOTIFY_GAP_S:
+        if self.last_notify is not None and now - self.last_notify < self.notify_gap_s:
             self.notify_held += 1
             return False
+        target = self.notify_account
         detail = {"trigger": self.id, "when": self.when, "fire": self.fires, **record}
+        if target:
+            detail = {"from_account": self.account, "from": control.label(self.account),
+                      "device": _device_name(), **detail}
+            stop = notify.blocked()
+            if "*" in stop or target in stop:
+                return self._target_failed(f"notify: account {target} takes no messages "
+                                           "from other accounts")
+            if not notify.pair_room(self.account, target):
+                self.notify_held += 1
+                self.error = f"notify: hourly cap to account {target} reached"
+                return False
         if self.notify_held:
             detail["fires_not_sent"] = self.notify_held
         sent = notify.send(notify.compose(self.notify_text, detail), self._notify_failed,
-                           self.notify_chat, self.account)
+                           self.notify_chat, target or self.account)
         if sent:
             self.last_notify, self.notify_held = now, 0
             self.notified += 1
-        else:
-            self.notify_held += 1       # mentioned in the next one that goes out
-            self.error = "notify: not connected to Muse"
-        return sent
+            self.target_down = False
+            return True
+        if target:
+            return self._target_failed(f"notify: account {target} is not connected")
+        self.notify_held += 1       # mentioned in the next one that goes out
+        self.error = "notify: not connected to Muse"
+        return False
+
+    def _target_failed(self, error: str) -> bool:
+        """Another account could not be reached: note it and tell the creator once."""
+        self.notify_held += 1
+        self.error = error
+        if not self.target_down:
+            self.target_down = True
+            notify.send(notify.compose(self.notify_text, {
+                "trigger": self.id, "when": self.when, "fire": self.fires,
+                "not_delivered_to": self.notify_account, "error": error}),
+                account=self.account)
+        return False
 
     def _notify_failed(self, text: str) -> None:
         self.error = text
@@ -959,7 +993,7 @@ class Trigger:
             notify.send(notify.compose(self.notify_text, {
                 "trigger": self.id, "when": self.when, "state": state,
                 "ended_because": reason, "error": self.error, "fires": self.fires}),
-                chat=self.notify_chat, account=self.account)
+                chat=None if self.notify_account else self.notify_chat, account=self.account)
         if self.kept:
             kept.ended(self)
 
@@ -985,6 +1019,9 @@ class Trigger:
         if self.notify_text:
             out["notified"] = self.notified
             out["notify_to"] = self.notify_chat or "main chat"
+            if self.notify_account:
+                out["notify_account"] = self.notify_account
+                out["notify_account_label"] = control.label(self.notify_account)
         if self.account is not None and control.health():
             out["account"] = self.account
         reader = getattr(self.condition, "reader", None)
@@ -1022,7 +1059,8 @@ def _prune() -> None:
         del _triggers[old.id]
 
 
-def build(params: dict, condition=None, trigger_id: str | None = None) -> Trigger:
+def build(params: dict, condition=None, trigger_id: str | None = None,
+          restoring: bool = False) -> Trigger:
     """Check every parameter and make the trigger (not yet started)."""
     when = str(params.get("when") or "").lower()
     condition = condition or make_condition(params)
@@ -1073,10 +1111,32 @@ def build(params: dict, condition=None, trigger_id: str | None = None) -> Trigge
             raise TriggerError("notify_chat must be a chat session id")
         if not notify_text:
             raise TriggerError("notify_chat needs notify")
+    notify_account = params.get("notify_account")
+    if notify_account not in (None, ""):
+        if not notify_text:
+            raise TriggerError("notify_account needs notify")
+        try:            # a kept trigger starting again may find the account not yet online
+            notify_account = notify.resolve_account(notify_account, control.current(),
+                                                    online=restoring is False)
+        except notify.AccountError as exc:
+            raise TriggerError(str(exc)) from None
+    else:
+        notify_account = None
+    gap = _number(params, "notify_gap_ms", int(notify.MIN_GAP_S * 1000), MAX_DURATION_MS, None)
+    notify_gap = gap / 1000 if gap else None
     return Trigger(trigger_id, when, condition, steps, interval_s=interval / 1000, fire=fire,
                    cooldown_s=cooldown / 1000, max_fires=max_fires, duration_s=duration / 1000,
                    runner=runner, notify_text=notify_text or None,
-                   notify_chat=notify_chat.strip() if notify_chat else None, kept_=keep)
+                   notify_chat=notify_chat.strip() if notify_chat else None,
+                   notify_account=notify_account, notify_gap_s=notify_gap, kept_=keep)
+
+
+def _device_name() -> str:
+    import socket
+    try:
+        return socket.gethostname()
+    except OSError:
+        return ""
 
 
 def _x_desktop() -> bool:
@@ -1114,6 +1174,8 @@ def _saved_params(trigger: Trigger, params: dict) -> dict:
 
 def start(params: dict) -> dict:
     trigger = build(params)
+    if trigger.notify_account:      # saved as the account id, not the name typed
+        params = {**params, "notify_account": trigger.notify_account}
     if trigger.kept:        # saved first: it may end before start() returns
         kept.remember(trigger.id, _saved_params(trigger, params), trigger.account)
     try:
@@ -1134,7 +1196,7 @@ def start_kept(entry: dict, quiet: bool = False) -> Trigger:
     with _lock:
         if entry["id"] in _triggers and _triggers[entry["id"]].state == "running":
             return _triggers[entry["id"]]
-    trigger = build({**entry["params"], "keep": True}, trigger_id=entry["id"])
+    trigger = build({**entry["params"], "keep": True}, trigger_id=entry["id"], restoring=True)
     trigger.announce_failure = not quiet
     _launch(trigger)
     return trigger

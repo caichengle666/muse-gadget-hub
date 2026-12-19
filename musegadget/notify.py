@@ -12,9 +12,12 @@ else the primary one) as a chat message from this device
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import logging
+import os
 import threading
+import time
 
 from musegadget import control
 
@@ -25,6 +28,81 @@ SEND_TIMEOUT_S = 30
 
 _lock = threading.Lock()
 _targets: dict = {}     # account -> (loop, session)
+
+# Messages from one account's trigger to another account on this device.
+CROSS_GAP_S = 30        # default least time between one trigger's messages to another account
+MIN_GAP_S = 5
+HOURLY_CAP = 60         # per (from, to) pair, over every trigger
+_pair_sent: dict = {}   # (from, to) -> deque of send times
+clock = time.monotonic
+
+
+class AccountError(ValueError):
+    """notify_account names no account this device can send to."""
+
+
+def _choices(connected: dict) -> str:
+    return ", ".join(f"{n} ({control.label(n)}{'' if up else ', offline'})"
+                     for n, up in connected.items())
+
+
+def blocked() -> set:
+    """Accounts that take no messages from other accounts
+    (MUSEGADGET_NOTIFY_BLOCK: comma list of account names, or *)."""
+    raw = os.environ.get("MUSEGADGET_NOTIFY_BLOCK", "")
+    return {n.strip() for n in raw.split(",") if n.strip()}
+
+
+def resolve_account(name, source: str | None, online: bool = True) -> str:
+    """The account id ``name`` means (its id or the name it is shown as).
+
+    Raises AccountError naming the choices when there is no such account, it
+    refuses messages from other accounts, or (``online``) it is not connected.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise AccountError("notify_account must be an account name")
+    name = name.strip()
+    connected = control.connected()
+    if len(connected) < 2:
+        raise AccountError("notify_account needs another account paired on this device; "
+                           "there is only one")
+    if name in connected:
+        found = name
+    else:
+        hits = [n for n in connected if control.label(n) == name]
+        if not hits:        # the Muse's own name, before numbering (小马哥 for 小马哥1, 小马哥2)
+            muse = {a["name"]: a.get("muse_name", "") for a in control.status()["accounts"]}
+            hits = [n for n in connected if muse.get(n) == name]
+        if len(hits) > 1:
+            raise AccountError(f"{name!r} is shown for several accounts; use the id. "
+                               f"Accounts: {_choices(connected)}")
+        if not hits:
+            raise AccountError(f"no account {name!r} on this device. "
+                               f"Accounts: {_choices(connected)}")
+        found = hits[0]
+    if found != source:
+        stop = blocked()
+        if "*" in stop or found in stop:
+            raise AccountError(f"account {found} ({control.label(found)}) takes no messages "
+                               "from other accounts (MUSEGADGET_NOTIFY_BLOCK)")
+        if online and not connected.get(found):
+            raise AccountError(f"account {found} ({control.label(found)}) is not connected "
+                               f"now. Accounts: {_choices(connected)}")
+    return found
+
+
+def pair_room(source: str | None, target: str) -> bool:
+    """Count one message from ``source`` to ``target``; False past HOURLY_CAP an hour."""
+    now = clock()
+    cap = int(os.environ.get("MUSEGADGET_NOTIFY_HOURLY") or HOURLY_CAP)
+    with _lock:
+        sent = _pair_sent.setdefault((source, target), collections.deque())
+        while sent and now - sent[0] >= 3600:
+            sent.popleft()
+        if len(sent) >= cap:
+            return False
+        sent.append(now)
+        return True
 
 
 def attach(loop: asyncio.AbstractEventLoop, session, account: str | None = None) -> None:
