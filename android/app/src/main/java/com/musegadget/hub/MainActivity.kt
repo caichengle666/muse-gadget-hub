@@ -41,6 +41,8 @@ class MainActivity : Activity() {
         private const val NOTIFICATION_REQUEST = 2
         private const val STATE_EXPORT_KIND = "export_kind"
         private const val STATE_EXPORT_ACCOUNT = "export_account"
+        private const val STATE_PAIRING = "pairing"
+        private const val STATE_PAIR_TEXT = "pair_text"
     }
     private lateinit var updateState: TextView
     private lateinit var updateButton: TextView
@@ -78,6 +80,9 @@ class MainActivity : Activity() {
         savedInstanceState?.let {
             pendingExportKind = it.getString(STATE_EXPORT_KIND)
             pendingExportAccount = it.getString(STATE_EXPORT_ACCOUNT)
+            // GadgetBle and the Python pairing session belong to the process, not this Activity:
+            // a rotation or theme recreate keeps them running, so pick the session back up.
+            pairing = it.getBoolean(STATE_PAIRING, false)
         }
         Palette.load(this)
         window.statusBarColor = Palette.BG
@@ -109,7 +114,11 @@ class MainActivity : Activity() {
         }
         permRow(perm, "screenshots", "截图备用", "无障碍截图不可用时，可授权独立屏幕录制；只支持截图，不支持远程点击") {
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
-            startActivityForResult(manager.createScreenCaptureIntent(), SCREEN_CAPTURE_REQUEST)
+            // Android 14+ offers "single app" capture by default; screenshots need the whole display.
+            val capture = if (Build.VERSION.SDK_INT >= 34)
+                manager.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+            else manager.createScreenCaptureIntent()
+            startActivityForResult(capture, SCREEN_CAPTURE_REQUEST)
         }
 
         val acct = ui.card(col, "2", "账号与令牌", "令牌在 Muse App 的开发者设置里，mgst_ 开头。")
@@ -147,9 +156,7 @@ class MainActivity : Activity() {
         pairState = ui.text("未在配对", 14f, Palette.SUB)
         stateRow.addView(pairState)
         ui.add(pair, stateRow, 14)
-        confirm = ui.primary("确认配对") {
-            toast(if (Py.raw("pair_confirm")?.toBoolean() == true) "已确认" else "现在不需要确认")
-        }.apply { background = ui.ripple(ui.round(Palette.WARN, 14)); setTextColor(0xFF1A1A1A.toInt()) }
+        confirm = ui.primary("确认配对") { confirmPairing() }.apply { background = ui.ripple(ui.round(Palette.WARN, 14)); setTextColor(0xFF1A1A1A.toInt()) }
         confirm.visibility = View.GONE
         ui.add(pair, confirm, 12)
         val pairButtons = ui.row()
@@ -168,11 +175,11 @@ class MainActivity : Activity() {
         ui.add(pair, ui.secondary("导出当前账号配对文件") { confirmExport("pairing") }, 10)
         ui.add(pair, ui.secondary("导出当前账号 SDK 令牌") { confirmExport("token") }, 8)
         ui.add(pair, ui.text("配对文件含登录凭据，令牌也可用于账号连接；请只保存到可信位置。导出后可在另一台设备选择这两个文件导入，同一份配对不能同时在线。", 12f, Palette.WARN), 8)
-        ui.add(pair, ui.flat("忘记这个账号的配对", Palette.BAD) {
-
-            Py.call("forget", account.text.toString().trim())
-            toast("已忘记，可以重新配对")
-        }, 6)
+        ui.add(pair, ui.flat("忘记这个账号的配对", Palette.BAD) { forgetPairing() }, 6)
+        if (pairing) {
+            setPair(savedInstanceState?.getString(STATE_PAIR_TEXT) ?: "配对中…", Palette.CYAN)
+            main.post { refresh() }
+        }
 
         appearance(col)
 
@@ -382,6 +389,8 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         pendingExportKind?.let { outState.putString(STATE_EXPORT_KIND, it) }
         pendingExportAccount?.let { outState.putString(STATE_EXPORT_ACCOUNT, it) }
+        outState.putBoolean(STATE_PAIRING, pairing)
+        if (pairing) outState.putString(STATE_PAIR_TEXT, pairState.text.toString())
     }
 
     override fun onPause() {
@@ -539,7 +548,12 @@ class MainActivity : Activity() {
         }
         if (p.has("all_files")) showPerm("all_files", p.getBoolean("all_files"), true)
         val ps = snap.pair
-        if (pairing && ps != null) {
+        if (pairing && ps != null && ps.optString("phase") == "idle") {
+            // Restored after the process died: the Python session and GadgetBle are gone.
+            pairing = false
+            confirm.visibility = View.GONE
+            setPair("未在配对", Palette.SUB)
+        } else if (pairing && ps != null) {
             val phase = ps.optString("phase")
             setPair(when (phase) {
                 "waiting" -> "等待 Muse App 连接…（${GadgetBle.lastError.ifEmpty { "广播中" }}）"
@@ -612,7 +626,7 @@ class MainActivity : Activity() {
             toast(ready.getString("error"))
             return
         }
-        if (!GadgetBle.start(this, ready.getString("name"), ready.getString("node_id"), ready.getString("firmware"))) {
+        if (!GadgetBle.start(applicationContext, ready.getString("name"), ready.getString("node_id"), ready.getString("firmware"))) {
             Py.raw("pair_stop")
             toast("蓝牙广播失败：${GadgetBle.lastError}")
             return
@@ -621,11 +635,46 @@ class MainActivity : Activity() {
         setPair("广播中：${ready.getString("name")}", Palette.CYAN)
     }
 
+    /**
+     * The owner's confirm press. Off the main thread: Python answers over GadgetBle.notify,
+     * which waits up to 2 s per packet and throws when the other phone does not take it.
+     */
+    private fun confirmPairing() {
+        confirm.isEnabled = false
+        background.post {
+            val message = try {
+                if (Py.raw("pair_confirm")?.toBoolean() == true) "已确认" else "现在不需要确认"
+            } catch (e: Exception) { "确认没发出去：${e.message ?: "蓝牙出错"}" }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                confirm.isEnabled = true
+                toast(message)
+                refresh()
+            }
+        }
+    }
+
+    /** Off the main thread: forget rejects bad account names (ValueError) and touches files. */
+    private fun forgetPairing() {
+        val name = account.text.toString().trim()
+        background.post {
+            val error = try {
+                val r = Py.call("forget", name)
+                if (r.has("error")) r.optString("error") else ""
+            } catch (e: Exception) { e.message ?: "出错了" }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                toast(if (error.isEmpty()) "已忘记，可以重新配对" else "没能忘记：$error")
+                refresh()
+            }
+        }
+    }
+
     private fun stopPairing(message: String) {
         if (!pairing) return
         pairing = false
-        GadgetBle.stop(this)
-        Py.raw("pair_stop")
+        GadgetBle.stop(applicationContext)
+        try { Py.raw("pair_stop") } catch (e: Exception) {}
         confirm.visibility = View.GONE
         setPair(message.ifEmpty { "未在配对" }, if (message.startsWith("配对成功")) Palette.OK else Palette.SUB)
     }
@@ -755,7 +804,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (pairing) stopPairing("")
+        // A rotation / theme recreate is not the owner leaving: the session survives in the process.
+        if (pairing && !isChangingConfigurations) stopPairing("")
         main.removeCallbacksAndMessages(null)
         worker.quitSafely()
         super.onDestroy()

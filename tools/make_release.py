@@ -46,6 +46,24 @@ def version() -> str:
     return re.search(r'__version__\s*=\s*"([^"]+)"', text).group(1)
 
 
+# PEP 440 normalized form, lowercase: 0.2.9, 0.2.9rc1, 0.2.9a2, 0.2.9.post1, 0.2.9.dev3.
+# 0.2.9RC1 or 0.2.9-rc1 would be read as pre-releases by the updater but missed by the
+# release workflow's pre-release check, so they are refused here.
+NORMALIZED_VERSION = re.compile(r"(0|[1-9]\d*)(\.(0|[1-9]\d*))*((a|b|rc)(0|[1-9]\d*))?"
+                                r"(\.post(0|[1-9]\d*))?(\.dev(0|[1-9]\d*))?")
+
+
+def check_version(text: str, tag: str | None = None) -> str:
+    """The version as released: PEP 440 normalized and lowercase; with ``tag``, the tag
+    must be exactly v<version>. Raises SystemExit with the reason."""
+    if not NORMALIZED_VERSION.fullmatch(text):
+        raise SystemExit(f"__version__ {text!r} is not a normalized lowercase PEP 440 version "
+                         "(e.g. 0.2.9 or 0.2.9rc1)")
+    if tag is not None and tag != f"v{text}":
+        raise SystemExit(f"tag {tag} does not match __version__ {text} (expected v{text})")
+    return text
+
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -114,11 +132,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gui", type=Path)
     ap.add_argument("--zadig", type=Path)
     ap.add_argument("--release", action="store_true", help="require the GUI and Zadig")
-    ap.add_argument("--print-version", action="store_true")
+    ap.add_argument("--print-version", action="store_true",
+                    help="print __version__ after checking it is normalized (and matches --tag)")
+    ap.add_argument("--tag", help="the release tag; must be v<__version__>")
     args = ap.parse_args(argv)
     if args.print_version:
-        print(version())
+        print(check_version(version(), args.tag))
         return 0
+    if args.release or args.tag:
+        check_version(version(), args.tag)
     for asset, (count, size, digest) in build(Path(args.out), args.gui, args.zadig, args.release).items():
         print(f"{asset}: {count} files, {size} bytes, sha256 {digest}")
     return 0

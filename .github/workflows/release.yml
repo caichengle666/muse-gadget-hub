@@ -36,7 +36,11 @@ jobs:
       - uses: actions/checkout@v4
       - id: v
         run: |
-          version=$(python3 tools/make_release.py --print-version)
+          # Refuses a non-normalized version (0.2.9RC1, 0.2.9-rc1): pre-release suffixes are
+          # lowercase PEP 440, so the pre-release check below and the updater agree on them.
+          tag=()
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then tag=(--tag "${GITHUB_REF_NAME}"); fi
+          version=$(python3 tools/make_release.py --print-version "${tag[@]}")
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} does not match __version__ ${version}"; exit 1
@@ -132,7 +136,7 @@ jobs:
             # A tag like v0.2.8rc1 / v0.2.8b2 / v0.2.8-dev is a pre-release: never "latest",
             # so device.update without version= keeps installing the last real release.
             pre=""
-            if echo "${TAG#v}" | grep -Eq '(a|b|rc|dev|alpha|beta|pre)[0-9]*$|-'; then pre="--prerelease"; fi
+            if echo "${TAG#v}" | grep -Eiq '(a|b|c|rc|dev|alpha|beta|pre)[0-9]*$|-'; then pre="--prerelease"; fi
             gh release create "$TAG" out/muse-gadget-android.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip \
               --title "$TAG" --generate-notes --verify-tag $pre --repo "$GITHUB_REPOSITORY"
           fi

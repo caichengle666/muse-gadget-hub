@@ -42,6 +42,7 @@ class ProjectionService : Service() {
     private var lastConvertMs = 0L
     private var drainPending = false
     private var displayListener: DisplayManager.DisplayListener? = null
+    @Volatile private var contentVisible = true
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -102,7 +103,16 @@ class ProjectionService : Service() {
         reader = imageReader
         media.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                stopSelf()
+                // The owner (or the system) ended the session: drop the frame and leave cleanly.
+                latest = null
+                try { stopSelf() } catch (e: Exception) { android.util.Log.w(TAG, "stop after projection end", e) }
+            }
+
+            // Android 14+: whether what we capture is on screen (single-app capture whose app went
+            // to the background, or a locked screen). Hidden content is not served as a stale frame.
+            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                contentVisible = isVisible
+                if (!isVisible) latest = null
             }
 
             // Android 14+: the captured content changed size (rotation, fold, resize).
@@ -198,6 +208,7 @@ class ProjectionService : Service() {
     /** The newest frame (shared: callers must not draw on it). Waits for the first one. */
     private fun capture(): Bitmap = try {
         if (reader == null) throw BridgeError("screen capture session is not active")
+        if (!contentVisible) throw BridgeError("the captured content is not visible; unlock the phone or bring it to the front")
         val deadline = System.currentTimeMillis() + 4000
         var frame = latest
         while (frame == null && System.currentTimeMillis() < deadline) {

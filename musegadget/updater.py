@@ -141,6 +141,12 @@ def version_tuple(text: str) -> tuple[int, ...]:
     return (*release, _PRE_RANK.get(kind, _PRE_RANK["rc"]), int(number.group(0)) if number else 0)
 
 
+def is_prerelease(tag: str) -> bool:
+    """A tag with a pre-release suffix (rc1, b2, -dev, RC1 in any case). Such a release is
+    installed only when asked for by version=, even if GitHub lists it as the latest."""
+    return version_tuple(tag)[4] != _RELEASE
+
+
 TOKEN_FILE = "github_token"     # optional, in the state dir: raises the API limit to 5000/h
 RATE_RETRY_MAX_S = 30           # a rate limit that lifts this soon is waited out once
 
@@ -547,11 +553,19 @@ def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic)
     deadline = clock() + UPDATE_DEADLINE_S
     current = __version__
     release = fetch_release(params.get("version") or None, get)
-    newer = version_tuple(release["tag"]) > version_tuple(current)
+    # /releases/latest never returns a release GitHub marks pre-release; a pre-release tag
+    # published without that mark is still skipped unless asked for by version= (the opt-in).
+    skipped = not params.get("version") and is_prerelease(release["tag"])
+    newer = not skipped and version_tuple(release["tag"]) > version_tuple(current)
     out = {"current": current, "latest": release["tag"], "newer": newer,
            "published": release["published"], "notes": release["notes"]}
+    if skipped:
+        out["note"] = (f"{release['tag']} is a pre-release; not installed unless asked for "
+                       f"with version={release['tag']}")
     if params.get("check_only"):
         return out
+    if skipped:
+        return {**out, "updated": False}
     if not newer and not params.get("force"):
         return {**out, "updated": False, "note": "already up to date"}
     busy = {**out, "updated": False, "in_progress": True, "note": IN_PROGRESS}

@@ -853,3 +853,38 @@ def test_mark_started_writes_the_pid_at_once(state_dir, monkeypatch):
     updater._write_state({"state": "pending", "to": "1.0.0"})          # not this version
     updater.mark_started()
     assert "started_pid" not in updater.read_state()
+
+
+@pytest.mark.parametrize("tag", ["v0.2.9rc1", "v0.2.9RC1", "v0.2.9b2", "v0.2.9-dev", "0.3.0a1"])
+def test_prerelease_tags_are_recognised(tag):
+    assert updater.is_prerelease(tag)
+
+
+@pytest.mark.parametrize("tag", ["v0.2.9", "0.3.0", "v0.2.9.1"])
+def test_release_tags_are_not_prereleases(tag):
+    assert not updater.is_prerelease(tag)
+
+
+@pytest.mark.parametrize("tag", ["v0.3.0RC1", "v0.3.0rc1"])
+def test_prerelease_listed_as_latest_is_not_installed(state_dir, monkeypatch, tag):
+    """A pre-release published without GitHub's pre-release mark becomes 'latest'."""
+    monkeypatch.setattr(updater, "__version__", "0.2.0")
+    get = fake_get(make_zip(RELEASE_FILES), tag=tag)
+    checked = updater.update({"check_only": True}, get=get)
+    assert checked["newer"] is False and "pre-release" in checked["note"]
+    out = updater.update({"force": True}, get=get)
+    assert out["updated"] is False and not state_dir.exists()
+
+
+def test_prerelease_offered_when_asked_for_by_version(state_dir, monkeypatch):
+    monkeypatch.setattr(updater, "__version__", "0.2.0")
+    get = fake_get(make_zip(RELEASE_FILES), tag="v0.3.0rc1")
+    assert updater.update({"check_only": True, "version": "v0.3.0rc1"}, get=get)["newer"] is True
+
+
+def test_android_apk_check_skips_prerelease(tmp_path, monkeypatch):
+    from musegadget import droidapp
+    monkeypatch.setattr(droidapp, "__version__", "0.2.0")
+    get = fake_get(b"apk", tag="v0.3.0RC1", asset=droidapp.APK_ASSET)
+    out = droidapp.apk_update(str(tmp_path), download=True, get=get)
+    assert out["newer"] is False and "path" not in out

@@ -380,7 +380,8 @@ def apk_update(folder: str, download: bool = False, get=None) -> dict:
     try:
         get = get or updater._get
         release = updater.fetch_release(get=get, assets=(APK_ASSET,))
-        newer = updater.version_tuple(release["tag"]) > updater.version_tuple(__version__)
+        newer = (not updater.is_prerelease(release["tag"])     # never auto-offer a pre-release
+                 and updater.version_tuple(release["tag"]) > updater.version_tuple(__version__))
         out = {"current": __version__, "latest": release["tag"], "newer": newer,
                "notes": release["notes"]}
         if download and newer:
