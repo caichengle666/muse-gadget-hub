@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import time
 
-from musegadget import droid, focusguard, grid, raw_input, screen
+from musegadget import droid, focusguard, grid, inputlock, raw_input, screen
 from musegadget.droid import DroidError
 
 MAX_NODES = 2000
@@ -397,6 +397,7 @@ def _remember_at(x: int, y: int) -> None:
         TARGET.remember(under)
 
 
+@inputlock.guarded("input.touch")
 def touch(params: dict) -> dict:
     action = params.get("action") or "tap"
     if action not in _TOUCH:
@@ -455,6 +456,7 @@ def check_typing(window=None) -> dict | None:
     return front
 
 
+@inputlock.guarded("input.keyboard")
 def keyboard(params: dict) -> dict:
     text, key = params.get("text"), params.get("keys")
     if (text is None) == (key is None):

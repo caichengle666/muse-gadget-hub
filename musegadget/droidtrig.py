@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import base64
 import threading
+import time
 
-from musegadget import droid, droidcmds, pixels, sequence, triggers
+from musegadget import droid, droidcmds, inputlock, pixels, sequence, triggers
 from musegadget.droid import DroidError
 from musegadget.raw_input import InputError
 from musegadget.triggers import TriggerError
@@ -283,7 +284,7 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0) -> list[dict]:
         raise TriggerError("steps must be a non-empty array of step objects")
     if len(raw) > sequence.MAX_STEPS:
         raise TriggerError(f"too many steps ({len(raw)}, max {sequence.MAX_STEPS})")
-    steps, actions, waited = [], 0, 0
+    steps, actions, waited, typed = [], 0, 0, 0
     for index, step in enumerate(raw):
         where = f"step {index}"
         if not isinstance(step, dict):
@@ -312,7 +313,11 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0) -> list[dict]:
         elif kind == "type":
             if not isinstance(step.get("text"), str) or not step["text"]:
                 raise TriggerError(f"{where}: type needs text")
+            if len(step["text"]) > sequence.uia.MAX_TEXT_CHARS:
+                raise TriggerError(f"{where}: text too long (max {sequence.uia.MAX_TEXT_CHARS} chars)")
             out["text"] = step["text"]
+            typed += len(step["text"]) * out["repeat"]
+            waited += sequence.typing_ms(step["text"], windows=False, android=True) * out["repeat"]
         else:
             out["ms"] = _whole(step, "ms", 0, sequence.MAX_TOTAL_WAIT_MS, 0, where)
             waited += out["ms"] * out["repeat"]
@@ -321,8 +326,10 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0) -> list[dict]:
         steps.append(out)
     if actions > sequence.MAX_ACTIONS:
         raise TriggerError(f"too many actions in total ({actions}, max {sequence.MAX_ACTIONS})")
-    if waited > sequence.MAX_TOTAL_WAIT_MS:
-        raise TriggerError(f"waits add up to {waited} ms (max {sequence.MAX_TOTAL_WAIT_MS})")
+    try:
+        sequence.check_budget(typed, waited)
+    except InputError as exc:
+        raise TriggerError(str(exc)) from None
     return steps
 
 
@@ -337,17 +344,21 @@ class Runner:
     def run(self, steps: list[dict], match=None, stop=None) -> int:
         stop = stop or threading.Event()
         sent = 0
-        for index, step in enumerate(steps):
-            for turn in range(step["repeat"]):
-                if stop.is_set():
-                    return sent
-                if turn and step["gap_ms"] and stop.wait(step["gap_ms"] / 1000):
-                    return sent
-                try:
-                    self._one(step, match, stop)
-                except (DroidError, TriggerError) as exc:
-                    raise TriggerError(f"step {index} ({step['do']}): {exc}") from None
-                sent += 1
+        limit = time.monotonic() + sequence.RUN_LIMIT_S
+        with inputlock.stop_when(limit, stop):
+            for index, step in enumerate(steps):
+                for turn in range(step["repeat"]):
+                    if stop.is_set():
+                        return sent
+                    if turn and step["gap_ms"] and stop.wait(step["gap_ms"] / 1000):
+                        return sent
+                    try:
+                        if time.monotonic() >= limit:
+                            raise TriggerError(f"stopped: the steps ran past {sequence.RUN_LIMIT_S:g} s")
+                        self._one(step, match, stop)
+                    except (DroidError, TriggerError) as exc:
+                        raise TriggerError(f"step {index} ({step['do']}): {exc}") from None
+                    sent += 1
         return sent
 
     def _one(self, step: dict, match, stop) -> None:

@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import time
 
-from musegadget import raw_input, uia
+from musegadget import deadline, raw_input, uia
 
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0201, 0x0202, 0x0203
@@ -31,6 +31,7 @@ WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
 MK_LBUTTON, MK_RBUTTON, MK_MBUTTON = 0x0001, 0x0002, 0x0010
 MK_SHIFT, MK_CONTROL = 0x0004, 0x0008
 PW_RENDERFULLCONTENT = 0x00000002
+PRINT_TIMEOUT_S = 5.0       # PrintWindow on a busy window: give up after this
 ACTIONS = ("click", "double", "right", "middle", "move", "down", "up", "scroll", "text", "keys")
 _BUTTONS = {"click": (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
             "double": (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
@@ -174,11 +175,15 @@ def _api():
     user32.ReleaseDC.argtypes = [HWND, wintypes.HDC]
     user32.GetWindowRect.argtypes = [HWND, ctypes.POINTER(wintypes.RECT)]
     user32.IsIconic.argtypes = [HWND]
+    user32.IsHungAppWindow.argtypes = [HWND]
     user32.IsWindow.argtypes = [HWND]
     user32.ScreenToClient.argtypes = [HWND, ctypes.POINTER(wintypes.POINT)]
     user32.ChildWindowFromPointEx.argtypes = [HWND, wintypes.POINT, wintypes.UINT]
     user32.ChildWindowFromPointEx.restype = HWND
     user32.PostMessageW.argtypes = [HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageTimeoutW.argtypes = [HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                           wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    user32.SendMessageTimeoutW.restype = ctypes.c_size_t
     user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetAncestor.argtypes = [HWND, wintypes.UINT]
     user32.GetAncestor.restype = HWND
@@ -219,14 +224,27 @@ def print_window(hwnd: int):
     width, height = outer.right - outer.left, outer.bottom - outer.top
     if width <= 0 or height <= 0:
         raise BackgroundError("window has no size")
+    if user32.IsHungAppWindow(hwnd):
+        raise BackgroundError("the window is not responding (hung): it cannot draw itself; "
+                              "wait for it, or capture the screen instead")
     window_dc = user32.GetWindowDC(hwnd)
     memory_dc = gdi32.CreateCompatibleDC(window_dc)
     bitmap = gdi32.CreateCompatibleBitmap(window_dc, width, height)
     old = gdi32.SelectObject(memory_dc, bitmap)
+    left_behind = False
+
+    def draw():
+        return (user32.PrintWindow(hwnd, memory_dc, PW_RENDERFULLCONTENT)
+                or user32.PrintWindow(hwnd, memory_dc, 0))
     try:
-        drawn = user32.PrintWindow(hwnd, memory_dc, PW_RENDERFULLCONTENT)
-        if not drawn:
-            drawn = user32.PrintWindow(hwnd, memory_dc, 0)
+        # PrintWindow waits for the window's own thread to paint: a window that
+        # stops responding mid-call would hold this command (and its slot) forever.
+        try:
+            drawn = deadline.call(draw, PRINT_TIMEOUT_S, "PrintWindow")
+        except deadline.Stuck:
+            left_behind = True      # the stuck call still draws into them: never freed
+            raise BackgroundError(f"the window did not draw itself within {PRINT_TIMEOUT_S:g} s "
+                                  "(it is busy or hung); capture the screen instead") from None
         if not drawn:
             raise BackgroundError("the window would not draw itself (PrintWindow failed)")
 
@@ -243,10 +261,11 @@ def print_window(hwnd: int):
         if not gdi32.GetDIBits(memory_dc, bitmap, 0, height, buffer, ctypes.byref(header), 0):
             raise BackgroundError("could not read the window picture (GetDIBits failed)")
     finally:
-        gdi32.SelectObject(memory_dc, old)
-        gdi32.DeleteObject(bitmap)
-        gdi32.DeleteDC(memory_dc)
-        user32.ReleaseDC(hwnd, window_dc)
+        if not left_behind:
+            gdi32.SelectObject(memory_dc, old)
+            gdi32.DeleteObject(bitmap)
+            gdi32.DeleteDC(memory_dc)
+            user32.ReleaseDC(hwnd, window_dc)
     from PIL import Image
     image = Image.frombuffer("RGB", (width, height), buffer.raw, "raw", "BGRX", 0, 1).copy()
     # Crop Windows 10/11's invisible resize borders: report the visible frame.
@@ -331,6 +350,59 @@ def _post(target: int, messages: list[tuple[int, int, int]], gap: float = 0.0) -
             time.sleep(gap)
 
 
+TEXT_CHUNK = 200            # WM_CHARs posted before waiting for the window to take them
+DRAIN_TIMEOUT_MS = 5000     # SendMessageTimeout(WM_NULL): returns once the queue is worked off
+TEXT_CHUNK_GAP_S = 0.02
+QUOTA_RETRIES = 20
+QUOTA_WAIT_S = 0.05
+ERROR_NOT_ENOUGH_QUOTA = 1816
+WM_NULL = 0x0000
+
+
+def _drain(target: int, send_timeout=None) -> bool:
+    """Wait until the window's thread is taking messages again: a sent WM_NULL
+    is answered at its next GetMessage, so a hung or flooded window holds us
+    here instead of being posted more. False when it did not answer within
+    DRAIN_TIMEOUT_MS."""
+    if send_timeout is None:
+        ctypes, wintypes, user32, _gdi = _api()
+        result = ctypes.c_size_t(0)
+
+        def send_timeout(hwnd):
+            return bool(user32.SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, 0x0002,  # SMTO_ABORTIFHUNG
+                                                   DRAIN_TIMEOUT_MS, ctypes.byref(result)))
+    return send_timeout(target)
+
+
+def post_text(target: int, messages: list[tuple[int, int, int]], post=None, drain=None,
+              sleep=time.sleep, last_error=None) -> None:
+    """Post WM_CHARs in chunks, waiting for the window to work off each chunk:
+    a window's queue holds about 10000 messages, so a long text posted in one
+    go loses its end. A full queue (ERROR_NOT_ENOUGH_QUOTA) is retried."""
+    if post is None or last_error is None:
+        ctypes, _wintypes, user32, _gdi = _api()
+        post = post or (lambda m, w, l: bool(user32.PostMessageW(target, m, w, l)))
+        last_error = last_error or ctypes.get_last_error
+    drain = drain or (lambda: _drain(target))
+    for start in range(0, len(messages), TEXT_CHUNK):
+        if start:
+            if not drain():
+                raise BackgroundError(f"the window stopped taking the text after {start} "
+                                      f"characters (no answer within {DRAIN_TIMEOUT_MS} ms)")
+            sleep(TEXT_CHUNK_GAP_S)
+        for message, wparam, lparam in messages[start:start + TEXT_CHUNK]:
+            for attempt in range(QUOTA_RETRIES + 1):
+                if post(message, wparam, lparam):
+                    break
+                error = last_error()
+                if error != ERROR_NOT_ENOUGH_QUOTA or attempt == QUOTA_RETRIES:
+                    raise BackgroundError(f"PostMessage failed (error {error}) after {start} "
+                                          "characters; the window may belong to a more "
+                                          "privileged process")
+                drain()
+                sleep(QUOTA_WAIT_S)
+
+
 def _snapshot(hwnd: int):
     try:
         return print_window(hwnd)[0]
@@ -396,7 +468,7 @@ def post(params: dict) -> dict:
         if len(text) > uia.MAX_TEXT_CHARS:
             raise BackgroundError(f"text too long (max {uia.MAX_TEXT_CHARS} chars)")
         target = focused_child(hwnd)
-        _post(target, char_messages(text))
+        post_text(target, char_messages(text))
         result.update({"target": target, "sent": len(text)})
     else:
         target = focused_child(hwnd)

@@ -25,6 +25,7 @@ DEFAULT_TIMEOUT_MS = 60_000
 MAX_TIMEOUT_MS = 600_000
 MAX_STDOUT_CHARS = 20_000
 MAX_CODE_CHARS = 100_000
+JOIN_GRACE_S = 5.0     # past the timeout, how long a call inside the run gets to return
 
 SPECS = {
     "code.run": {
@@ -66,6 +67,7 @@ class Runtime:
         self._call_command = call_command
         self._release_keys = release_keys or (lambda: [])
         self._lock = threading.Lock()
+        self._stuck: dict | None = None     # a timed-out run's worker still inside a call
         self._names: dict = {}
         self.reset()
 
@@ -95,6 +97,10 @@ class Runtime:
         if not self._lock.acquire(blocking=False):
             raise CodeError("another code.run is still running")
         try:
+            stuck = self.stuck()
+            if stuck:
+                raise CodeError(f"previous code.run still stuck in {stuck['in']}, "
+                                f"{stuck['seconds']:g} s; a new run can start once it returns")
             if params.get("reset"):
                 self.reset()
             before = self.user_names()
@@ -110,6 +116,19 @@ class Runtime:
             return result
         finally:
             self._lock.release()
+
+    def stuck(self) -> dict | None:
+        """{in, seconds} while a timed-out run's worker has not returned yet."""
+        stuck = self._stuck
+        if stuck is None:
+            return None
+        if not stuck["thread"].is_alive():
+            self._stuck = None
+            return None
+        calling = stuck["state"].get("calling")
+        where = calling[0] if calling else "its own code"
+        since = calling[1] if calling else stuck["since"]
+        return {"in": where, "seconds": round(time.monotonic() - since)}
 
     def _run(self, body, last, timeout_s: float) -> dict:
         out: list[str] = []
@@ -140,7 +159,11 @@ class Runtime:
         # goes through **kwargs instead of clashing with call's parameters.
         def call(command, params=None, /, **kwargs):
             check()
-            result = self._call_command(str(command), {**(params or {}), **kwargs})
+            state["calling"] = (str(command), time.monotonic())
+            try:
+                result = self._call_command(str(command), {**(params or {}), **kwargs})
+            finally:
+                state.pop("calling", None)
             if not result.get("ok"):
                 raise CommandFailed(f"{command}: {result.get('error')}")
             return result.get("payload")
@@ -174,14 +197,19 @@ class Runtime:
         worker = threading.Thread(target=contextvars.copy_context().run, args=(work,),
                                   name="code.run", daemon=True)
         worker.start()
-        worker.join(timeout_s + 5)
+        worker.join(timeout_s + JOIN_GRACE_S)
         result: dict = {"stdout": "".join(out), "completed": True}
         if size[0] > MAX_STDOUT_CHARS:
             result["stdout_truncated"] = True
         if worker.is_alive():
+            # The worker cannot be killed; the runtime stays busy until it returns,
+            # so a new run never shares the variables (or the input) with it.
+            self._stuck = {"thread": worker, "state": state, "since": time.monotonic()}
+            calling = state.get("calling")
             result.update(completed=False, error=(
-                f"still running after {timeout_s:g} s inside a call that does not return; "
-                "it is left running in the background"))
+                f"still running after {timeout_s:g} s inside "
+                + (calling[0] if calling else "a call") + " that does not return; "
+                "it is left running in the background and code.run refuses new runs until it ends"))
         elif "error" in state:
             exc = state["error"]
             result.update(completed=False, error=_short_error(exc, state["trace"]))

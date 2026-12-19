@@ -36,13 +36,15 @@ from __future__ import annotations
 import threading
 import time
 
-from musegadget import host, raw_input, refs, uia, winmgr
+from musegadget import host, inputlock, raw_input, refs, uia, winmgr
 from musegadget.raw_input import InputError
 
 MAX_STEPS = 100
 MAX_REPEAT = 1000
 MAX_ACTIONS = 2000
 MAX_TOTAL_WAIT_MS = 600_000
+MAX_TYPED_CHARS = 20_000        # all type steps of one sequence together, repeats counted
+RUN_LIMIT_S = MAX_TOTAL_WAIT_MS / 1000 + 20     # a run past this is stopped (spec timeout: +30 s)
 
 MOUSE = ("click", "double", "right", "middle", "move", "move_by", "down", "up", "drag", "scroll")
 KEYS = ("key", "key_down", "key_up")
@@ -89,6 +91,38 @@ SPECS = {
 }
 
 
+# How long typing takes, counted in the waits budget: Windows sends 16
+# characters per SendInput with a short gap; X types one key at a time and
+# maps a spare keycode (two settle pauses) for a character the layout lacks;
+# the phone sets the text in one call.
+TYPE_MS_WINDOWS = 1.0
+TYPE_MS_X = 5.0
+TYPE_MS_X_REMAP = 65.0
+TYPE_MS_PHONE = 0.05
+
+
+def typing_ms(text: str, windows: bool | None = None, android: bool | None = None) -> float:
+    """Estimated time to type ``text`` on this computer, in ms."""
+    windows = host.WINDOWS if windows is None else windows
+    android = (host.ANDROID and not windows) if android is None else android
+    if windows:
+        return len(text) * TYPE_MS_WINDOWS
+    if android:
+        return len(text) * TYPE_MS_PHONE
+    plain = sum(1 for ch in text if " " <= ch <= "~" or ch in "\n\t")
+    return plain * TYPE_MS_X + (len(text) - plain) * TYPE_MS_X_REMAP
+
+
+def check_budget(typed: int, waited: float) -> None:
+    """InputError when the typing or the waits (typing time included) are too much."""
+    if typed > MAX_TYPED_CHARS:
+        raise InputError(f"type steps add up to {typed} characters (max {MAX_TYPED_CHARS} "
+                         "per sequence, repeats counted)")
+    if waited > MAX_TOTAL_WAIT_MS:
+        raise InputError(f"waits add up to {int(waited)} ms with typing time counted "
+                         f"(max {MAX_TOTAL_WAIT_MS})")
+
+
 def _int(step: dict, key: str, low: int, high: int, default: int, where: str) -> int:
     value = step.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
@@ -109,7 +143,7 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
         raise InputError("steps must be a non-empty array of step objects")
     if len(raw) > MAX_STEPS:
         raise InputError(f"too many steps ({len(raw)}, max {MAX_STEPS})")
-    steps, actions, waited = [], 0, 0
+    steps, actions, waited, typed = [], 0, 0, 0
     for index, step in enumerate(raw):
         where = f"step {index}"
         if not isinstance(step, dict):
@@ -144,6 +178,8 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
             if len(text) > uia.MAX_TEXT_CHARS:
                 raise InputError(f"{where}: text too long (max {uia.MAX_TEXT_CHARS} chars)")
             out["text"] = text
+            typed += len(text) * repeat
+            waited += typing_ms(text) * repeat
         else:
             out["ms"] = _int(step, "ms", 0, MAX_TOTAL_WAIT_MS, 0, where)
             waited += out["ms"] * repeat
@@ -152,8 +188,7 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
         steps.append(out)
     if actions > MAX_ACTIONS:
         raise InputError(f"too many actions in total ({actions}, max {MAX_ACTIONS})")
-    if waited > MAX_TOTAL_WAIT_MS:
-        raise InputError(f"waits add up to {waited} ms (max {MAX_TOTAL_WAIT_MS})")
+    check_budget(typed, waited)
     return steps
 
 
@@ -310,37 +345,47 @@ class Runner:
         self._sleep = sleep
 
     def run(self, steps: list[dict], match=None, stop: threading.Event | None = None) -> int:
-        """Run every step (``match`` is the point for steps without x/y); actions sent."""
+        """Run every step (``match`` is the point for steps without x/y); actions sent.
+
+        The run stops at ``stop`` and past RUN_LIMIT_S; typing checks both
+        between its chunks (inputlock.stop_requested), so a long type step
+        stops too, not only the gaps between steps."""
         stop = stop or threading.Event()
         wait = self._sleep or (lambda seconds: _precise_wait(stop, seconds))
         sent, began = 0, time.perf_counter()
         self.timeline, self.sent = [], 0
+        limit = time.monotonic() + RUN_LIMIT_S
 
         def ms() -> float:
             return round((time.perf_counter() - began) * 1000, 1)
         try:
-            for index, step in enumerate(steps):
-                entry = {"step": index, "do": step["do"], "start_ms": ms()}
-                self.timeline.append(entry)
-                for turn in range(step["repeat"]):
-                    if stop.is_set():
-                        return sent
-                    if turn and step["gap_ms"]:
-                        wait(step["gap_ms"] / 1000)
+            with inputlock.stop_when(limit, stop):
+                for index, step in enumerate(steps):
+                    entry = {"step": index, "do": step["do"], "start_ms": ms()}
+                    self.timeline.append(entry)
+                    for turn in range(step["repeat"]):
                         if stop.is_set():
                             return sent
-                    try:
-                        if turn == 0:
-                            target = self._prepare(step, match, stop, entry)
-                        self._one(step, target, wait)
-                    except InputError as exc:
-                        entry.update(failed=True, error=str(exc), end_ms=ms())
-                        raise InputError(f"step {index} ({step['do']}): {exc}") from None
-                    sent += 1
-                    self.sent = sent
-                    if step["repeat"] > 1 and len(entry.setdefault("at_ms", [])) < MAX_TIMES:
-                        entry["at_ms"].append(ms())
-                entry["end_ms"] = ms()
+                        if turn and step["gap_ms"]:
+                            wait(step["gap_ms"] / 1000)
+                            if stop.is_set():
+                                return sent
+                        try:
+                            if time.monotonic() >= limit:
+                                raise InputError(f"stopped: the sequence ran past {RUN_LIMIT_S:g} s")
+                            if turn == 0:
+                                target = self._prepare(step, match, stop, entry)
+                            self._one(step, target, wait)
+                        except InputError as exc:
+                            if stop.is_set():
+                                return sent         # typing cut short by trigger.stop
+                            entry.update(failed=True, error=str(exc), end_ms=ms())
+                            raise InputError(f"step {index} ({step['do']}): {exc}") from None
+                        sent += 1
+                        self.sent = sent
+                        if step["repeat"] > 1 and len(entry.setdefault("at_ms", [])) < MAX_TIMES:
+                            entry["at_ms"].append(ms())
+                    entry["end_ms"] = ms()
         finally:
             self.release()
         return sent
@@ -419,6 +464,9 @@ class Runner:
             options.update(dx=step["dx"], dy=step["dy"])
             if kind == "move_by":
                 x = y = None        # relative: never jump to a point first
+        if kind == "drag" and button not in self.held_buttons:
+            # Held from the press on: a drag that fails half way is let go by release().
+            self.held_buttons.append(button)
         self.send_mouse(kind, x, y, **options)
         if kind == "down" and button not in self.held_buttons:
             self.held_buttons.append(button)
@@ -475,7 +523,8 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
         if options and observer is None:
             observer = observe_module.Observer(options)
         try:
-            runner.run(steps)
+            with inputlock.held("input.sequence"):     # re-entrant: the executor holds it already
+                runner.run(steps)
         except InputError as exc:
             failed = next((e["step"] for e in runner.timeline if e.get("failed")), None)
             result.update(completed=False, stopped_at=failed, error=str(exc))

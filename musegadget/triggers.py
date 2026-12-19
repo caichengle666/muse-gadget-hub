@@ -49,7 +49,7 @@ import os
 import threading
 import time
 
-from musegadget import control, host, kept, notify, pixels, raw_input, sequence, uia, winmgr
+from musegadget import control, host, inputlock, kept, notify, pixels, raw_input, sequence, uia, winmgr
 from musegadget.raw_input import InputError
 from musegadget.xsession import XError
 
@@ -936,7 +936,12 @@ class Trigger:
             record["skipped"] = held
         elif self.steps:
             try:
-                record["actions"] = self.runner.run(self.steps, point, self.stop_event)
+                # One input at a time: a fire waits for a command that is typing or
+                # clicking (and skips this fire when it does not finish in time).
+                with inputlock.held(f"trigger {self.id}"):
+                    record["actions"] = self.runner.run(self.steps, point, self.stop_event)
+            except inputlock.InputBusy as exc:
+                record["skipped"] = str(exc)
             except Exception as exc:
                 ok = False
                 self.error = record["error"] = f"{type(exc).__name__}: {exc}"
