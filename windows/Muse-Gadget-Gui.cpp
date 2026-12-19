@@ -2618,8 +2618,21 @@ void PairAccount(bool extra) {
             FlashWindow(d.hwnd, TRUE);
         } else if (text.find(L"press confirmed") != std::wstring::npos) {
             d.extraEnabled = false; PlaceDialogButtons(d); SetDialogStatus(d, L"已确认，正在完成配对…");
-        } else if (text.find(L"开始配对") != std::wstring::npos) {
-            SetDialogStatus(d, L"等待手机连接…");
+        } else {
+            // Link progress from winpair / hci_transport log lines; the newest one in this chunk wins.
+            static const std::pair<const wchar_t*, const wchar_t*> linkSteps[] = {
+                {L"开始配对", L"等待手机连接…"},
+                {L"*** ADVERTISING as", L"蓝牙广播中，等待手机连接…"},
+                {L"*** LE CONNECTED", L"手机已连接，正在交换配对信息…"},
+                {L"*** LE connection failed", L"连接没建立，继续广播等待手机…"},
+                {L"*** DISCONNECTED", L"手机已断开，继续广播等待重连…"},
+            };
+            size_t newest = std::wstring::npos; const wchar_t* linkStatus = nullptr;
+            for (const auto& linkStep : linkSteps) {
+                const size_t at = text.rfind(linkStep.first);
+                if (at != std::wstring::npos && (newest == std::wstring::npos || at > newest)) { newest = at; linkStatus = linkStep.second; }
+            }
+            if (linkStatus) SetDialogStatus(d, linkStatus);
         }
     };
     progress.onExtra = [&job](DialogState& d) {

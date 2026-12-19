@@ -314,3 +314,40 @@ def test_non_rotate_mode_advertises_again_after_disconnect():
         assert dev.commands == [ht.HCI_LE_SET_ADV_ENABLE]      # once per disconnect
     finally:
         t.running = False
+
+
+def _conn_complete(status, handle=0x40):
+    # sub 0x01: status, handle, role (slave), peer addr type, peer addr, interval, latency, timeout, sca
+    return _meta(0x01, bytes([status]) + struct.pack("<HBB", handle, 1, 0)
+                 + bytes([1, 2, 3, 4, 5, 6]) + struct.pack("<HHHB", 24, 0, 500, 0))
+
+
+def test_failed_connection_keeps_no_handle_and_advertising_resumes():
+    logs = []
+    dev = FakeUsb(lambda opcode, _p: complete(opcode))
+    t = ht.HciTransport(dev, logs.append)
+    threading.Thread(target=t._event_loop, daemon=True).start()
+    try:
+        t._adv_mode = "setup"                   # non-rotate: only _readvertise turns it back on
+        t._handle_event(0x3E, _conn_complete(0x3E))   # Connection Failed to be Established
+        assert t.conn_handle is None
+        assert t._readvertise
+        assert any("connection failed" in m for m in logs)
+        t.rotate_once(1)
+        assert ht.HCI_LE_SET_ADV_ENABLE in dev.commands
+        assert not t._readvertise
+        # rotate mode keeps rotating after a failed connection too
+        t._adv_mode = "rotate"
+        dev.commands.clear()
+        t._handle_event(0x3E, _conn_complete(0x3E))
+        t.rotate_once(2)
+        assert ht.HCI_LE_SET_ADV_DATA in dev.commands
+    finally:
+        t.running = False
+
+
+def test_successful_connection_still_sets_handle():
+    t = ht.HciTransport(FakeUsb(), lambda _m: None)
+    t._handle_event(0x3E, _conn_complete(0x00, 0x41))
+    assert t.conn_handle == 0x41
+    t.rotate_once(1)                            # connected: nothing to do

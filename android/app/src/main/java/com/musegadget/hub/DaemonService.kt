@@ -49,7 +49,16 @@ class DaemonService : Service() {
             Log.w(TAG, "could not inspect permissions before foreground start", e)
             STATE_CONNECTING
         }
-        startInForeground()
+        // Android 12+ refuses a foreground start from the background (a START_STICKY restart by the
+        // system, a late alarm): ask the owner to tap the restore notification instead of crashing.
+        if (!startInForeground()) {
+            if (worker?.isAlive != true) {
+                Alerts.restoreNeeded(this)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            return START_STICKY      // already running in the foreground from an earlier start
+        }
         Alerts.cancel(this, Alerts.ID_RESTORE)
         if (worker?.isAlive != true) {
             stopping = false
@@ -203,13 +212,18 @@ class DaemonService : Service() {
             .setSmallIcon(R.drawable.ic_stat_muse).setContentIntent(open).setOngoing(true).build()
     }
 
-    private fun startInForeground() {
+    /** False when the system refused (ForegroundServiceStartNotAllowedException on 12+, or a type/permission error). */
+    private fun startInForeground(): Boolean = try {
         val notification = build(shown.ifEmpty { STATE_CONNECTING })
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(Alerts.ID_DAEMON, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(Alerts.ID_DAEMON, notification)
         }
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "foreground start refused", e)
+        false
     }
 
     companion object {

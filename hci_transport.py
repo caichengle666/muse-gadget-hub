@@ -607,9 +607,21 @@ class HciTransport:
             sub = params[0]
             if sub in (0x01, 0x0A) and len(params) >= 12:  # (Enhanced) Conn Complete
                 status = params[1]
-                self.conn_handle = struct.unpack_from("<H", params, 2)[0] & 0x0FFF
+                handle = struct.unpack_from("<H", params, 2)[0] & 0x0FFF
                 peer_off = 6  # both legacy and enhanced: addr follows role+type
                 peer = ":".join(f"{b:02X}" for b in reversed(params[peer_off:peer_off + 6]))
+                if status != 0:
+                    # No link was made, so no Disconnection Complete will follow: keep
+                    # conn_handle as it was (None) or rotate_once would stop for good. The
+                    # controller ended advertising; the next beat turns it back on (rotate
+                    # mode re-enables every beat, the others through _readvertise). Not from
+                    # here: this is the event reader, which must stay free for Command Complete.
+                    self.log(f"*** LE connection failed status=0x{status:02X} peer={peer}; "
+                             "advertising again")
+                    if self.conn_handle is None:
+                        self._readvertise = True
+                    return
+                self.conn_handle = handle
                 self.log(f"*** LE CONNECTED status={status} handle=0x{self.conn_handle:03X} peer={peer}")
                 self._reset_credits()
                 if self.att is not None:

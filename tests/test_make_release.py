@@ -54,3 +54,26 @@ def test_build_info_read_through_the_loader(tmp_path, monkeypatch):
         for k in [k for k in sys.modules if k == "musegadget" or k.startswith("musegadget.")]:
             del sys.modules[k]
         sys.modules.update(saved)
+
+
+@pytest.mark.parametrize("good", ["0.2.9", "0.2.9rc1", "0.3.0a2", "1.0.0b1", "0.2.9.post1", "0.2.9.dev3"])
+def test_normalized_versions_accepted(good):
+    assert make_release.check_version(good, f"v{good}") == good
+
+
+@pytest.mark.parametrize("bad", ["0.2.9RC1", "0.2.9-rc1", "0.2.9rc", "0.2.9.rc1", "v0.2.9", "0.2.9 ", "0.2.9Beta1"])
+def test_non_normalized_versions_refused(bad):
+    with pytest.raises(SystemExit):
+        make_release.check_version(bad)
+
+
+def test_tag_must_equal_v_version():
+    with pytest.raises(SystemExit):
+        make_release.check_version("0.2.9rc1", "v0.2.9RC1")
+    with pytest.raises(SystemExit):
+        make_release.check_version("0.2.9rc1", "0.2.9rc1")
+
+
+def test_current_version_is_releasable():
+    from musegadget import __version__
+    assert make_release.check_version(__version__) == __version__
