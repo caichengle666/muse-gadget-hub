@@ -91,6 +91,24 @@ def resolve_account(name, source: str | None, online: bool = True) -> str:
     return found
 
 
+_last_message: dict = {}    # (from, to) -> when message.send last sent
+
+
+def message_room(source: str | None, target: str) -> str:
+    """Why message.send may not send now (MIN_GAP_S apart, the hourly cap); empty when it may."""
+    now = clock()
+    with _lock:
+        last = _last_message.get((source, target))
+        if last is not None and now - last < MIN_GAP_S:
+            return (f"too soon: one message to account {target} every {MIN_GAP_S} s; "
+                    f"try again in {MIN_GAP_S - (now - last):.0f} s")
+    if not pair_room(source, target):
+        return f"hourly cap to account {target} reached ({os.environ.get('MUSEGADGET_NOTIFY_HOURLY') or HOURLY_CAP} an hour)"
+    with _lock:
+        _last_message[(source, target)] = now
+    return ""
+
+
 def pair_room(source: str | None, target: str) -> bool:
     """Count one message from ``source`` to ``target``; False past HOURLY_CAP an hour."""
     now = clock()

@@ -148,6 +148,18 @@ SPECS = {
             "id": {"type": "string", "description": "Only this trigger."},
         },
     },
+    "message.send": {
+        "description": ("Send a chat message now to another account's Muse paired on this "
+                        "device (to_account: its id or the name it is shown as), marked with who "
+                        "sent it. At most one every 5 s and 60 an hour to the same account."),
+        "required": {
+            "to_account": {"type": "string", "description": "Account id (e.g. dev1) or shown name (e.g. 小马哥)."},
+            "text": {"type": "string", "description": "What to say."},
+        },
+        "optional": {
+            "chat": {"type": "string", "description": "That account's chat session id. Default: its main chat."},
+        },
+    },
     "trigger.stop": {
         "description": "Stop a trigger (id) or all of them (all=true); returns their final state.",
         "required": {},
@@ -193,6 +205,7 @@ LINUX_SPECS = {
     },
     "trigger.list": SPECS["trigger.list"],
     "trigger.stop": SPECS["trigger.stop"],
+    "message.send": SPECS["message.send"],
 }
 
 
@@ -1249,4 +1262,31 @@ def stop_all() -> None:
     stop({"all": True}, reason="shutdown")
 
 
-OPERATIONS = {"trigger.start": start, "trigger.list": list_triggers, "trigger.stop": stop}
+def send_message(params: dict) -> dict:
+    """message.send: a chat message now to another account on this device."""
+    text = params.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise TriggerError("text must be what to say")
+    chat = params.get("chat")
+    if chat is not None and (not isinstance(chat, str) or not chat.strip()):
+        raise TriggerError("chat must be a chat session id")
+    source = control.current()
+    try:
+        target = notify.resolve_account(params.get("to_account"), source)
+    except notify.AccountError as exc:
+        raise TriggerError(str(exc).replace("notify_account", "to_account")) from None
+    if target == source:
+        raise TriggerError("to_account is this account itself; name another one")
+    wait = notify.message_room(source, target)
+    if wait:
+        raise TriggerError(wait)
+    detail = {"from_account": source, "from": control.label(source), "device": _device_name()}
+    if not notify.send(notify.compose(text, detail), chat=chat.strip() if chat else None,
+                       account=target):
+        raise TriggerError(f"account {target} ({control.label(target)}) is not connected now")
+    return {"sent": True, "to_account": target, "to": control.label(target),
+            "chat": chat.strip() if chat else "main chat"}
+
+
+OPERATIONS = {"trigger.start": start, "trigger.list": list_triggers, "trigger.stop": stop,
+              "message.send": send_message}

@@ -130,6 +130,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 - 先按上面正常配对（主账号）。再配对一个账号：菜单选 11，或 `python .\winpair.py --random-addr --account work`（名字只能用字母、数字、`-`、`_`），用那个账号的手机和 SDK token。每个账号的配对信息存在状态目录的 `accounts\名字` 里，身份各自随机生成。
 - 守护进程只有一个：启动时把所有配好的账号一起连上，共用命令、拦截规则、自定义命令、浏览器连接和更新。重启守护进程后新账号才上线。
 - 控制权：哪个账号发了动鼠标键盘的命令（`input.*`、`ui.act`、`ui.window`、`routine.run`、`browser.input/navigate/dialog`，以及它的触发器动作），就由它控制，最后一次动作 60 秒后自动放开；这期间别的账号的这类命令会被拒绝，返回谁在控制、还剩几秒，触发器这次不执行动作（`last_fires` 里有 `skipped`）。截图、读界面、`system.run` 等不受限制。主账号随时能直接拿到控制权：菜单选 12 设定（写进状态目录的 `primary.txt`），或启动时加 `--primary 名字`（优先于文件）；都没设就是 main。改 `primary.txt` 几秒内生效，不用重启（用了 `--primary` 时以它为准，不看文件）。只能在这台电脑上改，Muse 那边改不了。
+- `message.send {to_account, text, chat?}` 直接给本机另一个已配对账号的 Muse 发一条聊天消息（填 id 或显示名），带上来源账号和设备；同一对账号之间至少隔 5 秒、每小时最多 60 条（和触发器共用），对方不在线、拒收或太频繁时报错说明。
 - 触发器的 notify 发回创建它的账号（给了 `notify_account` 就发给那个账号）；更新结果发给主账号。`device.health` 的 `accounts` 列出各账号是否在线，`control` 显示谁在控制（只有多个账号时才有）。
 
 ## Linux
