@@ -537,4 +537,3 @@ def test_idle_unload_frees_the_engine(monkeypatch):
     with pytest.raises(SystemExit):
         ocr._watch_idle()
     assert ocr._engine is None and ocr._engine_info["unloads"] == 1
-    assert ocr.status()["loaded"] is False or True
