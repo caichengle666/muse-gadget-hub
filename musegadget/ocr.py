@@ -29,8 +29,11 @@ PACKAGES = ("rapidocr", "onnxruntime")
 MAX_LINES = 500
 DEFAULT_LINES = 200
 TIMEOUT_S = 60
-# Small text reads better enlarged; areas up to this many pixels get 2x.
-ZOOM_MAX_PIXELS = 300_000
+# By default the image is resized so its long side is about this (a whole
+# screen shrinks, a small area grows up to MAX_DEFAULT_ZOOM); results are
+# scaled back to screen pixels. Fewer pixels: much faster on a weak CPU.
+TARGET_SIDE = 1280
+MAX_DEFAULT_ZOOM = 2.0
 # Longest side handed to the models; RapidOCR's own default (2000) would
 # shrink a 4K screen and lose small text.
 MAX_SIDE = 4096
@@ -67,7 +70,7 @@ _SPEC = {
             "Default true: an area whose pixels have not changed since a recent read is "
             "answered from memory (cached=true, no recognition). false: always recognize.")},
         "words": {"type": "boolean", "description": "Also return each word's rect and score. Default false."},
-        "zoom": {"type": "number", "description": "Enlarge before reading, 0.5-4. Default 2 for areas up to 0.3 Mpx, else 1."},
+        "zoom": {"type": "number", "description": "Resize before reading, 0.5-4 (rects stay in screen pixels). Default: long side to about 1280 px (a small area at most 2x); give 1 or more for tiny text on a big area."},
         "rotate": {"type": "integer", "description": "The text is turned this many degrees clockwise: 90, 180 or 270."},
         "vertical": {"type": "boolean", "description": "Upright characters in top-to-bottom columns; lines come back one per column, right to left."},
         "max_lines": {"type": "integer", "description": "Default 200, max 500."},
@@ -209,12 +212,12 @@ def with_center(rect: dict) -> dict:
 
 
 def zoom_for(width: int, height: int, limit: int, wanted: float | None = None) -> float:
-    """Resize factor for OCR: ``wanted`` (else 2x for small areas), shrunk to fit ``limit``."""
+    """Resize factor for OCR: ``wanted``, else long side to TARGET_SIDE (at most 2x); within ``limit``."""
     if width <= 0 or height <= 0:
         raise OcrError(f"bad area size {width}x{height}")
     biggest = max(width, height)
     if wanted is None:
-        wanted = 2.0 if width * height <= ZOOM_MAX_PIXELS else 1.0
+        wanted = min(MAX_DEFAULT_ZOOM, TARGET_SIDE / biggest)
     return min(float(wanted), limit / biggest)
 
 

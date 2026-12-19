@@ -54,9 +54,11 @@ def test_locate_spans_words_case_and_space_insensitive():
 
 
 def test_zoom_and_mapping_back_to_screen():
-    assert ocr.zoom_for(400, 300, 2600) == 2.0
-    assert ocr.zoom_for(1920, 1080, 2600) == 1.0
-    assert ocr.zoom_for(5200, 1000, 2600) == 0.5
+    assert ocr.zoom_for(400, 300, 2600) == 2.0             # small area: at most 2x
+    assert ocr.zoom_for(1000, 300, 2600) == 1.28
+    assert ocr.zoom_for(1920, 1080, 2600) == 1280 / 1920   # whole screen: long side 1280
+    assert ocr.zoom_for(3840, 2160, 2600) == 1 / 3
+    assert ocr.zoom_for(5200, 1000, 2600, 1) == 0.5
     assert ocr.zoom_for(1790, 936, 10000, 3) == 3.0
     assert ocr.zoom_for(1790, 936, 2600, 3) == 2600 / 1790
     assert ocr.zoom_param(None) is None and ocr.zoom_param("2.5") == 2.5
@@ -74,6 +76,8 @@ def test_build_and_select_lines():
            ("", 0.5, []), ("Exit", 0.9, [("Exit", (0, 40, 60, 20), 0.9)])]
     lines = ocr.build_lines(raw, 2.0, {"left": 100, "top": 100})
     assert [l["text"] for l in lines] == ["开始", "Exit"]
+    assert ocr.to_screen((640, 360, 64, 32), 1280 / 1920, {"left": 0, "top": 0}) == \
+        {"left": 960, "top": 540, "width": 96, "height": 48}     # shrunk read, screen rect
     assert lines[0]["center"] == {"x": 110, "y": 105}
     assert lines[0]["score"] == 0.98 and lines[0]["words"][1]["score"] == 0.97
     assert ocr.select(lines, None, words=False, max_lines=10, min_score=0.95)["count"] == 1
