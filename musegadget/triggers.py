@@ -978,7 +978,9 @@ class Trigger:
             self.target_down = False
             return True
         if target:
-            return self._target_failed(f"notify: account {target} is not connected")
+            gone = target not in control.connected()
+            return self._target_failed(f"notify: account {target} "
+                                       + ("is no longer on this device" if gone else "is not connected"))
         self.notify_held += 1       # mentioned in the next one that goes out
         self.error = "notify: not connected to Muse"
         return False
@@ -1130,11 +1132,13 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
     if notify_account not in (None, ""):
         if not notify_text:
             raise TriggerError("notify_account needs notify")
-        try:            # a kept trigger starting again may find the account not yet online
-            notify_account = notify.resolve_account(notify_account, control.current(),
-                                                    online=restoring is False)
-        except notify.AccountError as exc:
-            raise TriggerError(str(exc)) from None
+        if restoring:   # saved as an id; whether it is there is checked at each fire
+            notify_account = str(notify_account).strip()
+        else:
+            try:
+                notify_account = notify.resolve_account(notify_account, control.current())
+            except notify.AccountError as exc:
+                raise TriggerError(str(exc)) from None
     else:
         notify_account = None
     gap = _number(params, "notify_gap_ms", int(notify.MIN_GAP_S * 1000), MAX_DURATION_MS, None)
