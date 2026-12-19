@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -401,6 +402,79 @@ def missing() -> list[str]:
     return out
 
 
+AUTO_ENV = "MUSEGADGET_OCR_AUTOINSTALL"   # 0: never; 1: also on Linux (default: Windows)
+AUTO_RETRY_S = 3600                         # a failed install is tried again after this
+AUTO_TIMEOUT_S = 1800
+AUTO_FILE = "ocr-install.json"
+_auto = {}                                  # what the last check did (shown in status)
+
+
+def auto_install_wanted() -> bool:
+    value = os.environ.get(AUTO_ENV, "").strip()
+    if value in ("0", "1"):
+        return value == "1"
+    return os.name == "nt"
+
+
+def lacking_packages() -> list[str]:
+    """Which of PACKAGES are not installed (find_spec only: milliseconds)."""
+    importlib.invalidate_caches()
+    return [name for name in PACKAGES if not _has(name)]
+
+
+def check_install(state_dir, run=None, now=time.time) -> dict:
+    """Every daemon start: install the OCR packages that are missing, in the
+    background. A failure is not retried for AUTO_RETRY_S (across restarts)."""
+    import json
+    _auto.clear()
+    if not auto_install_wanted():
+        _auto.update(state="off")
+        return dict(_auto)
+    lacking = lacking_packages()
+    if not lacking:
+        _auto.update(state="ok")
+        return dict(_auto)
+    marker = os.path.join(str(state_dir), AUTO_FILE)
+    try:
+        with open(marker, encoding="utf-8") as handle:
+            last = json.load(handle)
+    except (OSError, ValueError):
+        last = {}
+    if last.get("ok") is False and now() - float(last.get("at") or 0) < AUTO_RETRY_S:
+        _auto.update(state="failed_recently", missing=lacking, last=last)
+        return dict(_auto)
+    _auto.update(state="installing", missing=lacking, started=time.strftime("%Y-%m-%dT%H:%M:%S"))
+
+    def install():
+        python = install_command().split('" -m pip', 1)[0].strip('"')
+        argv = [python, "-m", "pip", "install", "--disable-pip-version-check",
+                "--no-warn-script-location", *lacking]
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=AUTO_TIMEOUT_S,
+                                  encoding="utf-8", errors="replace",
+                                  creationflags=0x08000000 if os.name == "nt" else 0)
+            ok, detail = done.returncode == 0, (done.stderr or done.stdout)[-500:]
+        except (OSError, subprocess.SubprocessError) as exc:
+            ok, detail = False, f"{type(exc).__name__}: {exc}"[:500]
+        still = lacking_packages()
+        ok = ok and not still
+        record = {"ok": ok, "at": now(), "packages": lacking}
+        if not ok:
+            record["error"] = detail
+        try:
+            with open(marker, "w", encoding="utf-8") as handle:
+                json.dump(record, handle, ensure_ascii=False)
+        except OSError:
+            pass
+        _auto.update(state="installed" if ok else "failed", finished=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                     **({} if ok else {"error": detail, "missing": still}))
+        (log.info if ok else log.warning)("OCR packages %s: %s", "installed" if ok else "install failed",
+                                          ", ".join(lacking) if ok else detail)
+
+    (run or (lambda fn: threading.Thread(target=fn, name="ocr-install", daemon=True).start()))(install)
+    return dict(_auto)
+
+
 def free_ram_gb() -> float | None:
     """Available RAM now (checked at every load: first use, after an idle unload)."""
     try:
@@ -643,6 +717,8 @@ def check_memory() -> None:
 def status() -> dict:
     """For device.health and the guide's capabilities; never loads the models."""
     out: dict = {"engine": "paddleocr", "available": False}
+    if _auto:
+        out["auto_install"] = dict(_auto)
     lacking = missing()
     if lacking:
         out.update(missing=lacking, install=install_command())

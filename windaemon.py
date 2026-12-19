@@ -141,6 +141,11 @@ def main(argv: list[str] | None = None) -> int:
              network.shown(proxy) or "(none, direct)")
     for entry in network.pool():
         log.info("proxy pool: %s", entry)
+    try:        # OCR packages missing: installed in the background (find_spec: milliseconds)
+        from musegadget import ocr
+        ocr.check_install(state)
+    except Exception:
+        log.exception("OCR package check failed")
     log.info("commands run as %s via %s; Ctrl+C to stop",
              os.environ.get("USERNAME") or os.environ.get("USER") or "current user",
              "PowerShell" if host.WINDOWS else "bash")

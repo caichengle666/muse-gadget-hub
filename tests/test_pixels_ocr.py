@@ -103,6 +103,7 @@ def test_ocr_checks_params_and_says_how_to_install(monkeypatch):
 
 
 def test_status_reports_versions_and_models_without_loading(monkeypatch):
+    monkeypatch.setattr(ocr, "_auto", {})
     monkeypatch.setattr(ocr, "_engine", None)
     monkeypatch.setattr(ocr, "missing", lambda: [])
     monkeypatch.setattr(ocr, "_version", lambda name: "9.9")
@@ -539,3 +540,48 @@ def test_idle_unload_frees_the_engine(monkeypatch):
     with pytest.raises(SystemExit):
         ocr._watch_idle()
     assert ocr._engine is None and ocr._engine_info["unloads"] == 1
+
+
+def test_check_install_runs_pip_for_missing_packages_in_background(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "_auto", {})
+    monkeypatch.setenv(ocr.AUTO_ENV, "1")
+    installed = {"rapidocr": True, "onnxruntime": True, "openvino": False}
+    monkeypatch.setattr(ocr, "_has", lambda name: installed.get(name, True))
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        installed["openvino"] = True
+        return ocr.subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(ocr.subprocess, "run", fake_run)
+    jobs = []
+    out = ocr.check_install(tmp_path, run=jobs.append)
+    assert out["state"] == "installing" and out["missing"] == ["openvino"] and not calls
+    jobs[0]()                                         # the background thread's work
+    assert calls[0][-1] == "openvino" and "install" in calls[0]
+    assert ocr._auto["state"] == "installed"
+    assert ocr.check_install(tmp_path, run=jobs.append)["state"] == "ok"   # next start: nothing
+
+
+def test_check_install_waits_an_hour_after_a_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "_auto", {})
+    monkeypatch.setenv(ocr.AUTO_ENV, "1")
+    monkeypatch.setattr(ocr, "_has", lambda name: name != "openvino")
+    monkeypatch.setattr(ocr.subprocess, "run",
+                        lambda argv, **kw: ocr.subprocess.CompletedProcess(argv, 1, "", "no network"))
+    jobs = []
+    ocr.check_install(tmp_path, run=jobs.append, now=lambda: 1000.0)
+    jobs[0]()
+    assert ocr._auto["state"] == "failed" and "no network" in ocr._auto["error"]
+    again = ocr.check_install(tmp_path, run=jobs.append, now=lambda: 1000.0 + 60)
+    assert again["state"] == "failed_recently" and len(jobs) == 1
+    later = ocr.check_install(tmp_path, run=jobs.append, now=lambda: 1000.0 + ocr.AUTO_RETRY_S + 1)
+    assert later["state"] == "installing" and len(jobs) == 2
+
+
+def test_check_install_off_and_default_by_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "_auto", {})
+    monkeypatch.setenv(ocr.AUTO_ENV, "0")
+    assert ocr.check_install(tmp_path, run=lambda fn: pytest.fail("ran"))["state"] == "off"
+    monkeypatch.delenv(ocr.AUTO_ENV)
+    assert ocr.auto_install_wanted() == (ocr.os.name == "nt")
