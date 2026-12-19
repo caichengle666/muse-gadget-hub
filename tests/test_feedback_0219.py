@@ -220,3 +220,23 @@ def test_health_shows_last_rollback_even_after_a_retry_worked(tmp_path, monkeypa
                           "previous_rollback": updater.last_rollback(updater.read_state())})
     health = updater.health()
     assert health["last_update"]["state"] == "confirmed" and health["last_rollback"] == failed
+
+
+def test_port_owner_names_the_listening_process_through_psutil():
+    pytest.importorskip("psutil")
+    import os
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    try:
+        owner = browser.port_owner(server.getsockname()[1])
+    finally:
+        server.close()
+    assert owner.endswith(f"(pid {os.getpid()})") and owner.split(" ")[0].startswith("python")
+
+
+def test_health_reports_the_daemon_process():
+    pytest.importorskip("psutil")
+    from musegadget import executor
+    me = executor.daemon_process()
+    assert me["pid"] > 0 and me["rss_mb"] > 0 and me["threads"] >= 1

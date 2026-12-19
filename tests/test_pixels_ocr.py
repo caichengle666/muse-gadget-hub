@@ -107,10 +107,60 @@ def test_status_reports_versions_and_models_without_loading(monkeypatch):
     monkeypatch.setattr(ocr, "missing", lambda: [])
     monkeypatch.setattr(ocr, "_version", lambda name: "9.9")
     monkeypatch.setattr(ocr, "_default_models", lambda: {"Det": "PP-OCRv6 small"})
+    monkeypatch.delenv(ocr.ENGINE_ENV, raising=False)
+    monkeypatch.setattr(ocr, "_has", lambda name: name != "openvino")
+    monkeypatch.setattr(ocr, "_version", lambda name: None if name == "openvino" else "9.9")
     health = ocr.status()
+    faster = health.pop("faster")
+    assert "install openvino" in faster
     assert health == {"engine": "paddleocr", "available": True, "loaded": False,
+                      "inference": "onnxruntime",
                       "versions": {"rapidocr": "9.9", "onnxruntime": "9.9"},
                       "models": {"Det": "PP-OCRv6 small"}}
+    # With OpenVINO installed it is the one used.
+    monkeypatch.setattr(ocr, "_has", lambda name: True)
+    assert ocr.status()["inference"] == "openvino" and "faster" not in ocr.status()
+    monkeypatch.setenv(ocr.ENGINE_ENV, "onnxruntime")
+    assert ocr.engine_order() == ["onnxruntime", "openvino"]
+
+
+def test_engine_falls_back_and_rebuilds_when_memory_grows(monkeypatch):
+    monkeypatch.delenv(ocr.ENGINE_ENV, raising=False)
+    monkeypatch.setattr(ocr, "_engine", None)
+    monkeypatch.setattr(ocr, "_forced_onnx", False)
+    monkeypatch.setattr(ocr, "_engine_info", {})
+    monkeypatch.setattr(ocr, "missing", lambda: [])
+    monkeypatch.setattr(ocr, "_has", lambda name: True)
+    built = []
+
+    def build(name):
+        built.append(name)
+        if name == "openvino" and len(built) == 1:
+            raise RuntimeError("CPU lacks AVX2")
+        return object()
+    monkeypatch.setattr(ocr, "_build", build)
+    rss = {"mb": 500.0}
+    monkeypatch.setattr(ocr, "rss_mb", lambda: rss["mb"])
+    ocr.engine()
+    assert built == ["openvino", "onnxruntime"] and ocr._engine_info["engine"] == "onnxruntime"
+    assert "AVX2" in ocr._engine_info["fallback"][0]
+    # Next load: openvino works; memory grows past the limit -> rebuilt.
+    ocr._engine = None
+    ocr.engine()
+    assert ocr._engine_info["engine"] == "openvino"
+    # The first reads take a working set once (a jump, then flat): not a leak.
+    rss["mb"] = 1300.0
+    for _ in range(ocr.WARMUP_READS + 5):
+        ocr.check_memory()
+    assert "rebuilds" not in ocr._engine_info and ocr._engine_info["rss_baseline_mb"] == 1300.0
+    for i in range(ocr.MAX_REBUILDS):
+        for _ in range(ocr.WARMUP_READS):
+            ocr.check_memory()              # after a rebuild the baseline is taken again
+        rss["mb"] = ocr._engine_info["rss_baseline_mb"] + ocr.RSS_GROWTH_MB + 1
+        ocr.check_memory()
+        rss["mb"] = 1300.0
+    assert ocr._engine_info["rebuilds"] == ocr.MAX_REBUILDS
+    assert ocr._engine_info["engine"] == "onnxruntime" and "onnxruntime is used" in ocr._engine_info["note"]
 
 
 class _Out:

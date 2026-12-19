@@ -163,3 +163,56 @@ def test_read_area_reads_turned_and_vertical_text(monkeypatch):
     assert seen[-1][0][1] < 300
     with pytest.raises(ocr.OcrError, match="not both"):
         ocr.read_area({"vertical": True, "rotate": 90})
+
+
+def _icon_scene(scale):
+    """A 60x40 icon with some structure, drawn on a 900x600 screen at ``scale``."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    icon = Image.new("L", (60, 40), 230)
+    d = ImageDraw.Draw(icon)
+    d.rectangle((4, 4, 55, 35), outline=40, width=3)
+    d.ellipse((12, 10, 30, 30), fill=90)
+    d.line((34, 10, 50, 30), fill=20, width=3)
+    d.text((36, 4), "OK", fill=0)
+    screen = Image.new("L", (900, 600), 200)
+    sd = ImageDraw.Draw(screen)
+    for i in range(0, 900, 37):
+        sd.line((i, 0, i, 600), fill=180)
+    big = icon.resize((round(60 * scale), round(40 * scale)), Image.BICUBIC)
+    screen.paste(big, (500, 300))
+    return np.asarray(screen, dtype=np.float32), np.asarray(icon, dtype=np.float32)
+
+
+@pytest.mark.parametrize("engine", ["opencv", "numpy"])
+def test_template_cut_at_100_percent_is_found_at_150(monkeypatch, engine):
+    if engine == "numpy":
+        monkeypatch.setattr(imagefind, "_cv2", lambda: None)
+    elif imagefind._cv2() is None:
+        pytest.skip("opencv not installed")
+    image, tmpl = _icon_scene(1.5)
+    found = imagefind.find_scaled(image, tmpl)
+    assert found, "not found at any scale"
+    x, y, score, scale, h, w = found[0]
+    assert scale == 1.5 and abs(x - 500) <= 2 and abs(y - 300) <= 2 and (w, h) == (90, 60)
+    assert score >= imagefind.DEFAULT_THRESHOLD
+    # Same size first: at 100% it is found at scale 1 without trying others.
+    image, tmpl = _icon_scene(1.0)
+    assert imagefind.find_scaled(image, tmpl)[0][3] == 1.0
+    # A forced scale is the only one tried.
+    image, tmpl = _icon_scene(1.5)
+    assert imagefind.find_scaled(image, tmpl, scale=1.25) == [] or \
+        imagefind.find_scaled(image, tmpl, scale=1.25)[0][3] == 1.25
+    matches = imagefind.to_matches(found[:1], {"left": 10, "top": 20}, 40, 60, "icon")
+    assert matches[0]["scale"] == 1.5 and matches[0]["rect"]["width"] == 90
+
+
+def test_opencv_and_numpy_agree(monkeypatch):
+    if imagefind._cv2() is None:
+        pytest.skip("opencv not installed")
+    import numpy as np
+    image, tmpl = _icon_scene(1.0)
+    a = imagefind.ncc_map(image, tmpl)
+    monkeypatch.setattr(imagefind, "_cv2", lambda: None)
+    b = imagefind.ncc_map(image, tmpl)
+    assert a.shape == b.shape and float(np.abs(a - b).max()) < 1e-3

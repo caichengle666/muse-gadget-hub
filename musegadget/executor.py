@@ -721,13 +721,31 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
             health["phone_error"] = str(exc)
     else:
         health.update(xsession.facts())
+    daemon = daemon_process()
+    if daemon:
+        health["daemon"] = daemon
     if not android:
         health["ocr"] = ocr.status()
+        health["find_image"] = {"engine": imagefind.backend()}
         health.update(updater.health())
     if len(network.pool()) > 1:
         health["proxies"] = network.pool()
     health.update(control.health())
     return health
+
+
+def daemon_process() -> dict:
+    """This daemon's own pid, memory and threads (psutil; {} without it)."""
+    try:
+        import psutil
+        me = psutil.Process()
+        with me.oneshot():
+            mem = me.memory_info()
+            return {"pid": me.pid, "rss_mb": round(mem.rss / 1048576, 1),
+                    "threads": me.num_threads(),
+                    "started": int(me.create_time())}
+    except Exception:
+        return {}
 
 
 def _linux_facts(proc: str = "/proc") -> dict:

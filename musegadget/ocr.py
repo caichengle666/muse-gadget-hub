@@ -26,6 +26,18 @@ from musegadget import ocr_layout, refs, screen
 log = logging.getLogger(__name__)
 
 PACKAGES = ("rapidocr", "onnxruntime")
+# Inference engines, fastest first: OpenVINO when installed (about twice as fast on
+# a CPU), else onnxruntime. MUSEGADGET_OCR_ENGINE=onnxruntime|openvino forces one.
+ENGINES = ("openvino", "onnxruntime")
+ENGINE_ENV = "MUSEGADGET_OCR_ENGINE"
+# OpenVINO may keep memory after big images (openvino#11939). Its first reads take
+# a working set once (measured: about 0.8 GB on a 1280 px screen, then flat), so the
+# baseline is the size after WARMUP_READS reads; when the daemon grows this much
+# beyond it, the engine is built again; after MAX_REBUILDS such rebuilds the
+# steady onnxruntime takes over.
+WARMUP_READS = 3
+RSS_GROWTH_MB = 400
+MAX_REBUILDS = 3
 MAX_LINES = 500
 DEFAULT_LINES = 200
 TIMEOUT_S = 60
@@ -365,9 +377,36 @@ def install_command() -> str:
     return f'"{python}" -m pip install ' + " ".join(PACKAGES)
 
 
+def _has(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
 def missing() -> list[str]:
+    """What is lacking: rapidocr, and one engine (onnxruntime or openvino)."""
     importlib.invalidate_caches()       # installed while the daemon runs: no restart needed
-    return [name for name in PACKAGES if importlib.util.find_spec(name) is None]
+    out = [] if _has("rapidocr") else ["rapidocr"]
+    if not any(_has(name) for name in ENGINES):
+        out.append("onnxruntime")
+    return out
+
+
+def engine_order() -> list[str]:
+    """The engines to try, preferred first, among those installed."""
+    forced = os.environ.get(ENGINE_ENV, "").strip().lower()
+    if _forced_onnx:
+        forced = "onnxruntime"
+    order = [forced] if forced in ENGINES else list(ENGINES)
+    if forced in ENGINES:
+        order += [e for e in ENGINES if e != forced]
+    return [e for e in order if _has(e)]
+
+
+def rss_mb() -> float | None:
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 1048576
+    except Exception:
+        return None
 
 
 def _models(cfg) -> dict:
@@ -412,23 +451,77 @@ def engine():
                            f"{', '.join(lacking)}). Install it on this computer, then use "
                            f"screen.ocr again (no restart): {install_command()}")
         started = time.perf_counter()
-        try:
-            from rapidocr import RapidOCR
-            loaded = RapidOCR(params={"Global.log_level": "error",
-                                      "Global.text_score": ENGINE_MIN_SCORE,
-                                      "Global.max_side_len": MAX_SIDE})
-        except Exception as exc:
-            _load_error = f"{type(exc).__name__}: {exc}"
+        loaded, used, failures = None, None, []
+        for name in engine_order():
+            try:
+                loaded = _build(name)
+                used = name
+                break
+            except Exception as exc:
+                failures.append(f"{name}: {type(exc).__name__}: {exc}"[:300])
+        if loaded is None:
+            _load_error = "; ".join(failures) or "no engine"
             raise OcrError(f"PaddleOCR is installed but failed to load: {_load_error}. "
                            f"Reinstall: {install_command()} --force-reinstall") from None
+        _engine_info["engine"] = used
+        if failures:
+            _engine_info["fallback"] = failures      # e.g. openvino on a CPU without AVX2
+        else:
+            _engine_info.pop("fallback", None)
         try:
             models = _models({part: dict(getattr(loaded.cfg, part)) for part in ("Det", "Cls", "Rec")})
         except Exception:
             models = _default_models()
         _engine_info.update(models=models, load_ms=int((time.perf_counter() - started) * 1000))
+        _engine_info["rss_after_load_mb"] = rss_mb()
+        _engine_info["reads"] = 0
+        _engine_info.pop("rss_baseline_mb", None)
         _load_error = None
         _engine = loaded
         return _engine
+
+
+def _build(name: str):
+    from rapidocr import EngineType, RapidOCR
+    kind = {"openvino": EngineType.OPENVINO, "onnxruntime": EngineType.ONNXRUNTIME}[name]
+    return RapidOCR(params={"Global.log_level": "error",
+                            "Global.text_score": ENGINE_MIN_SCORE,
+                            "Global.max_side_len": MAX_SIDE,
+                            "Det.engine_type": kind, "Cls.engine_type": kind,
+                            "Rec.engine_type": kind})
+
+
+_forced_onnx = False       # OpenVINO kept growing after MAX_REBUILDS rebuilds
+
+
+def check_memory() -> None:
+    """After a read: rebuild an engine whose process has grown RSS_GROWTH_MB since
+    it loaded; after MAX_REBUILDS, settle on onnxruntime."""
+    global _engine, _forced_onnx
+    now = rss_mb()
+    if now is None:
+        return
+    reads = _engine_info.get("reads", 0) + 1
+    _engine_info["reads"] = reads
+    if reads <= WARMUP_READS:
+        _engine_info["rss_baseline_mb"] = now       # the working set the first reads take
+        return
+    base = _engine_info.get("rss_baseline_mb")
+    if base is None or now - base < RSS_GROWTH_MB:
+        return
+    import gc
+    with _engine_lock:
+        rebuilds = _engine_info.get("rebuilds", 0) + 1
+        _engine_info["rebuilds"] = rebuilds
+        _engine_info["last_rebuild"] = {"rss_mb": round(now), "base_mb": round(base),
+                                        "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if rebuilds >= MAX_REBUILDS and _engine_info.get("engine") == "openvino":
+            _forced_onnx = True
+            _engine_info["note"] = (f"openvino grew memory {rebuilds} times; onnxruntime is used "
+                                    f"until the daemon restarts")
+        _engine = None
+    gc.collect()
+    engine()
 
 
 def status() -> dict:
@@ -438,11 +531,24 @@ def status() -> dict:
     if lacking:
         out.update(missing=lacking, install=install_command())
         return out
+    order = engine_order()
     out.update(available=True, loaded=_engine is not None,
-               versions={name: _version(name) for name in PACKAGES},
+               inference=_engine_info.get("engine") if _engine is not None else (order[0] if order else None),
+               versions={name: _version(name) for name in ("rapidocr", *ENGINES) if _version(name)},
                models=_engine_info.get("models") or _default_models())
-    if "load_ms" in _engine_info:
-        out["load_ms"] = _engine_info["load_ms"]
+    if "openvino" not in order:
+        out["faster"] = (f"install OpenVINO for about twice the speed: "
+                         f"{install_command().rsplit(' install ', 1)[0]} install openvino")
+    for key in ("load_ms", "fallback", "rebuilds", "last_rebuild", "note"):
+        if key in _engine_info:
+            out[key] = _engine_info[key]
+    if _engine is not None:
+        now, base = rss_mb(), _engine_info.get("rss_after_load_mb")
+        if now is not None and base is not None:
+            out["memory_mb"] = {"after_load": round(base), "now": round(now)}
+            if _engine_info.get("rss_baseline_mb") is not None:
+                out["memory_mb"]["after_warmup"] = round(_engine_info["rss_baseline_mb"])
+            out["reads"] = _engine_info.get("reads", 0)
     if _load_error:
         out["error"] = _load_error
     return out
@@ -462,7 +568,12 @@ def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
             out = run(image.convert("RGB"), return_word_box=True)
         except Exception as exc:
             raise OcrError(f"OCR failed: {type(exc).__name__}: {exc}") from None
-    return build_lines(from_output(out), factor, origin)
+    lines = build_lines(from_output(out), factor, origin)
+    try:
+        check_memory()
+    except Exception:
+        pass            # a failed rebuild shows on the next read
+    return lines
 
 
 def zoom_param(value) -> float | None:
@@ -748,6 +859,8 @@ def ocr(params: dict) -> dict:
     add_refs(result["lines"], find)
     result["area"] = rect
     result.update(timing)
+    if _engine_info.get("engine"):
+        result["inference"] = _engine_info["engine"]
     return result
 
 

@@ -186,6 +186,12 @@ def _exe_name(ctypes, wintypes, pid: int) -> str:
 
 def exe_running(name: str) -> bool:
     """Whether a process with this exe name (with or without .exe) is running."""
+    stem = _exe_stem(name)
+    try:
+        import psutil
+        return any(_exe_stem(p.info.get("name") or "") == stem for p in psutil.process_iter(["name"]))
+    except ImportError:
+        pass
     import ctypes
     from ctypes import wintypes
     stem = _exe_stem(name)

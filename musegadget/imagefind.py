@@ -13,7 +13,13 @@ name) or from an image file on the PC (``template`` = its path).
 Search: a coarse pass on a scaled-down copy finds candidates, a full
 resolution pass around each one confirms it and places it to the pixel.
 Matching is on brightness, so the same shape in another colour still
-matches; ``score`` says how close it is.
+matches; ``score`` says how close it is. With OpenCV installed the
+correlation runs in cv2.matchTemplate (much faster), else in numpy.
+
+Scale: a template cut at 100% display scaling is smaller than the same
+thing at 125% or 150%. When nothing matches at its own size, the
+template is tried again resized (SCALES), and each match says the
+``scale`` it was found at.
 """
 
 from __future__ import annotations
@@ -37,6 +43,9 @@ COARSE_PIXELS = 300_000      # the coarse pass works on about this many pixels
 COARSE_MIN_SIDE = 10         # ...but never shrinks the template below this
 COARSE_SLACK = 0.15          # candidates may score this much lower when coarse
 FLAT_STD = 2.0               # a template with less contrast than this is a plain colour
+# Other sizes tried when the template's own size finds nothing: display scaling
+# 100% <-> 125/150/175/200%, both ways.
+SCALES = (1.25, 1.5, 1.75, 2.0, 0.8, 2 / 3, 0.5)
 _NAME = re.compile(r"^[\w\-. \u4e00-\u9fff]{1,64}$")
 
 _AREA = {
@@ -66,6 +75,10 @@ SPECS = {
             "threshold": {"type": "number", "description": f"Least score to count as a match, 0-1. Default {DEFAULT_THRESHOLD}."},
             "max_matches": {"type": "integer", "description": f"Default {DEFAULT_MATCHES}, max {MAX_MATCHES}."},
             "list": {"type": "boolean", "description": "Only list the saved templates."},
+            "scale": {"type": "number", "description": (
+                "Resize the template by this factor before matching (e.g. 1.5 for a template cut at "
+                "100% display scaling, searched at 150%). Default: its own size, and when that finds "
+                "nothing, 1.25/1.5/1.75/2 and 0.8/0.67/0.5 in turn; each match says its scale.")},
         },
     },
 }
@@ -111,6 +124,18 @@ def check_template(tmpl) -> None:
                          "or screen.capture fits better)")
 
 
+def _cv2():
+    try:
+        import cv2
+        return cv2
+    except Exception:       # not installed, or a broken wheel: numpy does it
+        return None
+
+
+def backend() -> str:
+    return "opencv" if _cv2() is not None else "numpy"
+
+
 def ncc_map(image, tmpl):
     """Normalized cross-correlation of tmpl at every position where it fits
     inside image: an (H-h+1, W-w+1) array of scores in -1..1."""
@@ -119,6 +144,9 @@ def ncc_map(image, tmpl):
     h, w = tmpl.shape
     if h > H or w > W:
         return np.zeros((0, 0), dtype=np.float32)
+    cv2 = _cv2()
+    if cv2 is not None:
+        return _ncc_cv2(cv2, np, image, tmpl)
     n = h * w
     t = tmpl.astype(np.float64) - float(tmpl.mean())
     t_energy = float((t * t).sum())
@@ -134,6 +162,50 @@ def ncc_map(image, tmpl):
     ok = denom > 1e-6 * max(t_energy, 1.0)
     out[ok] = corr[ok] / denom[ok]
     return np.clip(out, -1.0, 1.0).astype(np.float32)
+
+
+def _ncc_cv2(cv2, np, image, tmpl):
+    """cv2.matchTemplate (TM_CCOEFF_NORMED), with flat windows (no contrast) at 0
+    as the numpy version has them, not the noise OpenCV leaves there."""
+    h, w = tmpl.shape
+    img = np.ascontiguousarray(image, dtype=np.float32)
+    out = cv2.matchTemplate(img, np.ascontiguousarray(tmpl, dtype=np.float32), cv2.TM_CCOEFF_NORMED)
+    n = h * w
+    total, squares = cv2.integral2(img, sdepth=cv2.CV_64F, sqdepth=cv2.CV_64F)
+    s1 = total[h:, w:] - total[:-h, w:] - total[h:, :-w] + total[:-h, :-w]
+    s2 = squares[h:, w:] - squares[:-h, w:] - squares[h:, :-w] + squares[:-h, :-w]
+    var = np.maximum(s2 - s1 * s1 / n, 0.0)
+    out[var < 1e-3 * n] = 0.0
+    out[~np.isfinite(out)] = 0.0
+    return np.clip(out, -1.0, 1.0).astype(np.float32)
+
+
+def resize_template(tmpl, scale: float):
+    np = _np()
+    if abs(scale - 1.0) < 1e-6:
+        return tmpl
+    from PIL import Image
+    h, w = tmpl.shape
+    size = (max(1, round(w * scale)), max(1, round(h * scale)))
+    filt = Image.LANCZOS if scale < 1 else Image.BICUBIC
+    return np.asarray(Image.fromarray(np.asarray(tmpl, dtype=np.float32)).resize(size, filt), dtype=np.float32)
+
+
+def find_scaled(image, tmpl, threshold: float = DEFAULT_THRESHOLD, limit: int = DEFAULT_MATCHES,
+                scale: float | None = None) -> list[tuple[int, int, float, float, int, int]]:
+    """(x, y, score, scale, h, w) best first: at ``scale``, else the template's own
+    size and, when that finds nothing, each of SCALES until one does."""
+    scales = [scale] if scale else [1.0, *SCALES]
+    H, W = image.shape
+    for factor in scales:
+        sized = resize_template(tmpl, factor)
+        h, w = sized.shape
+        if h < MIN_TEMPLATE_SIDE or w < MIN_TEMPLATE_SIDE or h > H or w > W:
+            continue
+        found = find(image, sized, threshold, limit)
+        if found:
+            return [(x, y, score, factor, h, w) for x, y, score in found]
+    return []
 
 
 def _window_sums(a, h, w):
@@ -321,13 +393,31 @@ def threshold_param(value) -> float:
 
 
 def to_matches(found, origin: dict, h: int, w: int, label: str, table=None) -> list[dict]:
+    """found: (x, y, score) at the template's size, or (x, y, score, scale, h, w)."""
     table = table or refs.TABLE
     out = []
-    for x, y, score in found:
-        rect = {"left": origin["left"] + x, "top": origin["top"] + y, "width": w, "height": h}
-        out.append({"ref": table.add_text(label, rect), "rect": rect,
-                    "center": refs.center(rect), "score": round(score, 3)})
+    for item in found:
+        x, y, score = item[:3]
+        mh, mw = (item[4], item[5]) if len(item) >= 6 else (h, w)
+        rect = {"left": origin["left"] + x, "top": origin["top"] + y, "width": mw, "height": mh}
+        match = {"ref": table.add_text(label, rect), "rect": rect,
+                 "center": refs.center(rect), "score": round(score, 3)}
+        if len(item) >= 6:
+            match["scale"] = round(item[3], 3)
+        out.append(match)
     return out
+
+
+def scale_param(value) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ImageError("scale must be a number from 0.25 to 4") from None
+    if not 0.25 <= number <= 4:
+        raise ImageError("scale must be a number from 0.25 to 4")
+    return number
 
 
 def find_image(params: dict) -> dict:
@@ -346,10 +436,13 @@ def find_image(params: dict) -> dict:
         raise ImageError(str(exc)) from None
     capture_ms = int((time.perf_counter() - started) * 1000)
     h, w = tmpl.shape
-    found = find(gray(image), tmpl, threshold, limit)
+    scale = scale_param(params.get("scale"))
+    started = time.perf_counter()
+    found = find_scaled(gray(image), tmpl, threshold, limit, scale)
     result = {"matches": to_matches(found, rect, h, w, label), "count": len(found),
               "template": {"name": label, "width": w, "height": h}, "area": rect,
-              "capture_ms": capture_ms}
+              "capture_ms": capture_ms, "match_ms": int((time.perf_counter() - started) * 1000),
+              "engine": backend()}
     if saved:
         result["saved_as"] = saved
     if len(found) >= limit:

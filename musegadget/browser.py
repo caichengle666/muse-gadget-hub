@@ -611,7 +611,23 @@ def launch_args(exe: str, port: int, profile: Path, url: str | None) -> list[str
 
 
 def port_owner(port: int) -> str:
-    """The program listening on this TCP port on 127.0.0.1, best effort: "chrome.exe (pid 1234)"."""
+    """The program listening on this TCP port, best effort: "chrome.exe (pid 1234)".
+    psutil reads the system's tables (any system language); netstat is the fallback."""
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            for conn in psutil.net_connections(kind="tcp"):
+                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid:
+                    try:
+                        name = psutil.Process(conn.pid).name()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        name = "pid"
+                    return f"{name} (pid {conn.pid})"
+        except (psutil.AccessDenied, OSError):
+            pass
     try:
         if os.name == "nt":
             out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True,

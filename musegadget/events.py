@@ -112,8 +112,25 @@ def proc_snapshot(proc: str = "/proc") -> dict[int, str]:
     return out
 
 
+def psutil_snapshot() -> dict[int, str] | None:
+    """{pid: exe name} through psutil; None when it is not installed."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    out = {}
+    for proc in psutil.process_iter(["name"]):
+        name = proc.info.get("name")
+        if name:
+            out[proc.pid] = name
+    return out
+
+
 def process_snapshot() -> dict[int, str]:
     """{pid: exe name} of every running process."""
+    got = psutil_snapshot()
+    if got:
+        return got
     if os.name != "nt":
         return proc_snapshot()
     import ctypes
