@@ -88,7 +88,8 @@ SPECS = {
         "description": (
             "Read the Linux accessibility tree using AT-SPI. Returns refs, names, "
             "roles, screen rectangles, state and exposed text. Defaults to the "
-            "foreground window; AT-SPI support varies by application."
+            "foreground window; AT-SPI support varies by application. No AT-SPI window at all: "
+            "reason no_tree, apps (the programs that registered) and a hint."
         ),
         "required": {},
         "optional": {
@@ -183,18 +184,69 @@ SPECS = {
 def _api():
     from musegadget import xsession
     xsession.ensure_session_bus()   # root/systemd: the desktop user's session, before connecting
-    try:
-        import pyatspi
-    except ImportError:
+    if importlib.util.find_spec("pyatspi") is None:
         raise XError("Linux accessibility needs AT-SPI bindings; on Debian/Ubuntu install: "
-                     "sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0") from None
+                     "sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0")
     try:
-        desktop = pyatspi.Registry.getDesktop(0)
+        # Connections open with the uid of the thread that opens them (importing
+        # pyatspi already connects), so the desktop and every application are
+        # reached here, as the desktop user.
+        with xsession.as_desktop_user() as switched:
+            _enable_once(switched)
+            import pyatspi
+            desktop = pyatspi.Registry.getDesktop(0)
+            if desktop is not None:
+                for _index, app in _children(desktop):
+                    try:
+                        app.childCount          # opens that application's connection now
+                    except Exception:
+                        pass
+    except OSError as exc:
+        raise XError(f"AT-SPI: could not act as the desktop user: {exc}") from None
     except Exception as exc:
         raise XError(f"AT-SPI is unavailable in this graphical session: {exc}") from None
     if desktop is None:
         raise XError("AT-SPI returned no desktop; check the user's graphical session and accessibility bus")
     return pyatspi, desktop
+
+
+_ENABLED = []
+
+
+def _enable_once(switched=None) -> None:
+    """Before AT-SPI first connects: turn the session's accessibility switch on
+    (org.a11y.Status IsEnabled), as an assistive tool does, since Chromium, Brave,
+    Firefox and Qt look at it when they start to decide whether to build their
+    tree (programs already running keep what they read). And when this thread
+    acts as the desktop user, hand libatspi the accessibility bus address itself:
+    libdbus treats a switched thread as setuid and ignores the session bus
+    address in the environment. Best effort, once per daemon run."""
+    if _ENABLED:
+        return
+    _ENABLED.append(True)
+    import logging
+    log = logging.getLogger(__name__)
+    try:
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception as exc:
+        log.info("accessibility: no session bus: %s", exc)
+        return
+    try:
+        bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Set",
+                      GLib.Variant("(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", True))),
+                      None, Gio.DBusCallFlags.NONE, 3000, None)
+    except Exception as exc:
+        log.info("accessibility: could not switch AT-SPI on: %s", exc)
+    if switched is not None and getattr(switched, "uid", None) is not None:
+        import os
+        try:
+            address = bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress",
+                                    None, None, Gio.DBusCallFlags.NONE, 3000, None)[0]
+            os.environ["AT_SPI_BUS_ADDRESS"] = address
+            log.info("accessibility: bus %s, as uid %s", address, switched.uid)
+        except Exception as exc:
+            log.warning("accessibility: no accessibility bus address: %s", exc)
 
 
 def _children(node):
@@ -221,6 +273,16 @@ def _role(node) -> str:
 
 
 def _name(node) -> str:
+    # pyatspi's Accessible has a ``name`` property and no getName() (Action has
+    # getName(i)); reading getName() alone left every name empty.
+    try:
+        value = node.name
+        if callable(value):
+            value = value()
+        if value is not None:
+            return str(value)
+    except Exception:
+        pass
     try:
         return str(node.getName() or "")
     except Exception:
@@ -514,6 +576,8 @@ def tree(params: dict) -> dict:
     entry = build(root, root_path, 0)
     result = {"element": entry, "more": more, "node_count": count, "backend": "atspi",
               "snapshot": snapshot}
+    if root_path == () and params.get("ref") is None:
+        result.update(_no_windows(desktop))
     if more:
         # Same shape as Windows ui.tree: where it stopped, and how to go on.
         result["not_read"] = {
@@ -547,6 +611,34 @@ COUNT_CAP = 40
 NO_TREE_FIX = ("it draws its own UI or runs without accessibility (Qt: "
                "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1, Electron/Chrome: --force-renderer-accessibility); "
                "use screen.capture and click by coordinates instead")
+
+
+def _no_windows(desktop) -> dict:
+    """ui.tree found no AT-SPI window at all: say which programs did register and why
+    the rest may be missing, instead of an empty desktop node."""
+    apps = []
+    for _index, app in _children(desktop):
+        name = _name(app)
+        try:
+            kids = int(app.childCount)
+        except Exception:
+            kids = -1
+        apps.append({"name": name or "?", "windows": kids if kids >= 0 else "unreadable"})
+    if not apps:
+        why = ("no program has registered with AT-SPI on this desktop: programs must start "
+               "with the same DBUS_SESSION_BUS_ADDRESS as the daemon (the desktop session's bus, "
+               "where at-spi-bus-launcher runs); restart them inside that session. "
+               "Chromium/Brave/Electron: --force-renderer-accessibility; Qt: "
+               "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1; GTK apps register by themselves")
+    elif any(a["windows"] == "unreadable" for a in apps):
+        why = ("some programs registered but cannot be read: the daemon and the programs run as "
+               "different users or on different session buses; set MUSEGADGET_DESKTOP_UID to the "
+               "desktop user's uid if the daemon guessed wrong")
+    else:
+        why = ("the registered programs expose no window (frame/window/dialog); "
+               "browsers started before accessibility was switched on need a restart. " + NO_TREE_FIX)
+    return {"reason": "no_tree", "apps": apps[:30],
+            "hint": f"no AT-SPI window found: {why}. Meanwhile use screen.capture/screen.ocr and click by coordinates"}
 
 
 def _why_nothing(params: dict, pyatspi) -> dict:

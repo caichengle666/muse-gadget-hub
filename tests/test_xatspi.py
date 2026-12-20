@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+import os
 
 from musegadget import xatspi, xobserve
 from musegadget.xsession import XError
@@ -32,9 +33,6 @@ class FakeNode:
 
     def getRoleName(self):
         return self.role
-
-    def getName(self):
-        return self.name
 
     def getState(self):
         return self.states
@@ -261,12 +259,17 @@ def test_pyatspi_calls_are_serialized(monkeypatch):
     inside, most = [0], [0]
 
     class Slow(FakeNode):
-        def getName(self):
+        @property
+        def name(self):
             inside[0] += 1
             most[0] = max(most[0], inside[0])
             _time.sleep(0.002)
             inside[0] -= 1
-            return self.name
+            return self._name
+
+        @name.setter
+        def name(self, value):
+            self._name = value
     frame = Slow("frame", "Main window", children=[Slow("push button", "b", states=("showing",))
                                                     for _ in range(5)], states=("showing",))
     desktop = FakeNode("desktop", "d", children=[FakeNode("application", "a", children=[frame])])
@@ -357,3 +360,50 @@ def test_atspi_find_nothing_says_why(monkeypatch):
     assert out["reason"] == "no_tree" and "Telegram" in out["hint"]
     out = xatspi.find({"window": "Main", "name": "发送"})
     assert out["reason"] == "no_tree" and out["elements"] == [] and out["element_count"] == 1
+
+
+def test_tree_without_windows_says_why(monkeypatch):
+    unreadable = FakeNode("application", "")
+    unreadable.childCount = -1
+    desktop = FakeNode("desktop", "main", children=[unreadable])
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
+    monkeypatch.setattr(xatspi, "_window_root", lambda p, a, d: (d, ()))
+    out = xatspi.tree({})
+    assert out["reason"] == "no_tree"
+    assert out["apps"] == [{"name": "?", "windows": "unreadable"}]
+    assert "different users" in out["hint"]
+    empty = FakeNode("desktop", "main")
+    monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, empty))
+    out = xatspi.tree({})
+    assert out["apps"] == [] and "DBUS_SESSION_BUS_ADDRESS" in out["hint"]
+
+
+def test_name_reads_the_pyatspi_property():
+    class Real:            # pyatspi's Accessible: a name property, no getName()
+        name = "Home"
+    assert xatspi._name(Real()) == "Home"
+
+
+def test_desktop_uid_from_bus_socket_owner(monkeypatch, tmp_path):
+    from musegadget import xsession
+    sock = tmp_path / "bus"
+    sock.write_text("")
+    monkeypatch.delenv("MUSEGADGET_DESKTOP_UID", raising=False)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={sock},guid=1")
+    assert xsession.desktop_uid() == sock.stat().st_uid
+    monkeypatch.setenv("MUSEGADGET_DESKTOP_UID", "1234")
+    assert xsession.desktop_uid() == 1234
+
+
+def test_as_desktop_user_is_a_no_op_unless_root(monkeypatch):
+    from musegadget import xsession
+    monkeypatch.setattr(xsession.os, "geteuid", lambda: 1000)
+    with xsession.as_desktop_user() as switched:
+        assert getattr(switched, "uid", None) is None
+    monkeypatch.setattr(xsession.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(xsession, "desktop_uid", lambda: 0)      # root's own desktop
+    with xsession.as_desktop_user() as switched:
+        assert getattr(switched, "uid", None) is None
+    monkeypatch.setattr(xsession, "desktop_uid", lambda: 1000)
+    ids = xsession.as_desktop_user()
+    assert isinstance(ids, xsession._ThreadIds) or os.uname().machine not in xsession._SYSCALLS

@@ -316,3 +316,100 @@ def facts() -> dict:
     """For device.health: the display in use, if any was opened."""
     with _lock:
         return {"display": dict(_where)} if _where else {}
+
+
+# --- AT-SPI as the desktop user -------------------------------------------
+# A root daemon cannot read most applications over AT-SPI: GTK3 (Thunar),
+# Chromium/Brave and Firefox serve their tree on a private peer-to-peer D-Bus
+# socket that accepts only their own user, and the user's session bus turns
+# root away too. So the connections are opened with the desktop user's
+# real and effective uid, switched on the calling thread only (raw setresuid; glibc's
+# wrappers would switch every thread of the daemon). A connection keeps the
+# uid it was opened with, so the rest of the work runs as root again.
+
+_SYSCALLS = {   # machine: (setresuid, setresgid)
+    "x86_64": (117, 119), "amd64": (117, 119),
+    "aarch64": (147, 149), "arm64": (147, 149),
+    "armv7l": (208, 210), "armv6l": (208, 210), "armhf": (208, 210),
+    "i686": (208, 210), "i386": (208, 210),
+    "riscv64": (147, 149), "ppc64le": (164, 169), "s390x": (208, 210),
+}
+
+
+def desktop_uid(proc: str = "/proc") -> int | None:
+    """The uid of the desktop's user: MUSEGADGET_DESKTOP_UID, else the owner of
+    the session bus socket, else the user owning the display's processes."""
+    wanted = os.environ.get("MUSEGADGET_DESKTOP_UID", "").strip()
+    if wanted.isdigit():
+        return int(wanted)
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    for part in address.split(";"):
+        m = re.search(r"(?:^|[:,])path=([^,;]+)", part)
+        if m:
+            try:
+                return _uid(m.group(1))
+            except OSError:
+                pass
+    found = find_session_bus(_where.get("display") or os.environ.get("DISPLAY"), proc=proc)
+    return found.get("uid")
+
+
+class _ThreadIds:
+    """Switch this thread's real and effective uid/gid and back (saved ids stay root)."""
+
+    def __init__(self, uid: int, gid: int, calls: tuple[int, int]):
+        import ctypes
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.uid, self.gid, (self.nr_uid, self.nr_gid) = uid, gid, calls
+
+    def _call(self, nr: int, value: int) -> None:
+        import ctypes
+        # real and effective (libdbus authenticates with the real uid); the saved
+        # uid stays root so the thread can switch back
+        if self.libc.syscall(ctypes.c_long(nr), ctypes.c_long(value), ctypes.c_long(value),
+                             ctypes.c_long(-1)) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    def __enter__(self):
+        self._call(self.nr_gid, self.gid)
+        try:
+            self._call(self.nr_uid, self.uid)
+        except OSError:
+            self._call(self.nr_gid, 0)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self._call(self.nr_uid, 0)
+        self._call(self.nr_gid, 0)
+        return False
+
+
+class _Nothing:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def as_desktop_user():
+    """A context in which this thread acts as the desktop user, when the daemon
+    is root and the desktop belongs to someone else; otherwise it does nothing."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return _Nothing()
+    uid = desktop_uid()
+    if not uid:
+        return _Nothing()
+    calls = _SYSCALLS.get(os.uname().machine)
+    if calls is None:
+        log.warning("accessibility: cannot switch to uid %s on %s; reading as root",
+                    uid, os.uname().machine)
+        return _Nothing()
+    try:
+        import pwd
+        gid = pwd.getpwuid(uid).pw_gid
+    except (KeyError, ImportError):
+        gid = uid
+    return _ThreadIds(uid, gid, calls)
