@@ -79,20 +79,24 @@ def opened_file(name: str, args: str) -> str:
 
 
 def pick_window(before: set, windows: list[dict], stem: str, pid: int,
-                front: int, front_before: int) -> tuple[dict | None, bool]:
-    """(the program's window, whether it is new) among the windows now listed."""
-    def ours(w: dict) -> bool:
-        return (bool(stem) and winmgr._exe_stem(w.get("exe", "")) == stem) or (bool(pid) and w.get("pid") == pid)
-    new = [w for w in windows if w["hwnd"] not in before]
+                front: int, front_before: int, key: str = "hwnd",
+                ours=None) -> tuple[dict | None, bool]:
+    """(the program's window, whether it is new) among the windows now listed.
+    ``key`` names a window's id (hwnd on Windows, id on X11); ``ours(w)`` says a
+    window is the program's (default: same exe stem or the started pid)."""
+    if ours is None:
+        def ours(w: dict) -> bool:
+            return (bool(stem) and winmgr._exe_stem(w.get("exe", "")) == stem) or (bool(pid) and w.get("pid") == pid)
+    new = [w for w in windows if w[key] not in before]
     for w in new:                       # a new window of the program, the front one first
-        if w["hwnd"] == front and (ours(w) or not stem):
+        if w[key] == front and (ours(w) or not stem):
             return w, True
     for w in new:
         if ours(w):
             return w, True
     if front and front != front_before:  # an existing window came forward
         for w in windows:
-            if w["hwnd"] == front and (ours(w) or not stem):
+            if w[key] == front and (ours(w) or not stem):
                 return w, False
     return None, False
 
@@ -111,6 +115,16 @@ def title_note(title: str, wanted_file: str, new_window: bool) -> str:
                 f"document - check before typing")
     return (f"it opened with {title!r} already loaded (the program may reopen earlier documents); "
             f"check this is the one you want before typing")
+
+
+def no_window_note(name: str, wait: float) -> str:
+    return (f"no window of {name!r} appeared within {int(wait * 1000)} ms; it may "
+            "still be starting or run without a window (check ui.windows)")
+
+
+def behind_note(shown_title: str, front_title: str) -> str:
+    return (f"{shown_title!r} opened but {front_title!r} stayed in front; "
+            "ui.window action=focus it before typing")
 
 
 def wait_param(value) -> float:
@@ -225,8 +239,7 @@ def app_start(params: dict, launch=None, clock=time.monotonic, sleep=time.sleep)
         front = winmgr.foreground_info()
         if front:
             result["foreground"] = {"title": front["title"], "exe": front.get("exe", ""), "hwnd": front["hwnd"]}
-        result["note"] = (f"no window of {name!r} appeared within {int(wait * 1000)} ms; it may "
-                          "still be starting or run without a window (check ui.windows)")
+        result["note"] = no_window_note(name, wait)
         return result
     if window["hwnd"] != _front():
         window = winmgr.focus(window)
@@ -238,8 +251,7 @@ def app_start(params: dict, launch=None, clock=time.monotonic, sleep=time.sleep)
                         "new_window": new_window}
     result["foreground"] = {"title": front["title"], "exe": front.get("exe", ""), "hwnd": front["hwnd"]}
     if front["hwnd"] != shown["hwnd"]:
-        result["note"] = (f"{shown['title']!r} opened but {front['title']!r} stayed in front; "
-                          "ui.window action=focus it before typing")
+        result["note"] = behind_note(shown["title"], front["title"])
     else:
         note = title_note(shown["title"], opened_file(name, args), new_window)
         if note:

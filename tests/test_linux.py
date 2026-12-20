@@ -60,7 +60,7 @@ def test_linux_desktop_registers_x_commands():
     assert {"ui.windows", "ui.window", "screen.capture", "input.mouse", "input.keyboard",
             "input.sequence", "ui.tree", "ui.find", "ui.act", "ui.wait", "ui.element_at",
             "trigger.start", "system.run", "code.run"} <= set(specs)
-    assert not [n for n in specs if n.split(".")[0] in ("routine", "browser")]
+    assert {"routine.save", "routine.list", "routine.run", "routine.delete", "app.start"} <= set(specs)
     assert "observe" in specs["input.sequence"]["optional"]
     assert "SendInput" not in specs["input.mouse"]["description"]
 
