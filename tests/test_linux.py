@@ -22,7 +22,7 @@ def test_linux_registers_no_desktop_commands():
     # process/file triggers need no desktop; no Windows-only parameter is offered.
     assert {"trigger.start", "trigger.list", "trigger.stop"} <= set(specs)
     start = specs["trigger.start"]
-    assert "automation_id" not in start["optional"] and "inside_class" not in start["optional"]
+    assert "automation_id" in start["optional"] and "inside_class" in start["optional"]
     assert "bash" in specs["system.run"]["description"]
     assert "Windows" not in specs["file.read"]["required"]["path"]["description"]
 

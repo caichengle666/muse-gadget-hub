@@ -89,13 +89,9 @@ done is up to you.
   `input.keyboard` act on it like a person (text in any language).
 - Web pages: `browser.*` over DevTools (`browser.start` first).
 - `screen.capture` labels its dots with screen x,y: click those
-  numbers as is (ticks between are 1/4 step). E.g. grid_step=100,
-  grid_cols=8, grid="lines" or "off", grid_color="#00FF00",
-  grid_label_format="{x}:{y}".
-- With AT-SPI installed, `ui.tree` / `ui.find` / `ui.wait` /
-  `ui.element_at` read accessible controls and text, `ui.act` reads,
-  clicks, focuses and types into them (refs also work in steps), and
-  `input.sequence.observe` reports settled changes plus new text.
+  numbers as is (ticks are 1/4 step). E.g. grid_step=100, grid="off".
+- With AT-SPI, `ui.tree` / `ui.find` / `ui.wait` / `ui.element_at`
+  read controls and text, `ui.act` acts on them (refs work in steps).
 - `input.sequence` and `trigger.*` run steps locally, with no round
   trip; triggers wait for screen, window, element, text (OCR),
   clipboard, process and file changes.

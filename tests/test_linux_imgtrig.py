@@ -166,10 +166,10 @@ def test_linux_trigger_spec_offers_element_and_text():
     spec = triggers.LINUX_SPECS["trigger.start"]
     assert "element" in spec["required"]["when"]["description"]
     assert "text" in spec["required"]["when"]["description"]
-    for key in ("name", "role", "control_type", "exact", "text", "zoom", "rotate", "vertical", "window"):
+    for key in ("name", "role", "control_type", "exact", "text", "zoom", "rotate", "vertical", "window", "automation_id", "inside_class"):
         assert key in spec["optional"], key
-    for key in ("automation_id", "inside_class"):
-        assert key not in spec["optional"]
+
+
     assert "Windows" not in spec["description"]
 
 
@@ -213,12 +213,10 @@ def test_element_trigger_holds_the_atspi_lock(atspi, monkeypatch):
 
 
 def test_element_trigger_refusals_on_linux(atspi, monkeypatch):
-    with pytest.raises(TriggerError, match="automation_id needs Windows"):
-        triggers.make_condition({"when": "element", "automation_id": "btnOK"})
-    with pytest.raises(TriggerError, match="class_name, inside_class needs Windows"):
-        triggers.make_condition({"when": "element", "name": "OK", "class_name": "Btn",
-                                 "inside_class": "Dlg"})
-    with pytest.raises(TriggerError, match="needs name and/or role"):
+    cond = triggers.make_condition({"when": "element", "automation_id": "btnOK",
+                                    "class_name": "Btn", "inside_class": "Dlg"})
+    assert cond.criteria == {"automation_id": "btnOK", "class_name": "Btn", "inside_class": "Dlg"}
+    with pytest.raises(TriggerError, match="needs name, control_type/role, automation_id or class_name"):
         triggers.make_condition({"when": "element", "window": "Dialog"})
     monkeypatch.setattr(xatspi, "availability",
                         lambda: {"available": False, "reason": "AT-SPI bindings missing"})

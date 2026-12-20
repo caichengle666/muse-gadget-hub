@@ -211,7 +211,9 @@ LINUX_SPECS = {
                if k not in _LINUX_ONLY_ON_WINDOWS},
             "window": {"type": "string", "description": "Title substring or window id: the window to wait for, or whose area to watch; element: the window to search (title, program name or alias; default the one in front); foreground/shown: only this window."},
             "exe": {"type": "string", "description": "process: program name (substring or wildcard); foreground/shown: only windows of this program."},
-            "class_name": {"type": "string", "description": "foreground/shown: window class substring."},
+            "class_name": {"type": "string", "description": "foreground/shown: window class substring; element: AT-SPI class attribute (else role) substring."},
+            "automation_id": {"type": "string", "description": "element: AT-SPI accessible id (or id/html-id attribute)."},
+            "inside_class": {"type": "string", "description": "element: only inside an ancestor of this class/role."},
             "name": {"type": "string", "description": "element: name substring (AT-SPI)."},
             "exact": {"type": "boolean", "description": "element: the whole name must match."},
             "control_type": {"type": "string", "description": "element: AT-SPI role substring, e.g. push button (same as role)."},
@@ -453,18 +455,17 @@ class Element:
         return uia.serialize_element(found[0][1]) if found else None
 
     def _init_linux(self, params: dict, find) -> None:
-        """Linux X11 desktop: an AT-SPI element by name and role (as ui.find)."""
-        windows_only = [k for k in LINUX_ELEMENT_UNSUPPORTED if params.get(k)]
-        if windows_only:
-            raise TriggerError(f"element {', '.join(windows_only)} needs Windows (UI Automation); "
-                               "on Linux use name, role/control_type and window")
+        """Linux X11 desktop: an AT-SPI element, matched as ui.find matches it."""
         role = params.get("role") or params.get("control_type")
         self.criteria = {k: v for k, v in (("name", params.get("name")), ("role", role),
+                                           ("automation_id", params.get("automation_id")),
+                                           ("class_name", params.get("class_name")),
+                                           ("inside_class", params.get("inside_class")),
                                            ("window", params.get("window"))) if v}
         if params.get("exact"):
             self.criteria["exact"] = True
-        if not any(k in self.criteria for k in ("name", "role")):
-            raise TriggerError("element needs name and/or role (control_type)")
+        if not any(k in self.criteria for k in ("name", "role", "automation_id", "class_name")):
+            raise TriggerError("element needs name, control_type/role, automation_id or class_name")
         self.gone = bool(params.get("gone"))
         if find is None:
             from musegadget import xatspi
@@ -486,7 +487,6 @@ class Element:
 
 
 # Element criteria UI Automation has and AT-SPI does not.
-LINUX_ELEMENT_UNSUPPORTED = ("automation_id", "class_name", "inside_class")
 
 
 class AtspiFinder:
