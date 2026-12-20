@@ -95,10 +95,11 @@ done is up to you.
   `ui.element_at` read accessible controls and text, `ui.act` reads,
   clicks, focuses and types into them (refs also work in steps), and
   `input.sequence.observe` reports settled changes plus new text.
-- `input.sequence` and `trigger.*` run steps on the computer itself,
-  with millisecond timing and no round trip to you; triggers also wait
-  for screen, window, element, text (OCR), clipboard, process and file
-  changes.
+- `input.sequence` and `trigger.*` run steps locally, with no round
+  trip; triggers wait for screen, window, element, text (OCR),
+  clipboard, process and file changes.
+- `routine.*` replays saved steps; `app.start` opens a program or
+  file and returns the window in front: check its title before typing.
 - `code.run` runs Python in the daemon that can `call` any command,
   with loops and waits on the computer itself.
 - `device.health`: version, uptime, memory, disk, root, and the X

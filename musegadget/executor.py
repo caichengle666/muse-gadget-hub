@@ -18,7 +18,8 @@ Same command names and result shapes as the upstream Linux SDK. On Windows
 ``system.run`` is PowerShell and the desktop families (``ui.*``,
 ``screen.*``, ``input.*``, ``trigger.*``, ``routine.*``, ``browser.*``)
 are registered; on Linux ``system.run`` is bash and only the families that
-need no desktop are. Everything runs as the user running the daemon.
+need no desktop are, plus (with an X11 desktop) ``ui.*``, ``screen.*``,
+``input.*``, ``routine.*`` and ``app.start``. Everything runs as the user running the daemon.
 """
 
 from __future__ import annotations
@@ -208,9 +209,10 @@ _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routi
                     imagefind, triggers, background, browser, apps, clipboard)
 _COMMON_MODULES = (updater, autoupdate, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
-from musegadget import xatspi
+from musegadget import xapps, xatspi
 
-_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard)
+# routines is platform-neutral: its steps run through input.sequence (xsteps here).
+_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps)
 
 LINUX_SPECS = {
     "system.run": {
