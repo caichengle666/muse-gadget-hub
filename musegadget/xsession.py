@@ -413,3 +413,54 @@ def as_desktop_user():
     except (KeyError, ImportError):
         gid = uid
     return _ThreadIds(uid, gid, calls)
+
+
+def desktop_env(uid: int | None = None) -> dict:
+    """The environment a program started for the desktop user needs: the display,
+    its cookie, the session bus, the runtime dir and the user's own HOME/USER."""
+    env = dict(os.environ)
+    if _where.get("display"):
+        env["DISPLAY"] = _where["display"]
+    if _where.get("xauthority"):
+        env["XAUTHORITY"] = _where["xauthority"]
+    ensure_session_bus()
+    for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    env.pop("AT_SPI_BUS_ADDRESS", None)     # programs find the bus themselves
+    if uid is not None:
+        try:
+            import pwd
+            user = pwd.getpwuid(uid)
+            env.update(HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name)
+            env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        except (KeyError, ImportError):
+            pass
+    return env
+
+
+def spawn_desktop(argv: list[str], env_extra: dict | None = None, cwd: str | None = None):
+    """Start a program on the desktop, detached, as the desktop's user when this
+    daemon is root and the desktop belongs to someone else (a browser started as
+    root would use root's profile and refuse to run sandboxed). Returns the Popen."""
+    import subprocess
+    uid = None
+    kwargs: dict = {}
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        uid = desktop_uid()
+        if uid:
+            try:
+                import pwd
+                user = pwd.getpwuid(uid)
+                kwargs.update(user=uid, group=user.pw_gid, extra_groups=os.getgrouplist(
+                    user.pw_name, user.pw_gid))
+                cwd = cwd or user.pw_dir
+            except (KeyError, ImportError):
+                kwargs.update(user=uid)
+        else:
+            uid = None
+    env = desktop_env(uid)
+    env.update(env_extra or {})
+    return subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True, **kwargs)

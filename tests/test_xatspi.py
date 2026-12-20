@@ -407,3 +407,21 @@ def test_as_desktop_user_is_a_no_op_unless_root(monkeypatch):
     monkeypatch.setattr(xsession, "desktop_uid", lambda: 1000)
     ids = xsession.as_desktop_user()
     assert isinstance(ids, xsession._ThreadIds) or os.uname().machine not in xsession._SYSCALLS
+
+
+def test_spawn_desktop_runs_as_desktop_user(monkeypatch):
+    from musegadget import xsession
+    seen = {}
+
+    class P:
+        def __init__(self, argv, **kw):
+            seen.update(kw, argv=argv)
+    import subprocess
+    monkeypatch.setattr(subprocess, "Popen", P)
+    monkeypatch.setattr(xsession.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(xsession, "desktop_uid", lambda: os.getuid() or 0)
+    monkeypatch.setattr(xsession, "ensure_session_bus", lambda **k: True)
+    xsession.spawn_desktop(["true"], {"X": "1"})
+    assert seen["argv"] == ["true"] and seen["env"]["X"] == "1" and seen["start_new_session"]
+    if os.getuid():
+        assert seen["user"] == os.getuid()
