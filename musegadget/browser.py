@@ -307,6 +307,15 @@ def user_data_dir(which: str | None) -> tuple[str, Path]:
     for name in names:
         if (dirs[name] / "DevToolsActivePort").is_file():
             return name, dirs[name]
+    # A browser browser.start launched runs on our own profile, not the default one.
+    try:
+        ours = [d for d in profile_dir("muse").parent.iterdir()
+                if (d / "DevToolsActivePort").is_file()]
+    except (OSError, BrowserError):
+        ours = []
+    if ours:
+        newest = max(ours, key=lambda d: (d / "DevToolsActivePort").stat().st_mtime)
+        return names[0], newest
     return names[0], dirs[names[0]]
 
 
