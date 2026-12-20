@@ -792,7 +792,7 @@ class MainActivity : Activity() {
         }
         val done = listOfNotNull("配对".takeIf { gotPairing }, "令牌".takeIf { gotToken }).joinToString("和")
         val who = if (acct.isEmpty()) "主账号" else "账号 $acct"
-        val msg = (if (done.isNotEmpty()) "已导入$done到$who。" else "") + problems.distinct().joinToString("；")
+        val msg = (if (done.isNotEmpty()) "已导入${done}到${who}。" else "") + problems.distinct().joinToString("；")
         // A dialog, not a toast: the result stays until it is read (and can be captured).
         AlertDialog.Builder(this).setTitle(if (gotPairing || gotToken) "导入完成" else "导入失败")
             .setMessage(msg.ifEmpty { "没有读到文件，没有导入" }).setPositiveButton("好", null).show()
