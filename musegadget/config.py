@@ -342,12 +342,24 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
     _restrict_acl_once(directory, False)
 
 
-def inbox_chat(name: str, root: Path | None = None) -> str | None:
-    """Account ``name``'s inbox chat (message.inbox); None for its main chat."""
-    try:
-        data = load_json(INBOX_FILE, account_dir(name, root))
-    except (OSError, ValueError):
-        return None
+INBOX_READ_RETRY_S = 0.2
+
+
+def inbox_chat(name: str, root: Path | None = None, sleep=time.sleep) -> str | None:
+    """Account ``name``'s inbox chat (message.inbox); None for its main chat.
+    A read that fails (Windows: save_json replacing the file right then) is
+    tried once more, like pairing_is."""
+    data = None
+    for attempt in (1, 2):
+        try:
+            data = load_json(INBOX_FILE, account_dir(name, root))
+            break
+        except ValueError:
+            return None
+        except OSError:
+            if attempt == 2:
+                return None
+            sleep(INBOX_READ_RETRY_S)
     chat = (data or {}).get("chat")
     return chat.strip() if isinstance(chat, str) and chat.strip() else None
 
@@ -391,6 +403,8 @@ def save_pairing(record: dict, directory: Path | None = None) -> None:
     record = {**record, "pairing_id": secrets.token_hex(16)}
     with owner_lock(directory):
         save_json(PAIRING_FILE, record, directory)
+        # A new pairing (maybe another Muse): the old inbox chat id means nothing there.
+        delete_json(INBOX_FILE, directory)
 
 
 def delete_json(name: str, directory: Path | None = None) -> None:
@@ -456,7 +470,9 @@ def pairing_is(owner: object, directory: Path | None = None, sleep=time.sleep) -
 # that folder is the state dir itself (notes, primary.txt, kept triggers,
 # update state, device names, logs, other accounts), so nothing else is ever
 # swept. The identity and SDK token stay (KEEP_FILES): pairing again reuses them.
-PAIRING_OWNED_FILES = (PAIRING_FILE, PAIRING_SIDECAR, MUSE_FILE)
+# The inbox chat id belongs to the Muse paired: pairing another one must not
+# send messages to a chat id of the old one.
+PAIRING_OWNED_FILES = (PAIRING_FILE, PAIRING_SIDECAR, MUSE_FILE, INBOX_FILE)
 
 
 def forget_owner(directory: Path | None = None, *, pairing: dict | None = None) -> bool:

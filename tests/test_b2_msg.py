@@ -44,9 +44,12 @@ def test_inbox_set_show_clear_for_self_and_stored_per_account(tmp_path):
     assert out["chat"] == "main" and out["cleared"] and config.inbox_chat("dev1") is None
 
 
-def test_any_account_sets_anothers_inbox_by_shown_name_and_no_args_lists_all():
+def test_each_account_sets_its_own_inbox_and_no_args_lists_all():
+    with control.acting_as("dev1"):
+        triggers.message_inbox({"chat": "side-3"})
     with control.acting_as("main"):
-        triggers.message_inbox({"account": "小马哥", "chat": "side-3"})
+        with pytest.raises(TriggerError, match="only change its own inbox"):
+            triggers.message_inbox({"account": "小马哥", "chat": "side-4"})
         listed = triggers.message_inbox({})
     assert listed == {"inboxes": [
         {"account": "main", "label": "龙王", "chat": "main"},
@@ -55,8 +58,10 @@ def test_any_account_sets_anothers_inbox_by_shown_name_and_no_args_lists_all():
 
 def test_inbox_works_for_an_offline_account_and_refuses_bad_input():
     control.set_connected("dev1", False)
-    with control.acting_as("main"):
+    with control.acting_as("dev1"):
         assert triggers.message_inbox({"account": "dev1", "chat": "s"})["chat"] == "s"
+    with control.acting_as("main"):
+        assert triggers.message_inbox({"account": "dev1"})["chat"] == "s"
         with pytest.raises(TriggerError, match=r"no account '小弟'.*dev1"):
             triggers.message_inbox({"account": "小弟", "chat": "s"})
         with pytest.raises(TriggerError, match="not both"):

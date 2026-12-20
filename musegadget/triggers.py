@@ -164,10 +164,11 @@ SPECS = {
     "message.inbox": {
         "description": ("The default chat message.send and notify_account land in for an account "
                         "on this device (a device setting). chat = set it, clear = back to the "
-                        "main chat, neither = show. No params at all: every account's."),
+                        "main chat, neither = show. No params at all: every account's. You may set or "
+                        "clear only your own; any account's can be shown."),
         "required": {},
         "optional": {
-            "account": {"type": "string", "description": "Whose inbox: id or shown name. Default: yours."},
+            "account": {"type": "string", "description": "Whose inbox to show: id or shown name. Default: yours. chat/clear: only your own."},
             "chat": {"type": "string", "description": "Chat session id (in that account's Muse) to land in."},
             "clear": {"type": "boolean", "description": "Forget it: messages land in the main chat."},
         },
@@ -1392,6 +1393,14 @@ def stop(params: dict, reason: str = "trigger.stop") -> dict:
         found = [t for t in found if t.state == "running"]
         if ending:
             dropped = [kept.drop(tid) for tid in kept.waiting_ids()]
+            # A kept trigger whose retry is starting right now is neither waiting
+            # nor running yet: forget every saved one, so its start sees it gone
+            # (kept._attempt) or the late check below stops it.
+            done = {d["id"] for d in dropped if d}
+            for entry in kept.load():
+                if entry.get("id") and entry["id"] not in done:
+                    kept.forget(entry["id"])
+                    forgotten.append(entry["id"])
     elif params.get("id"):
         tid = params["id"]
         found = [t for t in found if t.id == tid]
@@ -1500,6 +1509,12 @@ def message_inbox(params: dict) -> dict:
             target = notify.find_account(name)
         except notify.AccountError as exc:
             raise TriggerError(str(exc).replace("notify_account", "account")) from None
+    if (chat is not None or clear) and target != source:
+        # A chat id belongs to the Muse of the account that set it: one account
+        # must not point (or reset) another account's messages elsewhere.
+        raise TriggerError(
+            f"account {source} can only change its own inbox, not account {target}'s "
+            f"({control.label(target)}); showing it is fine (account={target} alone)")
     try:
         if chat is not None:
             config.set_inbox_chat(target, chat.strip())
