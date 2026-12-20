@@ -778,7 +778,7 @@ class MainActivity : Activity() {
         for (uri in uris) {
             val r = try {
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readNBytesCompat(65536) } ?: ByteArray(0)
-                Py.call("import_file", acct, String(bytes, Charsets.UTF_8))
+                Py.call("import_file", acct, decodeText(bytes))
             } catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
             when (r.optString("imported")) {
                 "pairing" -> gotPairing = true
@@ -791,13 +791,26 @@ class MainActivity : Activity() {
             }
         }
         val done = listOfNotNull("配对".takeIf { gotPairing }, "令牌".takeIf { gotToken }).joinToString("和")
-        toast((if (done.isNotEmpty()) "已导入$done。" else "") + problems.distinct().joinToString("；"))
+        val who = if (acct.isEmpty()) "主账号" else "账号 $acct"
+        val msg = (if (done.isNotEmpty()) "已导入$done到$who。" else "") + problems.distinct().joinToString("；")
+        // A dialog, not a toast: the result stays until it is read (and can be captured).
+        AlertDialog.Builder(this).setTitle(if (gotPairing || gotToken) "导入完成" else "导入失败")
+            .setMessage(msg.ifEmpty { "没有读到文件，没有导入" }).setPositiveButton("好", null).show()
+        android.util.Log.i("MuseGadget", "import into ${if (acct.isEmpty()) "main" else acct}: files=${uris.size} pairing=$gotPairing token=$gotToken problems=${problems.distinct()}")
         if (gotPairing || gotToken) {
             if (Prefs.wantRunning(this)) DaemonService.stop(this)
             main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
         }
         refresh()
     }
+
+    /** A file saved on Windows may be UTF-16 (PowerShell) or carry a BOM. */
+    private fun decodeText(b: ByteArray): String = when {
+        b.size >= 2 && b[0] == 0xFF.toByte() && b[1] == 0xFE.toByte() -> String(b, 2, b.size - 2, Charsets.UTF_16LE)
+        b.size >= 2 && b[0] == 0xFE.toByte() && b[1] == 0xFF.toByte() -> String(b, 2, b.size - 2, Charsets.UTF_16BE)
+        b.size >= 4 && b[1] == 0.toByte() && b[3] == 0.toByte() -> String(b, Charsets.UTF_16LE)
+        else -> String(b, Charsets.UTF_8)
+    }.trimStart('\uFEFF')
 
     private fun java.io.InputStream.readNBytesCompat(max: Int): ByteArray {
         val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(8192)

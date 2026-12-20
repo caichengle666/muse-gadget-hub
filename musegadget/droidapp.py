@@ -102,7 +102,11 @@ def save_token(account: str, token: str) -> dict:
 def import_file(account: str, text: str) -> dict:
     """Take one file copied from another device: an SDK token or a pairing.json.
     A pairing moves with its owner, so it stops working where it came from."""
-    return transfer.import_text(_account_dir(account), text)
+    result = transfer.import_text(_account_dir(account), text)
+    # Never the contents: which account, what kind, or why it was refused.
+    log.info("import into %s: %s", account or config.MAIN_ACCOUNT,
+             result.get("imported") or ("error: " + str(result.get("error"))))
+    return result
 
 
 def export_file(account: str, kind: str) -> dict:
