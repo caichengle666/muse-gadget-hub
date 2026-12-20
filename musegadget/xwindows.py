@@ -22,7 +22,7 @@ SPECS = {
     },
     "ui.window": {
         "description": (
-            "Change a window found by title substring (or id): focus (bring to "
+            "Change a window found by title substring (or exe, or id/hwnd): focus (bring to "
             "front), minimize, maximize, restore, close (asks politely, like the "
             "X button), move (x/y and/or width/height of the visible frame, "
             "desktop pixels), topmost, untopmost."
@@ -31,8 +31,13 @@ SPECS = {
             "action": {"type": "string", "description": "focus/minimize/maximize/restore/close/move/topmost/untopmost."},
         },
         "optional": {
-            "title": {"type": "string", "description": "Window title substring (case-insensitive)."},
-            "id": {"type": "integer", "description": "Exact window id, e.g. from ui.windows."},
+            "title": {"type": "string", "description": "Window title substring (case-insensitive); "
+                      "when no title contains it, the program's exe name, then an alias "
+                      "(记事本 = a text editor; 浏览器 = any browser)."},
+            "exe": {"type": "string", "description": "Program exe name (from /proc/<pid>/exe, e.g. thunar); "
+                    "with title, the window of that program whose title contains it."},
+            "hwnd": {"type": "integer", "description": "Exact window handle (the X window id), e.g. from ui.windows."},
+            "id": {"type": "integer", "description": "Exact window id, e.g. from ui.windows (same as hwnd)."},
             "x": {"type": "integer", "description": "move: new left edge."},
             "y": {"type": "integer", "description": "move: new top edge."},
             "width": {"type": "integer", "description": "move: new width."},
@@ -337,9 +342,11 @@ def _exe_stem(exe) -> str:
 
 
 def pick(items: list[dict], params: dict) -> dict:
-    """The window params name by id or title (front-most title match first)."""
-    wid, title = params.get("id"), params.get("title")
-    if wid is None and isinstance(title, str) and title.strip().isdigit():
+    """The window params name by id/hwnd, exe (and title) or title (front-most first)."""
+    wid, title, exe = params.get("id"), params.get("title"), params.get("exe")
+    if wid is None:
+        wid = params.get("hwnd")
+    if wid is None and not exe and isinstance(title, str) and title.strip().isdigit():
         wid = int(title)
     if wid is not None:
         try:
@@ -350,14 +357,24 @@ def pick(items: list[dict], params: dict) -> dict:
             if item["id"] == wid:
                 return item
         raise XError(f"no window with id {wid}")
-    if not isinstance(title, str) or not title.strip():
-        raise XError("give title or id")
-    matches = winalias.select(title, items)     # title substring, else 记事本 = Notepad
-    if not matches:                             # else the program, as on Windows (evince)
-        stem = _exe_stem(title)
+    has_title = isinstance(title, str) and bool(title.strip())
+    if exe not in (None, ""):
+        stem = _exe_stem(exe)       # as on Windows: Telegram.exe = telegram
         matches = [i for i in items if stem and _exe_stem(i.get("exe", "")) == stem]
-    if not matches:
-        raise XError(f"no window titled like {title!r}; ui.windows lists them")
+        if has_title:
+            matches = winalias.select(title, matches)
+        if not matches:
+            titled = f" titled like {title!r}" if has_title else ""
+            raise XError(f"no window of program {exe!r}{titled}; ui.windows lists them")
+    else:
+        if not has_title:
+            raise XError("give title or id (hwnd), or exe")
+        matches = winalias.select(title, items)     # title substring, else 记事本 = Notepad
+        if not matches:                             # else the program, as on Windows (evince)
+            stem = _exe_stem(title)
+            matches = [i for i in items if stem and _exe_stem(i.get("exe", "")) == stem]
+        if not matches:
+            raise XError(f"no window titled like {title!r}; ui.windows lists them")
     matches.sort(key=lambda i: (not i["foreground"], i["state"] == "minimized"))
     return matches[0]
 
@@ -473,7 +490,8 @@ def window(params: dict) -> dict:
     after = None
     if action != "close":
         after = next((w for w in windows({})["windows"] if w["id"] == item["id"]), None)
-    result = {"action": action, "id": item["id"], "title": item["title"]}
+    result = {"action": action, "id": item["id"], "hwnd": item["id"], "title": item["title"],
+              "exe": item.get("exe", "")}
     if action == "close":
         time.sleep(_SETTLE_S)
         result["closed"] = not any(w["id"] == item["id"] for w in windows({})["windows"])

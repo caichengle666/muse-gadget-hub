@@ -94,7 +94,9 @@ def test_atspi_tree_is_bounded_and_reports_more(monkeypatch):
 def test_atspi_unknown_action_is_refused(monkeypatch):
     desktop = fake_tree()
     monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
-    with pytest.raises(XError, match="click, focus, set_text"):
+    with pytest.raises(XError, match="click, invoke, focus, set_text"):
+        xatspi.act({"action": "drag", "name": "Save", "window": "Main"})
+    with pytest.raises(XError, match="does not support invoke"):
         xatspi.act({"action": "invoke", "name": "Save", "window": "Main"})
 
 

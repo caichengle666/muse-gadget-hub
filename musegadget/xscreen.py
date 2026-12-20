@@ -35,6 +35,7 @@ SPECS = {
             "inline": screen.INLINE_SPEC,
             "image_id": screen.IMAGE_ID_SPEC,
             "keep": screen.KEEP_SPEC,
+            "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},
         },
     },
 }
@@ -161,6 +162,10 @@ def capture(params: dict) -> dict:
         return image, rect, monitor, backend, ui_scale(d)
 
     image, rect, monitor, backend, ui = xsession.run(grab)
+    legend, marks_note = None, ""
+    if params.get("marks"):
+        from musegadget import marks, xatspi
+        legend, marks_note = marks.mark(image, rect, params, source=xatspi.mark_source)
     plan, pre = None, 1.0
     if grid_opts["mode"] != "off":
         try:
@@ -183,8 +188,12 @@ def capture(params: dict) -> dict:
         "source_width": rect["width"],
         "source_height": rect["height"],
     }
+    if legend is not None:
+        result["marks"] = legend
     if plan is not None:
         result["grid"] = grid.describe(plan, scale)
+    if marks_note:
+        result["note"] = marks_note
     try:
         return screen.deliver(result, jpeg, params)
     except (screen.ScreenError, OSError) as exc:
