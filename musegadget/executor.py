@@ -248,6 +248,7 @@ LINUX_DESKTOP_SPECS = dict(LINUX_SPECS)
 for _module in _X_MODULES:
     LINUX_DESKTOP_SPECS.update(_module.SPECS)
 LINUX_DESKTOP_SPECS.update(ocr.LINUX_SPECS)
+LINUX_DESKTOP_SPECS.update(imagefind.LINUX_SPECS)
 
 # An Android phone (the app embeds this daemon): no program updates (the
 # APK updates itself), no root shell.
@@ -289,8 +290,11 @@ def handlers(windows: bool, desktop: bool = False, android: bool = False) -> dic
         modules = _ANDROID_MODULES
     else:
         modules = _COMMON_MODULES + (triggers,) + (_X_MODULES + (ocr,) if desktop else ())
-    return {name: handler for module in modules
-            for name, handler in getattr(module, "OPERATIONS", {}).items()}
+    found = {name: handler for module in modules
+             for name, handler in getattr(module, "OPERATIONS", {}).items()}
+    if not windows and not android and desktop:
+        found.update(imagefind.LINUX_OPERATIONS)
+    return found
 
 # Errors a handler raises to tell Muse what went wrong (no traceback logged).
 # Listed together because modules call each other (screen -> winmgr).

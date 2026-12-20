@@ -26,7 +26,7 @@ SPECS = {
             "button, end_x, end_y, dx, dy), key/key_down/key_up (keys), type (text) or "
             "wait (ms); any step may add repeat, gap_ms, window (runs only while "
             "that window is in front) and expect (a trigger.start condition object: "
-            "pixel+color/window/image, gone, timeout_ms; checked before the step, a "
+            "pixel+color/element (AT-SPI name/role)/window/text (OCR)/image, gone, timeout_ms; checked before the step, a "
             "pointer step without x/y acts where it matched). A run that stops "
             "returns completed=false, stopped_at and error."
         ),

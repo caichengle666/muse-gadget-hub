@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 from musegadget import config, refs, screen
+from musegadget.xsession import XError
 
 TEMPLATES_DIR = "templates"
 DEFAULT_THRESHOLD = 0.85
@@ -79,6 +80,27 @@ SPECS = {
                 "Resize the template by this factor before matching (e.g. 1.5 for a template cut at "
                 "100% display scaling, searched at 150%). Default: its own size, and when that finds "
                 "nothing, 1.25/1.5/1.75/2 and 0.8/0.67/0.5 in turn; each match says its scale.")},
+        },
+    },
+}
+
+
+# Linux X11 desktop: the same command and result; X has no PrintWindow, so no
+# background, and a window is a title substring or an X window id.
+_LINUX_AREA = {
+    **{k: v for k, v in _AREA.items() if k != "background"},
+    "window": {"type": "string", "description": "Search only this window (title substring or window id); it should be in front."},
+    "x": {"type": "integer", "description": "Search area: left edge, desktop pixels (with y, width, height)."},
+}
+LINUX_SPECS = {
+    "screen.find_image": {
+        **SPECS["screen.find_image"],
+        "description": SPECS["screen.find_image"]["description"].replace("on the PC", "on the computer"),
+        "optional": {
+            **{k: v for k, v in SPECS["screen.find_image"]["optional"].items() if k != "background"},
+            **_LINUX_AREA,
+            "template": {"type": "string", "description": "A saved template's name, or an image file path on the computer."},
+            "template_rect": {"type": "object", "description": "Cut the template from the screen now: {x, y, width, height} in desktop pixels."},
         },
     },
 }
@@ -393,6 +415,33 @@ def _grab(rect: dict):
     return image
 
 
+def _grab_area(params: dict):
+    """(Pillow image, screen rect) of the search area (Windows: DXGI/GDI/PrintWindow)."""
+    try:
+        image, rect, _backend, _monitor = screen.grab_image(params)
+    except screen.ScreenError as exc:
+        raise ImageError(str(exc)) from None
+    return image, rect
+
+
+def x_grab(rect: dict):
+    """template_rect on a Linux X11 desktop."""
+    from musegadget import xwatch
+    try:
+        return xwatch.grab_picture(rect)
+    except (XError, screen.ScreenError) as exc:
+        raise ImageError(str(exc)) from None
+
+
+def x_grab_area(params: dict):
+    """The search area on a Linux X11 desktop (mss, else X GetImage)."""
+    from musegadget import xscreen
+    try:
+        return xscreen.grab_image(params)
+    except (XError, screen.ScreenError) as exc:
+        raise ImageError(str(exc)) from None
+
+
 # ---------------------------------------------------------------------------
 # The command
 # ---------------------------------------------------------------------------
@@ -437,20 +486,19 @@ def scale_param(value) -> float | None:
     return number
 
 
-def find_image(params: dict) -> dict:
+def find_image(params: dict, grab=None, grab_area=None, area_keys=None) -> dict:
+    """The command; ``grab`` cuts template_rect and ``grab_area`` reads the search
+    area (default: Windows' screen module; Linux passes the X11 ones)."""
     if params.get("list"):
         return {"templates": saved_templates()}
     threshold = threshold_param(params.get("threshold"))
     limit = max(1, min(int(params.get("max_matches") or DEFAULT_MATCHES), MAX_MATCHES))
-    template, label, saved = template_from(params)
+    template, label, saved = template_from(params, grab)
     tmpl = gray(template)
     check_template(tmpl)
-    area_params = {k: params[k] for k in _AREA if params.get(k) is not None}
+    area_params = {k: params[k] for k in (area_keys or _AREA) if params.get(k) is not None}
     started = time.perf_counter()
-    try:
-        image, rect, _backend, _monitor = screen.grab_image(area_params)
-    except screen.ScreenError as exc:
-        raise ImageError(str(exc)) from None
+    image, rect = (grab_area or _grab_area)(area_params)
     capture_ms = int((time.perf_counter() - started) * 1000)
     h, w = tmpl.shape
     scale = scale_param(params.get("scale"))
@@ -467,4 +515,10 @@ def find_image(params: dict) -> dict:
     return result
 
 
+def find_image_x(params: dict) -> dict:
+    """screen.find_image on a Linux X11 desktop: same search, same result."""
+    return find_image(params, grab=x_grab, grab_area=x_grab_area, area_keys=_LINUX_AREA)
+
+
 OPERATIONS = {"screen.find_image": find_image}
+LINUX_OPERATIONS = {"screen.find_image": find_image_x}

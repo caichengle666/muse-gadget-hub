@@ -184,17 +184,19 @@ SPECS = {
 }
 
 
-_LINUX_ONLY_ON_WINDOWS = ("name", "automation_id", "control_type", "inside_class",
-                          "zoom", "rotate", "vertical")
-_LINUX_WHEN = "pixel/change/window/image/process/file/clipboard/foreground/shown"
+# UI Automation criteria AT-SPI has no counterpart for (class_name stays: on
+# Linux it filters foreground/shown by window class).
+_LINUX_ONLY_ON_WINDOWS = ("automation_id", "inside_class")
+_LINUX_WHEN = "pixel/change/element/window/text/image/process/file/clipboard/foreground/shown"
 LINUX_SPECS = {
     "trigger.start": {
         **SPECS["trigger.start"],
         "description": (
             "Watch this computer and react the moment a condition holds (ms "
             "reactions, no round trip). when = pixel (x, y, color; no color = any "
-            "change), change (area x/y/width/height or window), window (window), "
-            "image (a template picture in an area); events: process (name starts; "
+            "change), change (area x/y/width/height or window), element (AT-SPI "
+            "name/role, as ui.find), window (window), text (OCR text in an area), "
+            "image (a template picture, as for screen.find_image, in an area); events: process (name starts; "
             "gone = ends), file (path changes), clipboard (changes), foreground / "
             "shown (a window comes to front / appears). Screen and window "
             "conditions and steps need the X11 desktop; process and file work "
@@ -207,12 +209,14 @@ LINUX_SPECS = {
         "optional": {
             **{k: v for k, v in SPECS["trigger.start"]["optional"].items()
                if k not in _LINUX_ONLY_ON_WINDOWS},
-            "window": {"type": "string", "description": "Title substring or window id: the window to wait for, or whose area to watch; foreground/shown: only this window."},
+            "window": {"type": "string", "description": "Title substring or window id: the window to wait for, or whose area to watch; element: the window to search (title, program name or alias; default the one in front); foreground/shown: only this window."},
             "exe": {"type": "string", "description": "process: program name (substring or wildcard); foreground/shown: only windows of this program."},
             "class_name": {"type": "string", "description": "foreground/shown: window class substring."},
-            "text": {"type": "string", "description": "clipboard: what the new content must contain."},
-            "gone": {"type": "boolean", "description": "Fire on the opposite: color not matching, window/image gone, process ended."},
-            "interval_ms": {"type": "integer", "description": "Time between checks. Default 5 pixel, 30 change, 100 window/image/clipboard/foreground/shown, 200 file, 250 process."},
+            "name": {"type": "string", "description": "element: name substring (AT-SPI)."},
+            "exact": {"type": "boolean", "description": "element: the whole name must match."},
+            "control_type": {"type": "string", "description": "element: AT-SPI role substring, e.g. push button (same as role)."},
+            "role": {"type": "string", "description": "element: AT-SPI role substring, e.g. push button, text."},
+            "gone": {"type": "boolean", "description": "Fire on the opposite: color not matching, element/window/text/image gone, process ended."},
             "keep": {"type": "boolean", "description": "No time limit (duration_ms ignored); saved on the computer and started again with the daemon and after a reboot until trigger.stop or max_fires. Retried every 30 s to 10 min while it cannot start."},
         },
     },
@@ -298,12 +302,6 @@ def _area_reader(left: int, top: int, width: int, height: int):
         return pixels.AreaReader(left, top, width, height)
     from musegadget import xwatch
     return xwatch.AreaReader(left, top, width, height)
-
-
-def _windows_only(when: str) -> None:
-    if not host.WINDOWS:
-        raise TriggerError(f"{when} needs Windows ({'UI Automation' if when == 'element' else 'Windows OCR'}); "
-                           "on Linux use pixel, change, image or window")
 
 
 def center(rect: dict) -> tuple[int, int]:
@@ -432,8 +430,9 @@ class Element:
     rebases = False
 
     def __init__(self, params: dict, find=None) -> None:
-        if find is None:
-            _windows_only("element")
+        if not host.WINDOWS:
+            self._init_linux(params, find)
+            return
         keys = ("name", "automation_id", "control_type", "class_name")
         self.criteria = {k: params[k] for k in keys + ("window", "inside_class") if params.get(k)}
         if not any(k in self.criteria for k in keys):
@@ -453,15 +452,67 @@ class Element:
             raise
         return uia.serialize_element(found[0][1]) if found else None
 
+    def _init_linux(self, params: dict, find) -> None:
+        """Linux X11 desktop: an AT-SPI element by name and role (as ui.find)."""
+        windows_only = [k for k in LINUX_ELEMENT_UNSUPPORTED if params.get(k)]
+        if windows_only:
+            raise TriggerError(f"element {', '.join(windows_only)} needs Windows (UI Automation); "
+                               "on Linux use name, role/control_type and window")
+        role = params.get("role") or params.get("control_type")
+        self.criteria = {k: v for k, v in (("name", params.get("name")), ("role", role),
+                                           ("window", params.get("window"))) if v}
+        if params.get("exact"):
+            self.criteria["exact"] = True
+        if not any(k in self.criteria for k in ("name", "role")):
+            raise TriggerError("element needs name and/or role (control_type)")
+        self.gone = bool(params.get("gone"))
+        if find is None:
+            from musegadget import xatspi
+            state = xatspi.availability()
+            if not state.get("available"):
+                raise TriggerError(f"element needs AT-SPI: {state.get('reason')}")
+            find = AtspiFinder(self.criteria)
+        self.find = find
+
     def check(self):
         element = self.find()
         if element is None:
             return self.gone, None, {}
-        point = (element["center"]["x"], element["center"]["y"])
+        point = None if element.get("center") is None else (element["center"]["x"], element["center"]["y"])
         return not self.gone, point, {"name": element["name"], "control_type": element["control_type"]}
 
     def summary(self) -> dict:
         return dict(self.criteria)
+
+
+# Element criteria UI Automation has and AT-SPI does not.
+LINUX_ELEMENT_UNSUPPORTED = ("automation_id", "class_name", "inside_class")
+
+
+class AtspiFinder:
+    """The first visible AT-SPI element matching the criteria (name substring or
+    exact, role substring, in window or the foreground window), in the shape
+    Element.check reads; None when there is none or its window is not open."""
+
+    def __init__(self, criteria: dict) -> None:
+        self.params = dict(criteria)
+
+    def __call__(self):
+        from musegadget import xatspi
+        with xatspi._LOCK:          # pyatspi is not thread-safe; held per check only
+            try:
+                _pyatspi, found, _more = xatspi._matches(self.params, 1)
+            except XError as exc:
+                if self.params.get("window") and "no AT-SPI window" in str(exc):
+                    return None     # its window is not open (yet / any more)
+                raise
+        if not found:
+            return None
+        props = found[0][2]
+        rect = props.get("rect") or {}
+        center = props.get("center") if rect.get("width") and rect.get("height") else None
+        return {"name": props.get("name", ""), "control_type": props.get("role", ""),
+                "center": center}
 
 
 class Window:
@@ -495,8 +546,9 @@ class Text:
     rebases = False
 
     def __init__(self, params: dict, read=None, find_window=None) -> None:
-        if read is None:
-            _windows_only("text")
+        if read is None and not host.WINDOWS and not _x_desktop():
+            raise TriggerError("text needs the X11 desktop (OCR of the screen), and this "
+                               "computer has none")
         needle = params.get("text")
         if not isinstance(needle, str) or not needle.strip():
             raise TriggerError("text needs text (what OCR must find)")
