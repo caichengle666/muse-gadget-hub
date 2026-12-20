@@ -564,8 +564,13 @@ IN_PROGRESS = "an update is already in progress"
 
 
 def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic,
-           auto: bool = False) -> dict:
-    """device.update; ``auto`` when the auto-update loop calls it (recorded in the state)."""
+           auto: bool = False, wait_idle=None) -> dict:
+    """device.update; ``auto`` when the auto-update loop calls it (recorded in the state).
+
+    Auto: once the release is downloaded and checked, ``wait_idle`` (default
+    wait_until_idle) waits for no command in flight and the input free before a
+    file is replaced; a device still busy raises Busy, with nothing changed. The
+    helper is then started at once (a failure restores the files and raises)."""
     deadline = clock() + UPDATE_DEADLINE_S
     current = __version__
     release = fetch_release(params.get("version") or None, get)
@@ -591,7 +596,8 @@ def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic,
         if not _take_lock_file():
             return busy
         try:
-            return _update(out, release, current, get, run, restart, deadline, clock, auto)
+            return _update(out, release, current, get, run, restart, deadline, clock, auto,
+                           wait_idle)
         finally:
             _drop_lock_file()
     finally:
@@ -607,7 +613,7 @@ def _time_left(deadline: float, clock, want: float) -> float:
 
 
 def _update(out: dict, release: dict, current: str, get, run, restart,
-            deadline: float, clock, auto: bool = False) -> dict:
+            deadline: float, clock, auto: bool = False, wait_idle=None) -> dict:
     earlier_state = read_state()
     if _restart_in_progress(earlier_state):
         raise UpdateError("an update is already restarting")
@@ -631,7 +637,12 @@ def _update(out: dict, release: dict, current: str, get, run, restart,
     deps = deps_changed(staging, program)
     smoke_test(staging, run, missing_ok=deps,
                timeout=_time_left(deadline, clock, SMOKE_TIMEOUT_S))
-    _time_left(deadline, clock, 0)
+    if auto:
+        # A command may have started during the download: the restart would cut it off.
+        # No command timeout to keep to here, so no deadline check after the wait.
+        (wait_idle or wait_until_idle)()
+    else:
+        _time_left(deadline, clock, 0)
     helper = work / "update_helper.py"
     shutil.copy2(Path(__file__).with_name("update_helper.py"), helper)   # the working version
     backup = work / "backup"
@@ -650,7 +661,7 @@ def _update(out: dict, release: dict, current: str, get, run, restart,
     if earlier:
         state["previous_rollback"] = earlier      # a retry that works still shows why the last one failed
     _write_state(state)
-    (restart or schedule_restart)(helper)
+    (restart or (restart_now if auto else schedule_restart))(helper)
     log.info("update %s -> %s applied; restarting", current, version)
     result = {**out, "updated": True, "to": version, "dependencies_changed": deps,
               "restarting_in_s": RESTART_DELAY_S}
@@ -661,32 +672,107 @@ def _update(out: dict, release: dict, current: str, get, run, restart,
     return result
 
 
+class Busy(UpdateError):
+    """The device did not become idle in time; nothing was changed."""
+
+
+RESTART_QUIET_S = 30.0          # auto: no command for this long before files are replaced
+RESTART_WAIT_S = 600.0          # auto: how long to wait for that
+IDLE_POLL_S = 5.0
+
+
+def wait_until_idle(busy=None, clock=time.monotonic, sleep=time.sleep,
+                    seconds: float = RESTART_WAIT_S) -> None:
+    """Auto-update: wait until no command is in flight, none ran in the last
+    RESTART_QUIET_S and the input is free; Busy after ``seconds``. The update
+    itself is not a command (the loop calls update() directly), so it never
+    counts as busy for itself."""
+    if busy is None:
+        from musegadget import activity
+        busy = lambda: activity.busy(RESTART_QUIET_S)    # noqa: E731
+    end = clock() + seconds
+    while True:
+        why = busy()
+        if not why:
+            return
+        if clock() >= end:
+            raise Busy(f"still busy after {seconds / 60:.0f} min ({why}); nothing was changed")
+        sleep(IDLE_POLL_S)
+
+
+def start_helper(helper: Path) -> None:
+    """Start the update helper on its own; OSError when it cannot be started."""
+    args = [windowless_python(), str(helper), str(state_path())]
+    flags = 0x00000008 | 0x00000200 | 0x08000000 if os.name == "nt" else 0
+    # Break out of the autostart task's job so restarting the task cannot kill
+    # the helper; a job that forbids it refuses, then start it inside.
+    for extra in ((0x01000000, 0) if os.name == "nt" else (0,)):
+        try:
+            subprocess.Popen(args, cwd=str(helper.parent), creationflags=flags | extra,
+                             start_new_session=os.name != "nt", close_fds=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except OSError:
+            if not extra:
+                raise
+
+
+def helper_failed(exc: Exception) -> str:
+    """The helper could not be started: put the old files back (this process keeps
+    running them) and record the update as failed instead of leaving it pending."""
+    state = read_state()
+    problems = update_helper.restore(state) if state.get("state") == "pending" else []
+    reason = (f"could not start the update helper: {getattr(exc, 'strerror', None) or exc} "
+              f"({restore_outcome(problems)})")
+    failed = {**state, "state": "failed", "reason": reason, "reported": True}
+    if problems:
+        failed["restore_problems"] = problems[:20]
+    try:
+        _write_state(failed)
+    except OSError:
+        log.exception("could not record the failed update")
+    return reason
+
+
+def _exit_process() -> None:
+    try:
+        from musegadget import triggers
+        triggers.stop_all()
+    finally:
+        logging.shutdown()
+        os._exit(0)
+
+
+def _exit_soon() -> None:
+    timer = threading.Timer(RESTART_DELAY_S, _exit_process)
+    timer.daemon = True
+    timer.start()
+
+
 def schedule_restart(helper: Path) -> None:
     """After the reply has gone out: start the helper, then end this process."""
     def go():
-        args = [windowless_python(), str(helper), str(state_path())]
-        flags = 0x00000008 | 0x00000200 | 0x08000000 if os.name == "nt" else 0
-        # Break out of the autostart task's job so restarting the task cannot kill
-        # the helper; a job that forbids it refuses, then start it inside.
-        for extra in ((0x01000000, 0) if os.name == "nt" else (0,)):
-            try:
-                subprocess.Popen(args, cwd=str(helper.parent), creationflags=flags | extra,
-                                 start_new_session=os.name != "nt", close_fds=True, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                break
-            except OSError:
-                if not extra:
-                    log.exception("could not start the update helper")
-                    return      # keep running the new files only after a manual restart
         try:
-            from musegadget import triggers
-            triggers.stop_all()
-        finally:
-            logging.shutdown()
-            os._exit(0)
+            start_helper(helper)
+        except OSError as exc:
+            log.exception("could not start the update helper")
+            helper_failed(exc)          # the old files are back; keep running
+            return
+        _exit_process()
     timer = threading.Timer(RESTART_DELAY_S, go)
     timer.daemon = True
     timer.start()
+
+
+def restart_now(helper: Path) -> None:
+    """Auto-update (no reply to wait for): start the helper now, so a failure is
+    seen by the caller (UpdateError, files restored); then end this process."""
+    try:
+        start_helper(helper)
+    except OSError as exc:
+        log.exception("could not start the update helper")
+        raise UpdateError(helper_failed(exc)) from None
+    _exit_soon()
 
 
 # ---------------------------------------------------------------------------

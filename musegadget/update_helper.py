@@ -25,8 +25,9 @@ Coming up means a NEW daemon wrote ``started_pid`` (not the old pid, and alive).
 The autostart task showing Running is not enough: children the old daemon
 left behind (a browser it started) keep the task Running, and with
 MultipleInstances IgnoreNew Task Scheduler then ignores /Run. Such
-leftovers are ended (never this helper or what it started) and the daemon
-is started again. A task Running with nothing of the old daemon left counts
+leftovers are ended (never this helper or what it started; for an automatic
+update only Python processes, so a browser the owner uses stays open) and the
+daemon is started again. A task Running with nothing of the old daemon left counts
 as the new daemon starting only when /Run changed its LastRunTime; otherwise
 the instance is not ours (often this helper itself, when it could not break
 out of the task's job) and the daemon is started directly. The task is never
@@ -305,12 +306,51 @@ def _terminate(pid: int) -> None:
         pass
 
 
+_spare_others = False    # auto update: only the daemon's own Python processes are ended
+
+
+def process_exe(pid: int) -> str:
+    """The executable of ``pid``; "" when it cannot be told."""
+    try:
+        import psutil
+        return psutil.Process(pid).exe() or ""
+    except Exception:
+        pass
+    if os.name != "nt":
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return ""
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                              f"(Get-Process -Id {int(pid)}).Path"],
+                             capture_output=True, text=True, timeout=30, errors="replace",
+                             creationflags=0x08000000).stdout.strip()
+        return out.splitlines()[-1].strip() if out else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def daemon_process(pid: int) -> bool:
+    """A Python process (python.exe, pythonw.exe, python3...): the daemon or a helper
+    process of its own. One whose executable cannot be told counts as one."""
+    exe = process_exe(pid)
+    if not exe:
+        return True
+    return exe.replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("python")
+
+
 def kill(pid: int) -> list:
     """End ``pid`` and the processes it started, never this helper or its own children.
+    For an automatic update (nobody asked for it) only Python processes under
+    ``pid`` go: a browser or another program the daemon started for the owner
+    stays open (the daemon is then started directly if the task stays Running).
     The killed pids."""
     if not pid:
         return []
     victims = tree(pid)
+    if _spare_others:
+        victims = [v for v in victims if v == pid or daemon_process(v)]
     for victim in victims[:1] + victims[:0:-1]:     # the parent first, then deepest first
         _terminate(victim)
     return victims
@@ -972,9 +1012,10 @@ def failure(state: dict, kind: str, reason: str) -> dict:
 
 
 def roll_back(state_file: Path, reason: str, kind: str = "", sleep=time.sleep) -> str:
-    global _state_file
+    global _state_file, _spare_others
     _state_file = state_file
     state = read(state_file)
+    _spare_others = bool(state.get("auto"))
     if state.get("state") == "confirmed":
         return "confirmed"
     details = failure(state, kind or "failed", reason)      # before the old version logs again
@@ -1045,8 +1086,9 @@ def run(state_file: Path, sleep=time.sleep) -> str:
     state = read(state_file)
     if not state:
         return "no state"
-    global _state_file
+    global _state_file, _spare_others
     _state_file = state_file
+    _spare_others = bool(state.get("auto"))
     if not wait_gone(int(state.get("old_pid") or 0), EXIT_WAIT_S, sleep):
         kill(int(state["old_pid"]))
     if state.get("state") == "applying":      # files were being replaced when it stopped

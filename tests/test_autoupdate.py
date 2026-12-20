@@ -40,14 +40,14 @@ def release(tag):
 
 
 def make_loop(clock, *, tag="v0.2.10", version="0.2.10rc2", busy=lambda: "", installs=None,
-              fetch=None, result=None, rng=lambda a, b: 0.0, is_enabled=lambda: True):
+              fetch=None, result=None, rng=lambda a, b: 0.0, is_enabled=lambda: True, **kw):
     installs = [] if installs is None else installs
 
     def install():
         installs.append(clock())
         return result if result is not None else {"updated": True, "to": updater.plain_version(tag)}
     return autoupdate.Loop(clock=clock, rng=rng, fetch=fetch or (lambda: release(tag)),
-                           install=install, busy=busy, version=version, is_enabled=is_enabled)
+                           install=install, busy=busy, version=version, is_enabled=is_enabled, **kw)
 
 
 # --- versions ------------------------------------------------------------------

@@ -15,6 +15,15 @@ the next regular check.
 
 Installing goes through updater.update(auto=True): the same lock, helper,
 rollback and chat message as device.update, with ``auto`` in the update state.
+Once the release is downloaded the update waits (up to 10 minutes) for no
+command in flight and the input free before it replaces a file and restarts.
+The owner's guard (guard.json) is asked about device.update with
+``{"auto": true}`` first; a refusal skips the install (off_by "guard").
+
+A release that was rolled back is not installed again: its tag is kept in
+auto_update.json and skipped until a newer release appears, or retried after
+24 h, then 48 h, 96 h ... A manual device.update to an older version pauses
+auto-update until a release newer than the version left appears.
 
 Off with MUSEGADGET_AUTO_UPDATE=0, or device.auto_update {enabled: false}
 (saved as auto_update.json in the state dir). On by default.
@@ -43,6 +52,7 @@ BACKOFF_START_S = 3600.0
 BACKOFF_MAX_S = 24 * 3600.0
 BUSY_RETRY_S = 600.0
 BUSY_MAX_S = 24 * 3600.0
+FAILED_RETRY_S = 24 * 3600.0    # a rolled-back release: retried after 24 h, 48 h, 96 h ...
 QUIET_S = activity.QUIET_S
 WAIT_SLICE_S = 60.0             # the loop wakes at least this often (clock jumps, stop, poke)
 
@@ -65,16 +75,54 @@ def env_off() -> bool:
     return os.environ.get(ENV, "").strip().lower() in ("0", "false", "no", "off")
 
 
-def setting_on() -> bool:
+def settings() -> dict:
     try:
-        data = config.load_json(SETTINGS_FILE) or {}
+        return config.load_json(SETTINGS_FILE) or {}
     except OSError:
-        data = {}
-    return data.get("enabled", True) is not False
+        return {}
+
+
+def save_settings(**changes) -> dict:
+    """Merge ``changes`` into auto_update.json (None removes a key)."""
+    data = settings()
+    for key, value in changes.items():
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
+    config.save_json(SETTINGS_FILE, data)
+    return data
+
+
+def setting_on() -> bool:
+    return settings().get("enabled", True) is not False
+
+
+def guard_refusal() -> str:
+    """What the owner's guard (and account control) say about device.update
+    {"auto": true}, exactly as the executor would check it; empty when allowed."""
+    from types import SimpleNamespace
+    from musegadget import control, guard
+    from musegadget.executor import Executor
+    refused = control.check("device.update")
+    if refused:
+        return refused
+    owner = guard.load(config.state_dir())
+    if owner is None:
+        return ""
+    checker = SimpleNamespace(guard=owner, home=os.path.expanduser("~"))
+    return Executor.check_guard(checker, "device.update", {"auto": True})
 
 
 def enabled() -> bool:
     return not env_off() and setting_on()
+
+
+def retry_at(entry: dict) -> float:
+    """When a rolled-back release may be tried again: 24 h after the rollback,
+    doubling with each further rollback of it."""
+    count = max(1, int(entry.get("count") or 1))
+    return float(entry.get("at") or 0) + min(FAILED_RETRY_S * 2 ** (count - 1), 365 * 86400.0)
 
 
 def _iso(when: float | None) -> str | None:
@@ -87,14 +135,18 @@ class Loop:
     """The schedule. ``tick`` does one step and says how long until the next."""
 
     def __init__(self, *, clock=time.time, rng=random.uniform, fetch=None, install=None,
-                 busy=None, version: str = __version__, is_enabled=enabled) -> None:
+                 busy=None, version: str = __version__, is_enabled=enabled,
+                 guard=None, update_state=None) -> None:
         self.clock = clock
         self.rng = rng
         self.fetch = fetch or (lambda: updater.fetch_release(None))
         self.install = install or (lambda: updater.update({}, auto=True))
         self.busy = busy or (lambda: activity.busy(QUIET_S))
+        self.guard = guard or guard_refusal
+        self.update_state = update_state or updater.read_state
         self.version = version
         self.is_enabled = is_enabled
+        self.guard_refused: str | None = None
         self.failures = 0
         self.waiting: str | None = None     # a newer release waiting for idle
         self.busy_since: float | None = None
@@ -118,18 +170,24 @@ class Loop:
     # --- one step -----------------------------------------------------------
     def tick(self) -> float | None:
         """Check or try to install; seconds until the next step, None when done."""
+        # The check and the install (minutes) run without the lock: status() and
+        # poke() only wait for the schedule fields.
+        delay = self._tick()
+        now = self.clock()
         with self._lock:
-            delay = self._tick()
-            now = self.clock()
             self.due = None if delay is None else now + delay
             self.status["next_check"] = self.due
-            return delay
+        return delay
+
+    def _set(self, **fields) -> None:
+        with self._lock:
+            self.status.update(fields)
 
     def _fail(self, what: str, exc: Exception) -> float:
         self.failures += 1
         self.waiting = self.busy_since = None
         message = str(exc) or type(exc).__name__
-        self.status.update(last_result="error", last_error=f"{what}: {message}")
+        self._set(last_result="error", last_error=f"{what}: {message}")
         delay = self.backoff()
         log.warning("auto-update %s failed (%s); next try in %.0f min", what, message, delay / 60)
         return delay
@@ -137,11 +195,11 @@ class Loop:
     def _tick(self) -> float | None:
         if not self.is_enabled():
             self.waiting = self.busy_since = None
-            self.status["last_result"] = "off"
+            self._set(last_result="off")
             return self.interval()
         if self.waiting is None:
             now = self.clock()
-            self.status["last_check"] = now
+            self._set(last_check=now)
             try:
                 release = self.fetch()
                 tag = release["tag"]
@@ -155,45 +213,142 @@ class Loop:
             except Exception as exc:
                 return self._fail("check", exc)
             self.failures = 0
-            self.status.update(last_result=result, last_error=None)
+            try:
+                kept = self.sync(now)       # rollbacks and manual downgrades; drops what is reached
+            except Exception:
+                log.exception("auto-update: could not read the last update")
+                kept = settings()
+            held = self.held_back(latest, now, kept) if newer else ""
+            if held:
+                self._set(last_result=f"{latest} not installed: {held}", last_error=None)
+                log.info("auto-update: %s not installed: %s", latest, held)
+                return self.interval()
+            self._set(last_result=result, last_error=None)
             if not newer:
+                self.guard_refused = None
                 return self.interval()
             log.info("auto-update: %s available (running %s)", latest, self.version)
             self.waiting, self.busy_since = latest, now
         return self._try_install()
+
+    # --- releases held back -------------------------------------------------
+    def sync(self, now: float | None = None) -> dict:
+        """Bring auto_update.json up to date with update.json: a rollback adds its
+        release to ``failed``; a manual update to an older version (running now)
+        sets ``hold``. Entries the running version has reached are dropped."""
+        now = self.clock() if now is None else now
+        try:
+            state = self.update_state() or {}
+        except Exception:
+            state = {}
+        data = settings()
+        failed = dict(data.get("failed") or {})
+        hold = data.get("hold")
+        mine = updater.version_tuple(self.version)
+        changed = False
+        rollback = updater.last_rollback(state)
+        to = rollback.get("to")
+        if to and self._newer(to, mine):
+            key = updater.plain_version(to)
+            entry = failed.get(key) or {}
+            stamp = str(rollback.get("at") or state.get("at") or "")
+            if entry.get("rollback_at") != stamp:
+                failed[key] = {"count": int(entry.get("count") or 0) + 1, "at": now,
+                               "rollback_at": stamp,
+                               "reason": str(rollback.get("reason") or "")[:300]}
+                changed = True
+        if (state.get("state") in ("pending", "confirmed") and not state.get("auto")
+                and state.get("to") and state.get("from")
+                and updater.version_tuple(state["to"]) == mine
+                and self._newer(state["from"], mine)):
+            left = updater.plain_version(state["from"])
+            if not hold or self._newer(left, updater.version_tuple(hold.get("above") or "0")):
+                hold = {"above": left, "to": self.version, "at": state.get("at")}
+                changed = True
+        for key in [k for k in failed if not self._newer(k, mine)]:
+            failed.pop(key)
+            changed = True
+        if hold and not self._newer(hold.get("above") or "0", mine):
+            hold = None
+            changed = True
+        if changed:
+            try:
+                data = save_settings(failed=failed or None, hold=hold)
+            except OSError:
+                log.exception("auto-update: could not save auto_update.json")
+                data = {**data, "failed": failed, "hold": hold}
+        return data
+
+    @staticmethod
+    def _newer(version, than: tuple) -> bool:
+        try:
+            return updater.version_tuple(version) > than
+        except updater.UpdateError:
+            return False
+
+    def held_back(self, latest: str, now: float, data: dict | None = None) -> str:
+        """Why ``latest`` (newer than this version) is not installed now; empty when it may be."""
+        data = self.sync(now) if data is None else data
+        hold = data.get("hold")
+        if hold and not self._newer(latest, updater.version_tuple(hold.get("above") or "0")):
+            return (f"paused after the manual change to {hold.get('to')} until a release "
+                    f"newer than {hold.get('above')} appears")
+        entry = (data.get("failed") or {}).get(latest)
+        if entry:
+            retry = retry_at(entry)
+            if now < retry:
+                return (f"it was rolled back on this device; skipped until a newer release, "
+                        f"or retried after {_iso(retry)}")
+        return ""
 
     def _try_install(self) -> float | None:
         now = self.clock()
         why = self.busy()
         if why:
             if now - (self.busy_since or now) >= BUSY_MAX_S:
-                self.status["last_result"] = (f"{self.waiting} not installed: busy for "
-                                              f"{BUSY_MAX_S / 3600:.0f} h; trying at the next check")
+                self._set(last_result=(f"{self.waiting} not installed: busy for "
+                                       f"{BUSY_MAX_S / 3600:.0f} h; trying at the next check"))
                 self.waiting = self.busy_since = None
                 return self.interval()
-            self.status["last_result"] = f"{self.waiting} waiting for idle ({why})"
+            self._set(last_result=f"{self.waiting} waiting for idle ({why})")
             return BUSY_RETRY_S
         try:
+            refused = self.guard()
+        except Exception as exc:
+            refused = f"refused: the guard check failed ({type(exc).__name__}: {exc})"
+        self.guard_refused = refused or None
+        if refused:
+            self._set(last_result=f"{self.waiting} not installed: {refused}", last_error=None)
+            log.info("auto-update: %s not installed: %s", self.waiting, refused)
+            self.waiting = self.busy_since = None
+            return self.interval()
+        try:
             result = self.install()
+        except updater.Busy as exc:
+            self._set(last_result=f"{self.waiting} waiting for idle ({exc})")
+            return BUSY_RETRY_S
         except Exception as exc:
             return self._fail("install", exc)
         if result.get("updated"):
             self.failures = 0
             self.done = True
-            self.status.update(last_result=f"installing {result.get('to')}; restarting",
-                               last_error=None)
+            self._set(last_result=f"installing {result.get('to')}; restarting", last_error=None)
             log.info("auto-update: installing %s", result.get("to"))
             return None
         if result.get("in_progress"):
-            self.status["last_result"] = f"{self.waiting} waiting: {result.get('note')}"
+            self._set(last_result=f"{self.waiting} waiting: {result.get('note')}")
             return BUSY_RETRY_S
         self.failures = 0
-        self.status.update(last_result=result.get("note") or "not installed", last_error=None)
+        self._set(last_result=result.get("note") or "not installed", last_error=None)
         self.waiting = self.busy_since = None
         return self.interval()
 
     # --- the thread ---------------------------------------------------------
     def start_schedule(self) -> None:
+        try:
+            self.sync()         # a rollback or manual downgrade shows in status() at once
+        except Exception:
+            log.exception("auto-update: could not read the last update")
         with self._lock:
             self.due = self.clock() + self.first_delay()
             self.status["next_check"] = self.due
@@ -232,9 +387,12 @@ class Loop:
     def snapshot(self) -> dict:
         with self._lock:
             status = dict(self.status)
-        return {"last_check": _iso(status["last_check"]), "next_check": _iso(status["next_check"]),
-                "last_result": status["last_result"], "last_error": status["last_error"],
-                "failures": self.failures}
+        out = {"last_check": _iso(status["last_check"]), "next_check": _iso(status["next_check"]),
+               "last_result": status["last_result"], "last_error": status["last_error"],
+               "failures": self.failures}
+        if self.guard_refused:
+            out["guard_refused"] = self.guard_refused
+        return out
 
 
 # --- the daemon's one loop ----------------------------------------------------
@@ -295,6 +453,17 @@ def status() -> dict:
         out["off_by"] = f"{ENV}=0"
     elif not setting_on():
         out["off_by"] = "device.auto_update"
+    elif _loop is not None and _loop.guard_refused:
+        out["off_by"] = "guard"
+    data = settings()
+    if data.get("hold"):
+        hold = data["hold"]
+        out["paused"] = (f"after the manual change to {hold.get('to')}: until a release newer "
+                         f"than {hold.get('above')} appears")
+    if data.get("failed"):
+        out["skipped"] = {tag: {"rolled_back": entry.get("count"), "reason": entry.get("reason"),
+                                "retry_after": _iso(retry_at(entry))}
+                          for tag, entry in data["failed"].items()}
     out["running"] = running()
     if _loop is not None:
         out.update(_loop.snapshot())
@@ -317,7 +486,7 @@ def run_auto_update(params: dict) -> dict:
     if params.get("enabled") is not None:
         on = _flag(params["enabled"])
         was = setting_on()
-        config.save_json(SETTINGS_FILE, {"enabled": on})
+        save_settings(enabled=on)
         if on and not was and _loop is not None:
             _loop.poke()            # check soon instead of at the old schedule
         log.info("automatic updates turned %s", "on" if on else "off")
