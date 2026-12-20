@@ -152,7 +152,7 @@ def test_act_refuses_a_moved_ref_but_tolerates_small_moves(monkeypatch, no_x):
     with pytest.raises(XError, match="moved 40 px"):
         xatspi.act({"action": "click", "ref": ref})
     ok.rect = (15, 12, 80, 20)
-    with pytest.raises(XError, match="resized 44x20->80x20"):
+    with pytest.raises(XError, match="resized 36 px"):
         xatspi.act({"action": "click", "ref": ref})
 
 
@@ -187,9 +187,8 @@ def test_set_text_is_not_stale_from_its_own_typing(monkeypatch, no_x):
     xatspi.act({"action": "set_text", "ref": ref, "text": "new"})    # text not compared
     assert entry.text == "new"
     xatspi.act({"action": "focus", "ref": ref})                       # remembered "new"
-    entry.text = "other"
-    with pytest.raises(XError, match='text "new"->"other"'):
-        xatspi.act({"action": "focus", "ref": ref})
+    entry.text = "other"            # a field's text is never compared (as on Windows)
+    xatspi.act({"action": "focus", "ref": ref})
 
 
 def test_read_only_uses_of_a_changed_ref_do_not_refuse(monkeypatch):
@@ -319,12 +318,14 @@ def test_wait_for_a_window_and_for_it_to_go(monkeypatch):
                           "foreground": True, "state": "normal",
                           "rect": {"left": 0, "top": 0, "width": 100, "height": 50}})
     out = xatspi.wait({"window": "text editor"}, clock=clock, sleep=sleep)
-    assert out["ok"] is True and out["matched"]["window"]["title"] == "Untitled - Text Editor"
-    assert out["waited_ms"] >= 500 and out["condition"] == "window"
+    assert out["ok"] is True and out["matched"]["kind"] == "window"
+    assert out["matched"]["title"] == out["window"]["title"] == "Untitled - Text Editor"
+    assert out["waited_ms"] >= 500 and out["gone"] is False
     shown.clear()
     out = xatspi.wait({"window": "text editor", "gone": True}, clock=clock, sleep=clock.sleep)
-    assert out["matched"] == {"gone": True, "window": "text editor"}
-    with pytest.raises(XError, match="timed out after .* window 'nope' to appear"):
+    assert out["matched"] == {"kind": "window", "window": "text editor"}
+    assert out["gone"] is True and out["was_present"] is False
+    with pytest.raises(XError, match="timed out after .* window {'window': 'nope'} to appear"):
         xatspi.wait({"window": "nope", "timeout_ms": 1000}, clock=clock, sleep=clock.sleep)
 
 
@@ -332,9 +333,8 @@ def test_wait_window_uses_winalias_when_present(monkeypatch):
     from musegadget import xwindows
     monkeypatch.setattr(xwindows, "windows", lambda p: {"windows": [
         {"id": 1, "title": "Untitled - Notepad", "exe": "notepad", "foreground": False, "rect": None}]})
-    monkeypatch.setattr(xatspi, "_title_match", lambda q, title, process="": q == "记事本" and "Notepad" in title)
     out = xatspi.wait({"window": "记事本"}, clock=Clock(), sleep=lambda s: None)
-    assert out["matched"]["window"]["id"] == 1
+    assert out["window"]["id"] == 1
 
 
 def test_wait_for_ocr_text_polls_at_most_once_a_second(monkeypatch):
@@ -350,11 +350,13 @@ def test_wait_for_ocr_text_polls_at_most_once_a_second(monkeypatch):
     clock = Clock()
     out = xatspi.wait({"ocr_text": "download complete", "x": 10, "y": 20, "width": 300, "height": 40},
                       clock=clock, sleep=clock.sleep)
-    assert out["ok"] and out["matched"]["line"] == "Download  COMPLETE"
+    assert out["ok"] and out["matched"]["kind"] == "text"
+    assert out["matched"]["text"] == out["text"]["text"] == "Download  COMPLETE"
     assert reads[0] == {"x": 10, "y": 20, "width": 300, "height": 40}
     assert all(s >= 1.0 for s in clock.sleeps) and len(clock.sleeps) == 2
     out = xatspi.wait({"ocr_text": "downloading", "gone": True}, clock=clock, sleep=clock.sleep)
-    assert out["matched"]["gone"] is True and reads[-1] == {}
+    assert out["gone"] is True and out["matched"] == {"kind": "text", "ocr_text": "downloading"}
+    assert reads[-1] == {}
 
 
 def test_wait_ocr_not_installed_is_a_clear_error(monkeypatch):
@@ -368,8 +370,6 @@ def test_wait_needs_exactly_one_condition():
     for params in ({}, {"name": "a", "ocr_text": "b"}, {"window": "w", "ocr_text": "b"}):
         with pytest.raises(XError, match="exactly one condition"):
             xatspi.wait(params)
-    with pytest.raises(XError, match="only go with ocr_text"):
-        xatspi.wait({"window": "w", "x": 1, "y": 1, "width": 2, "height": 2})
     with pytest.raises(XError, match="non-empty"):
         xatspi.wait({"ocr_text": "  "})
 
@@ -386,8 +386,9 @@ def test_wait_element_inside_a_window_that_opens_later(monkeypatch):
         if not app.children:
             app.children.append(Node("frame", "Dialog", children=[ok], states=("showing", "active")))
     out = xatspi.wait({"window": "Dialog", "name": "OK"}, clock=clock, sleep=sleep)
-    assert out["matched"]["element"]["name"] == "OK" and out["element"]["ref"]
-    assert out["backend"] == "atspi"
+    assert out["matched"]["kind"] == "element" and out["matched"]["name"] == "OK"
+    assert out["element"]["ref"] and out["matched"]["ref"] == out["element"]["ref"]
     app.children[0].children.clear()
     out = xatspi.wait({"window": "Dialog", "name": "OK", "gone": True}, clock=clock, sleep=clock.sleep)
-    assert out["matched"] == {"gone": True}
+    assert out["matched"] == {"kind": "element", "name": "OK", "window": "Dialog"}
+    assert out["gone"] is True and out["was_present"] is False

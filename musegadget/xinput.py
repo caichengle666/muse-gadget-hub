@@ -26,15 +26,19 @@ SPECS = {
         "description": (
             "Mouse on the X desktop. x/y are desktop pixels, or screen.capture "
             "image pixels when scale (+origin_x/origin_y) from that capture is "
-            "passed. Returns the cursor position."
+            "passed; or ref/to_ref (from ui.find/ui.tree/observe) for where an element is now. "
+            "Returns the cursor position."
         ),
         "required": {},
         "optional": {
             "action": {"type": "string", "description": "move/move_by (relative dx/dy)/click (default)/double/right/middle/down/up/drag/scroll."},
             "x": {"type": "number", "description": "X coordinate."},
             "y": {"type": "number", "description": "Y coordinate."},
+            "ref": {"type": "integer", "description": "Act on this ref instead of x/y."},
             "end_x": {"type": "number", "description": "Drag end X."},
             "end_y": {"type": "number", "description": "Drag end Y."},
+            "to_ref": {"type": "integer", "description": "Drag onto this ref instead of end_x/end_y."},
+            "stale_ok": {"type": "boolean", "description": "ref/to_ref: act even if the element changed since it was found."},
             "dx": {"type": "integer", "description": "Scroll horizontal notches, or drag/move_by X offset."},
             "dy": {"type": "integer", "description": "Scroll vertical notches (positive = up), or drag/move_by Y offset."},
             "button": {"type": "string", "description": "left (default)/right/middle."},
@@ -324,6 +328,20 @@ def _drag(d, button: int, x: int, y: int, end_x: int, end_y: int) -> None:
         _button(d, button, False)
 
 
+def _ref(params: dict, key: str) -> int | None:
+    from musegadget import refs
+    try:
+        return refs.ref_param(params.get(key))
+    except ValueError as exc:
+        raise XError(f"{key}: {exc}") from None
+
+
+def _ref_point(ref: int, stale_ok: bool = False) -> tuple[int, int]:
+    """Where a ref is right now (gone or changed: refused unless ``stale_ok``)."""
+    from musegadget import xatspi
+    return xatspi.ref_point(ref, stale_ok)
+
+
 @inputlock.guarded("input.mouse")
 def mouse(params: dict) -> dict:
     action = (params.get("action") or "click").lower()
@@ -334,10 +352,22 @@ def mouse(params: dict) -> dict:
         scale = params.get("scale")
         origin_x, origin_y = params.get("origin_x") or 0, params.get("origin_y") or 0
         x = y = end_x = end_y = None
-        if params.get("x") is not None or action not in ("scroll", "move_by"):
+        ref, to_ref = _ref(params, "ref"), _ref(params, "to_ref")
+        stale_ok = bool(params.get("stale_ok"))
+        if ref is not None:
+            if params.get("x") is not None:
+                raise XError("give x/y or ref, not both")
+            x, y = _ref_point(ref, stale_ok)
+        elif params.get("x") is not None or action not in ("scroll", "move_by"):
             x, y = to_screen_point(params.get("x"), params.get("y"), scale, origin_x, origin_y)
+        if to_ref is not None and action != "drag":
+            raise XError("to_ref is only for action=drag")
         if action == "drag":
-            if params.get("end_x") is not None:
+            if to_ref is not None:
+                if params.get("end_x") is not None:
+                    raise XError("give end_x/end_y or to_ref, not both")
+                end_x, end_y = _ref_point(to_ref, stale_ok)
+            elif params.get("end_x") is not None:
                 end_x, end_y = to_screen_point(params.get("end_x"), params.get("end_y"),
                                                scale, origin_x, origin_y)
             elif params.get("dx") is not None or params.get("dy") is not None:
