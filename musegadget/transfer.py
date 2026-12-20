@@ -47,6 +47,9 @@ def import_text(directory: Path, text: str, force: bool = False) -> dict:
                 return {"error": "this device already has newer tokens for this pairing"}
             config.save_json(config.PAIRING_FILE, record, directory)
             (Path(directory) / config.PAIRING_SIDECAR).unlink(missing_ok=True)
+            if config.pairing_owner(saved) != config.pairing_owner(record):
+                # Another pairing (maybe another Muse): its old inbox chat id is stray.
+                (Path(directory) / config.INBOX_FILE).unlink(missing_ok=True)
     except (OSError, ValueError) as exc:
         return {"error": str(exc)}
     return {"imported": "pairing", "node_id": record["node_id"]}
@@ -79,7 +82,7 @@ def forget(directory: Path) -> dict:
     try:
         with config.owner_lock(directory):
             for name in (config.PAIRING_FILE, config.PAIRING_SIDECAR, config.IDENTITY_FILE,
-                         config.MUSE_FILE):
+                         config.MUSE_FILE, config.INBOX_FILE):
                 try:
                     (directory / name).unlink()
                 except FileNotFoundError:

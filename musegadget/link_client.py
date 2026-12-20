@@ -269,8 +269,19 @@ class LinkSession:
         owner_guard: Callable[[], bool] | None = None,
         guide_capabilities: Callable[[], dict] | None = None,
         command_pool: concurrent.futures.Executor | None = None,
+        register_timeout: float | None = None,
     ) -> None:
         self._command_pool = command_pool
+        # How long link.register may go unanswered (None: REGISTER_TIMEOUT_S,
+        # read when the session runs). Every frame on the control stream (the
+        # 2xx response, any message) restarts this clock, so a VM that is
+        # waking up and answering slowly is not dropped. Service grows it after
+        # consecutive timeouts.
+        self._register_timeout = register_timeout
+        self._last_control_frame: float | None = None
+        # True when the session ended because link.register went unanswered:
+        # the link itself (and its proxy) worked, so Service does not fail over.
+        self.register_timed_out = False
         # The proxy this session's link went through (network.current() when it
         # connected); a failover after it ends benches this one, not whatever
         # another account switched to meanwhile. None: not connected yet.
@@ -360,15 +371,30 @@ class LinkSession:
             reader = asyncio.ensure_future(self._read_loop())
             self._transport_ready.set()
             stopper = asyncio.ensure_future(stop.wait())
-            done, _ = await asyncio.wait({reader, stopper}, return_when=asyncio.FIRST_COMPLETED,
-                                         timeout=REGISTER_TIMEOUT_S if self._register_device else None)
-            if not done:
-                if self.registered_at is None and self._registration_error is None:
-                    # Without an answer the device would sit "connecting" for ever.
-                    log.warning("the Muse did not answer link.register in %.0fs; reconnecting",
-                                REGISTER_TIMEOUT_S)
-                    self._end(f"the Muse did not answer link.register in {REGISTER_TIMEOUT_S:.0f}s")
-                    return Outcome.CLOSED
+            if self._register_device:
+                limit = (self._register_timeout if self._register_timeout is not None
+                         else REGISTER_TIMEOUT_S)
+                started = time.monotonic()
+                while True:
+                    if self.registered_at is not None or self._registration_error is not None:
+                        done, _ = await asyncio.wait({reader, stopper},
+                                                     return_when=asyncio.FIRST_COMPLETED)
+                        break
+                    since = max(started, self._last_control_frame or started)
+                    remaining = since + limit - time.monotonic()
+                    if remaining <= 0:
+                        # Without an answer the device would sit "connecting" for ever.
+                        log.warning("the Muse did not answer link.register in %.0fs; reconnecting",
+                                    limit)
+                        self.register_timed_out = True
+                        self._end(f"the Muse did not answer link.register in {limit:.0f}s")
+                        return Outcome.CLOSED
+                    done, _ = await asyncio.wait({reader, stopper},
+                                                 return_when=asyncio.FIRST_COMPLETED,
+                                                 timeout=remaining)
+                    if done:
+                        break
+            else:
                 done, _ = await asyncio.wait({reader, stopper}, return_when=asyncio.FIRST_COMPLETED)
             if stopper in done:
                 return Outcome.STOPPED
@@ -946,6 +972,8 @@ class LinkSession:
                 else:
                     self._requests.get(frame.stream_id, _NO_REQUEST).on_frame(frame)
                 continue
+            if self.registered_at is None:
+                self._last_control_frame = time.monotonic()   # the register clock starts again
             if frame.kind == "reset":
                 log.warning("control stream reset: %s", frame.value.reason)
                 self._end(f"control stream reset: {frame.value.reason}")

@@ -132,6 +132,10 @@ class Service:
     _refresh_401s: list = field(default_factory=list, init=False, repr=False)
     _refresh_error: str | None = field(default=None, init=False, repr=False)
     _last_proxy: str | None = field(default=None, init=False, repr=False)
+    # link.register timeouts in a row; each one doubles the next session's
+    # limit (45 -> 90 -> 180 s) for a VM slow to wake. Reset once registered.
+    _register_timeouts: int = field(default=0, init=False, repr=False)
+    _last_register_timed_out: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         check_model(self.model_id, self.model_name, self.guide)
@@ -235,6 +239,10 @@ class Service:
                 quick_switches = 0
             if outcome in (Outcome.AUTH_REJECTED, Outcome.FORBIDDEN):
                 backoff.floor = AUTH_BACKOFF_MIN_S
+            elif outcome is Outcome.CLOSED and self._last_register_timed_out:
+                # The VM answered the connection but not link.register (waking
+                # from sleep): the proxy worked, so keep it while it answers.
+                await self._failover("", keep_if_alive=True, used=self._last_proxy)
             elif outcome is Outcome.CLOSED:
                 # A link that never came up moves to the next proxy; one that had
                 # been working keeps its proxy if the proxy still answers.
@@ -300,7 +308,9 @@ class Service:
             owner_guard=lambda: self._still(owner),
             guide_capabilities=self.guide_capabilities,
             command_pool=self.command_pool(),
+            register_timeout=self.register_timeout(),
         )
+        self._last_register_timed_out = False
         log.info("connecting to %s as %s",
                  vm.get("vm_name") or vm.get("vm_id"), self.identity.node_id)
         started = time.monotonic()
@@ -316,8 +326,10 @@ class Service:
             outcome = await session.run(stop)
         except Exception as exc:
             log.warning("session failed: %s: %s", type(exc).__name__, exc)
-            linkstatus.failed(self.account, session.step or "connect",
-                              f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+            # Recorded once, below, with this reason (not "session ended: closed").
+            if session.end_reason is None:
+                session.end_reason = (f"{type(exc).__name__}: {exc}" if str(exc)
+                                      else type(exc).__name__)
             outcome = Outcome.CLOSED
         finally:
             notify.detach(session)
@@ -327,6 +339,12 @@ class Service:
             reporter.cancel()
             await asyncio.gather(watcher, reporter, return_exceptions=True)
         self._last_proxy = session.proxy_used
+        self._last_register_timed_out = bool(getattr(session, "register_timed_out", False))
+        if session.registered_at is not None:
+            self._register_timeouts = 0
+        elif self._last_register_timed_out:
+            self._register_timeouts += 1
+            log.info("next link.register may take up to %.0fs", self.register_timeout())
         lasted = time.monotonic() - (session.registered_at or time.monotonic())
         log.info("session ended: %s after %.0fs",
                  outcome.value, time.monotonic() - started)
@@ -336,6 +354,11 @@ class Service:
             linkstatus.failed(self.account, session.step or "connect",
                               session.end_reason or f"session ended: {outcome.value}")
         return outcome, lasted
+
+    def register_timeout(self) -> float:
+        """How long the next link.register may go unanswered: REGISTER_TIMEOUT_S,
+        doubled for each timeout in a row, at most four times it (45/90/180 s)."""
+        return link_client.REGISTER_TIMEOUT_S * (2 ** min(self._register_timeouts, 2))
 
     def _muse_named(self, name: str) -> None:
         """The VM said its Muse's name: show it as this account's name."""

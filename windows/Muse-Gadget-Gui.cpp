@@ -2531,7 +2531,12 @@ bool RunStreamed(PairJob& job, const std::wstring& command, DWORD& exitCode, boo
         CloseHandle(outWrite); if (inRead) CloseHandle(inRead);
     }
     if (!ok) { CloseHandle(outRead); if (inWrite) CloseHandle(inWrite); return false; }
-    { SrwExclusive guard(job.handleLock); job.process = pi.hProcess; job.stdinWrite = inWrite; }
+    {
+        SrwExclusive guard(job.handleLock); job.process = pi.hProcess; job.stdinWrite = inWrite;
+        // Cancel came after PairThread's cancelled check but before this process was published:
+        // onCancel had nothing to terminate, so end it here (it would run on unseen).
+        if (job.cancelled) TerminateProcess(pi.hProcess, 1);
+    }
     std::string pending; char buffer[2048]; DWORD n = 0;
     while (ReadFile(outRead, buffer, sizeof(buffer), &n, nullptr) && n) {
         pending.append(buffer, n);
@@ -2680,7 +2685,9 @@ void PairAccount(bool extra) {
         HANDLE thread = CreateThread(nullptr, 0, PairThread, job.get(), 0, nullptr);
         if (thread) CloseHandle(thread); else PostMessageW(d.hwnd, kDialogFinished, 1, 0);
     };
-    progress.onOutput = [&confirmSent](DialogState& d, const std::wstring& text) {
+    // One output line: a chunk can hold several (confirm required, then *** DISCONNECTED), so
+    // onOutput below feeds them in order and the last one decides the status.
+    auto onLine = [&confirmSent](DialogState& d, const std::wstring& text) {
         if (text.find(L"confirm required") != std::wstring::npos) {
             confirmSent = false;
             d.extraEnabled = true; PlaceDialogButtons(d);
@@ -2691,7 +2698,7 @@ void PairAccount(bool extra) {
             confirmSent = true;
             d.extraEnabled = false; PlaceDialogButtons(d); SetDialogStatus(d, L"已确认，正在完成配对…");
         } else {
-            // Link progress from winpair / hci_transport log lines; the newest one in this chunk wins.
+            // Link progress from winpair / hci_transport log lines; the newest one in this line wins.
             static const std::pair<const wchar_t*, const wchar_t*> linkSteps[] = {
                 {L"开始配对", L"等待手机连接…"},
                 {L"*** ADVERTISING as", L"蓝牙广播中，等待手机连接…"},
@@ -2715,6 +2722,15 @@ void PairAccount(bool extra) {
                 // Not over "已发送确认…/已确认…" nor over the request to press 确认配对.
                 SetDialogStatus(d, linkStatus);
             }
+        }
+    };
+    progress.onOutput = [onLine](DialogState& d, const std::wstring& text) {
+        size_t start = 0;
+        while (start < text.size()) {
+            size_t end = text.find(L'\n', start);
+            if (end == std::wstring::npos) end = text.size();
+            if (end > start) onLine(d, text.substr(start, end - start));
+            start = end + 1;
         }
     };
     progress.onExtra = [&job, &confirmSent](DialogState& d) {
@@ -2812,6 +2828,7 @@ bool RunPythonJson(const std::wstring& args, Json& result, std::wstring& raw) {
 std::wstring TransferError(const std::wstring& error) {
     if (error.find(L"already paired") != std::wstring::npos) return L"这个账号已经配对了另一台 Muse 设备记录，不能覆盖。请导入到新账号，或先在这个账号上重新配对。";
     if (error.find(L"not a pairing.json or SDK token") != std::wstring::npos) return L"不是 pairing.json 或 SDK token 文件。";
+    if (error.find(L"newer tokens for this pairing") != std::wstring::npos) return L"这台设备上这份配对的令牌比要导入的文件更新（令牌会轮换），没有用旧文件覆盖。";
     if (error.find(L"no valid pairing") != std::wstring::npos) return L"这个账号还没有有效的配对。";
     if (error.find(L"no saved SDK token") != std::wstring::npos) return L"这个账号没有保存 SDK token。";
     return error;
@@ -3051,17 +3068,38 @@ void ImportPairing() {
         } else {
             account = choice;
         }
-        std::wstring args = L"--account " + QuoteArg(account) + L" import";
-        for (const auto& f : files) args += L" " + QuoteArg(f);
-        Json result; std::wstring raw;
-        if (!RunPythonJson(args, result, raw)) return PythonMissingText(raw);
-        std::wstring problems;
-        if (const Json* results = result.get(L"results"); results && results->kind == Json::Array) {
-            for (const Json& r : results->array) {
-                const std::wstring file = JsonString(r.get(L"file")), kind = JsonString(r.get(L"imported"));
-                if (kind == L"pairing") importedPairing = true;
-                if (kind == L"token") importedToken = true;
-                if (const Json* error = r.get(L"error")) problems += L"\n" + file.substr(file.find_last_of(L"\\/") + 1) + L"：" + TransferError(JsonString(error));
+        // One import run; files refused only because this device holds newer tokens for the
+        // same pairing go to `older` (they can be imported anyway with --force).
+        std::wstring problems; std::vector<std::wstring> older;
+        auto runImport = [&](const std::vector<std::wstring>& which, bool force) -> std::wstring {
+            std::wstring args = L"--account " + QuoteArg(account) + L" import";
+            if (force) args += L" --force";
+            for (const auto& f : which) args += L" " + QuoteArg(f);
+            Json result; std::wstring raw;
+            if (!RunPythonJson(args, result, raw)) return PythonMissingText(raw);
+            if (const Json* results = result.get(L"results"); results && results->kind == Json::Array) {
+                for (const Json& r : results->array) {
+                    const std::wstring file = JsonString(r.get(L"file")), kind = JsonString(r.get(L"imported"));
+                    if (kind == L"pairing") importedPairing = true;
+                    if (kind == L"token") importedToken = true;
+                    if (const Json* error = r.get(L"error")) {
+                        const std::wstring text = JsonString(error);
+                        if (!force && text.find(L"newer tokens for this pairing") != std::wstring::npos) { older.push_back(file); continue; }
+                        problems += L"\n" + file.substr(file.find_last_of(L"\\/") + 1) + L"：" + TransferError(text);
+                    }
+                }
+            }
+            return L"";
+        };
+        if (std::wstring failed = runImport(files, false); !failed.empty()) return failed;
+        if (!older.empty()) {
+            std::wstring names; for (const auto& f : older) names += L"\n•  " + f.substr(f.find_last_of(L"\\/") + 1);
+            const std::wstring ask = L"这台设备上这份配对的令牌比要导入的文件更新（令牌会轮换，旧令牌可能已经作废）：" + names +
+                L"\n\n仍要用文件里的旧令牌覆盖吗？如果旧令牌已作废，账号会连不上，需要重新配对。";
+            if (MessageBoxW(d.hwnd, ask.c_str(), L"仍要导入？", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+                if (std::wstring failed = runImport(older, true); !failed.empty()) return failed;
+            } else {
+                for (const auto& f : older) problems += L"\n" + f.substr(f.find_last_of(L"\\/") + 1) + L"：" + TransferError(L"newer tokens for this pairing");
             }
         }
         if (!problems.empty()) {
