@@ -80,6 +80,8 @@ def mark(image, rect: dict, params: dict) -> tuple[list[dict], str]:
         entry["_props"] = props
         entries.append(entry)
     chosen = pick(entries, rect)
+    if chosen:
+        uia.new_snapshot()      # the refs drawn belong to this capture, not an earlier command
     for entry in chosen:
         props = entry.pop("_props")
         entry["ref"] = uia.remember(props, props.get("popup_hwnd") or window)

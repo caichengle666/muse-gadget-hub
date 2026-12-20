@@ -38,7 +38,8 @@ SPECS = {
         },
         "optional": {
             "title": {"type": "string", "description": "Window title substring (case-insensitive); "
-                      "when no title contains it, the program's exe name (telegram = Telegram.exe)."},
+                      "when no title contains it, the program's exe name (telegram = Telegram.exe), "
+                      "then an alias (记事本 = notepad.exe; 浏览器 = any browser, Edge = msedge only)."},
             "exe": {"type": "string", "description": "Program exe name (Telegram.exe or telegram); "
                     "with title, the window of that program whose title contains it."},
             "hwnd": {"type": "integer", "description": "Exact window handle, e.g. from ui.windows."},
@@ -76,20 +77,21 @@ def _exe_stem(exe: str) -> str:
 
 
 def match_windows(windows: list[dict], title=None, hwnd=None, exe=None) -> list[dict]:
-    """Windows matching an exact hwnd, else an exe name, else a title substring; foreground first.
+    """Windows matching an exact hwnd, else an exe name, else a title; foreground first.
 
     A title that is all digits is taken as an hwnd, so callers can pass
     the hwnd from ui.windows anywhere a title goes. A title no window title
-    contains also matches the program's exe name (Telegram's window is titled
-    after the chat, its exe is Telegram.exe), so every ``window`` parameter
-    takes either.
+    contains matches the program's exe name next (Telegram's window is titled
+    after the chat, its exe is Telegram.exe), and only then an alias
+    (``winalias``): a specific name (msedge, Edge, Chrome, 微信) stands for its
+    own program only, a generic one (浏览器, Browser) for every browser.
     """
     if exe:
         stem = _exe_stem(str(exe))
         found = [w for w in windows if _exe_stem(w.get("exe", "")) == stem]
         if title and isinstance(title, str) and title.strip():
             found = winalias.select(title, found)
-        return sorted(found, key=lambda w: not w["foreground"])
+        return sorted(found, key=lambda w: not w.get("foreground"))
     hwnd = hwnd or as_hwnd(title)
     if hwnd:
         try:
@@ -99,12 +101,11 @@ def match_windows(windows: list[dict], title=None, hwnd=None, exe=None) -> list[
         return [w for w in windows if w["hwnd"] == hwnd]
     if not isinstance(title, str) or not title.strip():
         raise WindowError("give title or hwnd")
-    needle = title.strip().lower()
-    found = winalias.select(title, windows)     # title substring, else 记事本 = Notepad
-    if not found:
-        stem = _exe_stem(needle)
-        found = [w for w in windows if _exe_stem(w.get("exe", "")) == stem]
-    return sorted(found, key=lambda w: not w["foreground"])
+    # title substring, else the exe name (msedge = msedge.exe), else an alias
+    # (记事本 = Notepad); a window whose program is known is matched by program,
+    # so "微信" never picks 企业微信 and "msedge" never picks Chrome in front.
+    found = winalias.select(title, windows)
+    return sorted(found, key=lambda w: not w.get("foreground"))
 
 
 def visible_to_outer(x: int, y: int, width: int, height: int,

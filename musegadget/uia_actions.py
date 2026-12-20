@@ -10,9 +10,10 @@ coordinates; ``click`` and ``type`` fall back to real input.
 
 from __future__ import annotations
 
+import threading
 import time
 
-from musegadget import deadline, raw_input, uia, winmgr
+from musegadget import deadline, ocr, raw_input, uia, winmgr
 from musegadget.uia import UiaError
 
 try:
@@ -71,8 +72,8 @@ SPECS = {
     },
     "ui.wait": {
         "description": (
-            "Wait until one condition holds: an element matching name/automation_id/control_type "
-            "(window narrows where), a top-level window (window alone: title substring, hwnd, exe or "
+            "Wait until one condition holds: an element matching name/automation_id/control_type/"
+            "class_name (window, inside_class, not_inside_class narrow it), a top-level window (window alone: title substring, hwnd, exe or "
             "Chinese alias), or ocr_text on screen. gone=true waits for it to disappear. "
             "Returns ok, waited_ms, matched."
         ),
@@ -89,7 +90,9 @@ SPECS = {
             "gone": {"type": "boolean", "description": "Wait for it to disappear instead. Default false."},
             "timeout_ms": {"type": "integer", "description": "Default 10000, max 60000."},
         },
-        "timeout_ms": MAX_WAIT_MS + 5000,
+        # ocr_text: the last read may start at the wait's end and take a whole
+        # OCR read budget (model load included), so the command allows for it.
+        "timeout_ms": MAX_WAIT_MS + int((ocr.READ_BUDGET_S + 5) * 1000),
     },
     "ui.element_at": {
         "description": (
@@ -186,15 +189,51 @@ def ui_act(params: dict) -> dict:
         result["note"] = note
     _do(action, element, props, params, ref, result)
     if ref is not None:
-        # Re-read what the action itself changes (text, state, scroll position);
-        # a click may have opened a modal dialog: no second call into that app.
-        uia.acted(ref, None if action in ("click", "invoke", "hover", "get_text") else element, props)
+        if action == "get_text":
+            uia.acted(ref, None, props)
+        elif action in ("click", "invoke", "hover"):
+            # A click may have opened a modal dialog: no second call into that app
+            # on this thread. Read it again on a helper with a short deadline
+            # (播放 became 暂停); failing that, mark the ref acted so the change
+            # our own click made is not refused as stale next time.
+            fresh = _reread(props, _found_in(ref, params))
+            uia.acted(ref, None, fresh or props, fresh=fresh is not None)
+        else:
+            # Re-read what the action itself changes (text, state, scroll position).
+            uia.acted(ref, element, props)
     return result
+
+
+REREAD_S = 1.5      # after a click: how long to look at the element again
+
+
+def _reread(props: dict, window: int = 0):
+    """The element's props read afresh on a helper thread within REREAD_S; None
+    when it cannot be (gone, the app busy behind a modal dialog, no runtime id)."""
+    if not props.get("runtime_id"):
+        return None
+    windows = _invoke_windows(props, window)
+
+    def look():
+        found = uia.refind(props, windows, timeout_s=REREAD_S)
+        return uia.read(found, False) if found is not None else None
+    try:
+        return deadline.call(look, REREAD_S + 0.5, "UIA read after act",
+                             setup=uia.com_thread_setup)
+    except Exception:
+        return None
+
+
+# A same-named container of these kinds is a window or a region named after its
+# title, not the control: a match inside it is kept.
+CONTAINER_TYPES = frozenset({50032, 50033, 50026, 50030, 50037})   # Window Pane Group Document TitleBar
 
 
 def _outermost(found: list) -> list:
     """Drop a match that sits inside another match of the same name (a menu item's or
-    button's own Text child), so the clickable container is the one match."""
+    button's own Text child), so the clickable container is the one match. Only an
+    actionable outer match drops it: a window, pane, group, document or title bar
+    named the same keeps its inner control."""
     boxes = [uia.serialize_element(p)["rect"] for _e, p in found]
     names = [" ".join((p.get("name") or "").split()).casefold() for _e, p in found]
 
@@ -206,6 +245,7 @@ def _outermost(found: list) -> list:
     keep = []
     for i, item in enumerate(found):
         if any(j != i and names[j] == names[i] and inside(boxes[i], boxes[j])
+               and int(found[j][1].get("control_type") or 0) not in CONTAINER_TYPES
                and not (inside(boxes[j], boxes[i]) and j > i)
                for j in range(len(found))):
             continue
@@ -225,7 +265,9 @@ def _by_text(text, params: dict):
     if role:
         search["control_type"] = role
     search["name"] = text.strip()
-    found = uia._find_elements(search, uia.MAX_FIND_MATCHES)
+    # The window or popup searched is named after its title: never a find_text match.
+    found = [f for f in uia._find_elements(search, uia.MAX_FIND_MATCHES)
+             if not f[1].get("search_root")]
     visible = _outermost([f for f in found if not f[1].get("offscreen")])
     hidden = _outermost([f for f in found if f[1].get("offscreen")])
     wanted = text.strip().casefold()
@@ -540,9 +582,10 @@ def _hover(props: dict, params: dict) -> dict:
     time.sleep(0.03)
     raw_input.send_mouse("move", x, y)
     time.sleep(wait_ms / 1000)
+    snap = uia.new_snapshot()       # the refs of what appeared belong to this command
     shown, total = uia.appeared(before, window)
     out = {"method": "mouse", "point": {"x": x, "y": y}, "hover_ms": wait_ms,
-           "appeared": shown, "appeared_count": total}
+           "appeared": shown, "appeared_count": total, "appeared_snapshot": snap}
     if total > len(shown):
         out["more"] = True
     return out
@@ -562,17 +605,48 @@ def _unstick(result: dict) -> None:
 
 
 BM_CLICK = 0x00F5
+# Window classes of real push buttons, which take BM_CLICK (casefolded): the
+# Win32 Button (also as RealGetWindowClass reports a superclassed one), WinForms,
+# Delphi/C++Builder VCL, VB6. A class merely containing "button" (the taskbar's
+# TrayShowDesktopButtonWClass, Start's own) is not one of them.
+BUTTON_CLASSES = frozenset({"button", "tbutton", "tbitbtn", "tcheckbox", "tradiobutton",
+                            "thundercommandbutton", "thunderrt5commandbutton",
+                            "thunderrt6commandbutton", "thundercheckbox", "thunderrt6checkbox",
+                            "thunderoptionbutton", "thunderrt6optionbutton"})
 
 
-def _invoke(element, props: dict, post=None, window: int = 0) -> str:
+def is_button_class(class_name: str, real_class: str = "") -> bool:
+    """Whether a window of this class (or real class) is a button BM_CLICK clicks."""
+    for name in (class_name, real_class):
+        folded = (name or "").strip().casefold()
+        if folded in BUTTON_CLASSES or folded.startswith("windowsforms10.button."):
+            return True
+    return False
+
+
+def _real_class(hwnd: int) -> str:
+    """RealGetWindowClassW: the base class of a superclassed window ("" off Windows)."""
+    try:
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(256)
+        if ctypes.windll.user32.RealGetWindowClassW(hwnd, buffer, 256):
+            return buffer.value
+    except Exception:
+        pass
+    return ""
+
+
+def _invoke(element, props: dict, post=None, window: int = 0, real_class=None) -> str:
     """Invoke without hanging. A classic Win32 button is clicked through
     UI Automation with a call that waits until the click is handled, and a
     button that opens a modal dialog (Save As, a message box) is not handled
     until that dialog closes. Post the click to such a button instead
     (class "Button", "WindowsForms10.BUTTON.app...", Delphi "TButton"...)."""
-    if props.get("hwnd") and "button" in (props.get("class_name") or "").lower():
+    hwnd = props.get("hwnd")
+    if hwnd and is_button_class(props.get("class_name") or "",
+                                (real_class or _real_class)(hwnd)):
         post = post or _post_message
-        if post(props["hwnd"], BM_CLICK):
+        if post(hwnd, BM_CLICK):
             return "invoke (posted)"
     pattern = _need(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke")
     # Other buttons (WPF, WinUI, Qt...) can block the same way until a dialog
@@ -580,25 +654,44 @@ def _invoke(element, props: dict, post=None, window: int = 0) -> str:
     # The wait runs on a helper thread, which should not call ``pattern``: that
     # COM pointer belongs to this (STA) command thread and is not marshaled.
     # The helper makes its own IUIAutomation and finds the element again by
-    # its runtime id, so every COM object it calls is its own.
+    # its runtime id (the element under its center, else FindFirst on the id),
+    # within REFIND_TIMEOUT_S of its own, so every COM object it calls is its own.
     # Last resort, for an element with no runtime id or one not found again:
     # the helper calls the command thread's pointer as before (UIA's client
     # objects are in-process, so this usually works; it is not guaranteed).
     windows = _invoke_windows(props, window) if props.get("runtime_id") else []
+    gate = threading.Lock()
+    invoking, cancelled = threading.Event(), threading.Event()
 
     def fresh():
-        found = uia.refind(props, windows) if windows else None
+        found = uia.refind(props, windows, timeout_s=REFIND_TIMEOUT_S) if windows else None
+        with gate:
+            if cancelled.is_set():
+                return              # the command already gave up: never click late
+            invoking.set()
         if found is None:
             pattern.Invoke()
         else:
             _need(found, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke").Invoke()
+    limit = INVOKE_TIMEOUT_S + (REFIND_TIMEOUT_S if windows else 0)
     try:
-        deadline.call(fresh, INVOKE_TIMEOUT_S, "UIA Invoke", setup=uia.com_thread_setup)
+        deadline.call(fresh, limit, "UIA Invoke", setup=uia.com_thread_setup)
     except deadline.Stuck:
+        with gate:
+            looked_up = invoking.is_set()
+            if not looked_up:
+                cancelled.set()
+        if not looked_up:
+            raise UiaError(f"could not find the element again within {REFIND_TIMEOUT_S:g} s "
+                           "(the app is not answering UI Automation); it was NOT clicked; "
+                           "check the screen (screen.capture) and try again") from None
         raise UiaError(f"invoke did not return within {INVOKE_TIMEOUT_S:g} s: the app is busy or "
                        "showing a modal dialog it opened, so the click most likely happened; "
                        "check the screen (ui.find, screen.capture) before invoking again") from None
     return "invoke"
+
+
+REFIND_TIMEOUT_S = 3.0      # finding the element again on the helper, before Invoke
 
 
 def _invoke_windows(props: dict, window: int = 0) -> list[int]:
@@ -677,7 +770,8 @@ def find_windows(query: str) -> list[dict]:
     return sorted(found, key=lambda w: not w.get("foreground"))
 
 
-ELEMENT_KEYS = ("name", "automation_id", "control_type")
+ELEMENT_KEYS = ("name", "automation_id", "control_type", "class_name")
+NARROWING_KEYS = ("inside_class", "not_inside_class")   # narrow an element condition
 
 
 def wait_condition(params: dict):
@@ -687,10 +781,14 @@ def wait_condition(params: dict):
     text = params.get("ocr_text")
     by_text = text not in (None, "")
     if by_text and (by_element or params.get("window")):
-        raise UiaError("give one condition: name/automation_id/control_type (window narrows it), "
-                       "window, or ocr_text")
+        raise UiaError("give one condition: name/automation_id/control_type/class_name "
+                       "(window, inside_class, not_inside_class narrow it), window, or ocr_text")
+    if not by_element and any(params.get(k) for k in NARROWING_KEYS):
+        raise UiaError("inside_class/not_inside_class narrow an element condition: "
+                       "give name/automation_id/control_type/class_name too")
     if by_element:
-        criteria = {k: params[k] for k in ELEMENT_KEYS + ("window",) if params.get(k)}
+        criteria = {k: params[k] for k in ELEMENT_KEYS + NARROWING_KEYS + ("window",)
+                    if params.get(k)}
 
         def elements():
             try:
@@ -710,7 +808,7 @@ def wait_condition(params: dict):
         if not isinstance(text, str) or not text.strip():
             raise UiaError("ocr_text must be non-empty text")
         return "text", f"text {text!r} (OCR)", _ocr_check(text, params), OCR_POLL_S
-    raise UiaError("give name/automation_id/control_type, or window, or ocr_text")
+    raise UiaError("give name/automation_id/control_type/class_name, or window, or ocr_text")
 
 
 def _ocr_check(text: str, params: dict):
@@ -739,13 +837,17 @@ def ui_wait(params: dict) -> dict:
     gone = bool(params.get("gone"))
     timeout_s = wait_seconds(params.get("timeout_ms"))
     started = time.monotonic()
-    kind, what, present, interval = wait_condition(params)
+    # OCR reads (and a first model load) end within the command's own timeout:
+    # each read gets READ_BUDGET_S, but never past the wait's end plus one budget.
+    with ocr.read_until(started + timeout_s + ocr.READ_BUDGET_S):
+        kind, what, present, interval = wait_condition(params)
 
-    def absent():
-        return None if present() else ["gone"]
+        def absent():
+            return None if present() else ["gone"]
 
-    was_present = bool(present()) if gone else None
-    hit = poll_until(absent if gone else present, timeout_s, interval=interval)
+        was_present = bool(present()) if gone else None
+        left = max(0.0, timeout_s - (time.monotonic() - started))
+        hit = poll_until(absent if gone else present, left, interval=interval)
     waited_ms = int((time.monotonic() - started) * 1000)
     if hit is None:
         raise UiaError(f"timed out after {waited_ms} ms waiting for "
@@ -753,7 +855,8 @@ def ui_wait(params: dict) -> dict:
     result = {"ok": True, "waited_ms": waited_ms, "gone": gone}
     if gone:
         result["was_present"] = was_present
-        given = {k: params[k] for k in ELEMENT_KEYS + ("window", "ocr_text") if params.get(k)}
+        given = {k: params[k] for k in ELEMENT_KEYS + NARROWING_KEYS + ("window", "ocr_text")
+                 if params.get(k)}
         result["matched"] = {"kind": kind, **given}
     else:
         result[kind] = hit[0]

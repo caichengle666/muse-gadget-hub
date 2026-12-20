@@ -639,14 +639,18 @@ def _find_elements(params: dict, limit: int, visible_only: bool = False, action:
 
 def _scan(roots, name, automation_id, control_type, exact):
     """(element, popup hwnd or 0, props) of every candidate under each root, each once
-    (some apps also show a popup inside the main window's tree)."""
+    (some apps also show a popup inside the main window's tree). The root itself
+    (the window or popup searched) comes with ``search_root`` set."""
     seen: set = set()
     for root, popup in roots:
-        for element, cached in _candidates(root, name, automation_id, control_type, exact):
+        for index, (element, cached) in enumerate(
+                _candidates(root, name, automation_id, control_type, exact)):
             try:
                 props = read(element, cached)
             except Exception:
                 continue            # gone while we looked
+            if index == 0:          # _candidates yields the root itself first
+                props["search_root"] = True
             key = props.get("runtime_id")
             if key and len(roots) > 1:
                 if key in seen:
@@ -968,23 +972,44 @@ def check_fresh(ref: int, props: dict, stale_ok: bool = False, skip_text: bool =
         seen = _handed.get(ref)
     if stale_ok or not seen:
         return
-    what = changes(seen, look(props), skip_text)
+    now = look(props)
+    if seen.get("acted"):
+        # We acted on it last and could not read it afterwards: what our own
+        # click did to it (播放 -> 暂停, a row that moved) is not a change under it.
+        what = [w for w in changes(seen, now, skip_text=True)
+                if not w.startswith(("moved", "resized"))]
+        if not what:
+            with _snap_lock:
+                seen.update(now)
+                seen.pop("acted", None)
+            return
+    else:
+        what = changes(seen, now, skip_text)
     if what:
         raise UiaError(f"ref {ref} is stale (snapshot {seen['snapshot']}): "
                        f"{', '.join(what)}; run ui.find again")
 
 
-def acted(ref: int, element, props: dict) -> None:
+def acted(ref: int, element, props: dict, fresh: bool = True) -> None:
     """After acting: remember the element as it is now (our own typing or a
-    click that moved it must not make the next act on this ref stale)."""
-    try:
-        props = read(element, False) if element is not None else props
-    except Exception:
-        pass                    # gone (a dialog closed by the click): keep what we had
+    click that moved it must not make the next act on this ref stale).
+
+    ``fresh=False``: ``props`` is how it looked before the action (it could not
+    be read afterwards), so the ref is marked acted and the next freshness
+    check lets text and box differences pass once."""
+    if element is not None:
+        try:
+            props = read(element, False)
+        except Exception:
+            fresh = False       # gone (a dialog closed by the click): keep what we had
     with _snap_lock:
         seen = _handed.get(ref)
         if seen:
             seen.update(look(props))
+            if fresh:
+                seen.pop("acted", None)
+            else:
+                seen["acted"] = True
 
 
 def ref_entry(ref: int) -> dict:
@@ -1076,30 +1101,90 @@ def resolve(ref: int):
                 else "it is gone" if entry["name"] else "it is gone and has no name to match")
 
 
-def refind(props: dict, windows: list[int]):
-    """The element with ``props``' runtime id, looked up afresh under each
-    window with this thread's own IUIAutomation; None when not found.
+REFIND_PARENTS = 6          # how far up from the element under its center to look
+
+
+def refind(props: dict, windows: list[int], timeout_s: float | None = None):
+    """The element with ``props``' runtime id, looked up afresh with this thread's
+    own IUIAutomation; None when not found (or not within ``timeout_s``).
+
+    Cheap first: the element under its center (and a few parents), then
+    FindFirst on a RuntimeId condition under each window; a full scan of a
+    window only where the condition is refused, stopped at the deadline.
 
     For a helper thread (deadline.call): a UIA pointer obtained on another
     thread's apartment must not be called there without marshaling."""
     wanted = props.get("runtime_id")
     if not wanted:
         return None
-    automation, _ = _load_uia()
+    wanted = tuple(wanted)
+    stop = None if timeout_s is None else time.monotonic() + timeout_s
+
+    def late():
+        return stop is not None and time.monotonic() >= stop
+
+    def key_of(element, cached=False):
+        try:
+            return runtime_id(element.GetCachedPropertyValue if cached
+                              else element.GetCurrentPropertyValue)
+        except Exception:
+            return ()
+    automation, module = _load_uia()
+    found = _refind_at_point(automation, module, props, wanted, key_of)
+    if found is not None:
+        return found
+    condition = None
+    try:
+        import array
+        condition = automation.CreatePropertyCondition(PROP_RUNTIME_ID, array.array("i", wanted))
+    except Exception:
+        condition = None
     control_type = control_type_name(props.get("control_type")) if props.get("control_type") else None
     for hwnd in windows:
+        if late():
+            return None
         try:
             root = automation.ElementFromHandle(hwnd)
         except Exception:
             continue
-        for element, cached in _candidates(root, None, None, control_type, False):
+        if condition is not None:
             try:
-                key = runtime_id(element.GetCachedPropertyValue if cached
-                                 else element.GetCurrentPropertyValue)
+                element = root.FindFirst(TREE_SCOPE_DESCENDANTS, condition)
             except Exception:
+                element = False         # the condition is refused: scan below
+            if element is not False:
+                if element and key_of(element) == wanted:
+                    return element
                 continue
-            if key == wanted:
+        for element, cached in _candidates(root, None, None, control_type, False):
+            if late():
+                return None
+            if key_of(element, cached) == wanted:
                 return element
+    return None
+
+
+def _refind_at_point(automation, module, props: dict, wanted: tuple, key_of):
+    """The element under ``props``' center, or one of its parents, with id ``wanted``."""
+    rect = props.get("rect") or {}
+    if module is None or not rect or rect.get("right", 0) <= rect.get("left", 0):
+        return None
+    try:
+        point = module.tagPOINT((rect["left"] + rect["right"]) // 2,
+                                (rect["top"] + rect["bottom"]) // 2)
+        element = automation.ElementFromPoint(point)
+        walker = automation.ControlViewWalker
+    except Exception:
+        return None
+    for _ in range(REFIND_PARENTS + 1):
+        if not element:
+            return None
+        if key_of(element) == wanted:
+            return element
+        try:
+            element = walker.GetParentElement(element)
+        except Exception:
+            return None
     return None
 
 
@@ -1130,7 +1215,7 @@ def ref_point(ref: int, stale_ok: bool = False) -> tuple[int, int]:
     if not props["enabled"]:
         raise UiaError(f"ref {ref} ({props['name']!r}) is disabled")
     point = serialize_element(props)["center"]
-    acted(ref, None, props)
+    acted(ref, None, props, fresh=False)    # the caller presses there next
     return point["x"], point["y"]
 
 
