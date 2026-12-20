@@ -297,16 +297,40 @@ def _label(node: dict) -> str:
     return str(node.get("text") or node.get("desc") or node.get("hint") or "")
 
 
+def _outermost(nodes: list) -> list:
+    """Drop a match lying inside another match with the same label (a button's own text
+    view), so the container is the one match."""
+    def box(n):
+        b = n.get("bounds") or [0, 0, 0, 0]
+        return [int(v) for v in b] if len(b) == 4 else [0, 0, 0, 0]
+
+    def inside(a, b):
+        return a[0] >= b[0] - 2 and a[1] >= b[1] - 2 and a[2] <= b[2] + 2 and a[3] <= b[3] + 2
+
+    labels = [" ".join(_label(n).split()).casefold() for n in nodes]
+    boxes = [box(n) for n in nodes]
+    keep = []
+    for i, n in enumerate(nodes):
+        if any(j != i and labels[j] == labels[i] and inside(boxes[i], boxes[j])
+               and not (inside(boxes[j], boxes[i]) and j > i) for j in range(len(nodes))):
+            continue
+        keep.append(n)
+    return keep
+
+
 def _find_one(params: dict) -> dict:
     """ui.act find_text: the one visible node with this text (an exact match wins)."""
     needle = str(params["find_text"])
     query = {"any_text": needle, "include_offscreen": True, "max": MAX_NODES,
              "class_name": params.get("role") or None, "window": _window_id(params.get("window"))}
     nodes = droid.call("find", **query).get("nodes") or []
-    visible = [n for n in nodes if not n.get("offscreen")]
+    visible = _outermost([n for n in nodes if not n.get("offscreen")])
     wanted = needle.strip().casefold()
     exact = [n for n in visible if wanted in (str(n.get("text") or "").strip().casefold(),
                                               str(n.get("desc") or "").strip().casefold())]
+    if len(exact) > 1:      # a label beside its control: prefer the one that can be clicked
+        acting = [n for n in exact if "click" in str(n.get("can") or "").split(",")]
+        exact = acting if len(acting) == 1 else exact
     if len(exact) == 1:
         return exact[0]
     if len(visible) == 1:

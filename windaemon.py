@@ -102,8 +102,8 @@ if __name__ == "__main__" and recover_interrupted_update(early_state_dir(sys.arg
     restart_process(own_argv(sys.argv[1:]))
 
 
-from musegadget import (__version__, capabilities, commands, config, control, host, kept,  # noqa: E402
-                        guard, identity, network, session, triggers, updater)
+from musegadget import (__version__, autoupdate, capabilities, commands, config, control,  # noqa: E402
+                        host, kept, guard, identity, network, session, triggers, updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
 from musegadget.service import Service, log_loop_exceptions, log_uncaught, supervise  # noqa: E402
@@ -250,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     if session.keep_awake_wanted() and session.keep_awake():
         log.info("keeping the display awake (%s=0 to allow sleep)", session.KEEP_AWAKE_ENV)
     kept.restore()              # trigger.start keep=true ones from last time
+    autoupdate.start()          # newest final release, checked in the background (idle only)
     try:
         asyncio.run(_run_all(services, (state, names), follow_file=not args.primary,
                              status_state=state,
@@ -257,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         log.info("stopped")
     finally:
+        autoupdate.stop()
         triggers.stop_all()     # let go of any key a trigger still holds
         if session.awake():
             session.keep_awake(False)

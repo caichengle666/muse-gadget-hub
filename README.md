@@ -77,6 +77,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
   - `ui.wait` 等控件或窗口出现或消失；`ui.element_at {x, y}` 查某一点下面是什么控件（也给编号）
 - `input.sequence {steps}` 一次提交一串鼠标键盘动作（`steps` 是对象数组），在电脑上按精确间隔连续执行（每步可带 `repeat`、`gap_ms`；有 `key_down/key_up` 可按住键）。鼠标步骤可以用 `ref` 代替 x/y，拖放可以用 `to_ref` 代替终点坐标（`input.mouse` 也支持 `ref`/`to_ref`）：执行到这一步时再找一次控件，用它当时的位置；控件没了、不在屏幕上或被禁用就停下。任何一步都可以带 `window`：那个窗口不在前台就停下。执行前先整体校验，结束或出错时自动松开还按着的键和鼠标；返回 `timeline`，列出每步开始、结束时间（有 repeat 时还有每次的时间）；中途停下时不报错，返回 `completed: false`、停在第几步 `stopped_at`、原因 `error`，以及已执行步骤的 timeline。任何一步都可以带 `expect`（条件对象，同 `trigger.start`：带颜色的 pixel、element、window、text、image，可加 `gone`、`timeout_ms`）：执行这一步前先检查，最多等 `timeout_ms`，不满足就停下；鼠标步骤带 expect 又不写 x/y 时，点在匹配到的位置。带 `observe` 时，动作前先拍一张，动作后等画面静止（默认 0.25 秒，最多等 3 秒），只返回变化的区域 `rect`、它的图片，`text=true` 时还有它的文字行（带 ref）；`full=true` 返回整个区域
 - `device.update {check_only?, version?, force?}` 从 GitHub 正式发布的版本更新自己：下载 zip（核对大小和 sha256），先在另一个 Python 里加载一遍，备份后替换文件（替换中途断电/崩溃，下次启动自动恢复；正在运行而被锁住的 exe 先改名为 `.old`，实在换不了的非程序文件跳过并在结果里列出），然后重启（自启任务在就用任务拉起，不在就直接启动），断线约半分钟；依赖有变时在旧进程退出后、新版启动前安装。同一时间只跑一个更新，第二个会返回 `in_progress`。新版进程退出就立刻恢复备份并启动旧版；它活着时有 10 分钟连上 Muse（网络不通时再多等最多 10 分钟），超时才退回。不论成败，重连后都会在 Muse 聊天里发一条消息说明；`device.health` 的 `last_update` 也显示，`last_rollback` 是最近一次回滚的原因（`kind`：exited 新版进程退出 / timeout 没按时连上 / not_started 没启动 / dependencies 装依赖失败 / interrupted 替换中断；有的话还带 `exit_code` 和当时日志的最后 20 行 `log_tail`），之后再更新成功也保留，没回滚过时为空。注意：盯着重启、决定回滚的是更新前那个版本的程序，所以回滚原因要从 0.2.8 往后的更新才记得全。proxy.txt、自定义命令、令牌、模板和流程不动。`version` 写 `0.2.9rc5` 或 `v0.2.9rc5` 都行，结果里的版本号统一不带 v；成功后 `last_update.relaunch` 说明新版是怎么拉起来的（任务还是直接启动、/Run 次数、清掉的残留进程、新 pid）。`check_only=true` 只看有没有新版和更新说明
+- `device.auto_update {enabled?}` 自动更新（Windows 和 Linux，默认开）：守护进程启动约 10 分钟后查一次 GitHub 最新正式版，之后每 6 小时一次（带随机偏移），失败后按 1、2、4…最多 24 小时退避。只装比当前版本新的正式版，不装预发布版、不降级（0.2.10rc2 会更新到 0.2.10）。只在空闲时安装：没有命令在跑、5 分钟内没有命令（查 device.health 不算）、没在输入；正在运行的触发器不挡（keep 的重启后恢复）。忙就每 10 分钟再看，最多等 24 小时。安装走和 `device.update` 完全一样的流程（备份、回滚、重连后聊天里发「自动更新：已更新到…」）。关闭：`device.auto_update {enabled: false}`（存在状态目录的 auto_update.json），或环境变量 `MUSEGADGET_AUTO_UPDATE=0`；不带参数显示当前设置。`device.health` 的 `auto_update` 显示开关、上次/下次检查和结果。
 - 一次只有一个命令在动鼠标键盘：`input.*`、会点击或输入的 `ui.act`、`input.sequence`、`routine.run` 和触发器的步骤排队执行（Windows、Linux 桌面、安卓相同）；等 5 秒还被占着就返回错误 `input busy with <命令> for N s`（触发器这次触发记为 skipped）。`input.sequence`（及触发器步骤）里所有 `type` 合计最多 20000 个字符（repeat 计入），打字的预估时间也算进 600 秒的等待上限；超过 620 秒或触发器被停止时，打字在下一小段处停下。拖放失败也会松开鼠标键。`code.run` 超时后若还卡在某个命令里，新的 `code.run` 会返回 `previous code.run still stuck in <命令>, N s`，等它结束后恢复。后台截图（PrintWindow）、OCR 识别、UIA invoke 卡住时会在 5/60/10 秒后返回错误，不再占住命令；`input.post` 长文本分批发送
 - `routine.save {name, steps, description?}` 把一串步骤（同 `input.sequence`，建议带 `expect`）存在电脑上；步骤文字里的 `{{名字}}` 是占位符。`routine.run {name, vars?, observe?}` 在电脑上直接回放，不用问 Muse，返回同 `input.sequence`，外加运行次数；某个 expect 不满足就停下，说明画面变了。`routine.list` 列出已存的（运行次数、上次是否完成），`routine.delete` 删除
 - `code.run {code, timeout_ms?, reset?}` 在守护进程里跑一段 Python（不是沙箱）：`call(命令, 参数...)` 像 Muse 一样调用任意命令（同样过拦截规则），出错抛 `CommandFailed`；`sleep(秒)` 等待；变量在多次调用之间保留，`reset=true` 清空。返回 `print` 的输出 `stdout`、最后一行表达式的值 `value`、`completed`；超过 `timeout_ms`（默认 60 秒，最长 600 秒）在下一行 Python 处停下，失败时松开还按着的修饰键。循环、判断、等待这类要多次来回的事一次做完
@@ -439,6 +440,20 @@ params: get returns `text`, plus `files` and `image` on computers). `device.guid
   (`last_update`; `last_rollback` keeps the newest rollback's `kind`,
   `reason`, `exit_code` and the log's last 20 lines `log_tail`, even after
   a later update works; empty when none)
+- `device.auto_update {enabled?}`: automatic updates (Windows and Linux, on by
+  default). About 10 minutes after start, then every 6 hours (with jitter), the
+  daemon checks GitHub's latest release; failed checks back off 1 h, 2 h, 4 h ...
+  24 h. Only a final release newer than the running one is installed: never a
+  pre-release, never a downgrade (0.2.10rc2 does move to 0.2.10). It installs
+  only when idle: no command running and none in the last 5 minutes (status
+  reads like device.health do not count), no input held; running triggers do
+  not block (kept ones resume). While busy it looks again every 10 minutes for
+  up to 24 hours. Installing is exactly `device.update` (backup, rollback, the
+  chat message, marked `auto`). Turn it off with `device.auto_update
+  {enabled: false}` (kept in auto_update.json in the state dir) or the
+  environment variable `MUSEGADGET_AUTO_UPDATE=0`; without a parameter it shows
+  the setting. `device.health` `auto_update` shows on/off, last and next check
+  and the last result or error.
 - `routine.save` / `routine.run` / `routine.list` / `routine.delete`:
   steps saved on the PC (with `{{name}}` placeholders filled from
   `vars`) and replayed without Muse; each keeps its run count and

@@ -563,7 +563,9 @@ def restart_argv() -> list[str]:
 IN_PROGRESS = "an update is already in progress"
 
 
-def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic) -> dict:
+def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic,
+           auto: bool = False) -> dict:
+    """device.update; ``auto`` when the auto-update loop calls it (recorded in the state)."""
     deadline = clock() + UPDATE_DEADLINE_S
     current = __version__
     release = fetch_release(params.get("version") or None, get)
@@ -589,7 +591,7 @@ def update(params: dict, get=_get, run=_run, restart=None, clock=time.monotonic)
         if not _take_lock_file():
             return busy
         try:
-            return _update(out, release, current, get, run, restart, deadline, clock)
+            return _update(out, release, current, get, run, restart, deadline, clock, auto)
         finally:
             _drop_lock_file()
     finally:
@@ -605,7 +607,7 @@ def _time_left(deadline: float, clock, want: float) -> float:
 
 
 def _update(out: dict, release: dict, current: str, get, run, restart,
-            deadline: float, clock) -> dict:
+            deadline: float, clock, auto: bool = False) -> dict:
     earlier_state = read_state()
     if _restart_in_progress(earlier_state):
         raise UpdateError("an update is already restarting")
@@ -638,6 +640,8 @@ def _update(out: dict, release: dict, current: str, get, run, restart,
             # installed by the helper once this process is gone (see update_helper.py)
             "deps": ({"python": console_python(),
                       "requirements": str(program / "requirements.txt")} if deps else None)}
+    if auto:
+        info["auto"] = True        # started by the auto-update loop, not a command
     created, skipped = apply(staging, names, program, backup, info)
     state = {**info, "state": "pending", "at": _now(), "program_dir": str(program),
              "backup_dir": str(backup), "created": created, "skipped": skipped,
@@ -743,11 +747,15 @@ def _report(send) -> None:
             _write_state(state)     # first: the helper is waiting for this
             clean_work()
         text = f"已更新到 {state['to']}（原来是 {state.get('from')}）。"
+        if state.get("auto"):
+            text = "自动更新：" + text
         if state.get("skipped"):
             text += "以下文件正在使用、未替换：" + "、".join(state["skipped"][:5])
     elif state.get("state") == "rolled_back":
         text = (f"更新到 {state.get('to')} 失败，已退回 {__version__}："
                 f"{state.get('reason', '')}")
+        if state.get("auto"):
+            text = "自动更新：" + text
         code = (state.get("rollback") or {}).get("exit_code")
         if code is not None:
             text += f"（退出码 {code}）"
@@ -804,7 +812,7 @@ def health() -> dict:
     if not state:
         return {"last_update": {}, "last_rollback": {}}
     last = {k: state.get(k) for k in ("state", "from", "to", "at", "confirmed_at", "reason",
-                                      "restore_problems")
+                                      "restore_problems", "auto")
             if state.get(k) is not None}
     launch = update_helper.read(state_path().with_name(update_helper.LAUNCH_FILE))
     if launch and launch.get("to") == state.get("to"):

@@ -33,7 +33,7 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, apps, clipboard, background, host, browser, coderun, control, deadline, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind, inputlock,
+from musegadget import (__version__, activity, apps, autoupdate, clipboard, background, host, browser, coderun, control, deadline, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind, inputlock,
                         network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
                         uia_actions, updater, winmgr, xinput, xscreen, xsession, xsteps,
                         xwindows)
@@ -206,7 +206,7 @@ WINDOWS_SPECS = {
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
                     imagefind, triggers, background, browser, apps, clipboard)
-_COMMON_MODULES = (updater, coderun)
+_COMMON_MODULES = (updater, autoupdate, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget import xatspi
 
@@ -393,6 +393,8 @@ class Executor:
                           if c.name not in self.builtins and c.name != device_guide.COMMAND}
         self.drop_ins = dict(self._drop_ins)
         self.code = coderun.Runtime(self.run, _release_keys)
+        # A timed-out code.run still inside a call keeps the device busy (auto-update).
+        activity.set_probe("code.run", self.code.stuck)
 
     def specs(self, *, node_id: str = "", display_name: str = "",
               version: str = __version__, model_id: str = DEFAULT_MODEL_ID,
@@ -423,7 +425,8 @@ class Executor:
 
     def run(self, command: str, params: dict, timeout_ms: int | None = None) -> dict:
         started = time.monotonic()
-        result = self._run_command(command, params, timeout_ms)
+        with activity.command(command):     # in flight / last activity (auto-update waits)
+            result = self._run_command(command, params, timeout_ms)
         elapsed = int((time.monotonic() - started) * 1000)
         succeeded = bool(result.get("ok"))
         payload = result.get("payload")
@@ -747,6 +750,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         health["ocr"] = ocr.status()
         health["find_image"] = {"engine": imagefind.backend()}
         health.update(updater.health())
+        health["auto_update"] = autoupdate.status()
     if len(network.pool()) > 1:
         health["proxies"] = network.pool()
     health.update(control.health())

@@ -326,3 +326,23 @@ def test_specs_document_the_new_params():
     assert {"find_text", "stale_ok", "role", "action"} <= set(act["optional"]) and not act["required"]
     assert {"ocr_text", "x", "width"} <= set(uia_actions.SPECS["ui.wait"]["optional"])
     assert "snapshot" in uia.SPECS["ui.tree"]["description"]
+
+
+def test_find_text_menu_item_and_its_text_child_are_one_match(screen, monkeypatch):
+    item = El("打开", (1,), ctype=50011, left=0, top=0, width=200, height=30)
+    label = El("打开", (2,), ctype=50020, left=30, top=5, width=40, height=20)
+    screen += [item, label, El("保存", (3,), ctype=50011, top=40, width=200, height=30)]
+    clicked = []
+    monkeypatch.setattr(uia_actions, "_click", lambda el, props, params, window=0: clicked.append(el) or "mouse")
+    uia_actions.ui_act({"find_text": "打开"})
+    assert clicked == [item]
+
+
+def test_find_text_prefers_control_over_label_beside_it(screen, monkeypatch):
+    label = El("用户名", (1,), ctype=50020, left=0, top=0, width=60, height=20)
+    box = El("用户名", (2,), ctype=50004, left=70, top=0, width=200, height=20)
+    screen += [label, box]
+    clicked = []
+    monkeypatch.setattr(uia_actions, "_click", lambda el, props, params, window=0: clicked.append(el) or "mouse")
+    uia_actions.ui_act({"find_text": "用户名"})
+    assert clicked == [box]

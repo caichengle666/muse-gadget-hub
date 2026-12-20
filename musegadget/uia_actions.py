@@ -29,6 +29,7 @@ DEFAULT_WAIT_MS = 10_000
 MAX_WAIT_MS = 60_000
 POLL_S = 0.3
 OCR_POLL_S = 1.0            # an OCR read of the screen is slow: at most once a second
+TEXT_TYPE = 50020          # UIA_TextControlTypeId
 MAX_CANDIDATES = 5          # find_text: how many matches an ambiguous error lists
 MAX_ANCESTORS = 6
 
@@ -191,6 +192,27 @@ def ui_act(params: dict) -> dict:
     return result
 
 
+def _outermost(found: list) -> list:
+    """Drop a match that sits inside another match of the same name (a menu item's or
+    button's own Text child), so the clickable container is the one match."""
+    boxes = [uia.serialize_element(p)["rect"] for _e, p in found]
+    names = [" ".join((p.get("name") or "").split()).casefold() for _e, p in found]
+
+    def inside(a, b):
+        return (a["left"] >= b["left"] - 2 and a["top"] >= b["top"] - 2
+                and a["left"] + a["width"] <= b["left"] + b["width"] + 2
+                and a["top"] + a["height"] <= b["top"] + b["height"] + 2)
+
+    keep = []
+    for i, item in enumerate(found):
+        if any(j != i and names[j] == names[i] and inside(boxes[i], boxes[j])
+               and not (inside(boxes[j], boxes[i]) and j > i)
+               for j in range(len(found))):
+            continue
+        keep.append(item)
+    return keep
+
+
 def _by_text(text, params: dict):
     """(element, props, ref) of the one visible element whose name holds ``text``."""
     if not isinstance(text, str) or not text.strip():
@@ -204,10 +226,13 @@ def _by_text(text, params: dict):
         search["control_type"] = role
     search["name"] = text.strip()
     found = uia._find_elements(search, uia.MAX_FIND_MATCHES)
-    visible = [f for f in found if not f[1].get("offscreen")]
-    hidden = [f for f in found if f[1].get("offscreen")]
+    visible = _outermost([f for f in found if not f[1].get("offscreen")])
+    hidden = _outermost([f for f in found if f[1].get("offscreen")])
     wanted = text.strip().casefold()
     exact = [f for f in visible if (f[1].get("name") or "").strip().casefold() == wanted]
+    if len(exact) > 1:      # a label beside its control: prefer the one that is not plain Text
+        acting = [f for f in exact if f[1].get("control_type") != TEXT_TYPE]
+        exact = acting if len(acting) == 1 else exact
     pick = exact if len(exact) == 1 else visible
     window = uia._window_hwnd(search) if found else 0
     snap = uia.new_snapshot()
