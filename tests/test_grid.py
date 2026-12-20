@@ -44,8 +44,12 @@ def test_grid_default_and_add_grid():
     assert not screen.wants_grid({"grid": False}) and screen.wants_grid({"grid": True, "save_path": "/x"})
     pil = pytest.importorskip("PIL.Image")
     image, scale, plan = screen.add_grid(pil.new("RGB", (2560, 1440)),
-                                         {"left": 0, "top": 0, "width": 2560, "height": 1440}, 1280, 1.0)
+                                         {"left": 0, "top": 0, "width": 2560, "height": 1440}, 1280, 1.0,
+                                         screen.grid_options({"grid": "lines"}))
     assert image.size == (1280, 720) and scale == 0.5 and plan["cols"] == 46
+    image, scale, plan = screen.add_grid(pil.new("RGB", (2560, 1440)),
+                                         {"left": 0, "top": 0, "width": 2560, "height": 1440}, 1280, 1.0)
+    assert image.size == (1280, 720) and plan["mode"] == "points" and plan["step_x"] == 200
 
 
 def test_row_labels_go_excel_style_past_z():

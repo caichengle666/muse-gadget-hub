@@ -30,10 +30,14 @@ def save_token(state: Path, token: str) -> Path:
     if os.name == "nt":
         user = os.environ.get("USERNAME", "")
         if user:
-            subprocess.run(
-                ["icacls", str(path), "/inheritance:r",
-                 "/grant:r", f"{user}:(R,W)"],
-                capture_output=True, check=False)
+            try:        # best effort; no console window under pythonw
+                subprocess.run(
+                    ["icacls", str(path), "/inheritance:r",
+                     "/grant:r", f"{user}:(R,W)"],
+                    stdin=subprocess.DEVNULL, capture_output=True, check=False,
+                    timeout=15, creationflags=0x08000000)    # CREATE_NO_WINDOW
+            except (OSError, subprocess.SubprocessError):
+                pass
     else:
         path.chmod(0o600)
     return path

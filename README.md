@@ -64,7 +64,7 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 
 - `system.run {command, cwd?, timeout_ms?}` 执行 PowerShell
 - `file.read` / `file.write` / `file.list` 读写文件、列目录：`file.write` 可以直接传 `text`（存成 UTF-8），二进制用 `data_b64`；时间是带时区的本地时间
-- `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?, grid?}` 截图，默认只放在守护进程内存里、不落盘，返回 `image_id`、`bytes`、尺寸和 `scale/origin/source_width/source_height`；要看图用 `screen.capture image_id=...` 取回 base64，取完即释放（`keep=true` 保留）；内存里最多留最新 8 张、每张最多 10 分钟，重启即清空；`inline=true` 直接返回 base64 JPEG（三个平台一样）；明确传 `save_path` 才写文件；图上默认画编号格子（行 A–Z、列 1 起，`grid=false` 关掉，存文件时不画），格子大小按这块屏幕的分辨率和系统缩放自动算（整屏约一个按钮大，截小区域格子更细），返回 `grid.cell` 是图上每格多少像素；安卓、Linux 也一样；`marks=true` 把前台窗口（或 `window`）里能操作的控件框出来、标上编号（就是 `ui.act` 用的 `ref`），返回 `marks` 列出编号、名字和类型；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
+- `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?, grid?}` 截图，默认只放在守护进程内存里、不落盘，返回 `image_id`、`bytes`、尺寸和 `scale/origin/source_width/source_height`；要看图用 `screen.capture image_id=...` 取回 base64，取完即释放（`keep=true` 保留）；内存里最多留最新 8 张、每张最多 10 分钟，重启即清空；`inline=true` 直接返回 base64 JPEG（三个平台一样）；明确传 `save_path` 才写文件；图上默认画坐标点（`grid="points"`）：每个点旁标着它在**原始屏幕坐标**里的 x,y（已含截图区域/窗口/显示器的 origin，图缩小了也照样是屏幕坐标），直接拿标签上的数字点击即可；点之间每 1/4 间距有小刻度点；`grid="lines"` 是旧的 A1 格子，`grid="off"`/`false` 关掉，存文件时默认不画；参数见下方“截图坐标网格”；三个平台一样；`marks=true` 把前台窗口（或 `window`）里能操作的控件框出来、标上编号（就是 `ui.act` 用的 `ref`），返回 `marks` 列出编号、名字和类型；`background=true`（要配 `window`）让窗口自己画到图里（PrintWindow），被别的窗口挡住也能截，最小化的不行，GPU 绘制的窗口可能是黑的（返回 `note` 说明）。`screen.ocr`、`screen.find_image` 也认 `background`
 - `screen.ocr {window?|x,y,width,height?|region?, find?, min_score?, words?}` 用 PaddleOCR（RapidOCR + onnxruntime，PP-OCR 中英文模型）读屏幕文字，返回每行的编号 `ref`、文字、置信度 `score`（0–1）、矩形和中心点（屏幕坐标；`ui.act` 按编号点，或把中心点给 `input.mouse`），`words=true` 时每个字/词也带矩形和 `score`；`min_score` 去掉低于它的行（模型本身丢掉 0.3 以下的）。文字正好落在刚由 `ui.find`/`ui.tree` 报告过的控件上时，直接给那个控件的编号；`find` 只留含该文字的行并给出匹配处的位置，没有完全一样的就返回最接近的几行（`fuzzy`、`read_as`）。转了方向的文字给 `rotate`（文字顺时针转了 90/180/270 度），竖排（一列列从上往下、字是正的，中日文那种）给 `vertical=true`，按墨迹找出列和字，每列排成一行再识别，结果一列一行、从右往左，每个字的位置对回原处；识别前默认把图缩放到长边约 1280 像素（整屏缩小，小区域最多放大 2 倍），返回的坐标已按比例换算回屏幕像素；大区域里的小字可缩小区域或给 `zoom`（0.5–4，如 1 表示原尺寸）。识别的是原始屏幕像素，不带 `screen.capture` 的编号格子。游戏、自绘界面、图片、远程桌面这些无障碍接口看不到的地方用它。Windows 和 Linux 桌面都有。Windows 上守护进程每次启动都会检查 OCR 依赖（rapidocr、onnxruntime、openvino，只查是否已安装，几毫秒），缺哪个就在后台用 pip 自动装，不影响启动；装失败 1 小时内不重试，`device.health` 的 `ocr.auto_install` 显示状态；`MUSEGADGET_OCR_AUTOINSTALL=0` 关闭，`=1` 在 Linux 上也开启。PaddleOCR 是可选组件（装好约 240 MB，含 OpenVINO 再多约 90 MB 下载，默认不装）：没装时 `screen.ocr` 直接报错并给出安装命令（用守护进程自己的 Python 跑 `-m pip install rapidocr onnxruntime openvino`，两个推理引擎一次装好，装完不用重启）；第一次识别才加载模型（约 0.5–2 秒），之后常驻内存。每次加载模型时（第一次识别、闲置卸载后再用）看当时的可用内存：剩余 1.5 GB 以上用 OpenVINO（天翼云 x86 实测整屏 0.94 秒，onnxruntime 3.5 秒，约快 3.7 倍；内存峰值约 640 MB），不到 1.5 GB 用 onnxruntime（约 190 MB）；OpenVINO 没装或加载失败（比如 CPU 不支持）也用 onnxruntime，不报错；环境变量 `MUSEGADGET_OCR_ENGINE=onnxruntime` 可强制用 onnxruntime。内存优化（默认）：检测模型输入长边封顶 1280（原来按短边放大到 736，1000×300 的区域会被放大成 2453×736），关掉方向分类（截图都是正的），识别批量 3，OpenVINO 用 LATENCY 单流、线程数 min(物理核, 4)；`MUSEGADGET_OCR_ENGINE=openvino` 可无视剩余内存强制用 OpenVINO；闲置 5 分钟（`MUSEGADGET_OCR_IDLE_S` 改，0 为不卸载）卸载模型、内存还给系统，下次调用自动重新加载。`device.health` 的 `ocr` 里有 `why`（为什么用这个引擎）、`settings`（实际生效的 performance_hint/num_streams/inference_num_threads 等，第一次识别后才有）、`idle_unload_s`、`unloads`、`last_unload`。OpenVINO 前几次识别会一次性多占一块内存（实测 1280 像素宽的屏约 0.8 GB，之后持平），所以以前 3 次识别后的内存为基准，之后再涨 400 MB 以上就重建引擎，重建 3 次还涨就改用 onnxruntime 到下次重启。`device.health` 的 `ocr` 报告是否可用、是否已加载、当前推理引擎 `inference`（openvino/onnxruntime）、版本、模型、`memory_mb` 和重建次数；`daemon` 是守护进程自己的 pid、内存 `rss_mb` 和线程数（psutil，现在是必装依赖，查端口占用、进程也用它，不受系统语言影响）。只认需要的地方更快：`window` 读一个窗口，`region`（`"x,y,宽,高"`、`[x,y,宽,高]` 或对象）读屏幕的一块，和 `window` 一起用时是相对窗口左上角的一块；返回坐标都是整屏坐标，可直接点。同一画面重复识别直接用缓存（`cached=true`）；同一区域只有一部分变了时，只重认变化的那块（连同压到的行），其余行沿用上次结果，返回 `partial`（重认的矩形）和 `lines_kept`；`cache=false` 总是整块重认。结果另带 `ocr_ms`
 - `screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, scale?, 区域?}` 以图找图：在屏幕上按原始分辨率找一小块图片（先缩小粗找、再原尺寸精确定位，按亮度比较，换了颜色的同形状也能找到），返回每处的编号 `ref`、矩形、中心点和相似度 `score`（0–1，默认 0.85 以上才算），最像的在前。模板可以是现在从屏幕上截的一块（`template_rect`，加 `save_as` 存下来以后用名字调）、存过的名字，或电脑上的图片文件路径；`list=true` 列出存过的模板（存在状态目录的 templates 里）。纯色模板会被拒绝（那种用像素触发）。原尺寸找不到时自动把模板放大/缩小再找（1.25、1.5、1.75、2 倍和 0.8、0.67、0.5 倍，对应 100% 和 125%/150%/175%/200% 显示缩放之间互找），每处结果带 `scale`；`scale` 可指定只按某个倍数找。装了 opencv-python-headless 就用 OpenCV 计算（快几倍，装了 PaddleOCR 时通常已经有），没装用 numpy；`device.health` 的 `find_image.engine` 显示用的是哪个，结果另带 `match_ms`
 - `input.post {action, window?, x?, y? | ref?, text?, keys?, notches?}` 后台输入：给窗口投递窗口消息，不把它调到前台、不动真鼠标键盘，你同时用电脑也不冲突。鼠标动作（click/double/right/middle/move/down/up/scroll）发给坐标下最深的子窗口（先移过去再按），文字和按键发给该窗口当前有焦点的控件；带 `ref` 不给 `window` 时用找到那个控件的窗口。默认前后各画一次窗口比较，返回 `window_changed` 说明窗口有没有变化。读真实键盘鼠标状态的程序（多数游戏、部分自绘控件）不认；Ctrl/Shift 组合键多数程序不认（返回 `note`）
@@ -299,10 +299,11 @@ params: get returns `text`, plus `files` and `image` on computers). `device.guid
   it as base64 and frees it (`keep=true` holds it); the newest 8 are held
   for 10 minutes at most and a restart drops them; `inline=true` returns
   the picture at once, the same on all three platforms; only `save_path`
-  writes a file; a labelled grid (rows A-Z, columns from 1)
-  is drawn unless `grid=false` or saving, sized from the screen's own
-  resolution and scaling, finer on a small area, with `grid.cell` its
-  size in image px, on Android and Linux too; `marks` boxes and numbers
+  writes a file; unless `grid="off"`/`false` or saving, dots are drawn
+  each labelled with its own x,y in screen coordinates (capture origin
+  included, picture scaling undone): click a label's numbers directly;
+  see "Screenshot grid" below; `grid="lines"` keeps the older A1 cell grid;
+  `marks` boxes and numbers
   the controls you can act on by their ref; `background` draws a covered window with
   PrintWindow, also for `screen.ocr` and `screen.find_image`), `screen.ocr` (PaddleOCR via RapidOCR on
   onnxruntime, Chinese + English, Windows and Linux desktops: lines with
@@ -429,6 +430,36 @@ params: get returns `text`, plus `files` and `image` on computers). `device.guid
   input language and IME state, whether OCR is available, running triggers
 - every result carries `duration_ms` (time on the PC); `screen.ocr` and
   `screen.find_image` also `capture_ms`
+
+### Screenshot grid / 截图坐标网格
+
+`screen.capture` draws dots, each labelled with its own `x,y` in original
+screen coordinates, so a label is clicked as it reads (`input.mouse` /
+`input.touch` x,y, no `scale`/`origin` math). Python plans every dot,
+tick and label; Windows/Linux draw it with Pillow, Android's
+`ShotGrid.kt` draws the same plan. `screen.ocr` / `screen.find_image`
+always read bare pixels. Parameters (all optional):
+
+| param | default | |
+|---|---|---|
+| `grid` | `"points"` (`true` too) | `"lines"` = old A1 grid, `"off"`/`false` = none; off when `save_path` unless given |
+| `grid_step` | auto | spacing in screen px; auto = a round 50/100/200/500 for ~6 points on the short side (200 on 1080x1920 and 2560x1440), raised until labels don't overlap |
+| `grid_cols` / `grid_rows` | from step | point count across / down (1-100); not with `grid_step` |
+| `grid_color` | `#FF0080` | dot colour (white halo around it) |
+| `grid_dot_size` | 4-10 by picture size | dot diameter, picture px (1-40) |
+| `grid_alpha` | 0.9 | dot opacity (0.05-1) |
+| `grid_label_size` | 12-24 by picture size | label text px (6-64) |
+| `grid_label_format` | `x,y` | `{x}`/`{y}` placeholders; plain `x`/`y` letters work too |
+| `grid_label_bg_alpha` | 0.6 | black label background opacity |
+| `grid_ticks` | true | half-size fainter dots every 1/4 step between points |
+
+Labels sit to the lower-right of their dot and move to another side near
+the right/bottom edge, so they never cover a dot or get cut off. The
+result's `grid` gives `mode`, `step_x`/`step_y`, `origin`, `cols`/`rows`,
+`label_format`, `ticks` (tick spacing, screen px) and a `hint`;
+`labels_every` appears when a tight custom step labels only every n-th dot.
+Example: `screen.capture grid_step=100`, `grid_cols=8`,
+`grid_color="#00E0FF" grid_label_format="({x}, {y})"`, `grid="lines"`.
 
 Owner commands: one JSON file per command in the commands folder
 (menu item 10; `%LOCALAPPDATA%\MuseGadgetWin\commands`, or

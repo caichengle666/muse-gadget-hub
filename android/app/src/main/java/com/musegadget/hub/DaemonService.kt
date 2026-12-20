@@ -212,18 +212,36 @@ class DaemonService : Service() {
             .setSmallIcon(R.drawable.ic_stat_muse).setContentIntent(open).setOngoing(true).build()
     }
 
-    /** False when the system refused (ForegroundServiceStartNotAllowedException on 12+, or a type/permission error). */
-    private fun startInForeground(): Boolean = try {
-        val notification = build(shown.ifEmpty { STATE_CONNECTING })
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(Alerts.ID_DAEMON, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(Alerts.ID_DAEMON, notification)
+    /**
+     * False when the system refused: ForegroundServiceStartNotAllowedException on 12+, but also a
+     * SecurityException (missing FGS type permission), IllegalArgumentException (bad type /
+     * notification) or anything else. Those others get one more try with a plain notification and
+     * no explicit type (the manifest's), since a service started with startForegroundService that
+     * never reaches the foreground is crashed by the system; the caller falls back the same way
+     * (restore notification + stop) when that fails too.
+     */
+    private fun startInForeground(): Boolean {
+        try {
+            val notification = build(shown.ifEmpty { STATE_CONNECTING })
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(Alerts.ID_DAEMON, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(Alerts.ID_DAEMON, notification)
+            }
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "foreground start refused", e)
+            // The background-start refusal will refuse again; only retry the other kinds.
+            if (Build.VERSION.SDK_INT >= 31 && e is android.app.ForegroundServiceStartNotAllowedException) return false
         }
-        true
-    } catch (e: Exception) {
-        Log.w(TAG, "foreground start refused", e)
-        false
+        return try {
+            startForeground(Alerts.ID_DAEMON, builder().setContentTitle("Muse Gadget")
+                .setContentText("正在连接 Muse…").setSmallIcon(R.drawable.ic_stat_muse).setOngoing(true).build())
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "plain foreground start refused too", e)
+            false
+        }
     }
 
     companion object {

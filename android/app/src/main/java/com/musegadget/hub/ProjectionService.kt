@@ -205,17 +205,22 @@ class ProjectionService : Service() {
         }
     }
 
+    private val HIDDEN = "the captured content is not visible; unlock the phone or bring it to the front"
+
     /** The newest frame (shared: callers must not draw on it). Waits for the first one. */
     private fun capture(): Bitmap = try {
         if (reader == null) throw BridgeError("screen capture session is not active")
-        if (!contentVisible) throw BridgeError("the captured content is not visible; unlock the phone or bring it to the front")
+        if (!contentVisible) throw BridgeError(HIDDEN)
         val deadline = System.currentTimeMillis() + 4000
         var frame = latest
         while (frame == null && System.currentTimeMillis() < deadline) {
             if (reader == null) throw BridgeError("screen capture session ended")
+            if (!contentVisible) throw BridgeError(HIDDEN)
             Thread.sleep(50)
             frame = latest
         }
+        // Content hidden during the wait clears `latest`: say so instead of a generic timeout.
+        if (!contentVisible) throw BridgeError(HIDDEN)
         frame ?: throw BridgeError("no screen frame arrived; unlock the phone and try again")
     } catch (e: IllegalStateException) {
         // The session was torn down underneath us (projection stopped, service destroyed).
@@ -279,8 +284,7 @@ class ProjectionService : Service() {
             args.optJSONObject("grid")?.let { g ->
                 // Never draw on the cached frame itself: it is shared by later captures.
                 if (!scaled.isMutable || scaled === full) scaled = scaled.copy(Bitmap.Config.ARGB_8888, true)
-                ShotGrid.draw(scaled, g.getDouble("cell") * scaled.width / source.width,
-                    g.getInt("cols"), g.getInt("rows"))
+                ShotGrid.drawPlan(scaled, g, source.width)
             }
             val buffer = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, buffer)

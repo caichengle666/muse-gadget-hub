@@ -30,7 +30,7 @@ SPECS = {
             "height": {"type": "integer", "description": "Area: height."},
             "max_width": {"type": "integer", "description": "Max image width. Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
-            "grid": grid.SPEC,
+            **grid.SPECS,
             "save_path": {"type": "string", "description": "Save the JPEG on the computer at this absolute path and return the path instead of the image."},
             "inline": screen.INLINE_SPEC,
             "image_id": screen.IMAGE_ID_SPEC,
@@ -146,7 +146,11 @@ def capture(params: dict) -> dict:
         except screen.ScreenError as exc:
             raise XError(str(exc)) from None
     params = screen.with_grid_default(params)
-    _monitor, max_width, quality, max_bytes = screen.clamp_params(params)
+    try:
+        _monitor, max_width, quality, max_bytes = screen.clamp_params(params)
+        grid_opts = screen.grid_options(params)
+    except screen.ScreenError as exc:
+        raise XError(str(exc)) from None
 
     def grab(d):
         rect, monitor = target(d, params)
@@ -158,8 +162,11 @@ def capture(params: dict) -> dict:
 
     image, rect, monitor, backend, ui = xsession.run(grab)
     plan, pre = None, 1.0
-    if screen.wants_grid(params):
-        image, pre, plan = screen.add_grid(image, rect, max_width, ui)
+    if grid_opts["mode"] != "off":
+        try:
+            image, pre, plan = screen.add_grid(image, rect, max_width, ui, grid_opts)
+        except screen.ScreenError as exc:
+            raise XError(str(exc)) from None
     jpeg, width, height, scale, quality_used = screen.encode_jpeg_capped(
         image, max_width, quality, max_bytes)
     scale *= pre
@@ -177,7 +184,7 @@ def capture(params: dict) -> dict:
         "source_height": rect["height"],
     }
     if plan is not None:
-        result["grid"] = grid.legend(plan, scale)
+        result["grid"] = grid.describe(plan, scale)
     try:
         return screen.deliver(result, jpeg, params)
     except (screen.ScreenError, OSError) as exc:

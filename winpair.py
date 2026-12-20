@@ -396,6 +396,10 @@ def main(argv: list[str] | None = None) -> int:
         while not completed.is_set() and time.monotonic() < deadline:
             time.sleep(2)
             beat += 1
+            if getattr(transport, "dead", ""):
+                print(f"\nBluetooth link lost: {transport.dead}. Setup stopped; "
+                      "check the HCI bridge and run pairing again.", flush=True)
+                return 1
             if transport.conn_handle is None:
                 try:
                     transport.rotate_once(beat)

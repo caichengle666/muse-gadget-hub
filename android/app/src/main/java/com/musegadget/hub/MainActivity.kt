@@ -43,6 +43,12 @@ class MainActivity : Activity() {
         private const val STATE_EXPORT_ACCOUNT = "export_account"
         private const val STATE_PAIRING = "pairing"
         private const val STATE_PAIR_TEXT = "pair_text"
+        /**
+         * Pairing start/stop (Python pair_start/pair_stop and GadgetBle start/stop) run here, one at
+         * a time and never on the main thread: GadgetBle.start waits up to 3 s per GATT service.
+         * Process-wide, so a stop posted by a closing screen still runs after a start in flight.
+         */
+        private val pairOps = Handler(HandlerThread("muse-pair").apply { start() }.looper)
     }
     private lateinit var updateState: TextView
     private lateinit var updateButton: TextView
@@ -62,6 +68,10 @@ class MainActivity : Activity() {
     private lateinit var statusDetail: TextView
     private val permRows = mutableMapOf<String, Pair<View, TextView>>()
     private var pairing = false
+    /** A start is running on pairOps; main thread only. */
+    private var pairBusy = false
+    /** Stop was pressed while that start was running; its stop is queued behind it on pairOps. */
+    private var pairCancelled = false
     private var logOpen = false
     private var lastRecoveryAttemptMs = 0L
     private var recoveryStartFailed = false
@@ -389,8 +399,8 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         pendingExportKind?.let { outState.putString(STATE_EXPORT_KIND, it) }
         pendingExportAccount?.let { outState.putString(STATE_EXPORT_ACCOUNT, it) }
-        outState.putBoolean(STATE_PAIRING, pairing)
-        if (pairing) outState.putString(STATE_PAIR_TEXT, pairState.text.toString())
+        outState.putBoolean(STATE_PAIRING, pairing || pairBusy)
+        if (pairing || pairBusy) outState.putString(STATE_PAIR_TEXT, pairState.text.toString())
     }
 
     override fun onPause() {
@@ -553,6 +563,14 @@ class MainActivity : Activity() {
             pairing = false
             confirm.visibility = View.GONE
             setPair("未在配对", Palette.SUB)
+            // Put the phone's own Bluetooth name back (GadgetBle.stop restores the saved one),
+            // unless a newer session started meanwhile.
+            val app = applicationContext
+            pairOps.post {
+                try {
+                    if (Py.call("pair_status").optString("phase") == "idle") GadgetBle.stop(app)
+                } catch (e: Exception) {}
+            }
         } else if (pairing && ps != null) {
             val phase = ps.optString("phase")
             setPair(when (phase) {
@@ -615,24 +633,46 @@ class MainActivity : Activity() {
             startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
             return
         }
+        if (pairBusy) return
         if (Prefs.wantRunning(this)) DaemonService.stop(this)
         val name = account.text.toString().trim()
-        val ready = Py.call("pair_start", name, false)
-        if (ready.optString("error") == "already paired") {
-            toast("这个账号已配对；要重新配对，先点“忘记这个账号的配对”")
-            return
+        val app = applicationContext
+        pairBusy = true
+        pairCancelled = false
+        setPair("正在开始配对…", Palette.CYAN)
+        pairOps.post {
+            var started: String? = null
+            var error: String? = null
+            try {
+                val ready = Py.call("pair_start", name, false)
+                when {
+                    ready.optString("error") == "already paired" ->
+                        error = "这个账号已配对；要重新配对，先点“忘记这个账号的配对”"
+                    ready.has("error") -> error = ready.getString("error")
+                    !GadgetBle.start(app, ready.getString("name"), ready.getString("node_id"), ready.getString("firmware")) -> {
+                        error = "蓝牙广播失败：${GadgetBle.lastError}"
+                        try { Py.raw("pair_stop") } catch (e: Exception) {}
+                    }
+                    else -> started = ready.getString("name")
+                }
+            } catch (e: Exception) {
+                error = "开始配对失败：${e.message ?: "出错了"}"
+                try { GadgetBle.stop(app) } catch (x: Exception) {}
+                try { Py.raw("pair_stop") } catch (x: Exception) {}
+            }
+            main.post {
+                pairBusy = false
+                if (isFinishing || isDestroyed) return@post
+                if (pairCancelled) return@post
+                if (started != null) {
+                    pairing = true
+                    setPair("广播中：$started", Palette.CYAN)
+                } else {
+                    setPair(error ?: "未在配对", Palette.BAD)
+                    toast(error ?: "开始配对失败")
+                }
+            }
         }
-        if (ready.has("error")) {
-            toast(ready.getString("error"))
-            return
-        }
-        if (!GadgetBle.start(applicationContext, ready.getString("name"), ready.getString("node_id"), ready.getString("firmware"))) {
-            Py.raw("pair_stop")
-            toast("蓝牙广播失败：${GadgetBle.lastError}")
-            return
-        }
-        pairing = true
-        setPair("广播中：${ready.getString("name")}", Palette.CYAN)
     }
 
     /**
@@ -671,10 +711,22 @@ class MainActivity : Activity() {
     }
 
     private fun stopPairing(message: String) {
-        if (!pairing) return
+        if (!pairing && !pairBusy) return
+        if (pairBusy) pairCancelled = true
         pairing = false
-        GadgetBle.stop(applicationContext)
-        try { Py.raw("pair_stop") } catch (e: Exception) {}
+        val app = applicationContext
+        pairOps.post {
+            val error = try {
+                GadgetBle.stop(app)
+                ""
+            } catch (e: Exception) { e.message ?: "蓝牙出错" }
+            val pyError = try { Py.raw("pair_stop"); "" } catch (e: Exception) { e.message ?: "出错了" }
+            val problem = error.ifEmpty { pyError }
+            if (problem.isNotEmpty()) main.post {
+                if (isFinishing || isDestroyed) return@post
+                setPair("停止配对时出错：$problem", Palette.BAD)
+            }
+        }
         confirm.visibility = View.GONE
         setPair(message.ifEmpty { "未在配对" }, if (message.startsWith("配对成功")) Palette.OK else Palette.SUB)
     }
@@ -805,7 +857,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         // A rotation / theme recreate is not the owner leaving: the session survives in the process.
-        if (pairing && !isChangingConfigurations) stopPairing("")
+        // A start still in flight is stopped too, once it lands (pairOps runs in order).
+        if ((pairing || pairBusy) && !isChangingConfigurations) stopPairing("")
         main.removeCallbacksAndMessages(null)
         worker.quitSafely()
         super.onDestroy()

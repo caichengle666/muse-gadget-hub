@@ -112,7 +112,7 @@ class Nodes {
         n.getBoundsInScreen(r)
         val o = JSONObject().put("depth", depth)
         if (keepRef) o.put("ref", keep(n))
-            .put("class", n.className?.toString()?.substringAfterLast('.') ?: "")
+        o.put("class", n.className?.toString()?.substringAfterLast('.') ?: "")
         val showingHint = Build.VERSION.SDK_INT >= 26 && n.isShowingHintText
         n.text?.toString()?.takeIf { it.isNotEmpty() }?.let { o.put(if (showingHint) "hint" else "text", it.take(500)) }
         n.contentDescription?.toString()?.takeIf { it.isNotEmpty() }?.let { o.put("desc", it.take(300)) }

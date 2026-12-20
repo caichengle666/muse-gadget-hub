@@ -241,8 +241,12 @@ class WindowEvents:
 
     def describe(self, wid: int) -> dict | None:
         def go(d):
-            window = d.create_resource_object("window", wid)
-            return shaped(xwindows.describe(d, window, xwindows._active(d)))
+            from Xlib.error import XError as BadRequest
+            try:
+                window = d.create_resource_object("window", wid)
+                return shaped(xwindows.describe(d, window, xwindows._active(d)))
+            except BadRequest:
+                return None     # closed already (BadWindow...): the link is fine
         try:
             return self.link.run(go)
         except XError:

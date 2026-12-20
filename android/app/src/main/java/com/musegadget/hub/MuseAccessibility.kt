@@ -354,7 +354,7 @@ class MuseAccessibility : AccessibilityService() {
             scaled = if (width == source.width) source else Bitmap.createScaledBitmap(source, width, height, true)
             a.optJSONObject("grid")?.let { g ->
                 if (!scaled.isMutable) scaled = scaled.copy(Bitmap.Config.ARGB_8888, true)
-                ShotGrid.draw(scaled, g.getDouble("cell") * scaled.width / source.width, g.getInt("cols"), g.getInt("rows"))
+                ShotGrid.drawPlan(scaled, g, source.width)
             }
             val buf = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, buf)

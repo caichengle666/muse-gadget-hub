@@ -30,6 +30,7 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 STATE_DIR_ENV = "MUSEGADGET_STATE_DIR"
@@ -263,7 +264,7 @@ def sdk_token_fingerprint(token: str | None) -> str:
 def load_json(name: str, directory: Path | None = None) -> dict | None:
     path = (directory or state_dir()) / name
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))     # a BOM (Notepad) is fine
     except PermissionError:
         raise
     except (OSError, ValueError):
@@ -314,6 +315,7 @@ def _make_dir(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / OWNED_MARK_FILE).touch()
     _restrict_acl(directory)
+    _acl_done.add(str(directory))
 
 
 def save_json(name: str, data: dict, directory: Path | None = None) -> None:
@@ -334,6 +336,9 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
             os.unlink(tmp)
         raise
     _restrict_acl_once(path, created)
+    # A file replaced from a temp file takes the folder's ACL, and the folder may
+    # predate this program (--state-dir): restrict the folder too, once.
+    _restrict_acl_once(directory, False)
 
 
 @contextlib.contextmanager
@@ -409,12 +414,21 @@ def pairing_owner(pairing: object) -> object:
     return None
 
 
-def pairing_is(owner: object, directory: Path | None = None) -> bool:
-    """Whether the pairing saved now is still that owner's."""
-    try:
-        return pairing_owner(load_json(PAIRING_FILE, directory)) == owner
-    except OSError:
-        return False
+PAIRING_READ_RETRY_S = 0.2
+
+
+def pairing_is(owner: object, directory: Path | None = None, sleep=time.sleep) -> bool:
+    """Whether the pairing saved now is still that owner's. A read that fails
+    (Windows: a scanner or another process has the file open) is tried once more
+    before the answer is no."""
+    for attempt in (1, 2):
+        try:
+            return pairing_owner(load_json(PAIRING_FILE, directory)) == owner
+        except OSError:
+            if attempt == 2:
+                return False
+            sleep(PAIRING_READ_RETRY_S)
+    return False
 
 
 # What an unpairing removes from an account's folder. For the main account

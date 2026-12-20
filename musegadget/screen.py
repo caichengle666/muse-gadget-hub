@@ -25,8 +25,10 @@ and then width down. The reply carries the image size, the captured
 screen rect (``origin``/``source_width``/``source_height`` in virtual
 desktop pixels) and ``scale`` (image px per screen px), so a point
 read off the image maps back with ``input.mouse``'s ``scale`` +
-``origin_x``/``origin_y`` parameters. Unless ``grid=false`` (or the picture
-is saved to a file), a labelled grid sized to the screen is drawn on it.
+``origin_x``/``origin_y`` parameters. Unless ``grid="off"`` (or the picture
+is saved to a file), dots labelled with their own screen x,y are drawn on it
+(``grid.py``), so a label is clicked as it reads; ``grid="lines"`` draws the
+older A1 cell grid.
 """
 
 from __future__ import annotations
@@ -116,10 +118,21 @@ def requested_rect(params: dict, find_window=None) -> dict | None:
     return None
 
 
+def grid_options(params: dict) -> dict:
+    """The validated grid settings ({"mode": points/lines/off, ...}); ScreenError if bad.
+
+    Points by default; off with grid="off"/false, or when the picture is saved to a
+    file and grid is not given."""
+    from musegadget import grid
+    try:
+        return grid.options(params, saving=bool(params.get("save_path")))
+    except grid.GridError as exc:
+        raise ScreenError(str(exc)) from None
+
+
 def wants_grid(params: dict) -> bool:
-    """Grid on by default; off with grid=false or when the picture is saved to a file."""
-    value = params.get("grid")
-    return not params.get("save_path") if value is None else bool(value)
+    """Any overlay at all (points or lines)."""
+    return grid_options(params)["mode"] != "off"
 
 
 def shrink(image, max_width: int):
@@ -128,12 +141,23 @@ def shrink(image, max_width: int):
     return (image if scale == 1.0 else image.resize((width, height))), scale
 
 
-def add_grid(image, rect: dict, max_width: int, ui_scale: float):
-    """(shrunk image with the grid drawn, scale, grid plan) for a capture of rect."""
+def add_grid(image, rect: dict, max_width: int, ui_scale: float, options: dict | None = None):
+    """(shrunk image with the grid drawn, scale, grid plan) for a capture of rect.
+
+    ``options`` is grid_options(params); None means the default (points)."""
     from musegadget import grid
+    options = options or grid.options({})
     image, scale = shrink(image, max_width)
-    plan = grid.plan(rect["width"], rect["height"], scale, ui_scale)
-    grid.draw(image, plan["cell"] * scale, plan["cols"], plan["rows"])
+    if options["mode"] == "lines":
+        plan = grid.plan(rect["width"], rect["height"], scale, ui_scale)
+        grid.draw(image, plan["cell"] * scale, plan["cols"], plan["rows"])
+        return image, scale, plan
+    try:
+        plan = grid.plan_points(rect["width"], rect["height"], rect["left"], rect["top"],
+                                image.size[0], image.size[1], options)
+    except grid.GridError as exc:
+        raise ScreenError(str(exc)) from None
+    grid.draw_points(image, plan)
     return image, scale, plan
 
 
@@ -411,14 +435,15 @@ def capture(params: dict) -> dict:
         return recall(params)
     params = with_grid_default(params)
     _monitor, max_width, quality, max_bytes = clamp_params(params)
+    grid_opts = grid_options(params)
     image, rect, backend, monitor = grab_image(params)
     legend, marks_note = None, ""
     if params.get("marks"):
         from musegadget import marks
         legend, marks_note = marks.mark(image, rect, params)
     plan, pre = None, 1.0
-    if wants_grid(params):
-        image, pre, plan = add_grid(image, rect, max_width, ui_scale(rect))
+    if grid_opts["mode"] != "off":
+        image, pre, plan = add_grid(image, rect, max_width, ui_scale(rect), grid_opts)
     jpeg, width, height, scale, quality_used = encode_jpeg_capped(
         image, max_width, quality, max_bytes)
     scale *= pre
@@ -445,7 +470,7 @@ def capture(params: dict) -> dict:
         result["marks"] = legend
     if plan is not None:
         from musegadget import grid
-        result["grid"] = grid.legend(plan, scale)
+        result["grid"] = grid.describe(plan, scale)
     if marks_note:
         result["note"] = "; ".join(filter(None, [result.get("note"), marks_note]))
     return deliver(result, jpeg, params)

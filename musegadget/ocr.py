@@ -378,6 +378,37 @@ _engine = None
 _engine_lock = threading.Lock()     # loading, and one recognition at a time
 _engine_info: dict = {}
 _load_error: str | None = None
+# One screen.ocr (or trigger check) has READ_BUDGET_S in all, model load, the wait
+# for the engine and every recognition included: less than the command's own
+# timeout_ms, so the caller hears a clear error, not a timed-out command.
+READ_BUDGET_S = TIMEOUT_S + 10
+MIN_RECOGNIZE_S = 5.0       # left for a recognition, or the read is refused as busy
+_read = threading.local()   # .until: this thread's read deadline (time.monotonic)
+
+
+def _remaining() -> float:
+    until = getattr(_read, "until", None)
+    return READ_BUDGET_S if until is None else until - time.monotonic()
+
+
+class _read_deadline:
+    """Sets this thread's read deadline unless an outer read already did."""
+
+    def __enter__(self):
+        self.outer = getattr(_read, "until", None) is not None
+        if not self.outer:
+            _read.until = time.monotonic() + READ_BUDGET_S
+        return self
+
+    def __exit__(self, *exc):
+        if not self.outer:
+            _read.until = None
+        return False
+
+
+def _busy(what: str) -> OcrError:
+    return OcrError(f"OCR engine busy ({what}); the read ran out of its {READ_BUDGET_S:g} s; "
+                    "try again")
 
 
 def install_command() -> str:
@@ -621,50 +652,65 @@ def _version(name: str) -> str | None:
 
 
 def engine():
-    """The RapidOCR engine, loading the models the first time."""
+    """The RapidOCR engine, loading the models the first time (within the read's deadline)."""
+    if _engine is not None:
+        return _engine
+    if not _engine_lock.acquire(timeout=max(0.0, _remaining())):
+        raise _busy("another read or a model load")
+    try:
+        return _load_locked()
+    finally:
+        _engine_lock.release()
+
+
+def _load_locked():
     global _engine, _load_error
     if _engine is not None:
         return _engine
-    with _engine_lock:
-        if _engine is not None:
-            return _engine
-        lacking = missing()
-        if lacking:
-            raise OcrError(f"screen.ocr needs PaddleOCR (optional, about 240 MB; missing: "
-                           f"{', '.join(lacking)}). Install it on this computer, then use "
-                           f"screen.ocr again (no restart): {install_command()}")
-        started = time.perf_counter()
-        loaded, used, failures = None, None, []
-        for name in engine_order():
-            try:
-                loaded = _build(name)
-                used = name
-                break
-            except Exception as exc:
-                failures.append(f"{name}: {type(exc).__name__}: {exc}"[:300])
-        if loaded is None:
-            _load_error = "; ".join(failures) or "no engine"
-            raise OcrError(f"PaddleOCR is installed but failed to load: {_load_error}. "
-                           f"Reinstall: {install_command()} --force-reinstall") from None
-        _engine_info["engine"] = used
-        _engine_info["why"] = engine_choice()[1] if not failures else "fell back: " + failures[0][:120]
-        _engine_info.pop("unloaded_at", None)
-        _engine_info.pop("settings", None)
-        if failures:
-            _engine_info["fallback"] = failures      # e.g. openvino on a CPU without AVX2
-        else:
-            _engine_info.pop("fallback", None)
+    lacking = missing()
+    if lacking:
+        raise OcrError(f"screen.ocr needs PaddleOCR (optional, about 240 MB; missing: "
+                       f"{', '.join(lacking)}). Install it on this computer, then use "
+                       f"screen.ocr again (no restart): {install_command()}")
+    started = time.perf_counter()
+    loaded, used, failures = None, None, []
+    for name in engine_order():
         try:
-            models = _models({part: dict(getattr(loaded.cfg, part)) for part in ("Det", "Cls", "Rec")})
-        except Exception:
-            models = _default_models()
-        _engine_info.update(models=models, load_ms=int((time.perf_counter() - started) * 1000))
-        _engine_info["rss_after_load_mb"] = rss_mb()
-        _engine_info["reads"] = 0
-        _engine_info.pop("rss_baseline_mb", None)
-        _load_error = None
-        _engine = loaded
-        return _engine
+            # bounded by the read's deadline: a load that never returns is left behind
+            loaded = deadline.call(lambda: _build(name), max(0.01, _remaining()), "OCR model load")
+            used = name
+            break
+        except deadline.Stuck as exc:
+            _stuck.append((exc.thread, time.monotonic()))
+            raise OcrError(f"loading the OCR models did not finish within the read's "
+                           f"{READ_BUDGET_S:g} s; try again") from None
+        except Exception as exc:
+            failures.append(f"{name}: {type(exc).__name__}: {exc}"[:300])
+    if loaded is None:
+        _load_error = "; ".join(failures) or "no engine"
+        raise OcrError(f"PaddleOCR is installed but failed to load: {_load_error}. "
+                       f"Reinstall: {install_command()} --force-reinstall") from None
+    _engine_info["engine"] = used
+    _engine_info["why"] = engine_choice()[1] if not failures else "fell back: " + failures[0][:120]
+    _engine_info.pop("unloaded_at", None)
+    _engine_info.pop("settings", None)
+    if failures:
+        _engine_info["fallback"] = failures      # e.g. openvino on a CPU without AVX2
+    else:
+        _engine_info.pop("fallback", None)
+    try:
+        models = _models({part: dict(getattr(loaded.cfg, part)) for part in ("Det", "Cls", "Rec")})
+    except Exception:
+        models = _default_models()
+    _engine_info.update(models=models, load_ms=int((time.perf_counter() - started) * 1000))
+    _engine_info["rss_after_load_mb"] = rss_mb()
+    _engine_info["reads"] = 0
+    _engine_info.pop("rss_baseline_mb", None)
+    _engine_info.pop("ocr_growth_mb", None)
+    _engine_info.pop("rss_before_read_mb", None)
+    _load_error = None
+    _engine = loaded
+    return _engine
 
 
 def build_params(name: str, kind) -> dict:
@@ -745,31 +791,47 @@ _forced_onnx = False       # OpenVINO kept growing after MAX_REBUILDS rebuilds
 
 
 def check_memory() -> None:
-    """After a read: rebuild an engine whose process has grown RSS_GROWTH_MB since
-    it loaded; after MAX_REBUILDS, settle on onnxruntime."""
+    """After a read: rebuild an engine that grew RSS_GROWTH_MB since its warm-up;
+    after MAX_REBUILDS, settle on onnxruntime. Only the growth measured across
+    the recognitions themselves (RSS just before and just after each) counts:
+    the rest of the daemon (browser, captures, other commands) grows too."""
     global _engine, _forced_onnx
     now = rss_mb()
+    before = _engine_info.pop("rss_before_read_mb", None)
     if now is None:
         return
     reads = _engine_info.get("reads", 0) + 1
     _engine_info["reads"] = reads
     if reads <= WARMUP_READS:
         _engine_info["rss_baseline_mb"] = now       # the working set the first reads take
+        _engine_info["ocr_growth_mb"] = 0.0
         return
     base = _engine_info.get("rss_baseline_mb")
-    if base is None or now - base < RSS_GROWTH_MB:
+    if base is None:
+        return
+    if before is None:          # not measured around a recognition: the whole process
+        grown = now - base
+    else:
+        grown = max(0.0, _engine_info.get("ocr_growth_mb", 0.0) + now - before)
+        _engine_info["ocr_growth_mb"] = grown
+    if grown < RSS_GROWTH_MB:
         return
     import gc
-    with _engine_lock:
+    if not _engine_lock.acquire(timeout=max(0.0, min(ENGINE_WAIT_S, _remaining()))):
+        return                  # busy: check again after the next read
+    try:
         rebuilds = _engine_info.get("rebuilds", 0) + 1
         _engine_info["rebuilds"] = rebuilds
         _engine_info["last_rebuild"] = {"rss_mb": round(now), "base_mb": round(base),
+                                        "ocr_growth_mb": round(grown),
                                         "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
         if rebuilds >= MAX_REBUILDS and _engine_info.get("engine") == "openvino":
             _forced_onnx = True
             _engine_info["note"] = (f"openvino grew memory {rebuilds} times; onnxruntime is used "
                                     f"until the daemon restarts")
         _engine = None
+    finally:
+        _engine_lock.release()
     gc.collect()
     engine()
 
@@ -846,33 +908,39 @@ def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
     if len(stuck) >= MAX_STUCK_READS:
         raise OcrError(f"OCR is stuck: {len(stuck)} earlier reads never returned (the longest "
                        f"{max(s['seconds'] for s in stuck):g} s); restart the daemon to free them")
-    run = engine()
-    touch()
-    rgb = image.convert("RGB")
-    if not _engine_lock.acquire(timeout=ENGINE_WAIT_S):
-        raise OcrError(f"OCR engine busy for over {ENGINE_WAIT_S:g} s (another read or a model "
-                       "load); try again")
-    try:
-        # On a helper thread with a deadline: an engine that never returns would hold
-        # the lock, and with it every later read, forever.
+    with _read_deadline():
+        run = engine()
+        touch()
+        rgb = image.convert("RGB")
+        if not _engine_lock.acquire(timeout=max(0.0, min(ENGINE_WAIT_S, _remaining()))):
+            raise _busy("another read or a model load")
         try:
-            out = deadline.call(lambda: run(rgb, return_word_box=True),
-                                RECOGNIZE_TIMEOUT_S, "OCR recognize")
-        except deadline.Stuck as exc:
-            _set_aside(run, exc.thread)
-            raise OcrError(f"OCR did not finish within {RECOGNIZE_TIMEOUT_S:g} s; that engine "
-                           "was set aside and the next read loads a fresh one") from None
-        except Exception as exc:
-            raise OcrError(f"OCR failed: {type(exc).__name__}: {exc}") from None
-        if "settings" not in _engine_info:
-            _engine_info["settings"] = effective_settings(run)
-    finally:
-        _engine_lock.release()
-    lines = build_lines(from_output(out), factor, origin)
-    try:
-        check_memory()
-    except Exception:
-        pass            # a failed rebuild shows on the next read
+            limit = min(RECOGNIZE_TIMEOUT_S, _remaining())
+            if limit < min(MIN_RECOGNIZE_S, RECOGNIZE_TIMEOUT_S):
+                raise _busy("too little time left to recognize")
+            # On a helper thread with a deadline: an engine that never returns would hold
+            # the lock, and with it every later read, forever.
+            before = rss_mb()
+            try:
+                out = deadline.call(lambda: run(rgb, return_word_box=True),
+                                    limit, "OCR recognize")
+            except deadline.Stuck as exc:
+                _set_aside(run, exc.thread)
+                raise OcrError(f"OCR did not finish within {limit:g} s; that engine "
+                               "was set aside and the next read loads a fresh one") from None
+            except Exception as exc:
+                raise OcrError(f"OCR failed: {type(exc).__name__}: {exc}") from None
+            if before is not None:
+                _engine_info["rss_before_read_mb"] = before
+            if "settings" not in _engine_info:
+                _engine_info["settings"] = effective_settings(run)
+        finally:
+            _engine_lock.release()
+        lines = build_lines(from_output(out), factor, origin)
+        try:
+            check_memory()
+        except Exception:
+            pass            # a failed rebuild shows on the next read
     return lines
 
 
@@ -1128,6 +1196,11 @@ def read_area(params: dict, timing: dict | None = None) -> tuple[list[dict], dic
     if vertical and degrees:
         raise OcrError("give rotate or vertical, not both")
     area, region, relative = area_params(params)
+    with _read_deadline():
+        return _read_area(params, timing, zoom, degrees, vertical, area, region, relative)
+
+
+def _read_area(params, timing, zoom, degrees, vertical, area, region, relative):
     engine()            # not installed: say so before capturing anything
     started = time.perf_counter()
     image, rect = grab(area)

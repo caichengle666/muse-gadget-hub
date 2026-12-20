@@ -103,7 +103,7 @@ SPECS = {
             "height": {"type": "integer", "description": "Area: height."},
             "max_width": {"type": "integer", "description": "Max image width. Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
-            "grid": grid.SPEC,
+            **grid.SPECS,
             "save_path": {"type": "string", "description": "Save the JPEG on the phone at this absolute path and return the path instead."},
             "inline": screen.INLINE_SPEC,
             "image_id": screen.IMAGE_ID_SPEC,
@@ -277,6 +277,7 @@ def capture(params: dict) -> dict:
     params = screen.with_grid_default(params)
     try:
         _monitor, max_width, quality, max_bytes = screen.clamp_params(params)
+        grid_opts = screen.grid_options(params)
     except screen.ScreenError as exc:
         raise DroidError(str(exc)) from None
     area = None
@@ -286,11 +287,12 @@ def capture(params: dict) -> dict:
                     "width": int(params["width"]), "height": int(params["height"])}
         except (KeyError, TypeError, ValueError):
             raise DroidError("an area needs x, y, width and height") from None
-    plan = _grid_plan(area, max_width) if screen.wants_grid(params) else None
+    plan = _grid_plan(area, max_width, grid_opts) if grid_opts["mode"] != "off" else None
+    sent = None if plan is None else (plan if plan.get("mode") != "points" else grid.android_plan(plan))
     shot = droid.call("screenshot", max_width=max_width, quality=quality,
-                      max_bytes=max_bytes, area=area, grid=plan)
+                      max_bytes=max_bytes, area=area, grid=sent)
     if plan is not None:
-        shot["grid"] = grid.legend(plan, shot["scale"])
+        shot["grid"] = grid.describe(plan, shot.get("scale") or 1.0)
     if params.get("inline") is not True:
         jpeg = base64.b64decode(shot.pop("data_b64", "") or "")
         try:
@@ -300,10 +302,17 @@ def capture(params: dict) -> dict:
     return shot
 
 
-def _grid_plan(area: dict | None, max_width: int) -> dict:
-    """The grid for the screen (or area, clipped to it), at the phone's own density."""
+def _grid_plan(area: dict | None, max_width: int, options: dict | None = None) -> dict:
+    """The overlay for the screen (or area, clipped to it as the phone clips it).
+
+    Points (default): the whole plan in picture px, for the picture the phone makes
+    first (width min(area, max_width), height scaled down and floored as it does);
+    ShotGrid.kt scales it if the phone shrinks the picture further. Lines: the old
+    cell grid at the phone's own density."""
+    options = options or grid.options({})
     info = droid.call("info")["screen"]
     sw, sh = int(info["width"]), int(info["height"])
+    left = top = 0
     if area is None:
         width, height = sw, sh
     else:
@@ -311,8 +320,15 @@ def _grid_plan(area: dict | None, max_width: int) -> dict:
         width, height = min(area["width"], sw - left), min(area["height"], sh - top)
         if width <= 0 or height <= 0:
             raise DroidError("the area is outside the screen")
-    return grid.plan(width, height, min(1.0, max_width / width),
-                     (info.get("density_dpi") or 160) / 160)
+    if options["mode"] == "lines":
+        return grid.plan(width, height, min(1.0, max_width / width),
+                         (info.get("density_dpi") or 160) / 160)
+    pic_w = min(width, max_width)
+    pic_h = max(1, height * pic_w // width)
+    try:
+        return grid.plan_points(width, height, left, top, pic_w, pic_h, options)
+    except grid.GridError as exc:
+        raise DroidError(str(exc)) from None
 
 
 def _point(params: dict, prefix: str = "") -> tuple[int, int] | None:

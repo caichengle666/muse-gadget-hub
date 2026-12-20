@@ -99,6 +99,9 @@ TYPE_MS_WINDOWS = 1.0
 TYPE_MS_X = 5.0
 TYPE_MS_X_REMAP = 65.0
 TYPE_MS_PHONE = 0.05
+# A drag holds, moves in DRAG_STEPS steps and dwells on the target (about 0.8 s).
+DRAG_MS = (raw_input.DRAG_HOLD_S + raw_input.DRAG_STEPS * raw_input.DRAG_MOVE_S
+           + raw_input.DRAG_DWELL_S) * 1000 + 50
 
 
 def typing_ms(text: str, windows: bool | None = None, android: bool | None = None) -> float:
@@ -119,7 +122,7 @@ def check_budget(typed: int, waited: float) -> None:
         raise InputError(f"type steps add up to {typed} characters (max {MAX_TYPED_CHARS} "
                          "per sequence, repeats counted)")
     if waited > MAX_TOTAL_WAIT_MS:
-        raise InputError(f"waits add up to {int(waited)} ms with typing time counted "
+        raise InputError(f"waits add up to {int(waited)} ms with drag and typing time counted "
                          f"(max {MAX_TOTAL_WAIT_MS})")
 
 
@@ -183,6 +186,8 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
         else:
             out["ms"] = _int(step, "ms", 0, MAX_TOTAL_WAIT_MS, 0, where)
             waited += out["ms"] * repeat
+        if kind == "drag":
+            waited += DRAG_MS * repeat
         actions += repeat
         waited += gap * (repeat - 1)
         steps.append(out)
@@ -355,6 +360,7 @@ class Runner:
         sent, began = 0, time.perf_counter()
         self.timeline, self.sent = [], 0
         limit = time.monotonic() + RUN_LIMIT_S
+        self._until = limit
 
         def ms() -> float:
             return round((time.perf_counter() - began) * 1000, 1)
@@ -367,7 +373,7 @@ class Runner:
                         if stop.is_set():
                             return sent
                         if turn and step["gap_ms"]:
-                            wait(step["gap_ms"] / 1000)
+                            wait(self._capped(step["gap_ms"] / 1000))
                             if stop.is_set():
                                 return sent
                         try:
@@ -390,6 +396,15 @@ class Runner:
             self.release()
         return sent
 
+    _until: float | None = None     # time.monotonic() the current run must stop by
+
+    def _left(self) -> float:
+        """Seconds left before RUN_LIMIT_S (a long wait is cut there)."""
+        return float("inf") if self._until is None else max(0.0, self._until - time.monotonic())
+
+    def _capped(self, seconds: float) -> float:
+        return min(seconds, self._left())
+
     def _prepare(self, step: dict, match, stop: threading.Event, entry: dict):
         """Check the step's window and expect; the point to act on."""
         if step.get("window"):
@@ -405,7 +420,7 @@ class Runner:
     def _expect(self, expect: dict, stop: threading.Event, entry: dict):
         """Wait until the condition holds (its matched point) or stop the run."""
         began = time.perf_counter()
-        deadline = began + expect["timeout_ms"] / 1000
+        deadline = began + min(expect["timeout_ms"] / 1000, self._left())
         while True:
             try:
                 hit, point, detail = expect["condition"].check()
@@ -425,7 +440,11 @@ class Runner:
     def _one(self, step: dict, match, wait) -> None:
         kind = step["do"]
         if kind == "wait":
-            wait(step["ms"] / 1000)
+            seconds = step["ms"] / 1000
+            cut = seconds > self._left()        # would run past the limit: wait up to it
+            wait(self._capped(seconds))
+            if cut:
+                raise InputError(f"stopped: the sequence ran past {RUN_LIMIT_S:g} s")
         elif kind == "type":
             try:
                 uia._type_text(step["text"])

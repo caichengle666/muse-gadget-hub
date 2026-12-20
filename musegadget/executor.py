@@ -152,7 +152,7 @@ WINDOWS_SPECS = {
             "image_id": screen.IMAGE_ID_SPEC,
             "keep": screen.KEEP_SPEC,
             "background": {"type": "boolean", "description": "Draw the window even if covered (needs window; x/y/width/height then cut it)."},
-            "grid": grid.SPEC,
+            **grid.SPECS,
             "marks": {"type": "boolean", "description": "Box and number the controls you can act on (foreground window, or window) by their ref; marks lists ref, name, control_type."},
         },
     },
@@ -597,6 +597,9 @@ def run_child(argv: list, cwd: str, timeout_s: float,
         stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=creationflags,
+        # Linux: its own process group, so a timeout kills what it started too
+        # (bash -c "a & b" would otherwise leave a and b running, holding the pipes).
+        start_new_session=os.name != "nt",
     )
     timed_out = False
     try:
@@ -621,11 +624,18 @@ def run_timeout_s(requested) -> float:
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
-    """Kill the command and its children (taskkill /T on Windows)."""
+    """Kill the command and its children (taskkill /T on Windows, its
+    process group elsewhere)."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        creationflags=_CREATE_NO_WINDOW, check=False)
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)     # the group run_child started it in
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     if proc.poll() is None:
         proc.kill()
 

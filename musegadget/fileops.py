@@ -124,6 +124,8 @@ def read_image(path: str, max_width=None) -> dict:
             max_w = max(64, min(int(max_width or screen.DEFAULT_MAX_WIDTH), screen.MAX_MAX_WIDTH))
             jpeg, w, h, scale, quality = screen.encode_jpeg_capped(
                 picture, max_w, screen.DEFAULT_QUALITY, screen.DEFAULT_MAX_BYTES)
+    except Image.DecompressionBombError as exc:
+        raise FileOpError(f"picture too large to open ({exc})") from None
     except (OSError, ValueError) as exc:
         raise FileOpError(f"not a picture Pillow can open: {exc}") from None
     return {"path": path, "size": os.path.getsize(path), "format": "jpeg",

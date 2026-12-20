@@ -164,6 +164,11 @@ def _attempt(entry: dict) -> None:
     try:
         with control.acting_as(entry.get("account")):
             triggers.start_kept(entry, quiet=fails > 0)
+        if closed():
+            # stop_all came while it was starting and may have missed it (its
+            # list is taken after close()): stop it here; it stays saved.
+            triggers.stop({"id": entry["id"]}, reason="shutdown")
+            return
         if not is_saved(entry["id"]):
             # trigger.stop came while it was starting: it must not run on.
             try:
@@ -261,6 +266,12 @@ def drop(trigger_id: str) -> dict | None:
 def waiting_ids() -> list[str]:
     with _lock:
         return list(_waiting)
+
+
+def closed() -> bool:
+    """Daemon shutting down: no kept trigger may start now."""
+    with _lock:
+        return _closed
 
 
 def close() -> None:

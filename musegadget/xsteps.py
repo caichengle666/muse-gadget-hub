@@ -164,10 +164,13 @@ def _keys(d, keysyms, down: bool) -> None:
     (a borrowed keycode could be remapped before the key is let go)."""
     from Xlib import X
     from Xlib.ext import xtest
-    for keysym in keysyms:
+    keycodes = []
+    for keysym in keysyms:      # all found first: a half-pressed chord stays stuck
         keycode = d.keysym_to_keycode(keysym)
         if not keycode:
             raise InputError(f"key {_name(keysym)} is not on this keyboard layout; "
                              "use key (press and release) instead")
+        keycodes.append(keycode)
+    for keycode in keycodes:
         xtest.fake_input(d, X.KeyPress if down else X.KeyRelease, keycode)
     d.sync()

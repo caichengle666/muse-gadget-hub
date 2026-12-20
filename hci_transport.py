@@ -53,6 +53,12 @@ KEEP_FIRMWARE_MANUFACTURERS = {2}
 PATCHRAM_MANUFACTURERS = {15, 305}
 CREDIT_WAIT_S = 2.0
 
+
+
+class HciBridgeClosed(ConnectionError):
+    """The TCP link to hcibridge.py is gone: nothing more will arrive or go out."""
+
+
 EP_EVENT_IN = 0x81
 EP_ACL_OUT = 0x02
 EP_ACL_IN = 0x82
@@ -289,6 +295,7 @@ class HciTransport:
         self._write_lock = threading.Lock()
         self.running = True
         self.closing = False
+        self.dead = ""               # why the HCI link is gone (bridge closed); "" while alive
         self._rx_buf = bytearray()
         self._adv_mode, self._adv_flags = "rotate", 0x02
         self._ext_adv = False        # this run advertises with the extended commands
@@ -300,6 +307,8 @@ class HciTransport:
     def cmd(self, opcode: int, params: bytes = b"", timeout: float = 5.0) -> bytes:
         """Send an HCI command; return its Command Complete return parameters,
         or the one status byte of a Command Status (e.g. HCI Disconnect)."""
+        if self.dead:
+            raise HciBridgeClosed(self.dead)
         ev = threading.Event()
         with self._lock:
             self._cmd_results.pop(opcode, None)  # a late reply to an earlier try
@@ -309,6 +318,8 @@ class HciTransport:
             self.dev.ctrl_transfer(0x20, 0x00, 0, 0, packet)
             if not ev.wait(timeout):
                 raise TimeoutError(f"HCI opcode 0x{opcode:04X} timed out")
+            if self.dead:
+                raise HciBridgeClosed(self.dead)
         finally:
             with self._lock:
                 if self._cmd_waiters.get(opcode) is ev:
@@ -584,6 +595,9 @@ class HciTransport:
         while self.running:
             try:
                 data = bytes(self.dev.read(EP_EVENT_IN, 256, timeout=1000))
+            except HciBridgeClosed as exc:
+                self._link_lost(exc)
+                return
             except Exception as exc:
                 if "tim" in str(exc).lower() or getattr(exc, "errno", None) in (110, 10060):
                     continue
@@ -685,10 +699,35 @@ class HciTransport:
             self.log(f"{what} read error: {exc}")
         time.sleep(0.5)
 
+    def _link_lost(self, exc: Exception) -> None:
+        """The HCI bridge is gone for good: stop the readers, fail waiting and
+        later commands with the reason instead of letting them time out, and
+        end a connection that can no longer carry anything."""
+        with self._lock:
+            first = not self.dead
+            self.dead = str(exc) or "HCI bridge connection closed"
+            waiters = list(self._cmd_waiters.values())
+        self.running = False
+        for ev in waiters:
+            ev.set()
+        if not first:
+            return
+        if not self.closing:
+            self.log(f"*** HCI LINK LOST: {self.dead}")
+        if self.conn_handle is not None:
+            self.conn_handle = None
+            try:
+                self.on_disconnect()
+            except Exception as err:
+                self.log(f"on_disconnect after link loss: {err!r}")
+
     def _acl_loop(self) -> None:
         while self.running:
             try:
                 data = bytes(self.dev.read(EP_ACL_IN, 1024, timeout=1000))
+            except HciBridgeClosed as exc:
+                self._link_lost(exc)
+                return
             except Exception as exc:
                 if "tim" in str(exc).lower() or getattr(exc, "errno", None) in (110, 10060):
                     continue
@@ -868,6 +907,7 @@ class TcpHciDevice:
         self.log = log
         self._queues = {EP_EVENT_IN: queue.Queue(), EP_ACL_IN: queue.Queue()}
         self._send_lock = threading.Lock()
+        self.closed_reason = ""      # set when the bridge connection ends; reads then raise
         # The 10 s timeout also covers the auth reply, so a busy or silent
         # bridge fails fast instead of hanging winpair.
         self.sock = socket.create_connection((host, port), timeout=10)
@@ -884,10 +924,25 @@ class TcpHciDevice:
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _send_frame(self, ftype: int, payload: bytes) -> None:
-        with self._send_lock:
-            self.sock.sendall(encode_frame(ftype, payload))
+        if self.closed_reason:
+            raise HciBridgeClosed(self.closed_reason)
+        try:
+            with self._send_lock:
+                self.sock.sendall(encode_frame(ftype, payload))
+        except OSError as exc:
+            self._mark_closed(f"HCI bridge connection lost: {exc}")
+            raise HciBridgeClosed(self.closed_reason) from exc
+
+    def _mark_closed(self, reason: str) -> None:
+        """Remember why the bridge is gone and wake every blocked read."""
+        if self.closed_reason:
+            return
+        self.closed_reason = reason
+        for q in self._queues.values():
+            q.put(None)
 
     def _reader(self) -> None:
+        reason = "HCI bridge closed the connection"
         try:
             while True:
                 frame = read_frame(self.sock)
@@ -899,7 +954,10 @@ class TcpHciDevice:
                 elif ftype == FRAME_ACL_IN:
                     self._queues[EP_ACL_IN].put(payload)
         except Exception as exc:
-            self.log(f"bridge connection lost: {exc}")
+            reason = f"HCI bridge connection lost: {exc}"
+        if not self.closed_reason:
+            self.log(f"bridge connection ended: {reason}")
+        self._mark_closed(reason)
 
     # pyusb-shaped surface used by HciTransport
     def ctrl_transfer(self, bm_request_type, b_request, w_value, w_index, packet):
@@ -908,10 +966,17 @@ class TcpHciDevice:
 
     def read(self, endpoint: int, size: int, timeout: int = 1000):
         import queue
+        q = self._queues[endpoint]
         try:
-            return self._queues[endpoint].get(timeout=timeout / 1000)
+            item = q.get(timeout=timeout / 1000)
         except queue.Empty:
+            if self.closed_reason:
+                raise HciBridgeClosed(self.closed_reason) from None
             raise TimeoutError("timed out") from None
+        if item is None:                 # the closed marker: leave it for the next read
+            q.put(None)
+            raise HciBridgeClosed(self.closed_reason or "HCI bridge connection closed")
+        return item
 
     def write(self, endpoint: int, packet, timeout: int = 2000):
         self._send_frame(FRAME_ACL_OUT, bytes(packet))
@@ -921,6 +986,7 @@ class TcpHciDevice:
         # shutdown first: close() alone does not wake the reader blocked in
         # recv, so the bridge never saw EOF and stayed busy forever.
         import socket
+        self._mark_closed("HCI bridge connection closed")
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:

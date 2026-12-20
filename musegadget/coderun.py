@@ -179,6 +179,7 @@ class Runtime:
             return line
 
         self._names.update(print=emit, call=call, sleep=sleep)
+        ending = threading.Lock()       # the worker finishing vs. the run giving up on it
 
         def work():
             sys.settrace(tracer)
@@ -191,6 +192,16 @@ class Runtime:
                 state["trace"] = traceback.format_exc(limit=8)
             finally:
                 sys.settrace(None)
+                with ending:
+                    state["finished"] = True
+                    abandoned = state.get("abandoned")
+                if abandoned:
+                    # Given up on while stuck: only now, with nothing more coming
+                    # from it, let go of what it may have left held down.
+                    try:
+                        self._release_keys()
+                    except Exception:
+                        pass
 
         started = time.monotonic()
         # The account the run is for (control.py) follows its calls into the worker.
@@ -201,7 +212,11 @@ class Runtime:
         result: dict = {"stdout": "".join(out), "completed": True}
         if size[0] > MAX_STDOUT_CHARS:
             result["stdout_truncated"] = True
-        if worker.is_alive():
+        with ending:
+            stuck = worker.is_alive() and not state.get("finished")
+            if stuck:
+                state["abandoned"] = True
+        if stuck:
             # The worker cannot be killed; the runtime stays busy until it returns,
             # so a new run never shares the variables (or the input) with it.
             self._stuck = {"thread": worker, "state": state, "since": time.monotonic()}
@@ -215,7 +230,8 @@ class Runtime:
             result.update(completed=False, error=_short_error(exc, state["trace"]))
         elif state.get("value") is not None:
             result["value"] = _plain(state["value"])
-        if not result["completed"]:
+        if not result["completed"] and not stuck:
+            # (a stuck worker may still be typing: it releases in its own finally)
             released = self._release_keys()
             if released:
                 result["released"] = released

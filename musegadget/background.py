@@ -17,6 +17,7 @@ window looked any different afterwards.
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 from musegadget import deadline, raw_input, uia
@@ -31,6 +32,34 @@ WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
 MK_LBUTTON, MK_RBUTTON, MK_MBUTTON = 0x0001, 0x0002, 0x0010
 MK_SHIFT, MK_CONTROL = 0x0004, 0x0008
 PW_RENDERFULLCONTENT = 0x00000002
+class Abandonable:
+    """``fn`` for a deadline helper whose resources outlive a caller that gave
+    up on it: after abandon(), ``free`` runs once ``fn`` returns (at once if it
+    already has), so a call that was only slow does not leak them for good."""
+
+    def __init__(self, fn, free) -> None:
+        self.fn, self.free = fn, free
+        self._lock = threading.Lock()
+        self._finished = self._abandoned = False
+
+    def __call__(self):
+        try:
+            return self.fn()
+        finally:
+            with self._lock:
+                self._finished = True
+                abandoned = self._abandoned
+            if abandoned:
+                self.free()
+
+    def abandon(self) -> None:
+        with self._lock:
+            self._abandoned = True
+            finished = self._finished
+        if finished:
+            self.free()
+
+
 PRINT_TIMEOUT_S = 5.0       # PrintWindow on a busy window: give up after this
 ACTIONS = ("click", "double", "right", "middle", "move", "down", "up", "scroll", "text", "keys")
 _BUTTONS = {"click": (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
@@ -233,16 +262,25 @@ def print_window(hwnd: int):
     old = gdi32.SelectObject(memory_dc, bitmap)
     left_behind = False
 
+    def free():
+        gdi32.SelectObject(memory_dc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(memory_dc)
+        user32.ReleaseDC(hwnd, window_dc)
+
     def draw():
         return (user32.PrintWindow(hwnd, memory_dc, PW_RENDERFULLCONTENT)
                 or user32.PrintWindow(hwnd, memory_dc, 0))
     try:
         # PrintWindow waits for the window's own thread to paint: a window that
         # stops responding mid-call would hold this command (and its slot) forever.
+        call = Abandonable(draw, free)
         try:
-            drawn = deadline.call(draw, PRINT_TIMEOUT_S, "PrintWindow")
+            drawn = deadline.call(call, PRINT_TIMEOUT_S, "PrintWindow")
         except deadline.Stuck:
-            left_behind = True      # the stuck call still draws into them: never freed
+            # the stuck call still draws into them: freed when it returns, not now
+            left_behind = True
+            call.abandon()
             raise BackgroundError(f"the window did not draw itself within {PRINT_TIMEOUT_S:g} s "
                                   "(it is busy or hung); capture the screen instead") from None
         if not drawn:
@@ -262,10 +300,7 @@ def print_window(hwnd: int):
             raise BackgroundError("could not read the window picture (GetDIBits failed)")
     finally:
         if not left_behind:
-            gdi32.SelectObject(memory_dc, old)
-            gdi32.DeleteObject(bitmap)
-            gdi32.DeleteDC(memory_dc)
-            user32.ReleaseDC(hwnd, window_dc)
+            free()
     from PIL import Image
     image = Image.frombuffer("RGB", (width, height), buffer.raw, "raw", "BGRX", 0, 1).copy()
     # Crop Windows 10/11's invisible resize borders: report the visible frame.
@@ -340,12 +375,19 @@ def focused_child(hwnd: int) -> int:
     return hwnd
 
 
+def post_failed(error: int, after: str = "") -> BackgroundError:
+    """Why PostMessage failed, by its error code."""
+    why = ("the target window's message queue is full (it is not taking messages fast "
+           "enough); wait and try again" if error == ERROR_NOT_ENOUGH_QUOTA
+           else "the window may belong to a more privileged process")
+    return BackgroundError(f"PostMessage failed (error {error}){after}; {why}")
+
+
 def _post(target: int, messages: list[tuple[int, int, int]], gap: float = 0.0) -> None:
     ctypes, _wintypes, user32, _gdi = _api()
     for message, wparam, lparam in messages:
         if not user32.PostMessageW(target, message, wparam, lparam):
-            raise BackgroundError(f"PostMessage failed (error {ctypes.get_last_error()}); "
-                                  "the window may belong to a more privileged process")
+            raise post_failed(ctypes.get_last_error())
         if gap:
             time.sleep(gap)
 
@@ -390,15 +432,13 @@ def post_text(target: int, messages: list[tuple[int, int, int]], post=None, drai
                 raise BackgroundError(f"the window stopped taking the text after {start} "
                                       f"characters (no answer within {DRAIN_TIMEOUT_MS} ms)")
             sleep(TEXT_CHUNK_GAP_S)
-        for message, wparam, lparam in messages[start:start + TEXT_CHUNK]:
+        for sent, (message, wparam, lparam) in enumerate(messages[start:start + TEXT_CHUNK], start):
             for attempt in range(QUOTA_RETRIES + 1):
                 if post(message, wparam, lparam):
                     break
                 error = last_error()
                 if error != ERROR_NOT_ENOUGH_QUOTA or attempt == QUOTA_RETRIES:
-                    raise BackgroundError(f"PostMessage failed (error {error}) after {start} "
-                                          "characters; the window may belong to a more "
-                                          "privileged process")
+                    raise post_failed(error, f" after {sent} characters")
                 drain()
                 sleep(QUOTA_WAIT_S)
 

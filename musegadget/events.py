@@ -360,12 +360,17 @@ class InotifyWatch:
         self.root, self.recursive = directory, recursive
         self.folders: dict[int, str] = {}       # wd -> folder relative to the root
         self.error: str | None = None
-        self.root_wd = self._add(directory, "")
-        if recursive:
-            for here, dirs, _files in os.walk(directory):
-                for name in dirs:
-                    full = os.path.join(here, name)
-                    self._add(full, os.path.relpath(full, directory))
+        try:
+            self.root_wd = self._add(directory, "")
+            if recursive:
+                for here, dirs, _files in os.walk(directory):
+                    for name in dirs:
+                        full = os.path.join(here, name)
+                        self._add(full, os.path.relpath(full, directory))
+        except BaseException:       # no watch made: nobody will close the fd
+            os.close(self.fd)
+            self.fd = -1
+            raise
 
     def _add(self, path: str, relative: str) -> int:
         if len(self.folders) >= MAX_DIRS:

@@ -445,17 +445,53 @@ std::wstring Lower(std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(
 // ---------------------------------------------------------------------------------------------
 // Background state reader (runs on the worker thread only)
 // ---------------------------------------------------------------------------------------------
+// Child processes inherit only the pipe ends meant for them. The status thread, the pairing
+// thread and the UI thread all spawn children with inheritable pipes; with plain
+// bInheritHandles=TRUE a child started by one thread could also inherit another thread's pipe
+// write end and keep that pipe open (no EOF) for as long as it lives. So every spawn passes
+// PROC_THREAD_ATTRIBUTE_HANDLE_LIST naming its own handles, and as a fallback (when the attribute
+// list cannot be built) CreatePipe -> CreateProcess -> closing the child's ends runs under one lock.
+struct SpawnLock {
+    static SRWLOCK& Lock() { static SRWLOCK lock = SRWLOCK_INIT; return lock; }
+    SpawnLock() { AcquireSRWLockExclusive(&Lock()); }
+    ~SpawnLock() { ReleaseSRWLockExclusive(&Lock()); }
+    SpawnLock(const SpawnLock&) = delete; SpawnLock& operator=(const SpawnLock&) = delete;
+};
+BOOL CreateProcessInheriting(std::wstring& cmd, STARTUPINFOW& si, const std::vector<HANDLE>& inherit, DWORD flags, PROCESS_INFORMATION& pi) {
+    std::vector<HANDLE> handles;
+    for (HANDLE h : inherit) if (h && h != INVALID_HANDLE_VALUE && std::find(handles.begin(), handles.end(), h) == handles.end()) handles.push_back(h);
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    if (!handles.empty() && size) {
+        std::vector<unsigned char> storage(size);
+        auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (InitializeProcThreadAttributeList(list, 1, 0, &size)) {
+            if (UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), handles.size() * sizeof(HANDLE), nullptr, nullptr)) {
+                STARTUPINFOEXW six{}; six.StartupInfo = si; six.StartupInfo.cb = sizeof(six); six.lpAttributeList = list;
+                const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags | EXTENDED_STARTUPINFO_PRESENT, nullptr, g_appDir.c_str(), &six.StartupInfo, &pi);
+                DeleteProcThreadAttributeList(list);
+                return ok;
+            }
+            DeleteProcThreadAttributeList(list);
+        }
+    }
+    return CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, handles.empty() ? FALSE : TRUE, flags, nullptr, g_appDir.c_str(), &si, &pi);
+}
 // Runs a hidden command and captures stdout. Reads while waiting so a chatty child can never
 // fill the pipe and block until the timeout.
 bool RunCaptured(const std::wstring& command, std::string& output, DWORD timeoutMs) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE}; HANDLE readPipe = nullptr, writePipe = nullptr;
-    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
-    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    si.hStdOutput = writePipe; si.hStdError = writePipe; si.hStdInput = nullptr;
-    PROCESS_INFORMATION pi{}; std::wstring cmd = command;
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_appDir.c_str(), &si, &pi);
-    CloseHandle(writePipe); if (!ok) { CloseHandle(readPipe); return false; }
+    PROCESS_INFORMATION pi{}; std::wstring cmd = command; BOOL ok = FALSE;
+    {
+        SpawnLock spawn;
+        if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
+        SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+        si.hStdOutput = writePipe; si.hStdError = writePipe; si.hStdInput = nullptr;
+        ok = CreateProcessInheriting(cmd, si, {writePipe}, CREATE_NO_WINDOW, pi);
+        CloseHandle(writePipe);
+    }
+    if (!ok) { CloseHandle(readPipe); return false; }
     const ULONGLONG deadline = GetTickCount64() + timeoutMs; bool finished = false; char buffer[1024];
     for (;;) {
         DWORD available = 0;
@@ -631,9 +667,20 @@ HFONT Font(int px, bool bold = false) {
     if (!f) f = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     g_fonts[key] = f; return f;
 }
-void ClearFonts() {
-    for (auto& pair : g_fonts) if (pair.second && pair.second != GetStockObject(DEFAULT_GUI_FONT)) DeleteObject(pair.second);
+// Fonts an open dialog may still be using (its controls got them by WM_SETFONT): a DPI change
+// while it is open retires them here instead of deleting them, and they go when it closes.
+std::vector<HFONT> g_retiredFonts;
+void FreeRetiredFonts() {
+    for (HFONT f : g_retiredFonts) if (f && f != GetStockObject(DEFAULT_GUI_FONT)) DeleteObject(f);
+    g_retiredFonts.clear();
+}
+void ClearFonts(bool deferWhileDialog = false) {
+    for (auto& pair : g_fonts) {
+        if (!pair.second || pair.second == GetStockObject(DEFAULT_GUI_FONT)) continue;
+        if (deferWhileDialog && g_dialog) g_retiredFonts.push_back(pair.second); else DeleteObject(pair.second);
+    }
     g_fonts.clear();
+    if (!deferWhileDialog || !g_dialog) FreeRetiredFonts();
 }
 constexpr UINT kLine = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
 void Text(HDC dc, const std::wstring& text, RECT rc, COLORREF color, int size, bool bold = false, UINT flags = kLine) {
@@ -1974,6 +2021,7 @@ bool RunDialog(DialogState& ds) {
     ForgetControls(ds.hwnd);
     DestroyWindow(ds.hwnd); ds.hwnd = nullptr; g_dialog = nullptr;
     DeleteObject(g_dialogBgBrush); DeleteObject(g_dialogCardBrush); g_dialogBgBrush = g_dialogCardBrush = nullptr;
+    FreeRetiredFonts();  // fonts retired by a DPI change while the dialog was open
     if (IsWindowVisible(g_hwnd)) SetForegroundWindow(g_hwnd);
     if (quit) PostQuitMessage(static_cast<int>(msg.wParam));
     return ds.accepted;
@@ -2449,8 +2497,19 @@ struct PairJob {
     std::wstring account, tokenFile, resetFlag;  // resetFlag: L"", L"--no-reset" or L"--reset"
     unsigned vid = 0, pid = 0;
     HWND dialog = nullptr;
-    std::atomic<HANDLE> process{nullptr}, stdinWrite{nullptr};
+    // The running step's process and stdin. The pairing thread closes them when the step ends
+    // while the UI thread's confirm / cancel use them: both sides hold handleLock, so the UI
+    // never writes to or terminates a handle that was just closed (or reused).
+    HANDLE process = nullptr, stdinWrite = nullptr;
+    SRWLOCK handleLock = SRWLOCK_INIT;
     std::atomic<bool> cancelled{false};
+};
+struct SrwExclusive {
+    explicit SrwExclusive(SRWLOCK& lock) : lock_(lock) { AcquireSRWLockExclusive(&lock_); }
+    ~SrwExclusive() { ReleaseSRWLockExclusive(&lock_); }
+    SrwExclusive(const SrwExclusive&) = delete; SrwExclusive& operator=(const SrwExclusive&) = delete;
+private:
+    SRWLOCK& lock_;
 };
 void PostDialogText(HWND dialog, const std::wstring& text) {
     auto* copy = new std::wstring(text);
@@ -2460,16 +2519,19 @@ void PostDialogText(HWND dialog, const std::wstring& text) {
 bool RunStreamed(PairJob& job, const std::wstring& command, DWORD& exitCode, bool withStdin) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE outRead = nullptr, outWrite = nullptr, inRead = nullptr, inWrite = nullptr;
-    if (!CreatePipe(&outRead, &outWrite, &sa, 0)) return false;
-    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-    if (withStdin) { if (!CreatePipe(&inRead, &inWrite, &sa, 0)) { CloseHandle(outRead); CloseHandle(outWrite); return false; } SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0); }
-    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    si.hStdOutput = outWrite; si.hStdError = outWrite; si.hStdInput = inRead;
-    PROCESS_INFORMATION pi{}; std::wstring cmd = command;
-    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_appDir.c_str(), &si, &pi);
-    CloseHandle(outWrite); if (inRead) CloseHandle(inRead);
+    PROCESS_INFORMATION pi{}; std::wstring cmd = command; BOOL ok = FALSE;
+    {
+        SpawnLock spawn;
+        if (!CreatePipe(&outRead, &outWrite, &sa, 0)) return false;
+        SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+        if (withStdin) { if (!CreatePipe(&inRead, &inWrite, &sa, 0)) { CloseHandle(outRead); CloseHandle(outWrite); return false; } SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0); }
+        STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+        si.hStdOutput = outWrite; si.hStdError = outWrite; si.hStdInput = inRead;
+        ok = CreateProcessInheriting(cmd, si, {outWrite, inRead}, CREATE_NO_WINDOW, pi);
+        CloseHandle(outWrite); if (inRead) CloseHandle(inRead);
+    }
     if (!ok) { CloseHandle(outRead); if (inWrite) CloseHandle(inWrite); return false; }
-    job.process = pi.hProcess; job.stdinWrite = inWrite;
+    { SrwExclusive guard(job.handleLock); job.process = pi.hProcess; job.stdinWrite = inWrite; }
     std::string pending; char buffer[2048]; DWORD n = 0;
     while (ReadFile(outRead, buffer, sizeof(buffer), &n, nullptr) && n) {
         pending.append(buffer, n);
@@ -2490,9 +2552,13 @@ bool RunStreamed(PairJob& job, const std::wstring& command, DWORD& exitCode, boo
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     GetExitCodeProcess(pi.hProcess, &exitCode);
-    job.stdinWrite = nullptr; job.process = nullptr;
-    if (inWrite) CloseHandle(inWrite);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(outRead);
+    {
+        SrwExclusive guard(job.handleLock);  // the UI's confirm / cancel are done with them
+        job.stdinWrite = nullptr; job.process = nullptr;
+        if (inWrite) CloseHandle(inWrite);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(pi.hThread); CloseHandle(outRead);
     return true;
 }
 DWORD WINAPI PairThread(LPVOID param) {
@@ -2605,18 +2671,24 @@ void PairAccount(bool extra) {
     progress.intro = L"手机 Muse App › 添加设备 › 点 MuseGadget-XXXXXX。App 要求确认时，点下面的“确认配对”（相当于在电脑上按一下）。";
     Field log; log.kind = FIELD_LOG; progress.fields.push_back(log);
     bool finished = false, succeeded = false;
+    // The owner's confirm went out ("已发送确认…" / "已确认…"): ordinary link lines must not
+    // replace that status. A disconnect ends the attempt and clears it.
+    bool confirmSent = false;
     progress.onShown = [&job](DialogState& d) {
         job->dialog = d.hwnd;
         SetDialogStatus(d, L"正在准备…");
         HANDLE thread = CreateThread(nullptr, 0, PairThread, job.get(), 0, nullptr);
         if (thread) CloseHandle(thread); else PostMessageW(d.hwnd, kDialogFinished, 1, 0);
     };
-    progress.onOutput = [](DialogState& d, const std::wstring& text) {
+    progress.onOutput = [&confirmSent](DialogState& d, const std::wstring& text) {
         if (text.find(L"confirm required") != std::wstring::npos) {
+            confirmSent = false;
             d.extraEnabled = true; PlaceDialogButtons(d);
+            SetDialogError(d, L"");
             SetDialogStatus(d, L"手机已请求确认：点“确认配对”。");
             FlashWindow(d.hwnd, TRUE);
         } else if (text.find(L"press confirmed") != std::wstring::npos) {
+            confirmSent = true;
             d.extraEnabled = false; PlaceDialogButtons(d); SetDialogStatus(d, L"已确认，正在完成配对…");
         } else {
             // Link progress from winpair / hci_transport log lines; the newest one in this chunk wins.
@@ -2627,25 +2699,39 @@ void PairAccount(bool extra) {
                 {L"*** LE connection failed", L"连接没建立，继续广播等待手机…"},
                 {L"*** DISCONNECTED", L"手机已断开，继续广播等待重连…"},
             };
-            size_t newest = std::wstring::npos; const wchar_t* linkStatus = nullptr;
-            for (const auto& linkStep : linkSteps) {
-                const size_t at = text.rfind(linkStep.first);
-                if (at != std::wstring::npos && (newest == std::wstring::npos || at > newest)) { newest = at; linkStatus = linkStep.second; }
+            size_t newest = std::wstring::npos, step = 0; const wchar_t* linkStatus = nullptr;
+            for (size_t i = 0; i < sizeof(linkSteps) / sizeof(linkSteps[0]); ++i) {
+                const size_t at = text.rfind(linkSteps[i].first);
+                if (at != std::wstring::npos && (newest == std::wstring::npos || at > newest)) { newest = at; linkStatus = linkSteps[i].second; step = i; }
             }
-            if (linkStatus) SetDialogStatus(d, linkStatus);
+            if (!linkStatus) return;
+            const bool linkLost = step >= 3;  // connection failed / disconnected
+            if (linkLost) {
+                // The phone is gone: nothing is waiting for a confirm any more.
+                confirmSent = false;
+                if (d.extraEnabled) { d.extraEnabled = false; PlaceDialogButtons(d); }
+                SetDialogStatus(d, linkStatus);
+            } else if (!confirmSent && !d.extraEnabled) {
+                // Not over "已发送确认…/已确认…" nor over the request to press 确认配对.
+                SetDialogStatus(d, linkStatus);
+            }
         }
     };
-    progress.onExtra = [&job](DialogState& d) {
-        HANDLE in = job->stdinWrite;
-        DWORD written = 0;
-        if (in && WriteFile(in, "\r\n", 2, &written, nullptr)) SetDialogStatus(d, L"已发送确认…");
+    progress.onExtra = [&job, &confirmSent](DialogState& d) {
+        bool sent = false;
+        {
+            SrwExclusive guard(job->handleLock);
+            DWORD written = 0;
+            sent = job->stdinWrite && WriteFile(job->stdinWrite, "\r\n", 2, &written, nullptr);
+        }
+        if (sent) { confirmSent = true; SetDialogError(d, L""); SetDialogStatus(d, L"已发送确认…"); }
         else SetDialogError(d, L"配对程序没有在等待确认。");
     };
     progress.onCancel = [&job, &finished](DialogState& d) -> bool {
         if (finished) return true;
         if (MessageBoxW(d.hwnd, L"配对还没完成，确定取消吗？", L"取消配对", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return false;
         job->cancelled = true;
-        HANDLE process = job->process; if (process) TerminateProcess(process, 1);
+        { SrwExclusive guard(job->handleLock); if (job->process) TerminateProcess(job->process, 1); }
         SetDialogStatus(d, L"正在取消…");
         return false;  // closes when the worker reports back
     };
@@ -2673,20 +2759,46 @@ void PairAccount(bool extra) {
 bool RunPythonJson(const std::wstring& args, Json& result, std::wstring& raw) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE outRead = nullptr, outWrite = nullptr;
-    if (!CreatePipe(&outRead, &outWrite, &sa, 0)) return false;
-    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    si.hStdOutput = outWrite; si.hStdError = outWrite;
-    PROCESS_INFORMATION pi{}; std::wstring cmd = L"python.exe -m musegadget.transfer " + args;
+    PROCESS_INFORMATION pi{}; std::wstring cmd = L"python.exe -m musegadget.transfer " + args; BOOL ok = FALSE;
     HCURSOR previous = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_appDir.c_str(), &si, &pi);
-    CloseHandle(outWrite);
+    {
+        SpawnLock spawn;
+        if (!CreatePipe(&outRead, &outWrite, &sa, 0)) { SetCursor(previous); return false; }
+        SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+        si.hStdOutput = outWrite; si.hStdError = outWrite;
+        ok = CreateProcessInheriting(cmd, si, {outWrite}, CREATE_NO_WINDOW, pi);
+        CloseHandle(outWrite);
+    }
     if (!ok) { CloseHandle(outRead); SetCursor(previous); return false; }
-    std::string bytes; char buffer[4096]; DWORD n = 0;
-    while (ReadFile(outRead, buffer, sizeof(buffer), &n, nullptr) && n) bytes.append(buffer, n);
-    WaitForSingleObject(pi.hProcess, 60000);
+    // Runs on the UI thread: one overall deadline. Read only what is there (PeekNamedPipe), so a
+    // child that hangs, or a grandchild holding the pipe open, cannot block the window forever.
+    constexpr DWORD kTransferTimeoutMs = 60000;
+    const ULONGLONG deadline = GetTickCount64() + kTransferTimeoutMs;
+    std::string bytes; char buffer[4096]; DWORD n = 0; bool exited = false, timedOut = false;
+    for (;;) {
+        DWORD available = 0;
+        while (PeekNamedPipe(outRead, nullptr, 0, nullptr, &available, nullptr) && available) {
+            n = 0; if (!ReadFile(outRead, buffer, std::min<DWORD>(available, sizeof(buffer)), &n, nullptr) || !n) break;
+            bytes.append(buffer, n);
+        }
+        if (exited) break;  // one last drain after the exit
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) { exited = true; continue; }
+        if (GetTickCount64() >= deadline) { timedOut = true; break; }
+        // Keep the window painted while waiting; input stays blocked (wait cursor, as before).
+        MSG paint{}; while (PeekMessageW(&paint, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE)) DispatchMessageW(&paint);
+        WaitForSingleObject(pi.hProcess, 50);
+    }
+    if (timedOut) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 1000); }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(outRead);
     SetCursor(previous);
+    if (timedOut) {
+        const int chars = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+        raw.assign(static_cast<size_t>(std::max(0, chars)), L'\0');
+        if (chars > 0) MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), raw.data(), chars);
+        raw += L"\n（超过 60 秒没有完成，已停止）";
+        return false;
+    }
     const int chars = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
     raw.assign(static_cast<size_t>(std::max(0, chars)), L'\0');
     if (chars > 0) MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), raw.data(), chars);
@@ -3185,7 +3297,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: if (g_themeMode == THEME_SYSTEM) RefreshTheme(); break;
         case WM_DPICHANGED: {
-            g_dpi = HIWORD(wp); ClearFonts();
+            g_dpi = HIWORD(wp); ClearFonts(true);  // an open dialog's controls keep theirs until it closes
             const RECT* suggested = reinterpret_cast<const RECT*>(lp);
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
             LayoutMain(); RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);

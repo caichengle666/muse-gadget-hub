@@ -848,6 +848,7 @@ class Trigger:
         self.runner = runner or sequence.make_runner()
         self.clock = clock
         self.stop_event = threading.Event()
+        self._end_lock = threading.Lock()       # one _end wins: stop() vs the loop
         self.state, self.reason, self.error = "running", None, None
         self.started_at, self.started = now_iso(), clock()
         self.ended = None
@@ -900,7 +901,7 @@ class Trigger:
         deadline = self.started + self.duration_s if self.duration_s else float("inf")
         armed, last_fire = True, None
         check_errors = action_errors = 0
-        while not self.stop_event.is_set():
+        while not self.stop_event.is_set() and self.state == "running":
             began = self.clock()
             if began >= deadline:
                 self._end("done", "duration")
@@ -1049,11 +1050,13 @@ class Trigger:
         self.error = text
 
     def _end(self, state: str, reason: str, error: str | None = None) -> None:
-        if self.state != "running":
-            return
-        self.state, self.reason, self.ended = state, reason, self.clock()
-        if error:
-            self.error = error
+        with self._end_lock:
+            if self.state != "running":
+                return
+            self.state, self.reason, self.ended = state, reason, self.clock()
+            if error:
+                self.error = error
+        self.stop_event.set()       # ended: its loop must not check or fire again
         if state == "failed" and self.notify_text and self.announce_failure:
             notify.send(notify.compose(self.notify_text, {
                 "trigger": self.id, "when": self.when, "state": state,
@@ -1377,7 +1380,7 @@ def stop(params: dict, reason: str = "trigger.stop") -> dict:
         tid = params["id"]
         found = [t for t in found if t.id == tid]
         saved = kept.is_saved(tid)
-        held = kept.drop(tid)       # cancels a pending retry (and forgets it)
+        held = kept.drop(tid) if ending else None   # cancels a pending retry, forgets it
         if ending and (saved or held or any(t.kept for t in found)):
             # A kept trigger that failed and waits to retry is still listed but
             # not running: forget it here, or its retry would start it again.

@@ -144,15 +144,25 @@ object Phone {
     }
 
     fun clipboardGet(c: Context): JSONObject {
-        // Android 10+ shows the clipboard only to the app in front: open a see-through screen for a moment.
-        val latch = CountDownLatch(1)
-        ClipActivity.pending = latch
-        ClipActivity.result = null
-        val ctx: Context = MuseAccessibility.instance ?: c
-        ctx.startActivity(Intent(c, ClipActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-            or Intent.FLAG_ACTIVITY_NO_ANIMATION))
-        if (!latch.await(4, TimeUnit.SECONDS)) throw BridgeError("could not read the clipboard (screen locked?)")
-        return JSONObject().put("text", ClipActivity.result ?: "")
+        // One read at a time: ClipActivity hands its answer back through one static latch/result,
+        // so concurrent callers would otherwise overwrite each other's.
+        if (!ClipActivity.lock.tryLock(10, TimeUnit.SECONDS)) throw BridgeError("the clipboard is busy; try again")
+        try {
+            // Android 10+ shows the clipboard only to the app in front: open a see-through screen for a moment.
+            val latch = CountDownLatch(1)
+            ClipActivity.result = null
+            ClipActivity.pending = latch
+            val ctx: Context = MuseAccessibility.instance ?: c
+            ctx.startActivity(Intent(c, ClipActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                or Intent.FLAG_ACTIVITY_NO_ANIMATION))
+            if (!latch.await(4, TimeUnit.SECONDS)) {
+                ClipActivity.pending = null
+                throw BridgeError("could not read the clipboard (screen locked?)")
+            }
+            return JSONObject().put("text", ClipActivity.result ?: "")
+        } finally {
+            ClipActivity.lock.unlock()
+        }
     }
 
     /** Vendor "autostart / background" screens, by brand; each tried in order. */

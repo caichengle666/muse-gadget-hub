@@ -304,19 +304,23 @@ class Connection:
     def _read(self) -> None:
         try:
             for raw in self.ws:
-                message = json.loads(raw)
-                with self.cond:
-                    if message.get("id") in self.waiting:
-                        self.answers[message["id"]] = message
-                    elif "method" in message:
-                        self._event(message)
-                    self.cond.notify_all()
+                try:                    # one bad message must not end the reader
+                    message = json.loads(raw)
+                    with self.cond:
+                        if message.get("id") in self.waiting:
+                            self.answers[message["id"]] = message
+                        elif "method" in message:
+                            self._event(message)
+                        self.cond.notify_all()
+                except Exception:
+                    continue
         except Exception:
             pass
         finally:
             with self.cond:
                 self.alive = False
                 self.cond.notify_all()
+            self.close()            # a reader that ended leaves no half-open socket
 
     def _event(self, message: dict) -> None:
         method, params = message["method"], message.get("params", {})
@@ -1020,6 +1024,41 @@ def _mouse(page: Page, kind: str, x: float, y: float, timeout: float, **extra) -
     page.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **extra}, timeout)
 
 
+def _quietly(page: Page, method: str, params: dict, timeout: float) -> None:
+    """Send a release while another error is on its way out (a dialog the
+    press opened): dialogs do not stop it, and its own failure is not news."""
+    try:
+        page.call(method, params, timeout, dialog_ok=True)
+    except Exception:
+        pass
+
+
+def _press(page: Page, x: float, y: float, timeout: float, button: str, count: int) -> None:
+    """Press and release; the release goes out even when the press opened a
+    dialog or failed half way, so the page never keeps the button down."""
+    try:
+        _mouse(page, "mousePressed", x, y, timeout, button=button, clickCount=count)
+        time.sleep(0.03)
+    except BaseException:
+        _quietly(page, "Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y,
+                                                    "button": button, "clickCount": count}, timeout)
+        raise
+    _mouse(page, "mouseReleased", x, y, timeout, button=button, clickCount=count)
+
+
+def _keys(page: Page, events: list[dict], timeout: float) -> None:
+    """Key events in order; when one fails (or opens a dialog), the key-ups
+    still owed are sent, so no key or modifier stays down in the page."""
+    for index, event in enumerate(events):
+        try:
+            page.call("Input.dispatchKeyEvent", event, timeout)
+        except BaseException:
+            for later in events[index + 1:]:
+                if later["type"] == "keyUp":
+                    _quietly(page, "Input.dispatchKeyEvent", later, timeout)
+            raise
+
+
 def _settle(page: Page, result: dict, before) -> None:
     """After the action: a dialog it opened, or the page it navigated to.
     The action itself already happened, so nothing here fails the command."""
@@ -1060,14 +1099,11 @@ def _act(page: Page, action: str, target: dict | None, params: dict, timeout: fl
         if action != "hover":
             button = "right" if action == "right" else "left"
             for count in ((1, 2) if action == "double" else (1,)):
-                _mouse(page, "mousePressed", x, y, timeout, button=button, clickCount=count)
-                time.sleep(0.03)
-                _mouse(page, "mouseReleased", x, y, timeout, button=button, clickCount=count)
+                _press(page, x, y, timeout, button, count)
     elif action == "type":
         if target is not None:
             _mouse(page, "mouseMoved", target["x"], target["y"], timeout)
-            _mouse(page, "mousePressed", target["x"], target["y"], timeout, button="left", clickCount=1)
-            _mouse(page, "mouseReleased", target["x"], target["y"], timeout, button="left", clickCount=1)
+            _press(page, target["x"], target["y"], timeout, "left", 1)
         page.call("Input.insertText", {"text": text}, timeout)
         result["typed"] = len(text)
         value = _quiet(page, result,
@@ -1077,8 +1113,7 @@ def _act(page: Page, action: str, target: dict | None, params: dict, timeout: fl
             result["value"] = value[-500:]
             result["verified"] = text.replace("\r\n", "\n")[-200:] in value.replace("\r\n", "\n")
     elif action == "keys":
-        for event in key_events(params["keys"]):
-            page.call("Input.dispatchKeyEvent", event, timeout)
+        _keys(page, key_events(params["keys"]), timeout)
         result["pressed"] = params.get("keys")
     elif action == "scroll":
         point = target or page.evaluate("({x: innerWidth / 2, y: innerHeight / 2})", 5)
@@ -1124,6 +1159,26 @@ def page_input(params: dict) -> dict:
     return result
 
 
+SHOT_QUALITY = 90                # JPEG from the browser, re-encoded at the asked quality
+SHOT_MAX_PIXELS = 40_000_000     # a decoded screenshot bigger than this is refused
+
+
+def _pixel_ratio(page: Page) -> float:
+    try:
+        return max(0.1, float(page.evaluate("devicePixelRatio", 5) or 1))
+    except Exception:
+        return 1.0
+
+
+def shot_scale(css: dict, max_width: int, ratio: float = 1.0) -> float:
+    """clip.scale so the image comes out about max_width wide (never enlarged)
+    and within SHOT_MAX_PIXELS (the browser multiplies by devicePixelRatio)."""
+    width, height = max(1.0, float(css["width"])), max(1.0, float(css["height"]))
+    scale = min(1.0, max_width / (width * ratio))
+    most = (SHOT_MAX_PIXELS * 0.9 / (width * height)) ** 0.5 / ratio
+    return max(0.01, min(scale, most))
+
+
 def screenshot(params: dict) -> dict:
     from PIL import Image
 
@@ -1133,6 +1188,10 @@ def screenshot(params: dict) -> dict:
     quality = max(10, min(int(params.get("quality") or screen.DEFAULT_QUALITY), 95))
     page, target = open_page(params)
     request = {"format": "png", "captureBeyondViewport": bool(params.get("full_page"))}
+    if params.get("selector") or params.get("full_page"):
+        # A long page (or a big element) as PNG at full size can be hundreds of
+        # megapixels: take it as JPEG, already scaled down to about max_width.
+        request.update(format="jpeg", quality=SHOT_QUALITY)
     css = None
     if params.get("selector"):
         found = locate(page, {"selector": params["selector"], "force": True}, timeout)
@@ -1143,10 +1202,19 @@ def screenshot(params: dict) -> dict:
         size = metrics.get("cssContentSize") or metrics.get("contentSize")
         css = {"x": 0, "y": 0, "width": size["width"], "height": min(size["height"], 16384)}
         request["clip"] = {**css, "scale": 1}
+    if "clip" in request:
+        request["clip"]["scale"] = shot_scale(css, max_width, _pixel_ratio(page))
     else:
         css = page.evaluate("({x: 0, y: 0, width: innerWidth, height: innerHeight})", 5)
     shot = page.call("Page.captureScreenshot", request, max(timeout, 30))
-    image = Image.open(io.BytesIO(base64.b64decode(shot["data"]))).convert("RGB")
+    try:
+        image = Image.open(io.BytesIO(base64.b64decode(shot["data"])))
+        if image.size[0] * image.size[1] > SHOT_MAX_PIXELS:
+            raise Image.DecompressionBombError("too many pixels")
+        image = image.convert("RGB")
+    except Image.DecompressionBombError:
+        raise BrowserError("the screenshot is too large to decode; take a selector, or the "
+                           "viewport (no full_page), instead") from None
     jpeg, width, height, _scale, used = screen.encode_jpeg_capped(
         image, max_width, quality, screen.DEFAULT_MAX_BYTES)
     result = {"format": "jpeg", "bytes": len(jpeg), "width": width, "height": height,

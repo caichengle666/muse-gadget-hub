@@ -31,9 +31,9 @@ class ClipboardError(Exception):
 
 # --- Windows ------------------------------------------------------------------
 
-def _win_open(user32, tries: int = 10) -> None:
+def _win_open(user32, tries: int = 10, owner=None) -> None:
     for attempt in range(tries):            # another program may hold it a moment
-        if user32.OpenClipboard(None):
+        if user32.OpenClipboard(owner):
             return
         time.sleep(0.02 * (attempt + 1))
     raise ClipboardError("the clipboard is held by another program")
@@ -65,11 +65,33 @@ def _win_get() -> dict:
     return out
 
 
+HWND_MESSAGE = -3
+
+
+def _owner_window(ctypes, wintypes, user32):
+    """A hidden message-only window to own the clipboard while setting it:
+    with a NULL owner, EmptyClipboard leaves it ownerless and SetClipboardData
+    may fail. 0 when it cannot be made (the NULL owner is tried then)."""
+    user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                       wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, wintypes.HWND, wintypes.HMENU,
+                                       wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    # the predefined "STATIC" class needs no registration
+    return user32.CreateWindowExW(0, "STATIC", "musegadget clipboard", 0, 0, 0, 0, 0,
+                                  wintypes.HWND(HWND_MESSAGE), None, None, None) or 0
+
+
 def _win_set(text: str) -> dict:
     import ctypes
     from ctypes import wintypes
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    return _set_with(ctypes, wintypes, user32, kernel32, text)
+
+
+def _set_with(ctypes, wintypes, user32, kernel32, text: str) -> dict:
     kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
     kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
@@ -83,17 +105,31 @@ def _win_set(text: str) -> dict:
     handle = kernel32.GlobalAlloc(0x0002, len(data))        # GMEM_MOVEABLE
     if not handle:
         raise ClipboardError("could not allocate memory for the clipboard")
-    pointer = kernel32.GlobalLock(handle)
-    ctypes.memmove(pointer, data, len(data))
-    kernel32.GlobalUnlock(handle)
-    _win_open(user32)
+    owned = False                           # True once SetClipboardData took the handle
+    owner = 0
     try:
-        user32.EmptyClipboard()
-        if not user32.SetClipboardData(13, handle):         # the clipboard owns it now
-            kernel32.GlobalFree(handle)
-            raise ClipboardError(f"could not set the clipboard (error {ctypes.get_last_error()})")
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            raise ClipboardError(f"could not lock clipboard memory (error {ctypes.get_last_error()})")
+        try:
+            ctypes.memmove(pointer, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        owner = _owner_window(ctypes, wintypes, user32)
+        _win_open(user32, owner=owner or None)
+        try:
+            if not user32.EmptyClipboard():
+                raise ClipboardError(f"could not empty the clipboard (error {ctypes.get_last_error()})")
+            if not user32.SetClipboardData(13, handle):     # the clipboard owns it now
+                raise ClipboardError(f"could not set the clipboard (error {ctypes.get_last_error()})")
+            owned = True
+        finally:
+            user32.CloseClipboard()
     finally:
-        user32.CloseClipboard()
+        if not owned:
+            kernel32.GlobalFree(handle)
+        if owner:
+            user32.DestroyWindow(owner)
     return {"set": len(text)}
 
 
@@ -114,14 +150,34 @@ def _tool(kind: str) -> list[str]:
                          "sudo apt install xclip")
 
 
+def _desktop() -> str:
+    """Find the desktop first (xsession sets DISPLAY/XAUTHORITY): the daemon runs
+    from systemd with none. '' when found, else why not (for the tool's error)."""
+    from musegadget import xsession
+    try:
+        xsession.connect()
+        return ""
+    except Exception as exc:                # no Xlib, no X: the tool may still work (Wayland)
+        return f" (desktop: {exc})"[:200]
+
+
+_EMPTY = ("no selection", "nothing is copied", "no suitable", "not available")
+
+
 def _x_get() -> dict:
     argv = _tool("get")
-    run = subprocess.run(argv, capture_output=True, timeout=5)
-    if run.returncode != 0 and run.stderr.strip():
-        stderr = run.stderr.decode("utf-8", "replace").lower()
-        if "no selection" in stderr or "nothing is copied" in stderr or "no suitable" in stderr:
+    where = _desktop()
+    try:
+        run = subprocess.run(argv, capture_output=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        raise ClipboardError(f"{argv[0]} did not answer within 5 s (the program that "
+                             "copied may be hung)") from None
+    if run.returncode != 0:
+        stderr = run.stderr.decode("utf-8", "replace")
+        # e.g. xclip "target STRING not available": only a picture or files are copied
+        if not stderr.strip() or any(phrase in stderr.lower() for phrase in _EMPTY):
             return {"text": ""}
-        raise ClipboardError(f"{argv[0]}: {run.stderr.decode('utf-8', 'replace').strip()[:200]}")
+        raise ClipboardError(f"{argv[0]}: {stderr.strip()[:200]}{where}")
     text = run.stdout.decode("utf-8", "replace")
     out = {"text": text[:MAX_TEXT]}
     if len(text) > MAX_TEXT:
@@ -131,6 +187,7 @@ def _x_get() -> dict:
 
 def _x_set(text: str) -> dict:
     argv = _tool("set")
+    where = _desktop()
     # xclip/xsel/wl-copy keep serving the selection in the background after we return.
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True)
@@ -141,7 +198,7 @@ def _x_set(text: str) -> dict:
     except subprocess.TimeoutExpired:
         code = 0                            # still serving: that is success
     if code:
-        raise ClipboardError(f"{argv[0]} failed (exit {code})")
+        raise ClipboardError(f"{argv[0]} failed (exit {code}){where}")
     return {"set": len(text)}
 
 

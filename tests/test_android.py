@@ -174,11 +174,19 @@ def test_capture_area_and_save(bridge, tmp_path):
 def test_capture_grid_uses_phone_density(bridge, monkeypatch, tmp_path):
     bridge.answers["info"] = {"screen": {"width": 1080, "height": 2400, "density_dpi": 440}}
     bridge.answers["screenshot"] = lambda args: {"data_b64": "", "scale": 1.0}
-    out = droidcmds.capture({})
+    out = droidcmds.capture({"grid": "lines"})
     sent = bridge.calls[-1][1]["grid"]
-    assert sent["cols"] == 9 and out["grid"]["cols"] == 9 and out["grid"]["labels"].startswith("A1-")
-    droidcmds.capture({"x": 900, "y": 0, "width": 500, "height": 300})
+    assert sent == {"cell": sent["cell"], "cols": 9, "rows": sent["rows"]}      # old plan, unchanged
+    assert out["grid"]["cols"] == 9 and out["grid"]["labels"].startswith("A1-")
+    droidcmds.capture({"grid": "lines", "x": 900, "y": 0, "width": 500, "height": 300})
     assert bridge.calls[-1][1]["grid"]["cols"] * bridge.calls[-1][1]["grid"]["cell"] >= 180
+    out = droidcmds.capture({})                                     # default: labelled points
+    sent = bridge.calls[-1][1]["grid"]
+    assert sent["mode"] == "points" and (sent["width"], sent["height"]) == (1080, 2400)
+    assert sent["points"] and sent["labels"][0][4] == "200,200" and "xs" not in sent
+    assert out["grid"]["mode"] == "points" and out["grid"]["step_x"] == 200
+    with pytest.raises(DroidError, match="not both"):
+        droidcmds.capture({"grid_step": 100, "grid_cols": 4})
     assert "grid" not in droidcmds.capture({"grid": False})
     assert out["image_id"].startswith("cap-") and "data_b64" not in out     # held in memory
     assert droidcmds.capture({"image_id": out["image_id"]})["scale"] == 1.0

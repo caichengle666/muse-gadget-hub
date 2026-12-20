@@ -41,6 +41,7 @@ Route priority: commands (`system.run`, `file.*`) > accessibility
 - `input.sequence` and `trigger.*` run locally; triggers wait for process, file, clipboard or window changes. `expect` checks the screen; `observe` reports settled changes.
 - `routine.*` replays saved steps; `code.run` runs Python calling commands; `input.post`/`background=true` act on a back window.
 - `app.start` opens a program or file and returns the window in front: check its title before typing.
+- `screen.capture` dots are labelled with screen x,y: click those numbers as is; ticks are 1/4 step. E.g. grid_step=100, grid_cols=8, grid="lines"/"off", grid_label_format="{x}:{y}".
 - Start `browser.*` with `browser.start`. `attach=true` controls your Chrome/Edge via remote debugging (Chrome 144+); click Allow after each reconnect.
 - `device.health` reports current capabilities. `device.update` installs the latest release, restarts and rolls back if startup fails.
 - Owner commands also exist; results include `duration_ms`.
@@ -86,6 +87,10 @@ done is up to you.
   `screen.capture` sees the screen, `screen.ocr` reads its text;
   `input.mouse` / `input.keyboard` act on it like a person (text in
   any language).
+- `screen.capture` labels its dots with screen x,y: click those
+  numbers as is (ticks between are 1/4 step). E.g. grid_step=100,
+  grid_cols=8, grid="lines" or "off", grid_color="#00FF00",
+  grid_label_format="{x}:{y}".
 - With AT-SPI installed, `ui.tree` / `ui.find` / `ui.wait` /
   `ui.element_at` read accessible controls and text, `ui.act` reads,
   clicks, focuses and types into them (refs also work in steps), and
@@ -122,6 +127,10 @@ MediaProjection session.
 - `screen.capture` sees the screen; `input.touch` taps, long-presses,
   swipes and drags; `input.keyboard` types text (any language) or
   presses back, home, recents, enter and other system keys.
+- `screen.capture` labels its dots with screen x,y: click those
+  numbers as is (ticks between are 1/4 step). E.g. grid_step=100,
+  grid_cols=8, grid="lines" or "off", grid_color="#00FF00",
+  grid_label_format="{x}:{y}".
 - `clipboard.get` / `clipboard.set`.
 - `trigger.*` watches the phone (a node or window appearing, a pixel
   or area changing, an app coming to front, a notification, a file)

@@ -362,7 +362,7 @@ def windowless_python() -> str:
 
 def _run(args: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess:
     return subprocess.run(args, cwd=str(cwd), capture_output=True, text=True, timeout=timeout,
-                          encoding="utf-8", errors="replace",
+                          encoding="utf-8", errors="replace", env=update_helper.child_env(),
                           creationflags=0x08000000 if os.name == "nt" else 0)
 
 
@@ -410,7 +410,8 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
     The state says ``applying`` before the first file changes. Each backup goes
     in through a temporary file and is listed once complete (a full disk leaves
     no partial backup to restore). Any failure on a file the program needs puts
-    everything back before raising; what could not be put back is reported."""
+    everything back before raising; what could not be put back is reported, and
+    the state's ``restore_problems`` make the next start try the restore again."""
     try:
         update_helper.start_backup(backup)
     except OSError as exc:
@@ -463,6 +464,7 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
         reason += f" ({restore_outcome(problems)})"
         failed = {**record, "state": "failed", "reason": reason}
         if problems:
+            # Partly installed: the next start (update_helper.recover_applying) restores again.
             failed["restore_problems"] = problems[:20]
         _write_state(failed)
         raise UpdateError(reason) from None
@@ -534,25 +536,8 @@ def _lock_stale(path: Path) -> bool:
 
 
 def _take_lock_file() -> bool:
-    path = lock_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(2):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            if not _lock_stale(path):
-                return False
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                return False
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump({"pid": os.getpid(), "at": _now()}, out)
-        return True
-    return False
+    """A stale lock is taken over atomically (two takers never both win)."""
+    return update_helper.take_lock(lock_path(), {"pid": os.getpid(), "at": _now()}, _lock_stale)
 
 
 def _drop_lock_file() -> None:
@@ -621,8 +606,17 @@ def _time_left(deadline: float, clock, want: float) -> float:
 
 def _update(out: dict, release: dict, current: str, get, run, restart,
             deadline: float, clock) -> dict:
-    if _restart_in_progress(read_state()):
+    earlier_state = read_state()
+    if _restart_in_progress(earlier_state):
         raise UpdateError("an update is already restarting")
+    if update_helper.needs_restore(earlier_state):
+        # An earlier update left files half replaced: undo it before backing up anew
+        # (a new backup would replace the one it needs).
+        undone = update_helper.recover_applying(state_path())
+        if undone is None or undone.get("restore_problems"):
+            raise UpdateError("an earlier update is only partly undone ("
+                              + restore_outcome((undone or {}).get("restore_problems")
+                                                or ["still in progress"]) + "); restart the program first")
     work = work_dir()
     staging = work / "staging"
     zip_path = download(release, work / release.get("asset", ASSET), get,
@@ -742,9 +736,12 @@ def _report(send) -> None:
     state = read_state()
     if not state or state.get("reported"):
         return
-    if state.get("state") == "pending" and state.get("to") == __version__:
-        state.update(state="confirmed", confirmed_at=_now())
-        _write_state(state)     # first: the helper is waiting for this
+    if state.get("state") in ("pending", "confirmed") and state.get("to") == __version__:
+        # A confirmed one not yet reported: its message did not go out last time.
+        if state.get("state") == "pending":
+            state.update(state="confirmed", confirmed_at=_now())
+            _write_state(state)     # first: the helper is waiting for this
+            clean_work()
         text = f"已更新到 {state['to']}（原来是 {state.get('from')}）。"
         if state.get("skipped"):
             text += "以下文件正在使用、未替换：" + "、".join(state["skipped"][:5])
@@ -769,6 +766,18 @@ def _report(send) -> None:
             return          # try again on the next registration
     state["reported"] = True
     _write_state(state)
+
+
+def clean_work() -> None:
+    """After a confirmed update: the downloaded zips and the unpacked release go;
+    the backup of this update stays (the next update replaces it)."""
+    work = work_dir()
+    try:
+        shutil.rmtree(work / "staging", ignore_errors=True)
+        for name in ALL_ASSETS:
+            (work / name).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 LOG_FILE = "windaemon.log"      # the daemon's log in the state dir (Windows and Linux)

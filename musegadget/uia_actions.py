@@ -156,9 +156,9 @@ def ui_act(params: dict) -> dict:
             except Exception:
                 pass
     if action == "click":
-        result["method"] = _click(element, props, params)
+        result["method"] = _click(element, props, params, window=_found_in(ref, params))
     elif action == "invoke":
-        result["method"] = _invoke(element, props)
+        result["method"] = _invoke(element, props, window=_found_in(ref, params))
     elif action == "type":
         result.update(_type_into(element, props, _text_param(params)))
     elif action == "get_text":
@@ -196,6 +196,15 @@ def ui_act(params: dict) -> dict:
     else:
         _focus(element)
     return result
+
+
+def _found_in(ref, params: dict) -> int:
+    """The window the element was found in (0 when unknown)."""
+    try:
+        return int(uia.ref_entry(ref)["window"] if ref is not None
+                   else uia._window_hwnd(params) or 0)
+    except Exception:
+        return 0
 
 
 def _text_param(params: dict) -> str:
@@ -440,25 +449,56 @@ def _unstick(result: dict) -> None:
 BM_CLICK = 0x00F5
 
 
-def _invoke(element, props: dict, post=None) -> str:
+def _invoke(element, props: dict, post=None, window: int = 0) -> str:
     """Invoke without hanging. A classic Win32 button is clicked through
     UI Automation with a call that waits until the click is handled, and a
     button that opens a modal dialog (Save As, a message box) is not handled
-    until that dialog closes. Post the click to such a button instead."""
-    if props.get("hwnd") and props.get("class_name") == "Button":
+    until that dialog closes. Post the click to such a button instead
+    (class "Button", "WindowsForms10.BUTTON.app...", Delphi "TButton"...)."""
+    if props.get("hwnd") and "button" in (props.get("class_name") or "").lower():
         post = post or _post_message
         if post(props["hwnd"], BM_CLICK):
             return "invoke (posted)"
     pattern = _need(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke")
     # Other buttons (WPF, WinUI, Qt...) can block the same way until a dialog
     # they open is closed: wait at most INVOKE_TIMEOUT_S, then free the command.
+    # The wait runs on a helper thread, which should not call ``pattern``: that
+    # COM pointer belongs to this (STA) command thread and is not marshaled.
+    # The helper makes its own IUIAutomation and finds the element again by
+    # its runtime id, so every COM object it calls is its own.
+    # Last resort, for an element with no runtime id or one not found again:
+    # the helper calls the command thread's pointer as before (UIA's client
+    # objects are in-process, so this usually works; it is not guaranteed).
+    windows = _invoke_windows(props, window) if props.get("runtime_id") else []
+
+    def fresh():
+        found = uia.refind(props, windows) if windows else None
+        if found is None:
+            pattern.Invoke()
+        else:
+            _need(found, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke").Invoke()
     try:
-        deadline.call(pattern.Invoke, INVOKE_TIMEOUT_S, "UIA Invoke", setup=uia.com_thread_setup)
+        deadline.call(fresh, INVOKE_TIMEOUT_S, "UIA Invoke", setup=uia.com_thread_setup)
     except deadline.Stuck:
         raise UiaError(f"invoke did not return within {INVOKE_TIMEOUT_S:g} s: the app is busy or "
                        "showing a modal dialog it opened, so the click most likely happened; "
                        "check the screen (ui.find, screen.capture) before invoking again") from None
     return "invoke"
+
+
+def _invoke_windows(props: dict, window: int = 0) -> list[int]:
+    """Windows to look the element up again under (plain handles, safe to
+    hand to another thread): its own, its popup, the one under it, the one
+    it was found in."""
+    out = [props.get("hwnd") or 0, props.get("popup_hwnd") or 0]
+    center = uia.serialize_element(props).get("center") or {}
+    if center.get("x") is not None:
+        try:
+            out.append(winmgr.window_at(center["x"], center["y"]))
+        except Exception:
+            pass
+    out.append(window or 0)
+    return list(dict.fromkeys(h for h in out if h))
 
 
 INVOKE_TIMEOUT_S = 10.0
@@ -469,11 +509,11 @@ def _post_message(hwnd: int, message: int) -> bool:
     return bool(ctypes.windll.user32.PostMessageW(hwnd, message, 0, 0))
 
 
-def _click(element, props: dict, params: dict) -> str:
+def _click(element, props: dict, params: dict, window: int = 0) -> str:
     """The element's own invoke/select/toggle, else a real mouse click."""
     if not params.get("double") and (params.get("button") or "left") == "left":
         if uia._pattern(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern") is not None:
-            return _invoke(element, props)
+            return _invoke(element, props, window=window)
         for pattern_id, interface, method, name in (
                 (uia.PATTERN_SELECTION_ITEM, "IUIAutomationSelectionItemPattern", "Select", "select"),
                 (uia.PATTERN_TOGGLE, "IUIAutomationTogglePattern", "Toggle", "toggle")):

@@ -305,15 +305,30 @@ def saved_templates(directory: Path | None = None) -> list[dict]:
     return out
 
 
+def _decoded(source, label: str):
+    """Open ``source`` and check its size from the header before decoding the
+    pixels: a huge (or decompression-bomb) picture is refused, not unpacked."""
+    from PIL import Image
+    try:
+        image = Image.open(source)
+    except Image.DecompressionBombError:
+        raise ImageError(f"template {label} is far too large") from None
+    width, height = image.size
+    if width * height > MAX_TEMPLATE_PIXELS:
+        image.close()
+        raise ImageError(f"template too large ({width}x{height}); at most "
+                         f"{MAX_TEMPLATE_PIXELS} pixels")
+    return image.convert("RGB")
+
+
 def load_template(value: str, directory: Path | None = None):
     """(Pillow image, label) for a saved name, a file path or base64 image data."""
-    from PIL import Image
     directory = directory or templates_dir()
     value = str(value or "").strip()
     if not value:
         raise ImageError("template is empty")
     if _NAME.match(value) and (directory / f"{value}.png").is_file():
-        return Image.open(directory / f"{value}.png").convert("RGB"), value
+        return _decoded(directory / f"{value}.png", value), value
     path = Path(value).expanduser()
     try:
         is_file = len(value) < 1024 and path.is_file()
@@ -321,13 +336,15 @@ def load_template(value: str, directory: Path | None = None):
         is_file = False             # not a path (e.g. image data)
     if is_file:
         try:
-            return Image.open(path).convert("RGB"), path.name
+            return _decoded(path, path.name), path.name
+        except ImageError:
+            raise
         except Exception as exc:
             raise ImageError(f"cannot read image {path}: {exc}") from None
     if len(value) > 64:
         try:
             raw = base64.b64decode(value.split(",", 1)[-1], validate=True)
-            return Image.open(io.BytesIO(raw)).convert("RGB"), "data"
+            return _decoded(io.BytesIO(raw), "data"), "data"
         except (binascii.Error, ValueError, OSError):
             pass
     names = ", ".join(t["name"] for t in saved_templates(directory)) or "none"

@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import uuid
 from pathlib import Path
 
 from musegadget import config, sequence
@@ -24,6 +25,9 @@ DIR_NAME = "routines"
 MAX_ROUTINES = 200
 MAX_DESCRIPTION = 500
 _NAME = re.compile(r"^[\w\u4e00-\u9fff .-]{1,64}$")
+# Windows device names: "CON.json" (any extension) opens the console, not a file.
+_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+             *(f"LPT{i}" for i in range(1, 10))}
 _PLACEHOLDER = re.compile(r"\{\{\s*([\w\u4e00-\u9fff]+)\s*\}\}")
 
 SPECS = {
@@ -80,6 +84,8 @@ def _name(value) -> str:
     name = str(value or "").strip()
     if not _NAME.match(name) or name.startswith("."):
         raise InputError("name must be 1-64 letters, digits, Chinese, space, . _ -")
+    if name.split(".")[0].strip().upper() in _RESERVED:
+        raise InputError(f"{name!r} is a reserved device name on Windows; choose another name")
     return name
 
 
@@ -100,9 +106,14 @@ def _load(name: str, directory: Path | None) -> dict:
 def _write(name: str, data: dict, directory: Path | None) -> None:
     path = _path(name, directory)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    # A name of its own per write: two saves at once never share (or swap) a temp file.
+    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def placeholders(value) -> list[str]:

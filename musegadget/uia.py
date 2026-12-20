@@ -981,6 +981,33 @@ def resolve(ref: int):
                 else "it is gone" if entry["name"] else "it is gone and has no name to match")
 
 
+def refind(props: dict, windows: list[int]):
+    """The element with ``props``' runtime id, looked up afresh under each
+    window with this thread's own IUIAutomation; None when not found.
+
+    For a helper thread (deadline.call): a UIA pointer obtained on another
+    thread's apartment must not be called there without marshaling."""
+    wanted = props.get("runtime_id")
+    if not wanted:
+        return None
+    automation, _ = _load_uia()
+    control_type = control_type_name(props.get("control_type")) if props.get("control_type") else None
+    for hwnd in windows:
+        try:
+            root = automation.ElementFromHandle(hwnd)
+        except Exception:
+            continue
+        for element, cached in _candidates(root, None, None, control_type, False):
+            try:
+                key = runtime_id(element.GetCachedPropertyValue if cached
+                                 else element.GetCurrentPropertyValue)
+            except Exception:
+                continue
+            if key == wanted:
+                return element
+    return None
+
+
 def stale(ref: int, why: str) -> UiaError:
     return UiaError(f"ref {ref} no longer resolves ({why}); find it again with ui.find. "
                     f"Newest refs: {'; '.join(refs.TABLE.recent())}")
@@ -1091,8 +1118,10 @@ def paced_clicks(send, down_event, up_event, count: int, sleep=None) -> None:
         if turn:
             sleep(DOUBLE_GAP_S)
         send([down_event])
-        sleep(PRESS_S)
-        send([up_event])
+        try:
+            sleep(PRESS_S)
+        finally:            # never leave the button held down
+            send([up_event])
 
 
 def _cursor_at(user32) -> tuple[int, int]:

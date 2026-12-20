@@ -23,7 +23,6 @@ import android.util.Base64
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -57,22 +56,37 @@ object GadgetBle {
     private val MUSE_SERVICE = u("4d475342-0001-4000-8000-6c696e6b6267")
     private val MUSE_STATUS = u("4d475342-0002-4000-8000-6c696e6b6267")
     private val CCCD = u16(0x2902)
+    /** Same caps as gatt.py MAX_PREPARE_QUEUE / MAX_PREPARE_BYTES. */
+    private const val MAX_PREPARE_QUEUE = 64
+    private const val MAX_PREPARE_BYTES = 4096
+    /** ATT "Prepare Queue Full"; BluetoothGatt has no constant for it. */
+    private const val GATT_PREPARE_QUEUE_FULL = 0x09
+
+    /** One queued prepared write: characteristic, offset and value. */
+    private class Prepared(val uuid: UUID, val offset: Int, val value: ByteArray)
 
     private val main = Handler(Looper.getMainLooper())
-    private var server: BluetoothGattServer? = null
-    private var adapter: BluetoothAdapter? = null
+    @Volatile private var server: BluetoothGattServer? = null
+    @Volatile private var adapter: BluetoothAdapter? = null
     @Volatile private var device: BluetoothDevice? = null
     private var setupTx: BluetoothGattCharacteristic? = null
     private var mgControl: BluetoothGattCharacteristic? = null
-    private val prepared = HashMap<UUID, ByteArrayOutputStream>()
+    /** Guarded by itself: binder callbacks and stop() touch it from different threads. */
+    private val prepared = ArrayList<Prepared>()
     @Volatile private var sent: CountDownLatch? = null
     @Volatile private var addedService: CountDownLatch? = null
+    @Volatile private var addedStatus = BluetoothGatt.GATT_SUCCESS
     private var rotateTurn = 0
-    private var advertising = false
-    var lastError: String = ""
+    @Volatile private var advertising = false
+    @Volatile var lastError: String = ""
         private set
 
-    /** Start serving and advertising under ``name``; false with lastError when it cannot. */
+    /**
+     * Start serving and advertising under ``name``; false with lastError when it cannot.
+     * Blocks up to 3 s per service: call it off the main thread (the add callback may be
+     * delivered on the main looper's binder path).
+     */
+    @Synchronized
     fun start(c: Context, name: String, nodeId: String, firmware: String): Boolean {
         stop(c)
         val manager = c.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -88,10 +102,16 @@ object GadgetBle {
         server = gatt
         for (service in services(name, nodeId, firmware)) {
             val latch = CountDownLatch(1)
+            addedStatus = BluetoothGatt.GATT_SUCCESS
             addedService = latch
             if (!gatt.addService(service) || !latch.await(3, TimeUnit.SECONDS)) {
                 stop(c)
                 return fail("could not add GATT service ${service.uuid}")
+            }
+            if (addedStatus != BluetoothGatt.GATT_SUCCESS) {
+                val status = addedStatus
+                stop(c)
+                return fail("could not add GATT service ${service.uuid} (status $status)")
             }
         }
         advertise(true)
@@ -99,6 +119,7 @@ object GadgetBle {
         return true
     }
 
+    @Synchronized
     fun stop(c: Context) {
         main.removeCallbacks(rotate)
         stopAdvertising()
@@ -106,7 +127,7 @@ object GadgetBle {
         device = null
         server?.close()
         server = null
-        prepared.clear()
+        synchronized(prepared) { prepared.clear() }
         val saved = Prefs.savedBtName(c)
         val bt = adapter ?: (c.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
         if (saved != null && bt != null) {
@@ -206,6 +227,7 @@ object GadgetBle {
 
     private val callback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            addedStatus = status
             addedService?.countDown()
         }
 
@@ -216,7 +238,7 @@ object GadgetBle {
                 main.post { stopAdvertising() }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED && d == device) {
                 device = null
-                prepared.clear()
+                synchronized(prepared) { prepared.clear() }
                 Log.i(TAG, "disconnected")
                 Py.raw("pair_disconnect")
             }
@@ -241,17 +263,41 @@ object GadgetBle {
                                                   value: ByteArray?) {
             val bytes = value ?: ByteArray(0)
             if (preparedWrite) {
-                prepared.getOrPut(ch.uuid) { ByteArrayOutputStream() }.write(bytes)
-            } else {
-                deliver(ch.uuid, bytes)
+                // Capped like gatt.py: a peer cannot grow the queue without bound.
+                val status = synchronized(prepared) {
+                    when {
+                        offset < 0 || offset > MAX_PREPARE_BYTES -> BluetoothGatt.GATT_INVALID_OFFSET
+                        prepared.size >= MAX_PREPARE_QUEUE ||
+                            prepared.sumOf { it.value.size } + bytes.size > MAX_PREPARE_BYTES ||
+                            offset + bytes.size > MAX_PREPARE_BYTES -> GATT_PREPARE_QUEUE_FULL
+                        else -> {
+                            prepared.add(Prepared(ch.uuid, offset, bytes))
+                            BluetoothGatt.GATT_SUCCESS
+                        }
+                    }
+                }
+                if (responseNeeded) server?.sendResponse(d, requestId, status, offset,
+                    if (status == BluetoothGatt.GATT_SUCCESS) bytes else null)
+                return
             }
+            deliver(ch.uuid, bytes)
             if (responseNeeded) server?.sendResponse(d, requestId, BluetoothGatt.GATT_SUCCESS, offset, bytes)
         }
 
         override fun onExecuteWrite(d: BluetoothDevice, requestId: Int, execute: Boolean) {
-            val held = HashMap(prepared)
-            prepared.clear()
-            if (execute) held.forEach { (uuid, buf) -> deliver(uuid, buf.toByteArray()) }
+            val held = synchronized(prepared) { ArrayList(prepared).also { prepared.clear() } }
+            if (execute) {
+                // Assemble per characteristic in offset order (gatt.py _execute_write), then deliver once each.
+                val assembled = LinkedHashMap<UUID, ByteArray>()
+                for (p in held) {
+                    val buf = assembled[p.uuid] ?: ByteArray(0)
+                    val end = maxOf(buf.size, p.offset + p.value.size)
+                    val grown = if (end > buf.size) buf.copyOf(end) else buf
+                    System.arraycopy(p.value, 0, grown, p.offset, p.value.size)
+                    assembled[p.uuid] = grown
+                }
+                assembled.forEach { (uuid, buf) -> deliver(uuid, buf) }
+            }
             server?.sendResponse(d, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
         }
 

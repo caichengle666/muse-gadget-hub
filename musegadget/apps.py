@@ -127,6 +127,33 @@ def wait_param(value) -> float:
 # Windows
 # ---------------------------------------------------------------------------
 
+COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE = 0x2, 0x4
+
+
+class com_apartment:
+    """COM on this thread as ShellExecuteEx wants it (single-threaded, no OLE1
+    DDE), undone after; a thread already in another apartment is left as is."""
+
+    def __init__(self, ole32=None) -> None:
+        self.ole32, self.joined = ole32, False
+
+    def __enter__(self):
+        try:
+            if self.ole32 is None:
+                import ctypes
+                self.ole32 = ctypes.windll.ole32
+            result = self.ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            self.joined = result in (0, 1)      # S_OK, S_FALSE: each needs a CoUninitialize
+        except Exception:
+            self.joined = False                 # RPC_E_CHANGED_MODE raises as OSError
+        return self
+
+    def __exit__(self, *exc):
+        if self.joined:
+            self.ole32.CoUninitialize()
+        return False
+
+
 def shell_execute(name: str, args: str) -> int:
     """ShellExecuteEx (finds notepad, chrome through App Paths, opens files and
     URLs): the pid it started, 0 when it handed off to a running program."""
@@ -149,10 +176,13 @@ def shell_execute(name: str, args: str) -> int:
     info.lpFile = name.strip().strip('"')
     info.lpParameters = args or None
     info.nShow = 1                              # SW_SHOWNORMAL
-    shell32, kernel32 = ctypes.windll.shell32, ctypes.windll.kernel32
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.windll.kernel32
     shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
-    if not shell32.ShellExecuteExW(ctypes.byref(info)):
-        code = ctypes.GetLastError()
+    with com_apartment():       # ShellExecuteEx may use COM (shell extensions, DDE)
+        ok = shell32.ShellExecuteExW(ctypes.byref(info))
+        code = 0 if ok else ctypes.get_last_error()
+    if not ok:
         why = {2: "not found", 3: "path not found", 5: "access denied",
                1155: "no program is set to open this kind of file"}.get(code, f"Windows error {code}")
         raise AppError(f"could not start {name!r}: {why}")

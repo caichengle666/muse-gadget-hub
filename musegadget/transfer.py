@@ -19,8 +19,10 @@ from pathlib import Path
 from musegadget import config
 
 
-def import_text(directory: Path, text: str) -> dict:
-    """Take one file copied from another device: an SDK token or a pairing.json."""
+def import_text(directory: Path, text: str, force: bool = False) -> dict:
+    """Take one file copied from another device: an SDK token or a pairing.json.
+    A pairing of the owner already here whose saved tokens are older than the ones
+    here (they rotate) is refused unless ``force``: it would bring back revoked tokens."""
     from token_wizard import save_token as save, valid_token
     text = (text or "").lstrip("\ufeff").strip()
     try:
@@ -38,6 +40,11 @@ def import_text(directory: Path, text: str) -> dict:
             if (config.pairing_problem(saved) is None
                     and config.pairing_owner(saved) != config.pairing_owner(record)):
                 return {"error": "already paired"}
+            current = config.load_pairing(directory) if saved is not None else None
+            if (not force and config.pairing_problem(current) is None
+                    and config.pairing_owner(current) == config.pairing_owner(record)
+                    and current.get("access_token_saved_at", 0) > record.get("access_token_saved_at", 0)):
+                return {"error": "this device already has newer tokens for this pairing"}
             config.save_json(config.PAIRING_FILE, record, directory)
             (Path(directory) / config.PAIRING_SIDECAR).unlink(missing_ok=True)
     except (OSError, ValueError) as exc:
@@ -65,15 +72,20 @@ def export_text(directory: Path, kind: str) -> dict:
 
 
 def forget(directory: Path) -> dict:
-    """Remove an account's pairing (it pairs again as a new device)."""
-    for name in (config.PAIRING_FILE, config.PAIRING_SIDECAR, config.IDENTITY_FILE,
-                 config.MUSE_FILE):
-        try:
-            (directory / name).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            return {"error": str(exc)}
+    """Remove an account's pairing (it pairs again as a new device), under the
+    owner lock: a daemon saving rotated tokens meanwhile cannot bring it back."""
+    if not Path(directory).is_dir():
+        return {"forgotten": True}
+    try:
+        with config.owner_lock(directory):
+            for name in (config.PAIRING_FILE, config.PAIRING_SIDECAR, config.IDENTITY_FILE,
+                         config.MUSE_FILE):
+                try:
+                    (directory / name).unlink()
+                except FileNotFoundError:
+                    pass
+    except OSError as exc:
+        return {"error": str(exc)}
     return {"forgotten": True}
 
 
@@ -168,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     imp = sub.add_parser("import", help="import pairing.json / sdk_token files")
     imp.add_argument("files", nargs="+")
+    imp.add_argument("--force", action="store_true",
+                     help="replace this account's pairing even with older tokens")
     exp = sub.add_parser("export", help="write one credential file")
     exp.add_argument("--kind", choices=("pairing", "token"), required=True)
     exp.add_argument("--out", required=True)
@@ -202,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, UnicodeDecodeError) as exc:
                     results.append({"file": name, "error": f"cannot read: {exc}"})
                     continue
-                results.append({"file": name, **import_text(directory, text)})
+                results.append({"file": name, **import_text(directory, text, args.force)})
             result = {"results": results}
             if any("error" in r for r in results):
                 result["error"] = "; ".join(f"{Path(r['file']).name}: {r['error']}"
@@ -217,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                     result = {"error": str(exc)}
         else:
             result = forget(directory)
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=True))     # any console code page (cp936) prints it
     return 1 if "error" in result else 0
 
 
