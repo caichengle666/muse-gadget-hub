@@ -77,11 +77,12 @@ def check_window(window: str) -> None:
         raise InputError(str(exc)) from None
 
 
-def _locate_ref(ref) -> tuple[int, int]:
-    """Center of an AT-SPI (or observed text) ref: its nodes carry screen rectangles."""
+def _locate_ref(ref, stale_ok: bool = False) -> tuple[int, int]:
+    """Center of an AT-SPI (or observed text) ref: its nodes carry screen rectangles.
+    A gone or changed element is refused (unless ``stale_ok``)."""
     from musegadget import xatspi
     try:
-        return xatspi.ref_point(ref)
+        return xatspi.ref_point(ref, stale_ok)
     except XError as exc:
         raise InputError(str(exc)) from None
 
@@ -97,7 +98,11 @@ class XRunner(sequence.Runner):
     def _one(self, step: dict, match, wait) -> None:
         kind = step["do"]
         if kind == "wait":
-            wait(step["ms"] / 1000)
+            seconds = step["ms"] / 1000
+            cut = seconds > self._left()        # would run past the limit: wait up to it
+            wait(self._capped(seconds))
+            if cut:
+                raise InputError(f"stopped: the sequence ran past {sequence.RUN_LIMIT_S:g} s")
         elif kind == "type":
             self.x(lambda d: _type(d, step["text"]))
         elif kind == "key":

@@ -39,12 +39,41 @@ _SNAPSHOTS = itertools.count(1)
 _SEEN: OrderedDict[int, dict] = OrderedDict()     # ref -> how it looked when handed out
 _SEEN_LOCK = threading.Lock()
 
-try:
-    from musegadget import winalias
-    _title_match = winalias.matches
-except ImportError:         # until the alias table lands: plain substring
-    def _title_match(query: str, title: str, process: str = "") -> bool:
-        return query.lower() in title.lower()
+# Roles whose text the user (or our own typing) edits: a changed text there is
+# not a different element, so stale checks compare their text no more than
+# Windows compares a field's value.
+EDITABLE_ROLES = ("text", "entry", "password text", "terminal", "editbar", "spin button",
+                  "combo box", "paragraph")
+
+
+def _editable_role(role: str, editable: bool = False) -> bool:
+    role = (role or "").casefold()
+    return editable or role in EDITABLE_ROLES or role.startswith("document")
+
+
+def _program(app_name: str) -> str:
+    """An AT-SPI application name as a program name: "org.gnome.Nautilus" -> "nautilus"."""
+    name = str(app_name or "").strip()
+    if "." in name and " " not in name:
+        name = name.rsplit(".", 1)[-1]
+    return name.casefold()
+
+
+def _select_windows(query: str, items: list[dict]) -> list[dict]:
+    """Windows (dicts with title/exe/foreground/hwnd) ``query`` names, as on Windows:
+    a title substring, else an alias (winalias.select), else the program name.
+    An all-digit query that is no window id is taken as a title."""
+    from musegadget import winmgr
+    query = str(query or "").strip()
+    if not query:
+        return []
+    if query.isdigit():
+        by_id = [i for i in items if str(i.get("hwnd")) == query]
+        if by_id:
+            return by_id
+        from musegadget import winalias
+        return winalias.select(query, items)
+    return winmgr.match_windows(items, query)
 
 
 def _serialized(fn):
@@ -63,7 +92,7 @@ SPECS = {
         ),
         "required": {},
         "optional": {
-            "window": {"type": "string", "description": "Window title substring; defaults to foreground."},
+            "window": {"type": "string", "description": "Window title substring, program name or alias; defaults to foreground."},
             "depth": {"type": "integer", "description": "Tree depth. Default 4, max 30."},
             "limit": {"type": "integer", "description": "Max elements. Default 300, max 1000."},
             "include_offscreen": {"type": "boolean", "description": "Include elements not currently showing."},
@@ -76,7 +105,7 @@ SPECS = {
                         "Each result has a snapshot number; a ref is refused later if its element changed."),
         "required": {},
         "optional": {
-            "window": {"type": "string", "description": "Window title substring; defaults to foreground."},
+            "window": {"type": "string", "description": "Window title substring, program name or alias; defaults to foreground."},
             "name": {"type": "string", "description": "Name substring, case-insensitive."},
             "role": {"type": "string", "description": "AT-SPI role, e.g. push button, text, frame."},
             "exact": {"type": "boolean", "description": "Require an exact name match."},
@@ -90,8 +119,10 @@ SPECS = {
             "Act on an AT-SPI element (a ref from ui.find/ui.tree, name/role, or find_text). get_text reads "
             "its text; click runs its click/press/activate action, else clicks its center; "
             "focus gives it keyboard focus; set_text replaces its text; type types text into it. "
-            "A ref whose element changed since it was handed out (text, role, moved/resized > 8 px) "
-            "is refused as stale; the result carries the ref's snapshot."
+            "The result's ref is the element acted on. "
+            "A ref whose element changed since it was handed out (name, role, text of a non-editable "
+            "element, moved/resized > 8 px) is refused as stale; get_text never refuses; the result "
+            "carries the ref's snapshot."
         ),
         "required": {"action": {"type": "string",
                                 "description": "get_text, click, focus, set_text or type."}},
@@ -100,7 +131,8 @@ SPECS = {
             "ref": {"type": "integer", "description": "Element ref from ui.find/ui.tree."},
             "window": {"type": "string", "description": "Window title substring."},
             "name": {"type": "string", "description": "Name substring."},
-            "role": {"type": "string", "description": "AT-SPI role."},
+            "role": {"type": "string", "description": "AT-SPI role (narrows find_text too)."},
+            "control_type": {"type": "string", "description": "Same as role."},
             "exact": {"type": "boolean", "description": "Require an exact name match."},
             "index": {"type": "integer", "description": "Which match, 0-based."},
             "find_text": {"type": "string", "description": (
@@ -112,18 +144,25 @@ SPECS = {
     "ui.wait": {
         "description": ("Wait until one condition holds (or, with gone=true, stops holding): an AT-SPI "
                         "element (name/role, optionally inside window), a top-level window (window "
-                        "alone), or ocr_text on screen. Returns waited_ms and matched; errors on timeout."),
+                        "alone: title substring, id, program name or alias), or ocr_text on screen. "
+                        "Returns ok, waited_ms, gone, matched {kind: element/window/text, ...} and the "
+                        "hit under its kind; gone=true adds was_present. Errors on timeout."),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Alone: wait for a window whose title contains this. With name/role: the window to search."},
             "name": {"type": "string", "description": "Name substring."},
             "role": {"type": "string", "description": "AT-SPI role."},
+            "control_type": {"type": "string", "description": "Same as role."},
             "exact": {"type": "boolean", "description": "Require an exact name match."},
             "ocr_text": {"type": "string", "description": "Wait for this text in OCR of the screen (case/space-insensitive); checked about once a second."},
             "x": {"type": "integer", "description": "ocr_text area: left, screen pixels (with y, width, height)."},
             "y": {"type": "integer", "description": "ocr_text area: top."},
             "width": {"type": "integer", "description": "ocr_text area: width."},
             "height": {"type": "integer", "description": "ocr_text area: height."},
+            "scale": {"type": "number", "description": "ocr_text: screen.capture scale, if x/y/width/height are image pixels."},
+            "origin_x": {"type": "integer", "description": "ocr_text: screen.capture origin.x."},
+            "origin_y": {"type": "integer", "description": "ocr_text: screen.capture origin.y."},
+            "zoom": {"type": "number", "description": "ocr_text: OCR zoom, as screen.ocr."},
             "gone": {"type": "boolean", "description": "Wait for the condition to go away instead."},
             "timeout_ms": {"type": "integer", "description": "Default 10000, max 60000."},
         },
@@ -243,6 +282,7 @@ def _props(node, pyatspi, path: tuple[int, ...]) -> dict:
         "enabled": enabled,
         "offscreen": not (showing or visible),
         "focused": _state(node, pyatspi, "focused"),
+        "editable": _state(node, pyatspi, "editable"),
         "runtime_id": ("atspi", role, name, *path),
         "backend": "atspi",
     }
@@ -258,6 +298,7 @@ def _remember(ref: int, props: dict, snapshot: int) -> None:
     with _SEEN_LOCK:
         _SEEN[ref] = {"snapshot": snapshot, "name": props.get("name") or "",
                       "text": (props.get("text") or "")[:500], "role": props.get("role") or "",
+                      "editable": bool(props.get("editable")),
                       "rect": {k: int(rect.get(k, 0)) for k in ("left", "top", "width", "height")}}
         _SEEN.move_to_end(ref)
         while len(_SEEN) > MAX_SEEN:
@@ -288,21 +329,27 @@ def _short(text: str, limit: int = 30) -> str:
 
 
 def changes(seen: dict, live: dict, compare_text: bool = True) -> list[str]:
-    """How an element differs from when its ref was handed out (empty: not stale)."""
+    """How an element differs from when its ref was handed out (empty: not stale).
+    Text is compared only on roles nobody types into (a field's or terminal's
+    text changes with use, as a Windows field's value does)."""
     out = []
     if seen["role"] != (live.get("role") or ""):
-        out.append(f'role "{_short(seen["role"])}"->"{_short(live.get("role") or "")}"')
+        out.append(f'role {_short(seen["role"])}->{_short(live.get("role") or "")}')
     if seen["name"] != (live.get("name") or ""):
         out.append(f'name "{_short(seen["name"])}"->"{_short(live.get("name") or "")}"')
+    if compare_text and (_editable_role(seen["role"], seen.get("editable", False))
+                         or _editable_role(live.get("role") or "", bool(live.get("editable")))):
+        compare_text = False
     if compare_text and seen["text"] != (live.get("text") or "")[:500]:
         out.append(f'text "{_short(seen["text"])}"->"{_short(live.get("text") or "")}"')
     old, new = seen["rect"], live.get("rect") or {}
     moved = max(abs(int(new.get("left", 0)) - old["left"]), abs(int(new.get("top", 0)) - old["top"]))
     if moved > STALE_PX:
         out.append(f"moved {moved} px")
-    if max(abs(int(new.get("width", 0)) - old["width"]),
-           abs(int(new.get("height", 0)) - old["height"])) > STALE_PX:
-        out.append(f'resized {old["width"]}x{old["height"]}->{new.get("width", 0)}x{new.get("height", 0)}')
+    resized = max(abs(int(new.get("width", 0)) - old["width"]),
+                  abs(int(new.get("height", 0)) - old["height"]))
+    if resized > STALE_PX:
+        out.append(f"resized {resized} px")
     return out
 
 
@@ -320,7 +367,9 @@ def _check_fresh(ref: int, live: dict, compare_text: bool = True) -> dict | None
 
 def _window_root(params: dict, pyatspi, desktop):
     """Select a top-level AT-SPI frame; use X11's foreground title by default and,
-    when no frame carries that title, the focused/active application window."""
+    when no frame carries that title, the focused/active application window.
+    ``window`` names a frame as on Windows: title substring, else an alias,
+    else the program (the AT-SPI application the frame belongs to)."""
     wanted = str(params.get("window") or "").strip()
     explicit = bool(wanted)
     if not wanted:
@@ -331,30 +380,36 @@ def _window_root(params: dict, pyatspi, desktop):
         except Exception:
             wanted = ""
     frames = []
-    stack = [(desktop, ())]
+    stack = [(desktop, (), "")]
     seen = 0
     while stack and seen < 5000:
-        node, path = stack.pop()
+        node, path, app = stack.pop()
         seen += 1
+        if len(path) == 1:
+            app = _name(node)           # the application: the program the frames belong to
         role = _role(node).lower()
         if role in ("frame", "window", "dialog"):
-            name = _name(node)
-            frames.append((node, path, name,
-                           _state(node, pyatspi, "active") or _state(node, pyatspi, "focused"),
-                           _state(node, pyatspi, "showing") or _state(node, pyatspi, "visible")))
+            active = _state(node, pyatspi, "active") or _state(node, pyatspi, "focused")
+            frames.append({"node": node, "path": path, "title": _name(node), "exe": _program(app),
+                           "hwnd": None, "foreground": active,
+                           "showing": _state(node, pyatspi, "showing") or _state(node, pyatspi, "visible")})
             continue
         for index, child in reversed(_children(node)):
-            stack.append((child, path + (index,)))
+            stack.append((child, path + (index,), app))
+
+    def order(f):
+        return (not f["foreground"], not f["showing"])
     if wanted:
-        matches = [f for f in frames if _title_match(wanted, f[2])]
+        matches = _select_windows(wanted, frames) if explicit else \
+            [f for f in frames if wanted.casefold() in f["title"].casefold()]
         if not matches and explicit:
-            raise XError(f"no AT-SPI window titled like {wanted!r}")
+            raise XError(f"no AT-SPI window titled like {wanted!r} (title, alias or program name)")
         if matches:
-            matches.sort(key=lambda f: (not f[3], not f[4]))
-            return matches[0][0], matches[0][1]
+            best = sorted(matches, key=order)[0]
+            return best["node"], best["path"]
     if frames:
-        frames.sort(key=lambda f: (not f[3], not f[4]))
-        return frames[0][0], frames[0][1]
+        best = sorted(frames, key=order)[0]
+        return best["node"], best["path"]
     return desktop, ()
 
 
@@ -563,6 +618,7 @@ def _desc(node) -> str:
 
 
 LABEL_ROLES = ("label", "static", "text")
+MAX_CANDIDATES = 5          # find_text: how many matches an ambiguous error lists
 
 
 def _by_text(params: dict, pyatspi, desktop):
@@ -571,7 +627,7 @@ def _by_text(params: dict, pyatspi, desktop):
     if not isinstance(needle, str) or not needle.strip():
         raise XError("find_text must be non-empty text")
     wanted = needle.strip().casefold()
-    role = str(params.get("role") or "").casefold()
+    role = str(params.get("role") or params.get("control_type") or "").casefold()
     root, root_path = _window_root(params, pyatspi, desktop)
     visible, offscreen = [], 0
     for node, path, _depth in _walk(root, root_path, MAX_DEPTH, MAX_SEARCH_NODES):
@@ -593,6 +649,9 @@ def _by_text(params: dict, pyatspi, desktop):
                if not (m[2]["role"].casefold() in LABEL_ROLES
                        and any(m[1][:cut] in paths for cut in range(len(root_path) + 1, len(m[1]))))]
     exact = [m for m in visible if m[3]]
+    if len(exact) > 1:      # a label beside its control: prefer the one that is not a plain label
+        acting = [m for m in exact if m[2]["role"].casefold() not in LABEL_ROLES]
+        exact = acting if len(acting) == 1 else exact
     if len(exact) == 1:
         return exact[0][:3]
     if len(visible) == 1:
@@ -602,20 +661,22 @@ def _by_text(params: dict, pyatspi, desktop):
                 if offscreen else "; check the spelling or look with ui.find")
         raise XError(f"no visible element with text {needle!r}{hint}")
     snapshot = _next_snapshot()
-    picks = sorted(visible, key=lambda m: not m[3])[:5]
+    picks = sorted(visible, key=lambda m: not m[3])[:MAX_CANDIDATES]
     listed = []
     for node, path, props, _exact in picks:
         ref = _hand_out(props, snapshot)
         r = props["rect"]
-        listed.append(f'ref {ref} {props["role"]} "{_short(props["name"] or props["text"])}" '
+        listed.append(f'ref {ref} {props["role"]} {(props["name"] or props["text"])[:40]!r} '
                       f'at {r["left"]},{r["top"]} {r["width"]}x{r["height"]}')
-    raise XError(f"{len(visible)} visible elements match {needle!r} (snapshot {snapshot}); "
-                 f"pick one with ref: {'; '.join(listed)}")
+    more = f" (+{len(visible) - MAX_CANDIDATES} more)" if len(visible) > MAX_CANDIDATES else ""
+    # Same wording as Windows ui.act find_text.
+    raise XError(f"{len(visible)} visible elements match {needle!r}{more}: {'; '.join(listed)}; "
+                 "act on one by ref, or narrow with window/role")
 
 
 @_serialized
 def act(params: dict) -> dict:
-    by_text = params.get("find_text") is not None
+    by_text = params.get("find_text") not in (None, "")     # "" is not given, as on Windows
     action = str(params.get("action") or ("click" if by_text else "")).lower()
     if action not in ACTIONS:
         raise XError(f"ui.act action must be one of {', '.join(ACTIONS)} on Linux AT-SPI")
@@ -659,9 +720,14 @@ def act(params: dict) -> dict:
     snapshot = seen["snapshot"] if seen else _next_snapshot()
     if by_text:
         out["matched_by"] = "find_text"
-    out["element"] = _entry(node, pyatspi, path, snapshot)
-    if number and action != "get_text":
-        _remember(number, _props(node, pyatspi, path), snapshot)   # now as we left it
+    if number:
+        live = _props(node, pyatspi, path)
+        out["element"] = {k: v for k, v in live.items() if k != "runtime_id"} | {"ref": number}
+        if action != "get_text":
+            _remember(number, live, snapshot)       # now as we left it
+    else:
+        out["element"] = _entry(node, pyatspi, path, snapshot)
+    out["ref"] = out["element"]["ref"]      # as on Windows: the ref acted on
     out["snapshot"] = snapshot
     return out
 
@@ -790,13 +856,9 @@ def _windows_like(query: str) -> list[dict]:
     """Top-level X11 windows whose title (or program) matches, front-most first,
     in the Windows shape (hwnd; rect with right/bottom; None when minimized)."""
     from musegadget import xwindows
-    items = xwindows.windows({})["windows"]
-    query = query.strip()
-    if query.isdigit():
-        found = [i for i in items if str(i.get("id")) == query]
-    else:
-        found = [i for i in items if _title_match(query, i.get("title", ""), i.get("exe", ""))]
-    found.sort(key=lambda i: not i.get("foreground"))
+    items = [dict(i, hwnd=i.get("id"), foreground=bool(i.get("foreground")))
+             for i in xwindows.windows({})["windows"]]
+    found = sorted(_select_windows(query, items), key=lambda i: not i.get("foreground"))
     out = []
     for item in found:
         shaped = dict(item, hwnd=item.get("id"))
@@ -808,21 +870,22 @@ def _windows_like(query: str) -> list[dict]:
     return out
 
 
+ELEMENT_KEYS = ("name", "role", "control_type")
+
+
 def _wait_condition(params: dict):
-    """(kind, check() -> (met, matched dict), poll seconds, what for messages)."""
+    """(kind, check() -> (met, hit dict), poll seconds, what for messages).
+    Kinds are Windows' own: element, window, text (OCR)."""
     from musegadget import triggers
     gone = bool(params.get("gone"))
-    by_node = bool(params.get("name") or params.get("role"))
+    by_node = any(params.get(k) for k in ELEMENT_KEYS)
     ocr_text = params.get("ocr_text")
-    area_given = [k for k in ("x", "y", "width", "height") if params.get(k) is not None]
-    kinds = [k for k, on in (("element", by_node), ("ocr_text", ocr_text is not None),
+    kinds = [k for k, on in (("element", by_node), ("text", ocr_text not in (None, "")),
                              ("window", bool(params.get("window")) and not by_node)) if on]
     if len(kinds) != 1:
         raise XError("ui.wait needs exactly one condition: name/role (an element), window "
                      "(a window), or ocr_text (text on screen)")
-    if area_given and kinds[0] != "ocr_text":
-        raise XError("x/y/width/height only go with ocr_text")
-    kind = kinds[0]
+    kind = kinds[0]     # x/y/width/height without ocr_text: ignored, as on Windows
     if kind == "element":
         def check():
             with _LOCK:             # per check, not across the sleeps
@@ -835,9 +898,9 @@ def _wait_condition(params: dict):
                         raise
                 if found and not gone:
                     node, path, _props_ = found[0]
-                    return True, {"element": _entry(node, pyatspi, path)}
-                return bool(found) != gone, {"gone": True} if gone else {}
-        what = "element " + ", ".join(f"{k}={params[k]!r}" for k in ("name", "role", "window")
+                    return True, _entry(node, pyatspi, path)
+                return bool(found) != gone, {}
+        what = "element " + ", ".join(f"{k}={params[k]!r}" for k in ELEMENT_KEYS + ("window",)
                                       if params.get(k))
         return kind, check, WAIT_POLL_S, what
     if kind == "window":
@@ -849,23 +912,24 @@ def _wait_condition(params: dict):
             if not met:
                 return False, {}
             if gone:
-                return True, {"gone": True, "window": query}
+                return True, {}
             found = _windows_like(query)
-            item = found[0] if found else {}
-            return True, {"window": {k: item.get(k) for k in ("id", "title", "exe", "rect", "state")
-                                     if k in item} or info}
-        return kind, check, WAIT_POLL_S, f"window {query!r}"
+            return True, (found[0] if found else dict(info))
+        return kind, check, WAIT_POLL_S, f"window {{'window': {query!r}}}"
     if not isinstance(ocr_text, str) or not ocr_text.strip():
         raise XError("ocr_text must be non-empty text")
     from musegadget import ocr
+    area_keys = ("x", "y", "width", "height", "scale", "origin_x", "origin_y", "zoom")
     try:
-        condition = triggers.Text({**{k: params[k] for k in area_given}, "text": ocr_text,
-                                   "gone": gone}, read=lambda: [])
+        condition = triggers.Text({**{k: params[k] for k in area_keys if params.get(k) is not None},
+                                   "text": ocr_text, "gone": gone}, read=lambda: [])
     except triggers.TriggerError as exc:
         raise XError(str(exc)) from None
     area = condition.area
     grab = ({"x": area["left"], "y": area["top"], "width": area["width"], "height": area["height"]}
             if area else {})
+    if params.get("zoom") is not None:
+        grab["zoom"] = condition.zoom
 
     def read():
         try:
@@ -875,37 +939,47 @@ def _wait_condition(params: dict):
     condition.read = read
 
     def check():
-        met, _point, info = condition.check()
+        met, point, info = condition.check()
         if not met:
             return False, {}
         if gone:
-            return True, {"gone": True, "ocr_text": ocr_text}
-        return True, {"ocr_text": ocr_text, "line": info.get("line", "")}
-    return kind, check, OCR_POLL_S, f"text {ocr_text!r} on screen"
+            return True, {}
+        hit = {"text": info.get("line", "")}
+        if point is not None:
+            hit["center"] = {"x": point[0], "y": point[1]}
+        return True, hit
+    return kind, check, OCR_POLL_S, f"text {ocr_text!r} (OCR)"
 
 
 def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
+    """Same result as Windows ui.wait: ok, waited_ms, gone, (was_present),
+    matched {kind, ...} and the hit under its kind (element/window/text)."""
     timeout_ms = _int(params.get("timeout_ms"), "timeout_ms", 0, 60_000, 10_000)
     gone = bool(params.get("gone"))
     kind, check, poll_s, what = _wait_condition(params)
     began = clock()
     deadline = began + timeout_ms / 1000
+    was_present = None
     while True:
         started = clock()
-        met, matched = check()
+        met, hit = check()
+        if was_present is None:
+            was_present = not met if gone else None
         if met:
-            out = {"ok": True, "waited_ms": round((clock() - began) * 1000), "condition": kind,
-                   "gone": gone, "matched": matched}
-            if kind == "element":
-                out["backend"] = "atspi"
-                if "element" in matched:
-                    out["element"] = matched["element"]     # as before
+            out = {"ok": True, "waited_ms": round((clock() - began) * 1000), "gone": gone}
+            if gone:
+                out["was_present"] = bool(was_present)
+                given = {k: params[k] for k in ELEMENT_KEYS + ("window", "ocr_text") if params.get(k)}
+                out["matched"] = {"kind": kind, **given}
+            else:
+                out[kind] = hit
+                out["matched"] = {"kind": kind, **hit}
             return out
         now = clock()
         if now >= deadline:
             raise XError(f"timed out after {round((now - began) * 1000)} ms waiting for {what} "
                          f"to {'disappear' if gone else 'appear'}")
-        sleep(max(0.0, min(poll_s - (now - started), deadline - now)) if kind == "ocr_text"
+        sleep(max(0.0, min(poll_s - (now - started), deadline - now)) if kind == "text"
               else min(poll_s, max(0.0, deadline - now)))
 
 

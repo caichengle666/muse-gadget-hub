@@ -331,6 +331,11 @@ def remember_at(x: int, y: int) -> None:
         pass
 
 
+def _exe_stem(exe) -> str:
+    name = str(exe or "").strip().casefold().replace("\\", "/").rsplit("/", 1)[-1]
+    return name[:-4] if name.endswith(".exe") else name
+
+
 def pick(items: list[dict], params: dict) -> dict:
     """The window params name by id or title (front-most title match first)."""
     wid, title = params.get("id"), params.get("title")
@@ -348,6 +353,9 @@ def pick(items: list[dict], params: dict) -> dict:
     if not isinstance(title, str) or not title.strip():
         raise XError("give title or id")
     matches = winalias.select(title, items)     # title substring, else 记事本 = Notepad
+    if not matches:                             # else the program, as on Windows (evince)
+        stem = _exe_stem(title)
+        matches = [i for i in items if stem and _exe_stem(i.get("exe", "")) == stem]
     if not matches:
         raise XError(f"no window titled like {title!r}; ui.windows lists them")
     matches.sort(key=lambda i: (not i["foreground"], i["state"] == "minimized"))
