@@ -210,7 +210,7 @@ _COMMON_MODULES = (updater, autoupdate, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget import xatspi
 
-_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard)
+_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, browser)
 
 LINUX_SPECS = {
     "system.run": {

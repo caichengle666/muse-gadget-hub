@@ -107,6 +107,7 @@ def test_app_start_reports_the_window_in_front(monkeypatch):
 # --- browser.start reasons ----------------------------------------------------
 
 def test_browser_start_says_why(monkeypatch, tmp_path):
+    monkeypatch.setattr(browser, "LINUX", False)    # Windows wording
     monkeypatch.setattr(browser.config, "state_dir", lambda: tmp_path)
     monkeypatch.setattr(browser.shutil, "which", lambda name: None)
     with pytest.raises(browser.BrowserError, match="^not_installed: chrome is not installed .*browser=edge"):

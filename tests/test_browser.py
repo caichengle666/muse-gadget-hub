@@ -208,6 +208,7 @@ def chrome():
 def user_chrome(chrome, tmp_path, monkeypatch):
     """The fake as the user's own Chrome with remote debugging on."""
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(browser, "LINUX", False)    # Windows layout (test_browser_linux has Linux's)
     chrome.active_port_file(tmp_path)
     return chrome
 
@@ -370,6 +371,7 @@ def test_attach_reads_devtools_active_port_and_keeps_one_connection(user_chrome)
 
 def test_attach_without_remote_debugging_says_where_to_turn_it_on(chrome, tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(browser, "LINUX", False)    # Windows layout (test_browser_linux has Linux's)
     with pytest.raises(BrowserError, match=r"not on; open chrome://inspect/#remote-debugging"):
         browser.start({"attach": True})
     with pytest.raises(BrowserError, match=r"edge://inspect"):
