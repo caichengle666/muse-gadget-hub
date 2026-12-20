@@ -87,6 +87,7 @@ done is up to you.
   `screen.capture` sees the screen, `screen.ocr` reads its text,
   `screen.find_image` finds a picture on it; `input.mouse` /
   `input.keyboard` act on it like a person (text in any language).
+- Web pages: `browser.*` over DevTools (`browser.start` first).
 - `screen.capture` labels its dots with screen x,y: click those
   numbers as is (ticks between are 1/4 step). E.g. grid_step=100,
   grid_cols=8, grid="lines" or "off", grid_color="#00FF00",

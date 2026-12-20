@@ -212,7 +212,7 @@ _COMMON_MODULES = (updater, autoupdate, coderun)
 from musegadget import xapps, xatspi
 
 # routines is platform-neutral: its steps run through input.sequence (xsteps here).
-_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps)
+_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps, browser)
 
 LINUX_SPECS = {
     "system.run": {

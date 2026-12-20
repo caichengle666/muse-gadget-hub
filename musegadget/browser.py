@@ -39,6 +39,8 @@ from pathlib import Path
 
 from musegadget import config
 
+LINUX = os.name != "nt"
+
 DEFAULT_PORT = 9222
 HOST = "127.0.0.1"
 START_WAIT_S = 20
@@ -51,6 +53,23 @@ MAX_RESULT_CHARS = 100_000
 MAX_TEXT_CHARS = 20_000
 PROFILES_DIR = "browser-profiles"
 USER_DATA = {"chrome": ("Google", "Chrome", "User Data"), "edge": ("Microsoft", "Edge", "User Data")}
+# Linux: under the desktop user's home (the daemon is often root).
+LINUX_USER_DATA = {"chrome": (".config", "google-chrome"), "chromium": (".config", "chromium"),
+                   "edge": (".config", "microsoft-edge"),
+                   "brave": (".config", "BraveSoftware", "Brave-Browser")}
+LINUX_BROWSERS = {      # name: (programs on PATH, common install paths)
+    "chrome": (("google-chrome", "google-chrome-stable"),
+               ("/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable")),
+    "chromium": (("chromium", "chromium-browser"),
+                 ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/lib/chromium/chromium",
+                  "/usr/lib/chromium-browser/chromium-browser", "/snap/bin/chromium")),
+    "edge": (("microsoft-edge", "microsoft-edge-stable"),
+             ("/opt/microsoft/msedge/msedge", "/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable")),
+    "brave": (("brave-browser", "brave"),
+              ("/opt/brave.com/brave/brave", "/usr/bin/brave-browser", "/snap/bin/brave")),
+}
+# Without it Chromium on Linux keeps its page tree off AT-SPI (ui.* sees nothing).
+LINUX_FLAGS = ("--force-renderer-accessibility",)
 _RECONNECT_MS = (ATTACH_WAIT_S + 10) * 1000     # any command may have to reconnect
 
 _TAB = {"type": "string", "description": "Tab: id, index from browser.tabs, or title/url substring. Default: the active tab."}
@@ -74,7 +93,7 @@ SPECS = {
         "required": {},
         "optional": {
             "attach": {"type": "boolean", "description": "Take over the user's running browser and its default profile."},
-            "browser": {"type": "string", "description": "chrome or edge. Default: chrome if installed (attach: if its remote debugging is on), else edge."},
+            "browser": {"type": "string", "description": "chrome or edge (Linux also chromium, brave). Default: chrome if installed (attach: if its remote debugging is on), else edge (Linux: then chromium, brave)."},
             "port": {"type": "integer", "description": f"Debugging port (not with attach). Default {DEFAULT_PORT}."},
             "profile": {"type": "string", "description": "Profile name (kept between runs; not with attach). Default muse."},
             "url": {"type": "string", "description": "Open this page in a new tab."},
@@ -134,7 +153,7 @@ SPECS = {
             "full_page": {"type": "boolean", "description": "The whole page, not just the viewport."},
             "max_width": {"type": "integer", "description": "Default 1280."},
             "quality": {"type": "integer", "description": "JPEG quality 10-95. Default 70."},
-            "save_path": {"type": "string", "description": "Save on the PC (absolute .jpg path) instead of returning it."},
+            "save_path": {"type": "string", "description": "Save on the device (absolute .jpg path) instead of returning it."},
             "tab": _TAB, "timeout_ms": _TIMEOUT,
         },
         "timeout_ms": MAX_TIMEOUT_MS + _RECONNECT_MS,
@@ -233,22 +252,62 @@ def version(port: int) -> dict:
 
 
 def attach_hint(name: str) -> str:
-    scheme = "edge" if name == "edge" else "chrome"
+    scheme = name if name in ("edge", "brave") else "chrome"
     return (f"open {scheme}://inspect/#remote-debugging in {name.capitalize()}, turn on remote "
             f"debugging, then run browser.start attach=true and click Allow when it asks")
+
+
+def browser_names(linux: bool | None = None) -> tuple[str, ...]:
+    """The browsers browser= takes, in the default order."""
+    return ("chrome", "edge", "chromium", "brave") if (LINUX if linux is None else linux) else ("chrome", "edge")
+
+
+def _check_which(which: str | None, linux: bool | None = None) -> list[str]:
+    names = browser_names(linux)
+    if which is not None and which not in names:
+        raise BrowserError("browser must be " + ", ".join(names[:-1]) + " or " + names[-1])
+    return [which] if which else list(names)
+
+
+def desktop_user() -> tuple[int, int, Path] | None:
+    """(uid, gid, home) of the desktop's user on Linux when this daemon is root
+    and the desktop belongs to someone else (systemd); None to use our own."""
+    if not LINUX or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None         # only root can start the browser as someone else
+    try:
+        from musegadget import xsession
+        uid = xsession.desktop_uid()
+    except Exception:
+        uid = None
+    if uid is None or uid == os.geteuid():
+        return None
+    try:
+        import pwd
+        user = pwd.getpwuid(uid)
+    except (KeyError, ImportError):
+        return None
+    return uid, user.pw_gid, Path(user.pw_dir)
+
+
+def desktop_home() -> Path:
+    user = desktop_user()
+    return user[2] if user else Path.home()
 
 
 def user_data_dir(which: str | None) -> tuple[str, Path]:
     """(name, user data dir) of the browser to attach to: the one asked for,
     else the first whose remote debugging is on, else Chrome."""
-    root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    if which not in (None, "chrome", "edge"):
-        raise BrowserError("browser must be chrome or edge")
-    names = [which] if which else ["chrome", "edge"]
+    names = _check_which(which)
+    if LINUX:
+        home = desktop_home()
+        dirs = {name: home.joinpath(*LINUX_USER_DATA[name]) for name in names}
+    else:
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        dirs = {name: root.joinpath(*USER_DATA[name]) for name in names}
     for name in names:
-        if root.joinpath(*USER_DATA[name], "DevToolsActivePort").is_file():
-            return name, root.joinpath(*USER_DATA[name])
-    return names[0], root.joinpath(*USER_DATA[names[0]])
+        if (dirs[name] / "DevToolsActivePort").is_file():
+            return name, dirs[name]
+    return names[0], dirs[names[0]]
 
 
 def active_port(name: str, directory: Path) -> str:
@@ -580,8 +639,35 @@ def _candidates(which: str) -> list[str]:
     return [os.path.join(root, tail) for root in roots if root for tail in tails]
 
 
-def find_browser(which: str | None, exists=os.path.isfile) -> tuple[str, str]:
+def _linux_executable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def find_browser_linux(which: str | None, exists=_linux_executable, which_fn=None) -> tuple[str, str]:
+    """(name, program path) of the browser to start on Linux: PATH first, then
+    the usual install paths."""
+    which_fn = which_fn or shutil.which
+    looked = []
+    for name in _check_which(which, linux=True):
+        programs, paths = LINUX_BROWSERS[name]
+        for program in programs:
+            found = which_fn(program)
+            if found:
+                return name, found
+        for path in paths:
+            looked.append(path)
+            if exists(path):
+                return name, path
+    other = " or give another browser= (chrome, edge, chromium, brave)" if which else ""
+    raise BrowserError(f"{which or 'Chrome, Edge, Chromium or Brave'} is not installed (looked on "
+                       f"PATH and in {'; '.join(looked)}); install it{other}", "not_installed")
+
+
+def find_browser(which: str | None, exists=None) -> tuple[str, str]:
     """(name, exe path) of the browser to start."""
+    if LINUX:
+        return find_browser_linux(which, **({"exists": exists} if exists else {}))
+    exists = exists or os.path.isfile
     order = [which] if which else ["chrome", "edge"]
     looked = []
     for name in order:
@@ -599,16 +685,55 @@ def find_browser(which: str | None, exists=os.path.isfile) -> tuple[str, str]:
                        f"{'; '.join(looked) or 'PATH'}); install it{other}", "not_installed")
 
 
+LINUX_PROFILES = (".local", "share", "muse-gadget", PROFILES_DIR)
+
+
 def profile_dir(name) -> Path:
     name = str(name or "muse").strip()
     if not name or any(c in name for c in '\\/:*?"<>|') or name.startswith("."):
         raise BrowserError("profile must be a plain name")
+    user = desktop_user()
+    if user:            # the browser runs as the desktop user, who cannot write root's state dir
+        return user[2].joinpath(*LINUX_PROFILES, name)
     return config.state_dir() / PROFILES_DIR / name
 
 
-def launch_args(exe: str, port: int, profile: Path, url: str | None) -> list[str]:
+def make_profile(profile: Path, user=None, chown=None) -> None:
+    """Create the profile folder, owned by the desktop user when the browser
+    runs as someone else than this daemon."""
+    user = desktop_user() if user is None else user
+    if not user:
+        profile.mkdir(parents=True, exist_ok=True)
+        return
+    uid, gid, home = user
+    chown = chown or os.chown
+    missing, folder = [], profile
+    while not folder.exists() and folder != home and folder.parent != folder:
+        missing.append(folder)
+        folder = folder.parent
+    profile.mkdir(parents=True, exist_ok=True)
+    for folder in reversed(missing):
+        try:
+            chown(folder, uid, gid)
+        except OSError:
+            pass
+
+
+def runs_as_root(user=None) -> bool:
+    """The browser we start would run as root (Chromium refuses its sandbox there)."""
+    if not LINUX or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    return not (desktop_user() if user is None else user)
+
+
+def launch_args(exe: str, port: int, profile: Path, url: str | None,
+                linux: bool | None = None, as_root: bool = False) -> list[str]:
     args = [exe, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
             "--no-first-run", "--no-default-browser-check"]
+    if LINUX if linux is None else linux:
+        args += LINUX_FLAGS
+        if as_root:
+            args.append("--no-sandbox")     # Chromium will not start sandboxed as root
     # No --remote-allow-origins: web pages must not reach the port; this
     # client sends no Origin header, which Chrome accepts.
     return args + ([url] if url else [])
@@ -646,6 +771,9 @@ def port_owner(port: int) -> str:
                     name = task.split(",")[0].strip('"') if task.startswith('"') else ""
                     return f"{name or 'pid'} (pid {pid})"
         else:
+            owner = proc_port_owner(port)
+            if owner:
+                return owner
             out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"], capture_output=True,
                                  text=True, timeout=5).stdout
             if 'users:(("' in out:
@@ -654,6 +782,63 @@ def port_owner(port: int) -> str:
                 return f"{name} (pid {pid})"
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         pass
+    return ""
+
+
+def _listening_inodes(port: int, proc: str) -> set[str]:
+    """Socket inodes listening on ``port`` from /proc/net/tcp and tcp6."""
+    inodes = set()
+    for table in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(proc, "net", table), encoding="ascii", errors="replace") as f:
+                lines = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            # sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+            if len(parts) < 10 or parts[3] != "0A":         # 0A = LISTEN
+                continue
+            try:
+                if int(parts[1].rsplit(":", 1)[1], 16) == port and parts[9] != "0":
+                    inodes.add(parts[9])
+            except (IndexError, ValueError):
+                continue
+    return inodes
+
+
+def proc_port_owner(port: int, proc: str = "/proc") -> str:
+    """Linux: "chrome (pid 1234)" for the process holding the listening socket,
+    found through /proc/net/tcp(6) inode -> /proc/<pid>/fd; best effort (another
+    user's fds need root)."""
+    inodes = _listening_inodes(port, proc)
+    if not inodes:
+        return ""
+    wanted = {f"socket:[{inode}]" for inode in inodes}
+    try:
+        pids = [d for d in os.listdir(proc) if d.isdigit()]
+    except OSError:
+        return ""
+    for pid in sorted(pids, key=int):
+        fd_dir = os.path.join(proc, pid, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(os.path.join(fd_dir, fd)) in wanted:
+                    break
+            except OSError:
+                continue
+        else:
+            continue
+        try:
+            with open(os.path.join(proc, pid, "comm"), encoding="utf-8", errors="replace") as f:
+                name = f.read().strip()
+        except OSError:
+            name = ""
+        return f"{name or 'pid'} (pid {pid})"
     return ""
 
 
@@ -716,9 +901,12 @@ def _launch(params: dict, port: int, url: str | None, spawn, sleep) -> None:
                            f"port {port} (opened outside browser.start, or with another port); close that "
                            f"{name.capitalize()} window (ui.window action=close) and run browser.start again, "
                            f"or give another profile", "profile_in_use")
-    profile.mkdir(parents=True, exist_ok=True)
     try:
-        process = (spawn or _spawn)(launch_args(exe, port, profile, url))
+        make_profile(profile)
+    except OSError as exc:
+        raise BrowserError(f"cannot create profile folder {profile}: {exc}", "launch_failed") from None
+    try:
+        process = (spawn or _spawn)(launch_args(exe, port, profile, url, as_root=runs_as_root()))
     except OSError as exc:
         raise BrowserError(f"could not start {exe}: {exc}", "launch_failed") from None
     deadline = time.monotonic() + START_WAIT_S
@@ -778,6 +966,13 @@ def start(params: dict, spawn=None, sleep=time.sleep) -> dict:
 
 
 def _spawn(args: list[str]):
+    if LINUX:
+        # on the desktop, as its user, with DISPLAY/XAUTHORITY/session bus
+        from musegadget import xsession
+        try:
+            return xsession.spawn_desktop(args)
+        except xsession.XError as exc:
+            raise OSError(str(exc)) from None
     flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0   # DETACHED_PROCESS | NEW_PROCESS_GROUP
     return subprocess.Popen(args, creationflags=flags, close_fds=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
