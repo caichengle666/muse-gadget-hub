@@ -32,6 +32,22 @@ from musegadget import __version__, network, server_hosts, tls
 
 log = logging.getLogger(__name__)
 
+# Why the last call in this thread failed (for the link status; never a token).
+_failure = threading.local()
+
+
+def _fail(reason: str) -> None:
+    _failure.reason = reason
+
+
+def with_error(fn, *args, **kwargs):
+    """``(fn(*args, **kwargs), why it failed or None)``, run in one thread."""
+    _failure.reason = None
+    try:
+        return fn(*args, **kwargs), _failure.reason
+    finally:
+        _failure.reason = None
+
 API_BASE = "https://api.muse.ai"
 FETCH_PATH = "/fetch_vms"
 REFRESH_PATH = "/device_token/refresh"
@@ -207,21 +223,26 @@ def fetch_vms_with_status(
             data = json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         log.error("VM fetch failed: HTTP %d", exc.code)
+        _fail(f"VM fetch HTTP {exc.code}")
         return [], exc.code
     except (urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, UnicodeError, OSError) as exc:
         log.error("VM fetch failed: %s", exc)
+        _fail(f"VM fetch: {type(exc).__name__}: {exc}")
         return [], None
 
     if not isinstance(data, dict):
         log.error("VM fetch: unexpected response type %s", type(data).__name__)
+        _fail("VM fetch: unexpected response")
         return [], status
     if data.get("error_title") or data.get("backend_error_code"):
         log.error("VM fetch error: %s %s",
                   data.get("error_title") or "", data.get("backend_error_code") or "")
+        _fail(f"VM fetch error: {data.get('error_title') or ''} {data.get('backend_error_code') or ''}".strip())
         return [], status
     vm_list = data.get("vm_list")
     if not isinstance(vm_list, list):
         log.error("VM fetch: missing vm_list")
+        _fail("VM fetch: no vm_list")
         return [], status
 
     vms = []
@@ -291,7 +312,9 @@ def refresh_device_token(
             log.warning("token refresh rejected: device must be paired again")
         else:
             log.warning("token refresh failed: HTTP %d", exc.code)
+        _fail(f"token refresh HTTP {exc.code}")
         return None, exc.code
     except (urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, UnicodeError, OSError) as exc:
         log.warning("token refresh failed: %s", exc)
+        _fail(f"token refresh: {type(exc).__name__}: {exc}")
         return None, None

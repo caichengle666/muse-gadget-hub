@@ -39,12 +39,45 @@ _pair: dict = {}            # the one pairing in progress
 _run: dict = {}             # the daemon: loop and services
 
 
+class _LogcatHandler(logging.Handler):
+    """Python's log in logcat under the app's own tag (MuseGadget)."""
+
+    TAG = "MuseGadget"
+
+    def __init__(self, log_class) -> None:
+        super().__init__()
+        self._log = log_class
+
+    @classmethod
+    def make(cls):
+        try:
+            from java import jclass     # Chaquopy; absent off the phone
+            return cls(jclass("android.util.Log"))
+        except Exception:
+            return None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            text = f"{record.name}: {record.getMessage()}"
+            if record.exc_info:
+                text += "\n" + logging.Formatter().formatException(record.exc_info)
+            level = record.levelno
+            write = (self._log.e if level >= logging.ERROR else self._log.w if level >= logging.WARNING
+                     else self._log.i)
+            write(self.TAG, text[:3500])
+        except Exception:
+            pass
+
+
 def setup(state_dir: str, proxy: str = "") -> dict:
     """Once at app start: state dir, log file, proxy pool."""
     os.environ[config.STATE_DIR_ENV] = state_dir
     state = Path(state_dir)
     state.mkdir(parents=True, exist_ok=True)
     handlers: list[logging.Handler] = [logging.StreamHandler()]
+    logcat = _LogcatHandler.make()
+    if logcat is not None:
+        handlers.append(logcat)     # `adb logcat -s MuseGadget` shows the daemon's log too
     try:
         handlers.append(logging.handlers.RotatingFileHandler(
             state / LOG_FILE, maxBytes=1 << 20, backupCount=2, encoding="utf-8"))
@@ -375,8 +408,10 @@ def save_device(display_name: str = "", model_id: str = "", model_name: str = ""
 
 def status() -> dict:
     """For the app's screen: running, accounts and who holds the controls."""
+    from musegadget import linkstatus
     return {"running": running(), "accounts": accounts(), "control": control.status(),
-            "online": [name for name, up in control.connected().items() if up]}
+            "online": [name for name, up in control.connected().items() if up],
+            "link": linkstatus.snapshot()}
 
 
 APK_ASSET = "muse-gadget-android.apk"

@@ -37,8 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from musegadget import (__version__, config, control, device_guide, muse_api, network, notify,
-                        server_hosts, tls, updater)
+from musegadget import (__version__, config, control, device_guide, link_client, linkstatus,
+                        muse_api, network, notify, server_hosts, tls, updater)
 from musegadget.executor import Executor
 from musegadget.identity import Identity
 from musegadget.link_client import (
@@ -130,6 +130,7 @@ class Service:
     _rotated: dict | None = field(default=None, init=False, repr=False)   # not saved yet
     _persist_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _refresh_401s: list = field(default_factory=list, init=False, repr=False)
+    _refresh_error: str | None = field(default=None, init=False, repr=False)
     _last_proxy: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -155,14 +156,18 @@ class Service:
         backoff = Backoff()
         token_rejected = False
         quick_switches = 0      # proxy switches retried at once since the link last worked
+        acct = self.account
         while not self._stop.is_set():
+            linkstatus.attempt(acct)
             pairing = self._pairing()
             if not pairing:
+                linkstatus.step(acct, "not_paired")
                 log.info("not paired; run winpair.py to set up")
                 await self._sleep(UNPAIRED_POLL_S)
                 continue
             problem = config.pairing_problem(pairing)
             if problem is not None:
+                linkstatus.failed(acct, "not_paired", str(problem))
                 log.warning("%s Run winpair.py --force to pair again.", problem)
                 await self._sleep(UNPAIRED_POLL_S)
                 continue
@@ -182,10 +187,14 @@ class Service:
             network.set_target(server_hosts.noise_host(pairing.get("noise_host")))
             await asyncio.to_thread(network.rerank_if_stale)
             api_proxy = network.current()
-            vms, status = await asyncio.to_thread(
-                muse_api.fetch_vms_with_status, pairing["access_token"], api)
+            linkstatus.step(acct, "api", f"{api} via {link_client._via(api_proxy)}")
+            (vms, status), fetch_error = await asyncio.to_thread(
+                muse_api.with_error, muse_api.fetch_vms_with_status, pairing["access_token"], api)
             if not self._still(config.pairing_owner(pairing)):
                 continue
+            if status != 200 or not vms:
+                linkstatus.failed(acct, "api", fetch_error or (
+                    "no answer" if status is None else f"HTTP {status}, {len(vms)} Muse VM(s)"))
             if status == 401:
                 log.warning("device token rejected by the API; refreshing")
                 if await self._maybe_refresh(pairing, force=True) is None:
@@ -207,6 +216,7 @@ class Service:
                 await self._sleep(backoff.next_delay())
                 continue
 
+            linkstatus.step(acct, "vm", f"{vm.get('vm_name') or vm.get('vm_id')} ({len(vms)} found)")
             outcome, lasted = await self._session(vm, pairing)
             if (self._owner_gone
                     or not self._still(config.pairing_owner(pairing))) \
@@ -237,6 +247,7 @@ class Service:
             delay = (HEALTHY_RECONNECT_S
                      if healthy and outcome is Outcome.CLOSED
                      else backoff.next_delay())
+            linkstatus.step(acct, "wait", f"{delay:.0f}s")
             log.info("reconnecting in %.0fs", delay)
             await self._sleep(delay)
 
@@ -296,6 +307,7 @@ class Service:
         self._owner = owner
         self._current = session
         session.on_muse_name = self._muse_named
+        session.on_step = lambda name, detail="": linkstatus.step(self.account, name, detail)
         notify.attach(asyncio.get_running_loop(), session, self.account)
         stop = asyncio.Event()
         watcher = asyncio.ensure_future(self._watch_owner(session, stop))
@@ -304,6 +316,8 @@ class Service:
             outcome = await session.run(stop)
         except Exception as exc:
             log.warning("session failed: %s: %s", type(exc).__name__, exc)
+            linkstatus.failed(self.account, session.step or "connect",
+                              f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
             outcome = Outcome.CLOSED
         finally:
             notify.detach(session)
@@ -316,6 +330,11 @@ class Service:
         lasted = time.monotonic() - (session.registered_at or time.monotonic())
         log.info("session ended: %s after %.0fs",
                  outcome.value, time.monotonic() - started)
+        if outcome is Outcome.STOPPED:
+            linkstatus.step(self.account, "stopped")
+        else:
+            linkstatus.failed(self.account, session.step or "connect",
+                              session.end_reason or f"session ended: {outcome.value}")
         return outcome, lasted
 
     def _muse_named(self, name: str) -> None:
@@ -371,11 +390,15 @@ class Service:
         if not force and time.monotonic() - self._last_refresh_attempt < TOKEN_RETRY_S:
             return pairing
         self._last_refresh_attempt = time.monotonic()
-        tokens, status = await asyncio.to_thread(
-            muse_api.refresh_device_token,
+        linkstatus.step(self.account, "token", "forced" if force else "due")
+        (tokens, status), self._refresh_error = await asyncio.to_thread(
+            muse_api.with_error, muse_api.refresh_device_token,
             pairing["refresh_token"], self.identity.node_id,
             muse_api.api_root(pairing.get("api_url_v2", "")),
             self.sdk_token)
+        if not tokens:
+            linkstatus.failed(self.account, "token", self._refresh_error
+                              or ("no answer" if status is None else f"HTTP {status}"))
         if tokens:
             self._refresh_401s.clear()
             rotated = {
@@ -554,3 +577,4 @@ def log_loop_exceptions(loop: asyncio.AbstractEventLoop | None = None) -> None:
             _crash_log.error("%s", message)
 
     loop.set_exception_handler(handler)
+

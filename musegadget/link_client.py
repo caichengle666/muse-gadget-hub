@@ -65,6 +65,8 @@ GADGET_ME_PATH = "/api/gadget/me"
 APP_ID = "musegadget"
 REQUEST_TIMEOUT_S = 60
 MAX_RESPONSE_BYTES = 1024 * 1024
+# How long link.register may go unanswered before the session is dropped and retried.
+REGISTER_TIMEOUT_S = 45.0
 HANDSHAKE_TIMEOUT_S = 20
 PING_INTERVAL_S = 20
 MAX_CONCURRENT_INVOKES = 4
@@ -211,6 +213,20 @@ def validate_app_id(app_id: str) -> str:
     raise ValueError("app ID must be a positive int64 or hatch-web")
 
 
+def _host_of(url: str) -> str:
+    from urllib.parse import urlsplit
+    return urlsplit(url).netloc or url
+
+
+def _via(proxy: str | None) -> str:
+    """direct, or the proxy's scheme://host:port (never its credentials)."""
+    if not proxy or proxy == network.DIRECT:
+        return "direct"
+    from urllib.parse import urlsplit
+    parts = urlsplit(proxy)
+    return f"{parts.scheme}://{parts.hostname}:{parts.port}" if parts.hostname else "proxy"
+
+
 def noise_url(noise_host: str, vm_id: str, app_id: str | None = None) -> str:
     url = f"wss://{noise_host}{NOISE_PATH}?vm_id={quote(vm_id, safe=_URI_COMPONENT_SAFE)}"
     if app_id is not None:
@@ -296,6 +312,23 @@ class LinkSession:
         # Windows port: called with the name once it is read (service.py shows it
         # as the account's name in the control center).
         self.on_muse_name = None
+        # Where this session got to (connect, handshake, register, online) and,
+        # once it ended, why; on_step(name, detail) hears each step (linkstatus).
+        self.step: str | None = None
+        self.end_reason: str | None = None
+        self.on_step = None
+
+    def _step(self, name: str, detail: str = "") -> None:
+        self.step = name
+        if self.on_step is not None:
+            try:
+                self.on_step(name, detail)
+            except Exception:
+                log.debug("on_step failed", exc_info=True)
+
+    def _end(self, reason: str) -> None:
+        if self.end_reason is None:
+            self.end_reason = reason
 
     async def run(self, stop: asyncio.Event) -> Outcome:
         if self._used:
@@ -306,20 +339,37 @@ class LinkSession:
         ws = None
         reader = stopper = None
         try:
+            self._step("connect", f"{_host_of(self._url)} via {_via(self._proxy_now())}")
             try:
                 ws = await self._open()
             except _UpgradeRejected as rejected:
                 log.warning("VM refused connection: HTTP %d", rejected.status)
+                self._end(f"VM refused the connection: HTTP {rejected.status}")
                 return Outcome.AUTH_REJECTED if rejected.status == 401 else Outcome.FORBIDDEN
             self._ws = ws
-            self._transport = await asyncio.wait_for(self._handshake(ws), HANDSHAKE_TIMEOUT_S)
+            self._step("handshake")
+            try:
+                self._transport = await asyncio.wait_for(self._handshake(ws), HANDSHAKE_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                self._end(f"Noise handshake got no answer in {HANDSHAKE_TIMEOUT_S:.0f}s")
+                raise
             self._running = True
             if self._register_device:
+                self._step("register", self._device.node_id)
                 await self._open_control_stream()
             reader = asyncio.ensure_future(self._read_loop())
             self._transport_ready.set()
             stopper = asyncio.ensure_future(stop.wait())
-            done, _ = await asyncio.wait({reader, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({reader, stopper}, return_when=asyncio.FIRST_COMPLETED,
+                                         timeout=REGISTER_TIMEOUT_S if self._register_device else None)
+            if not done:
+                if self.registered_at is None and self._registration_error is None:
+                    # Without an answer the device would sit "connecting" for ever.
+                    log.warning("the Muse did not answer link.register in %.0fs; reconnecting",
+                                REGISTER_TIMEOUT_S)
+                    self._end(f"the Muse did not answer link.register in {REGISTER_TIMEOUT_S:.0f}s")
+                    return Outcome.CLOSED
+                done, _ = await asyncio.wait({reader, stopper}, return_when=asyncio.FIRST_COMPLETED)
             if stopper in done:
                 return Outcome.STOPPED
             return reader.result()
@@ -399,6 +449,9 @@ class LinkSession:
             if status in (401, 403):
                 raise _UpgradeRejected(status) from None
             raise
+
+    def _proxy_now(self) -> str | None:
+        return self.proxy_used if self.proxy_used is not None else network.current()
 
     def _proxy_for_link(self):
         """network.ws_proxy(), noting which proxy this session uses."""
@@ -872,6 +925,7 @@ class LinkSession:
                 raw = await self._ws.recv()
             except Exception as exc:
                 log.info("control connection closed: %s", exc)
+                self._end(f"connection closed: {type(exc).__name__}: {exc}")
                 return Outcome.CLOSED
             received_frames += 1
             received_bytes += len(raw)
@@ -894,10 +948,12 @@ class LinkSession:
                 continue
             if frame.kind == "reset":
                 log.warning("control stream reset: %s", frame.value.reason)
+                self._end(f"control stream reset: {frame.value.reason}")
                 return Outcome.CLOSED
             if frame.kind == "response":
                 if not 200 <= frame.value.status < 300:
                     log.warning("%s refused: HTTP %d", CONTROL_PATH, frame.value.status)
+                    self._end(f"{CONTROL_PATH} refused: HTTP {frame.value.status}")
                     return Outcome.FORBIDDEN if frame.value.status == 403 else Outcome.CLOSED
                 data, ended = frame.value.body, frame.value.end_body
             else:
@@ -908,6 +964,7 @@ class LinkSession:
                     return outcome
             if ended:
                 log.info("control stream ended by VM")
+                self._end("the VM ended the control stream")
                 return Outcome.CLOSED
 
     def _handle(self, message: dict) -> Outcome | None:
@@ -916,12 +973,15 @@ class LinkSession:
                 self._registration_error = ConnectionError("link registration rejected")
                 self._registration_changed.set()
                 log.error("link.register rejected")
+                self._end(f"link.register rejected: {message.get('error') or 'ok=false'}")
                 return Outcome.FORBIDDEN
             else:
                 first = self.registered_at is None
                 self.registered_at = time.monotonic()
                 self.registered.set()
                 log.info("registered with the Muse")
+                if first:
+                    self._step("online")
                 if first:
                     task = asyncio.ensure_future(self._read_muse_name())
                     self._tasks.add(task)
@@ -931,6 +991,7 @@ class LinkSession:
         event = message.get("event")
         if event in ("link.unpaired", "node.unpaired"):
             log.warning("the Muse removed this device")
+            self._end("the Muse removed this device")
             return Outcome.UNPAIRED
         if message.get("method") == "link.invoke":
             task = asyncio.ensure_future(self._invoke(message))

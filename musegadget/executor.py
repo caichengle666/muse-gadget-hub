@@ -746,6 +746,8 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         health["daemon"] = daemon
     from musegadget import deadline
     health["stuck_calls"] = deadline.stuck()    # calls past their deadline, still blocked
+    from musegadget import linkstatus
+    health["link"] = linkstatus.snapshot()       # each account's connection step and last failure
     if not android:
         health["ocr"] = ocr.status()
         health["find_image"] = {"engine": imagefind.backend()}

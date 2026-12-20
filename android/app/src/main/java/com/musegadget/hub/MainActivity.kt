@@ -442,6 +442,18 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Each account still connecting: the step it is on and its last failure (linkstatus.text). */
+    private fun linkLines(s: org.json.JSONObject): String {
+        val link = s.optJSONObject("link") ?: return ""
+        val online = s.optJSONArray("online")
+        val up = (0 until (online?.length() ?: 0)).map { online!!.optString(it) }.toSet()
+        val lines = link.keys().asSequence().filter { it !in up }.mapNotNull { name ->
+            val text = link.optJSONObject(name)?.optString("text").orEmpty()
+            if (text.isEmpty()) null else (if (link.length() > 1) "${name}：" else "") + text
+        }.toList()
+        return if (lines.isEmpty()) "" else "\n" + lines.joinToString("\n")
+    }
+
     private fun render(snap: Snapshot) {
         val s = snap.status
         val running = Prefs.wantRunning(this)
@@ -488,7 +500,7 @@ class MainActivity : Activity() {
             !accessibilityConnected -> "无障碍已启用但服务未连接：检查设置后返回此页。"
             !batteryUnrestricted -> "后台服务运行中，但电池优化仍限制后台；部分手机还需单独允许自启动。"
             online > 0 -> "后台守护运行中 · $online 个账号在线"
-            else -> "后台守护运行中 · 正在连接 Muse"
+            else -> "后台守护运行中 · 正在连接 Muse" + linkLines(s)
         }
         accountsView.removeAllViews()
         val accounts = s.optJSONArray("accounts")
