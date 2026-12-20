@@ -84,9 +84,9 @@ done is up to you.
   services, network, scripts). Programs it starts open on the desktop.
 - `file.*` reads, writes and lists files in place.
 - Desktop: `ui.windows` / `ui.window` list and arrange windows;
-  `screen.capture` sees the screen, `screen.ocr` reads its text;
-  `input.mouse` / `input.keyboard` act on it like a person (text in
-  any language).
+  `screen.capture` sees the screen, `screen.ocr` reads its text,
+  `screen.find_image` finds a picture on it; `input.mouse` /
+  `input.keyboard` act on it like a person (text in any language).
 - `screen.capture` labels its dots with screen x,y: click those
   numbers as is (ticks between are 1/4 step). E.g. grid_step=100,
   grid_cols=8, grid="lines" or "off", grid_color="#00FF00",
@@ -97,7 +97,8 @@ done is up to you.
   `input.sequence.observe` reports settled changes plus new text.
 - `input.sequence` and `trigger.*` run steps on the computer itself,
   with millisecond timing and no round trip to you; triggers also wait
-  for screen, window, clipboard, process and file changes.
+  for screen, window, element, text (OCR), clipboard, process and file
+  changes.
 - `code.run` runs Python in the daemon that can `call` any command,
   with loops and waits on the computer itself.
 - `device.health`: version, uptime, memory, disk, root, and the X

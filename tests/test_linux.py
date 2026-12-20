@@ -18,10 +18,10 @@ def test_linux_registers_no_desktop_commands():
             "device.update", "code.run"} <= set(specs)
     assert not [n for n in specs if n.split(".")[0] in ("ui", "screen", "input",
                                                         "routine", "browser")]
-    # process/file triggers need no desktop; no Windows-only condition is offered.
+    # process/file triggers need no desktop; no Windows-only parameter is offered.
     assert {"trigger.start", "trigger.list", "trigger.stop"} <= set(specs)
     start = specs["trigger.start"]
-    assert "element" not in start["description"] and "automation_id" not in start["optional"]
+    assert "automation_id" not in start["optional"] and "inside_class" not in start["optional"]
     assert "bash" in specs["system.run"]["description"]
     assert "Windows" not in specs["file.read"]["required"]["path"]["description"]
 
