@@ -1,11 +1,18 @@
 """Window names in other words: 记事本 finds "Untitled - Notepad", Notepad finds "无标题 - 记事本".
 
 ``matches(query, title, process)`` is a plain case-insensitive substring
-match first; when that fails, ``query`` is looked up in the alias table (a
-Chinese name, an English title or a program name, whole word) and the window
-matches when its title contains any of that entry's names or its program is
-one of the entry's programs. ``select`` keeps the old behaviour exactly when
-any window matches plainly, and only then falls back to aliases.
+match first; then the window's program named outright (msedge = msedge.exe);
+then ``query`` is looked up in the alias table (a Chinese name, an English
+title or a program name, whole word). A specific name (Edge, msedge, Chrome,
+微信) stands only for its own program; only generic words (浏览器, Browser)
+stand for a whole family. A window of a rival program (one whose own name
+contains the query, or another of the same family) never matches, even by a
+title substring: 微信 is never WXWork.exe, Notepad never notepad++.exe, Edge
+never a Chrome tab. For an alias, when the window's program is one the table
+knows, the program decides (微信 = WeChat.exe/Weixin.exe); otherwise
+the title must contain one of the entry's names, with longer names of other
+programs (企业微信, Notepad++) not counting. ``select`` tries plain titles,
+then exe names, then aliases, and returns the first step that found any.
 
 The owner can add aliases in ``window-aliases.json`` in the state dir:
 ``{"别名": ["Title part", "process.exe"]}`` (each value is tried both as a
@@ -24,6 +31,7 @@ USER_FILE = "window-aliases.json"
 
 # (names: Chinese names and English titles, looked up and found in titles;
 #  programs: exe stems without .exe; words: looked up only, too common to look for in titles)
+# A specific name stands only for its own program: Edge is msedge, never Chrome.
 BUILTIN: list[tuple] = [
     (("记事本", "Notepad"), ("notepad",)),
     (("计算器", "Calculator"), ("calc", "calculatorapp", "gnome-calculator")),
@@ -35,9 +43,10 @@ BUILTIN: list[tuple] = [
      ("windowsterminal", "gnome-terminal", "gnome-terminal-server", "konsole", "xterm")),
     (("设置", "Settings"), ("systemsettings",)),
     (("控制面板", "Control Panel"), ()),
-    (("浏览器", "Microsoft Edge", "Google Chrome", "Mozilla Firefox", "Chromium"),
-     ("msedge", "chrome", "firefox", "chromium", "chromium-browser"),
-     ("Browser", "Edge", "Chrome", "Firefox")),
+    (("Microsoft Edge",), ("msedge", "microsoft-edge", "microsoft-edge-stable"), ("Edge",)),
+    (("Google Chrome",), ("chrome", "google-chrome", "google-chrome-stable"), ("Chrome",)),
+    (("Mozilla Firefox",), ("firefox", "firefox-esr"), ("Firefox",)),
+    (("Chromium",), ("chromium", "chromium-browser")),
     (("微信", "WeChat", "Weixin"), ("wechat", "weixin")),
     (("QQ",), ("qq",)),
     (("企业微信", "WXWork", "WeCom"), ("wxwork",)),
@@ -47,6 +56,15 @@ BUILTIN: list[tuple] = [
     (("截图工具", "Snipping Tool"), ("snippingtool",)),
     (("文本编辑器", "Text Editor", "gedit"), ("gedit", "gnome-text-editor")),
     ((), ("nautilus",), ("文件", "Files")),
+]
+
+# Generic words that stand for a whole family of programs:
+# (words looked up, titles found, programs).
+FAMILIES: list[tuple] = [
+    (("浏览器", "网页浏览器", "Browser", "Web Browser"),
+     ("Microsoft Edge", "Google Chrome", "Mozilla Firefox", "Chromium"),
+     ("msedge", "microsoft-edge", "microsoft-edge-stable", "chrome", "google-chrome",
+      "google-chrome-stable", "firefox", "firefox-esr", "chromium", "chromium-browser")),
 ]
 
 _lock = threading.Lock()
@@ -94,33 +112,113 @@ def _user_entries() -> list[tuple]:
     return entries
 
 
+def _entries() -> list[tuple]:
+    """Every alias entry as (lookup keys, title names, programs), casefolded."""
+    out = []
+    for entry in BUILTIN + _user_entries():
+        names = {_fold(n) for n in entry[0]} - {""}
+        programs = {_stem(p) for p in entry[1]} - {""}
+        words = {_fold(w) for w in (entry[2] if len(entry) > 2 else ())} - {""}
+        out.append((names | programs | words, names, programs))
+    for words, names, programs in FAMILIES:
+        out.append(({_fold(w) for w in words}, {_fold(n) for n in names},
+                    {_stem(p) for p in programs}))
+    return out
+
+
 def expand(query: str) -> tuple[set, set]:
-    """Title parts and program stems ``query`` stands for (casefolded); empty when none."""
+    """Title parts and program stems ``query`` stands for (casefolded); empty when none.
+
+    A specific name (msedge, Edge, Chrome, 微信) stands for its own program only;
+    a generic word (浏览器, Browser) for the whole family."""
     wanted = _fold(query)
     names, programs = set(), set()
     if not wanted:
         return names, programs
-    for entry in BUILTIN + _user_entries():
-        entry_names, entry_programs = entry[0], entry[1]
-        folded = {_fold(n) for n in entry_names}
-        stems = {_stem(p) for p in entry_programs}
-        if (wanted in folded or _stem(wanted) in stems
-                or wanted in {_fold(w) for w in (entry[2] if len(entry) > 2 else ())}):
-            names |= {n for n in folded if n}
-            programs |= {p for p in stems if p}
+    for keys, entry_names, entry_programs in _entries():
+        if wanted in keys or _stem(wanted) in keys:
+            names |= entry_names
+            programs |= entry_programs
     return names, programs
 
 
+def _known_programs() -> set:
+    """Every program some alias names: a window of one of these is told apart by process."""
+    known = set()
+    for _keys, _names, programs in _entries():
+        known |= programs
+    return known
+
+
+def _clean_title(title, keys) -> str:
+    """The title casefolded, Edge's zero-width space dropped, and longer names of
+    other programs that contain one of ``keys`` blanked out (企业微信 for 微信,
+    Notepad++ for Notepad), so they do not match by substring."""
+    folded = str(title or "").casefold().replace("\u200b", "")
+    keys = {k for k in keys if k}
+    longer = set()
+    for _k, names, _p in _entries():
+        for name in names:
+            if name not in keys and any(k in name and k != name for k in keys):
+                longer.add(name)
+    for name in sorted(longer, key=len, reverse=True):
+        folded = folded.replace(name, "\x00")
+    return folded
+
+
+def _by_process(query: str, process) -> bool | None:
+    """True/False when ``process`` decides it (a program the alias table knows, and
+    ``query`` is an alias with programs); None when the title must decide."""
+    stem = _stem(process)
+    if not stem:
+        return None
+    _names, programs = expand(query)
+    if not programs or stem not in _known_programs():
+        return None
+    return stem in programs
+
+
+def _rival(query: str, process) -> bool:
+    """Whether the window's program is a rival of the one ``query`` names: a program
+    whose own name contains it (企业微信 for 微信, Notepad++ for Notepad) or another
+    of the same family (Chrome for Edge). Such a window never matches by title."""
+    wanted, stem = _fold(query), _stem(process)
+    if not wanted or not stem or _by_process(query, process) is not False:
+        return False
+    _names, programs = expand(query)
+    for keys, names, entry_programs in _entries():
+        if stem in entry_programs and any(wanted in k and wanted != k for k in keys | names):
+            return True
+    return any(stem in family and programs & family
+               for family in ({_stem(p) for p in f[2]} for f in FAMILIES))
+
+
+def plain(query: str, title: str, process: str = "") -> bool:
+    """``query`` is a substring of the title, unless the window's program is a
+    rival of the one it names (微信 is not the 企业微信 window, Notepad is not
+    Notepad++, Edge is not a Chrome tab titled "Edge cases")."""
+    wanted = _fold(query)
+    if not wanted or _rival(query, process):
+        return False
+    return wanted in _clean_title(title, {wanted})
+
+
 def matches(query: str, title: str, process: str = "") -> bool:
-    """Plain case-insensitive substring of the title; else an alias of ``query``
-    in the title, or ``process`` (exe name) is one of its programs."""
-    wanted, folded = _fold(query), str(title or "").casefold()
+    """Plain case-insensitive substring of the title; else the window's program
+    is ``query`` (msedge = msedge.exe); else an alias of ``query``: by program when
+    the window's program is known, by a name in the title when it is not."""
+    wanted = _fold(query)
     if not wanted:
         return False
-    if wanted in folded:
+    if plain(query, title, process):
         return True
-    folded = folded.replace("\u200b", "")     # Edge titles: "Microsoft\u200b Edge"
+    if process and _stem(process) == _stem(wanted):
+        return True
+    decided = _by_process(query, process)
+    if decided is not None:
+        return decided
     names, programs = expand(query)
+    folded = _clean_title(title, names | {wanted})
     if any(name in folded for name in names):
         return True
     return bool(process) and _stem(process) in programs
@@ -128,12 +226,18 @@ def matches(query: str, title: str, process: str = "") -> bool:
 
 def select(query: str, items: list[dict], title_key: str = "title",
            process_key: str = "exe") -> list[dict]:
-    """Items whose title contains ``query``; when none does, the ones an alias matches."""
+    """Items whose title contains ``query``; when none does, the ones whose program
+    is ``query`` (exe name); when none is, the ones an alias matches."""
     wanted = _fold(query)
     if not wanted:
         return []
-    plain = [i for i in items if wanted in str(i.get(title_key) or "").casefold()]
-    if plain:
-        return plain
+    found = [i for i in items
+             if plain(query, i.get(title_key) or "", i.get(process_key) or "")]
+    if found:
+        return found
+    stem = _stem(wanted)
+    found = [i for i in items if i.get(process_key) and _stem(i.get(process_key)) == stem]
+    if found:
+        return found
     return [i for i in items
             if matches(query, i.get(title_key) or "", i.get(process_key) or "")]

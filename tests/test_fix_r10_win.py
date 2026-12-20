@@ -69,7 +69,7 @@ def test_invoke_helper_finds_the_element_again_and_never_calls_the_callers_patte
         return Pattern(element)
     found = []
 
-    def refind(props, windows):
+    def refind(props, windows, timeout_s=None):
         found.append((threading.current_thread() is main, windows))
         return "fresh"
     monkeypatch.setattr(uia_actions, "_need", need)
@@ -91,7 +91,7 @@ def test_invoke_falls_back_to_the_callers_pattern_when_not_found(monkeypatch):
         def Invoke(self):
             calls.append("old")
     monkeypatch.setattr(uia_actions, "_need", lambda *a: Pattern())
-    monkeypatch.setattr(uia, "refind", lambda props, windows: None)
+    monkeypatch.setattr(uia, "refind", lambda props, windows, timeout_s=None: None)
     monkeypatch.setattr(uia, "com_thread_setup", lambda: None)
     monkeypatch.setattr(uia_actions.winmgr, "window_at", lambda x, y: 0x700)
     props = {"runtime_id": (1,), "hwnd": 0, "rect": {"left": 0, "top": 0, "right": 4, "bottom": 4},
@@ -150,21 +150,70 @@ def test_ocr_model_load_waits_for_the_lock_only_within_the_read_budget(monkeypat
 
 
 def test_ocr_model_load_that_hangs_ends_the_read(monkeypatch):
+    """A load past the read's budget ends that read, but keeps running: it is not
+    counted stuck, no second load starts beside it, and a later read uses it."""
     gate = threading.Event()
+    built = []
     monkeypatch.setattr(ocr, "_engine", None)
     monkeypatch.setattr(ocr, "_stuck", [])
+    monkeypatch.setattr(ocr, "_pending_load", {})
+    monkeypatch.setattr(ocr, "_engine_info", {})
     monkeypatch.setattr(ocr, "READ_BUDGET_S", 0.2)
     monkeypatch.setattr(ocr, "missing", lambda: [])
     monkeypatch.setattr(ocr, "engine_order", lambda: ["onnxruntime"])
-    monkeypatch.setattr(ocr, "_build", lambda name: gate.wait(5))
+    monkeypatch.setattr(ocr, "rss_mb", lambda: None)
+    engine = object()
+
+    def build(name):
+        built.append(name)
+        gate.wait(5)
+        return engine
+    monkeypatch.setattr(ocr, "_build", build)
     try:
-        with pytest.raises(ocr.OcrError, match="loading the OCR models did not finish"):
-            ocr.engine()
-        assert ocr._engine is None and len(ocr._stuck) == 1
+        for _ in range(3):          # three reads time out: still one load, none stuck
+            with pytest.raises(ocr.OcrError, match="still loading"):
+                ocr.engine()
+        assert ocr._engine is None and ocr._stuck == [] and built == ["onnxruntime"]
         assert ocr._engine_lock.acquire(timeout=0.5)
         ocr._engine_lock.release()
+        assert ocr.status()["loading"]["engine"] == "onnxruntime"
     finally:
         gate.set()
+    assert ocr.engine() is engine and built == ["onnxruntime"]
+    assert ocr._pending_load == {}
+
+
+def test_ocr_model_load_failure_in_the_background_falls_back(monkeypatch):
+    gate = threading.Event()
+    monkeypatch.setattr(ocr, "_engine", None)
+    monkeypatch.setattr(ocr, "_pending_load", {})
+    monkeypatch.setattr(ocr, "_engine_info", {})
+    monkeypatch.setattr(ocr, "READ_BUDGET_S", 0.2)
+    monkeypatch.setattr(ocr, "missing", lambda: [])
+    monkeypatch.setattr(ocr, "engine_order", lambda: ["openvino", "onnxruntime"])
+    monkeypatch.setattr(ocr, "rss_mb", lambda: None)
+    engine = object()
+
+    def build(name):
+        if name == "openvino":
+            gate.wait(5)
+            raise RuntimeError("no AVX2")
+        return engine
+    monkeypatch.setattr(ocr, "_build", build)
+    with pytest.raises(ocr.OcrError, match="still loading"):
+        ocr.engine()
+    gate.set()
+    time.sleep(0.05)
+    assert ocr.engine() is engine and "AVX2" in ocr._engine_info["fallback"][0]
+
+
+def test_read_until_caps_each_read(monkeypatch):
+    monkeypatch.setattr(ocr, "READ_BUDGET_S", 70)
+    with ocr.read_until(time.monotonic() + 5):
+        assert 4 < ocr._remaining() <= 5
+        with ocr._read_deadline():
+            assert ocr._remaining() <= 5
+    assert ocr._remaining() == 70
 
 
 def test_ocr_recognize_shares_one_deadline_with_the_wait(monkeypatch):

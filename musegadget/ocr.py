@@ -14,6 +14,8 @@ Windows and Linux (X desktop) read the same way.
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import importlib.util
 import logging
 import os
@@ -388,7 +390,10 @@ _read = threading.local()   # .until: this thread's read deadline (time.monotoni
 
 def _remaining() -> float:
     until = getattr(_read, "until", None)
-    return READ_BUDGET_S if until is None else until - time.monotonic()
+    if until is None:
+        capped = getattr(_read, "capped", None)
+        return READ_BUDGET_S if capped is None else min(READ_BUDGET_S, capped - time.monotonic())
+    return until - time.monotonic()
 
 
 class _read_deadline:
@@ -398,6 +403,9 @@ class _read_deadline:
         self.outer = getattr(_read, "until", None) is not None
         if not self.outer:
             _read.until = time.monotonic() + READ_BUDGET_S
+            capped = getattr(_read, "capped", None)
+            if capped is not None:
+                _read.until = min(_read.until, capped)
         return self
 
     def __exit__(self, *exc):
@@ -672,18 +680,33 @@ def _load_locked():
         raise OcrError(f"screen.ocr needs PaddleOCR (optional, about 240 MB; missing: "
                        f"{', '.join(lacking)}). Install it on this computer, then use "
                        f"screen.ocr again (no restart): {install_command()}")
-    started = time.perf_counter()
-    loaded, used, failures = None, None, []
-    for name in engine_order():
+    pending = dict(_pending_load)
+    started = pending.get("started") or time.perf_counter()
+    loaded, used, failures = None, None, list(pending.get("failures") or [])
+    names = engine_order()
+    if pending.get("name"):
+        # an earlier read's load still running (or finished since): carry on from it
+        names = names[names.index(pending["name"]):] if pending["name"] in names \
+            else [pending["name"]]
+    for name in names:
+        future = pending.get("future") if pending.get("name") == name else None
+        if future is None:
+            future = _start_load(name)
+            _pending_load.clear()
+            _pending_load.update(name=name, future=future, started=started, failures=failures)
+        pending = {}
+        # bounded by the read's deadline: a load still running then is kept, not
+        # abandoned; the next read waits on it (no second load beside it)
+        concurrent.futures.wait([future], timeout=max(0.01, _remaining()))
+        if not future.done():
+            raise OcrError(f"the OCR models are still loading (first use can take a while); "
+                           f"this read ran out of its {READ_BUDGET_S:g} s; the load carries on "
+                           "and the next read uses it; try again shortly") from None
+        _pending_load.clear()
         try:
-            # bounded by the read's deadline: a load that never returns is left behind
-            loaded = deadline.call(lambda: _build(name), max(0.01, _remaining()), "OCR model load")
+            loaded = future.result()
             used = name
             break
-        except deadline.Stuck as exc:
-            _stuck.append((exc.thread, time.monotonic()))
-            raise OcrError(f"loading the OCR models did not finish within the read's "
-                           f"{READ_BUDGET_S:g} s; try again") from None
         except Exception as exc:
             failures.append(f"{name}: {type(exc).__name__}: {exc}"[:300])
     if loaded is None:
@@ -726,6 +749,40 @@ def build_params(name: str, kind) -> dict:
                        "EngineConfig.openvino.num_streams": 1,
                        "EngineConfig.openvino.inference_num_threads": ov_threads()})
     return params
+
+
+_pending_load: dict = {}    # name, future, started, failures: a model load still running
+
+
+def _start_load(name: str):
+    """_build(name) on its own thread; a Future of the engine. Kept past a read's
+    deadline, so a slow first load finishes and is used, not abandoned."""
+    future = concurrent.futures.Future()
+
+    def work():
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            future.set_result(_build(name))
+        except BaseException as exc:        # handed to whoever waits on it
+            future.set_exception(exc)
+    threading.Thread(target=work, name="OCR model load", daemon=True).start()
+    return future
+
+
+@contextlib.contextmanager
+def read_until(until: float | None):
+    """Reads on this thread end by ``until`` (time.monotonic) at the latest, and
+    at most READ_BUDGET_S after each one starts (ui.wait: the command's own time)."""
+    outer = getattr(_read, "until", None)
+    if outer is not None or until is None:
+        yield
+        return
+    _read.capped = until
+    try:
+        yield
+    finally:
+        _read.capped = None
 
 
 def _build(name: str):
@@ -852,6 +909,9 @@ def status() -> dict:
                idle_unload_s=idle_seconds(),
                versions={name: _version(name) for name in ("rapidocr", *ENGINES) if _version(name)},
                models=_engine_info.get("models") or _default_models())
+    if _pending_load.get("future") is not None and not _pending_load["future"].done():
+        out["loading"] = {"engine": _pending_load.get("name"),
+                          "seconds": round(time.perf_counter() - _pending_load.get("started", 0))}
     if not _has("openvino"):
         out["faster"] = (f"install OpenVINO for about 3.7x the speed (used when "
                          f"{MIN_FREE_GB:g} GB RAM is free): "
