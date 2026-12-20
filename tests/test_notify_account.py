@@ -152,7 +152,8 @@ def test_message_send_goes_now_marked_with_its_sender(monkeypatch):
     sent = capture(monkeypatch)
     with control.acting_as("main"):
         out = triggers.send_message({"to_account": "小马哥", "text": "你好"})
-    assert out == {"sent": True, "to_account": "dev1", "to": "小马哥", "chat": "main chat"}
+    assert out == {"sent": True, "to_account": "dev1", "to": "小马哥", "chat": "main",
+                   "chat_from": "main"}
     account, chat, text = sent[0]
     assert account == "dev1" and chat is None and text.startswith("你好\n")
     assert '"from_account":"main"' in text and '"from":"龙王"' in text

@@ -196,10 +196,11 @@ def _ref(params: dict, key: str) -> int | None:
         raise InputError(f"{key}: {exc}") from None
 
 
-def _ref_point(ref: int) -> tuple[int, int]:
-    """Where a ref is right now (on screen and enabled), from UI Automation."""
+def _ref_point(ref: int, stale_ok: bool = False) -> tuple[int, int]:
+    """Where a ref is right now (on screen, enabled, not stale unless
+    ``stale_ok``), from UI Automation."""
     try:
-        return uia.ref_point(ref)
+        return uia.ref_point(ref, stale_ok) if stale_ok else uia.ref_point(ref)
     except uia.UiaError as exc:
         raise InputError(str(exc)) from None
 
@@ -229,7 +230,7 @@ def mouse(params: dict) -> dict:
     if ref is not None:
         if params.get("x") is not None:
             raise InputError("give x/y or ref, not both")
-        x, y = _ref_point(ref)
+        x, y = _ref_point(ref, bool(params.get("stale_ok")))
     elif params.get("x") is not None or action not in ("scroll", "move_by"):
         x, y = to_screen_point(params.get("x"), params.get("y"),
                                scale, origin_x, origin_y)
@@ -239,7 +240,7 @@ def mouse(params: dict) -> dict:
         if to_ref is not None:
             if params.get("end_x") is not None:
                 raise InputError("give end_x/end_y or to_ref, not both")
-            end_x, end_y = _ref_point(to_ref)
+            end_x, end_y = _ref_point(to_ref, bool(params.get("stale_ok")))
         elif params.get("end_x") is not None:
             end_x, end_y = to_screen_point(params.get("end_x"),
                                            params.get("end_y"),

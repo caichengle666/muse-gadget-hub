@@ -11,7 +11,7 @@ import functools
 import os
 import time
 
-from musegadget import focusguard
+from musegadget import focusguard, winalias
 
 STATES = {"minimize": 6, "maximize": 3, "restore": 9}   # SW_* for ShowWindow
 ACTIONS = ("focus", "minimize", "maximize", "restore", "close", "move", "topmost", "untopmost")
@@ -88,8 +88,7 @@ def match_windows(windows: list[dict], title=None, hwnd=None, exe=None) -> list[
         stem = _exe_stem(str(exe))
         found = [w for w in windows if _exe_stem(w.get("exe", "")) == stem]
         if title and isinstance(title, str) and title.strip():
-            needle = title.strip().lower()
-            found = [w for w in found if needle in w["title"].lower()]
+            found = winalias.select(title, found)
         return sorted(found, key=lambda w: not w["foreground"])
     hwnd = hwnd or as_hwnd(title)
     if hwnd:
@@ -101,7 +100,7 @@ def match_windows(windows: list[dict], title=None, hwnd=None, exe=None) -> list[
     if not isinstance(title, str) or not title.strip():
         raise WindowError("give title or hwnd")
     needle = title.strip().lower()
-    found = [w for w in windows if needle in w["title"].lower()]
+    found = winalias.select(title, windows)     # title substring, else 记事本 = Notepad
     if not found:
         stem = _exe_stem(needle)
         found = [w for w in windows if _exe_stem(w.get("exe", "")) == stem]

@@ -89,8 +89,10 @@ class MuseAccessibility : AccessibilityService() {
 
     // -- node actions ---------------------------------------------------------
 
-    fun act(ref: Int, action: String, text: String): JSONObject {
-        var node = nodes.get(ref)
+    fun act(ref: Int, action: String, text: String, staleOk: Boolean = false): JSONObject {
+        // Refused when the node changed since ui.tree/ui.find (stale_ok acts anyway); the
+        // text-entry actions skip the text comparison: changing it is what they do.
+        var node = nodes.checked(ref, staleOk, skipText = action == "set_text" || action == "clear")
         val done: Boolean
         var via = "accessibility"
         when (action) {
@@ -138,7 +140,8 @@ class MuseAccessibility : AccessibilityService() {
             else -> throw BridgeError("unknown action $action")
         }
         if (!done) throw BridgeError("the app did not accept $action on node $ref")
-        return JSONObject().put("done", true).put("via", via)
+        nodes.update(ref)       // our own change is not staleness next time
+        return JSONObject().put("done", true).put("via", via).put("ref", ref).put("snapshot", nodes.snapshot())
     }
 
     // -- gestures ------------------------------------------------------------

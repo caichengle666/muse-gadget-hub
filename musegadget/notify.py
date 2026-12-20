@@ -61,11 +61,29 @@ def resolve_account(name, source: str | None, online: bool = True) -> str:
     """
     if not isinstance(name, str) or not name.strip():
         raise AccountError("notify_account must be an account name")
-    name = name.strip()
     connected = control.connected()
     if len(connected) < 2:
         raise AccountError("notify_account needs another account paired on this device; "
                            "there is only one")
+    found = find_account(name)
+    if found != source:
+        stop = blocked()
+        if "*" in stop or found in stop:
+            raise AccountError(f"account {found} ({control.label(found)}) takes no messages "
+                               "from other accounts (MUSEGADGET_NOTIFY_BLOCK)")
+        if online and not connected.get(found):
+            raise AccountError(f"account {found} ({control.label(found)}) is not connected "
+                               f"now. Accounts: {_choices(connected)}")
+    return found
+
+
+def find_account(name) -> str:
+    """The registered account ``name`` means (id, shown name or Muse name),
+    online or not; AccountError naming the choices when there is none."""
+    if not isinstance(name, str) or not name.strip():
+        raise AccountError("notify_account must be an account name")
+    name = name.strip()
+    connected = control.connected()
     if name in connected:
         found = name
     else:
@@ -80,15 +98,19 @@ def resolve_account(name, source: str | None, online: bool = True) -> str:
             raise AccountError(f"no account {name!r} on this device. "
                                f"Accounts: {_choices(connected)}")
         found = hits[0]
-    if found != source:
-        stop = blocked()
-        if "*" in stop or found in stop:
-            raise AccountError(f"account {found} ({control.label(found)}) takes no messages "
-                               "from other accounts (MUSEGADGET_NOTIFY_BLOCK)")
-        if online and not connected.get(found):
-            raise AccountError(f"account {found} ({control.label(found)}) is not connected "
-                               f"now. Accounts: {_choices(connected)}")
     return found
+
+
+def inbox(account: str | None) -> str | None:
+    """Account ``account``'s configured default chat (message.inbox); None = main chat."""
+    if not account:
+        return None
+    from musegadget import config
+    try:
+        return config.inbox_chat(account)
+    except Exception:       # a bad name or unreadable file: the main chat
+        log.debug("inbox of %s unreadable", account, exc_info=True)
+        return None
 
 
 _last_message: dict = {}    # (from, to) -> when message.send last sent

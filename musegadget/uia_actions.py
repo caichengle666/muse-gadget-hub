@@ -15,12 +15,21 @@ import time
 from musegadget import deadline, raw_input, uia, winmgr
 from musegadget.uia import UiaError
 
+try:
+    from musegadget import winalias
+    match_window = winalias.matches
+except ImportError:         # until winalias lands: a plain title substring
+    def match_window(query: str, title: str, process: str = "") -> bool:
+        return query.lower() in title.lower()
+
 ACTIONS = ("click", "invoke", "type", "get_text", "set_value", "toggle", "select",
            "expand", "collapse", "scroll_into_view", "focus", "hover")
 HOVER_MS, MAX_HOVER_MS = 800, 5000
 DEFAULT_WAIT_MS = 10_000
 MAX_WAIT_MS = 60_000
 POLL_S = 0.3
+OCR_POLL_S = 1.0            # an OCR read of the screen is slow: at most once a second
+MAX_CANDIDATES = 5          # find_text: how many matches an ambiguous error lists
 MAX_ANCESTORS = 6
 
 _CRITERIA = {
@@ -37,13 +46,20 @@ SPECS = {
             "select, expand, collapse, scroll_into_view, focus, hover. type and set_value "
             "report verified (read back, by OCR when the control has no readable text; null "
             "when neither works); get_text on a control with no text reads it by OCR. hover "
-            "leaves the pointer on the element and returns what appeared (menus, popups), with refs."
+            "leaves the pointer on the element and returns what appeared (menus, popups), with refs. "
+            "A ref whose element changed since its ui.find/ui.tree (text, role, moved or resized "
+            "over 8 px) is refused as stale unless stale_ok; get_text never refuses. find_text "
+            "instead of ref acts on the one visible element with that text. Result has the ref's snapshot."
         ),
-        "required": {
-            "action": {"type": "string", "description": "One of: " + "/".join(ACTIONS) + "."},
-        },
+        "required": {},
         "optional": {
+            "action": {"type": "string", "description": "One of: " + "/".join(ACTIONS) + ". Required, except with find_text (default click)."},
             **_CRITERIA,
+            "stale_ok": {"type": "boolean", "description": "Act on the ref's live element even if it changed since it was found. Default false."},
+            "find_text": {"type": "string", "description": (
+                "Instead of ref: name substring (case-insensitive; one exact match wins) of a visible "
+                "element, narrowed by window/control_type (role). None or several: error listing them.")},
+            "role": {"type": "string", "description": "find_text: same as control_type."},
             "value": {"type": "string", "description": "set_value: the new value."},
             "text": {"type": "string", "description": "type: the text to type."},
             "state": {"type": "string", "description": "toggle: on or off (default: flip)."},
@@ -54,13 +70,21 @@ SPECS = {
     },
     "ui.wait": {
         "description": (
-            "Wait until an element matching name/automation_id/control_type "
-            "exists (or is gone, with gone=true). With only window, waits for "
-            "that window."
+            "Wait until one condition holds: an element matching name/automation_id/control_type "
+            "(window narrows where), a top-level window (window alone: title substring, hwnd, exe or "
+            "Chinese alias), or ocr_text on screen. gone=true waits for it to disappear. "
+            "Returns ok, waited_ms, matched."
         ),
         "required": {},
         "optional": {
             **{k: v for k, v in _CRITERIA.items() if k not in ("index", "ref")},
+            "ocr_text": {"type": "string", "description": (
+                "Wait for OCR to read this text (case/space-insensitive) on the screen or in "
+                "x/y/width/height; checked about once a second.")},
+            "x": {"type": "integer", "description": "ocr_text: area left (screen pixels)."},
+            "y": {"type": "integer", "description": "ocr_text: area top."},
+            "width": {"type": "integer", "description": "ocr_text: area width."},
+            "height": {"type": "integer", "description": "ocr_text: area height."},
             "gone": {"type": "boolean", "description": "Wait for it to disappear instead. Default false."},
             "timeout_ms": {"type": "integer", "description": "Default 10000, max 60000."},
         },
@@ -107,8 +131,10 @@ def toggle_target(state) -> int | None:
     return 1 if key == "on" else 0
 
 
-def poll_until(check, timeout_s: float, sleep=time.sleep, clock=time.monotonic):
+def poll_until(check, timeout_s: float, sleep=None, clock=time.monotonic,
+               interval: float = POLL_S):
     """Call check() until it returns something truthy or time runs out."""
+    sleep = sleep or time.sleep
     deadline = clock() + timeout_s
     while True:
         result = check()
@@ -116,7 +142,7 @@ def poll_until(check, timeout_s: float, sleep=time.sleep, clock=time.monotonic):
             return result
         if clock() >= deadline:
             return None
-        sleep(POLL_S)
+        sleep(interval)
 
 
 def _need(element, pattern_id, interface, action):
@@ -127,26 +153,91 @@ def _need(element, pattern_id, interface, action):
 
 
 def ui_act(params: dict) -> dict:
-    action = (params.get("action") or "").lower()
+    find_text = params.get("find_text")
+    by_text = find_text not in (None, "")
+    action = (params.get("action") or ("click" if by_text else "")).lower()
     if action not in ACTIONS:
         raise UiaError(f"action must be one of {', '.join(ACTIONS)}")
     ref = uia.ref_of(params)
     note = None
-    if ref is not None:
+    if by_text:
+        if ref is not None:
+            raise UiaError("give ref or find_text, not both")
+        element, props, ref = _by_text(find_text, params)
+    elif ref is not None:
         if uia.ref_entry(ref)["kind"] == "text":
             return _act_on_text(ref, action, params)
         element, props, note = uia.resolve(ref)
+        if action != "get_text":        # reading never refuses
+            uia.check_fresh(ref, props, bool(params.get("stale_ok")),
+                            skip_text=action in ("type", "set_value"))
     else:
         element, props = uia._find_one(params)
     entry = uia.serialize_element(props)
     result = {"action": action, "element": entry}
     if ref is not None:
         result["ref"] = ref
-        warning = uia.name_warning(params.get("name"), props)
+        result["snapshot"] = uia.snapshot_of(ref)
+        warning = None if by_text else uia.name_warning(params.get("name"), props)
         if warning:
             result["warning"] = warning
     if note:
         result["note"] = note
+    _do(action, element, props, params, ref, result)
+    if ref is not None:
+        # Re-read what the action itself changes (text, state, scroll position);
+        # a click may have opened a modal dialog: no second call into that app.
+        uia.acted(ref, None if action in ("click", "invoke", "hover", "get_text") else element, props)
+    return result
+
+
+def _by_text(text, params: dict):
+    """(element, props, ref) of the one visible element whose name holds ``text``."""
+    if not isinstance(text, str) or not text.strip():
+        raise UiaError("find_text must be non-empty text")
+    clash = [k for k in ("name", "automation_id", "class_name") if params.get(k)]
+    if clash:
+        raise UiaError(f"give find_text or {'/'.join(clash)}, not both")
+    search = {k: params[k] for k in ("window", "inside_class", "not_inside_class") if params.get(k)}
+    role = params.get("role") or params.get("control_type")
+    if role:
+        search["control_type"] = role
+    search["name"] = text.strip()
+    found = uia._find_elements(search, uia.MAX_FIND_MATCHES)
+    visible = [f for f in found if not f[1].get("offscreen")]
+    hidden = [f for f in found if f[1].get("offscreen")]
+    wanted = text.strip().casefold()
+    exact = [f for f in visible if (f[1].get("name") or "").strip().casefold() == wanted]
+    pick = exact if len(exact) == 1 else visible
+    window = uia._window_hwnd(search) if found else 0
+    snap = uia.new_snapshot()
+
+    def ref_for(props):
+        return uia.remember(props, props.get("popup_hwnd") or window)
+
+    if len(pick) == 1:
+        element, props = pick[0]
+        return element, props, ref_for(props)
+    if not visible:
+        message = f"no visible element with text {text!r}"
+        if hidden:
+            numbers = ", ".join(str(ref_for(p)) for _e, p in hidden[:MAX_CANDIDATES])
+            message += (f"; {len(hidden)} {'matches are' if len(hidden) > 1 else 'match is'} "
+                        f"offscreen; scroll first (ui.act scroll_into_view on ref {numbers})")
+        raise UiaError(message)
+    listed = []
+    for _e, props in visible[:MAX_CANDIDATES]:
+        box = uia.serialize_element(props)["rect"]
+        listed.append(f"ref {ref_for(props)} {uia.control_type_name(props.get('control_type'))} "
+                      f"{(props.get('name') or '')[:40]!r} at {box['left']},{box['top']} "
+                      f"{box['width']}x{box['height']}")
+    more = f" (+{len(visible) - MAX_CANDIDATES} more)" if len(visible) > MAX_CANDIDATES else ""
+    raise UiaError(f"{len(visible)} visible elements match {text!r}{more}: {'; '.join(listed)}; "
+                   "act on one by ref, or narrow with window/role")
+
+
+def _do(action: str, element, props: dict, params: dict, ref, result: dict) -> None:
+    entry = result["element"]
     if action in ("click", "type", "set_value"):
         _unstick(result)
         center = entry.get("center") or {}
@@ -195,7 +286,6 @@ def ui_act(params: dict) -> dict:
               action).ScrollIntoView()
     else:
         _focus(element)
-    return result
 
 
 def _found_in(ref, params: dict) -> int:
@@ -548,41 +638,101 @@ def _text(element, props: dict) -> tuple[str, str]:
     return uia.unix_lines(text)[:uia.MAX_TEXT_CHARS], source
 
 
+def find_windows(query: str) -> list[dict]:
+    """Top-level windows for ``query``: winmgr's title/hwnd/exe match, else
+    a window-alias match (记事本 finds "Untitled - Notepad")."""
+    found = winmgr.find_windows(query)
+    if found or winmgr.as_hwnd(query):
+        return found
+    try:
+        windows = winmgr.list_windows()
+    except Exception:
+        return []
+    found = [w for w in windows if match_window(query, w.get("title") or "", w.get("exe") or "")]
+    return sorted(found, key=lambda w: not w.get("foreground"))
+
+
+ELEMENT_KEYS = ("name", "automation_id", "control_type")
+
+
+def wait_condition(params: dict):
+    """(kind, what, present, interval): the one thing ui.wait waits for;
+    present() lists what of it is there now."""
+    by_element = any(params.get(k) for k in ELEMENT_KEYS)
+    text = params.get("ocr_text")
+    by_text = text not in (None, "")
+    if by_text and (by_element or params.get("window")):
+        raise UiaError("give one condition: name/automation_id/control_type (window narrows it), "
+                       "window, or ocr_text")
+    if by_element:
+        criteria = {k: params[k] for k in ELEMENT_KEYS + ("window",) if params.get(k)}
+
+        def elements():
+            try:
+                return [uia.serialize_element(p) for _e, p in uia._find_elements(params, 1)]
+            except UiaError as exc:
+                if "no visible window" in str(exc):
+                    return []           # its window is not open yet (or any more)
+                raise
+        return "element", f"element {criteria}", elements, POLL_S
+    if params.get("window"):
+        query = str(params["window"])
+
+        def windows():
+            return find_windows(query)
+        return "window", f"window {{'window': {query!r}}}", windows, POLL_S
+    if by_text:
+        if not isinstance(text, str) or not text.strip():
+            raise UiaError("ocr_text must be non-empty text")
+        return "text", f"text {text!r} (OCR)", _ocr_check(text, params), OCR_POLL_S
+    raise UiaError("give name/automation_id/control_type, or window, or ocr_text")
+
+
+def _ocr_check(text: str, params: dict):
+    """present() for ocr_text, through the text trigger's own check."""
+    from musegadget import triggers
+    area = {k: params[k] for k in ("x", "y", "width", "height", "scale", "origin_x", "origin_y")
+            if params.get(k) is not None}
+    try:
+        condition = triggers.Text({"text": text, **area})
+    except triggers.TriggerError as exc:
+        raise UiaError(str(exc)) from None
+
+    def present():
+        from musegadget import ocr
+        try:
+            hit, point, detail = condition.check()
+        except ocr.OcrError as exc:
+            raise UiaError(str(exc)) from None
+        if not hit:
+            return []
+        return [{"text": detail.get("line", ""), "center": {"x": point[0], "y": point[1]}}]
+    return present
+
+
 def ui_wait(params: dict) -> dict:
     gone = bool(params.get("gone"))
     timeout_s = wait_seconds(params.get("timeout_ms"))
     started = time.monotonic()
-    keys = ("name", "automation_id", "control_type", "window")
-    criteria = {k: params[k] for k in keys if params.get(k)}
-    by_element = any(k in criteria for k in keys[:3])
-    if not criteria:
-        raise UiaError("give name/automation_id/control_type, or window")
-
-    def present():
-        if not by_element:
-            return winmgr.find_windows(params["window"])
-        try:
-            return [uia.serialize_element(p) for _e, p in uia._find_elements(params, 1)]
-        except UiaError as exc:
-            if "no visible window" in str(exc):
-                return []           # its window is not open yet (or any more)
-            raise
+    kind, what, present, interval = wait_condition(params)
 
     def absent():
         return None if present() else ["gone"]
 
     was_present = bool(present()) if gone else None
-    hit = poll_until(absent if gone else present, timeout_s)
+    hit = poll_until(absent if gone else present, timeout_s, interval=interval)
     waited_ms = int((time.monotonic() - started) * 1000)
     if hit is None:
         raise UiaError(f"timed out after {waited_ms} ms waiting for "
-                       f"{'element' if by_element else 'window'} {criteria} to "
-                       f"{'disappear' if gone else 'appear'}")
-    result = {"waited_ms": waited_ms, "gone": gone}
+                       f"{what} to {'disappear' if gone else 'appear'}")
+    result = {"ok": True, "waited_ms": waited_ms, "gone": gone}
     if gone:
         result["was_present"] = was_present
-    if not gone:
-        result["element" if by_element else "window"] = hit[0]
+        given = {k: params[k] for k in ELEMENT_KEYS + ("window", "ocr_text") if params.get(k)}
+        result["matched"] = {"kind": kind, **given}
+    else:
+        result[kind] = hit[0]
+        result["matched"] = {"kind": kind, **hit[0]}
     return result
 
 
@@ -613,7 +763,8 @@ def ui_element_at(params: dict) -> dict:
     ancestors.reverse()
     props = uia.read(*uia._cached(element))
     window = top_window(props, ancestors)
-    return {"point": {"x": x, "y": y},
+    snap = uia.new_snapshot()
+    return {"snapshot": snap, "point": {"x": x, "y": y},
             "element": uia.describe(props, ref=uia.remember(props, window)),
             "ancestors": [uia.serialize_element(a) for a in ancestors]}
 

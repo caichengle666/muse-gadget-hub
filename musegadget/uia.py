@@ -31,6 +31,7 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 
 from musegadget import prune, refs, surfaces
 
@@ -102,7 +103,9 @@ SPECS = {
             "empty layout wrappers are left out (pruned counts them). The elements are in tree; "
             "node_count is how many. A Chrome/Edge/Electron "
             "tree that looks empty needs the app started with --force-renderer-accessibility; "
-            "Java apps need `jabswitch -enable`; games and canvases have no tree."
+            "Java apps need `jabswitch -enable`; games and canvases have no tree. "
+            "snapshot numbers this reading: acting on a ref later refuses if its element's "
+            "text, role or box (8 px) changed since (stale)."
         ),
         "required": {},
         "optional": {
@@ -126,7 +129,8 @@ SPECS = {
             "(its control_type and class). No criteria lists every element in order, up to limit; "
             "more=true when it stopped at limit. The element with keyboard focus has focused=true. "
             "The window's open menus, dropdowns and dialogs are searched first (popup=true). "
-            "No match: reason no_tree (the window draws its own UI: use screen.ocr) or not_found, with a hint."
+            "No match: reason no_tree (the window draws its own UI: use screen.ocr) or not_found, with a hint. "
+            "snapshot numbers this reading (see ui.tree)."
         ),
         "required": {},
         "optional": {
@@ -888,8 +892,99 @@ def ref_of(params: dict) -> int | None:
         raise UiaError(str(exc)) from None
 
 
-def remember(props: dict, window: int) -> int:
-    return refs.TABLE.add_element(props, window, control_type_name(props.get("control_type")))
+# Snapshots: every ui.tree / ui.find / ui.element_at call is one snapshot
+# (a process-wide counter). Each ref remembers what it looked like when it
+# was last handed out, so acting on it later can refuse when the screen has
+# changed under it (stale) instead of clicking something else.
+STALE_PX = 8                # moved or resized by more than this: stale
+_snap_lock = threading.Lock()
+_snapshot = [0]
+_handed: "OrderedDict[int, dict]" = OrderedDict()
+
+
+_this_call = threading.local()     # the snapshot the running command hands refs out in
+
+
+def new_snapshot() -> int:
+    """Start a snapshot: refs this thread hands out next belong to it."""
+    with _snap_lock:
+        _snapshot[0] += 1
+        _this_call.snapshot = _snapshot[0]
+        return _snapshot[0]
+
+
+def look(props: dict) -> dict:
+    """What a caller saw of an element: its label, role, class and box."""
+    return {"name": props.get("name") or "", "control_type": int(props.get("control_type") or 0),
+            "class_name": props.get("class_name") or "",
+            "rect": refs.box(props.get("rect") or {})}
+
+
+def remember(props: dict, window: int, snapshot: int | None = None) -> int:
+    """The ref for an element, handed out in ``snapshot`` (default: the latest)."""
+    ref = refs.TABLE.add_element(props, window, control_type_name(props.get("control_type")))
+    with _snap_lock:
+        if snapshot is None:
+            snapshot = getattr(_this_call, "snapshot", None)
+        if snapshot is None:
+            if not _snapshot[0]:
+                _snapshot[0] = 1
+            snapshot = _snapshot[0]
+        _handed[ref] = {"snapshot": snapshot, **look(props)}
+        _handed.move_to_end(ref)
+        while len(_handed) > refs.MAX_ENTRIES:
+            _handed.popitem(last=False)
+    return ref
+
+
+def snapshot_of(ref: int) -> int | None:
+    with _snap_lock:
+        seen = _handed.get(ref)
+        return seen["snapshot"] if seen else None
+
+
+def changes(old: dict, new: dict, skip_text: bool = False) -> list[str]:
+    """How an element differs from how it was handed out (empty: the same)."""
+    out = []
+    if not skip_text and old["name"] != new["name"]:
+        out.append(f'text "{old["name"][:40]}"->"{new["name"][:40]}"')
+    if old["control_type"] != new["control_type"]:
+        out.append(f"role {control_type_name(old['control_type'])}->{control_type_name(new['control_type'])}")
+    if old["class_name"] != new["class_name"]:
+        out.append(f'class "{old["class_name"][:40]}"->"{new["class_name"][:40]}"')
+    (ol, ot, orr, ob), (nl, nt, nr, nb) = old["rect"], new["rect"]
+    moved = max(abs(nl - ol), abs(nt - ot))
+    resized = max(abs((nr - nl) - (orr - ol)), abs((nb - nt) - (ob - ot)))
+    if moved > STALE_PX:
+        out.append(f"moved {moved} px")
+    if resized > STALE_PX:
+        out.append(f"resized {resized} px")
+    return out
+
+
+def check_fresh(ref: int, props: dict, stale_ok: bool = False, skip_text: bool = False) -> None:
+    """Refuse to act on a ref whose element changed since it was handed out."""
+    with _snap_lock:
+        seen = _handed.get(ref)
+    if stale_ok or not seen:
+        return
+    what = changes(seen, look(props), skip_text)
+    if what:
+        raise UiaError(f"ref {ref} is stale (snapshot {seen['snapshot']}): "
+                       f"{', '.join(what)}; run ui.find again")
+
+
+def acted(ref: int, element, props: dict) -> None:
+    """After acting: remember the element as it is now (our own typing or a
+    click that moved it must not make the next act on this ref stale)."""
+    try:
+        props = read(element, False) if element is not None else props
+    except Exception:
+        pass                    # gone (a dialog closed by the click): keep what we had
+    with _snap_lock:
+        seen = _handed.get(ref)
+        if seen:
+            seen.update(look(props))
 
 
 def ref_entry(ref: int) -> dict:
@@ -1020,19 +1115,22 @@ def name_warning(wanted, props: dict) -> str | None:
     return f"ref's element is now named {props.get('name')!r}, not {wanted!r}; acted on it anyway"
 
 
-def ref_point(ref: int) -> tuple[int, int]:
+def ref_point(ref: int, stale_ok: bool = False) -> tuple[int, int]:
     """Where to click a ref now: an element's live center (it must be on
-    screen and enabled), or the screen box OCR read the text in."""
+    screen, enabled and not stale unless ``stale_ok``), or the screen box
+    OCR read the text in."""
     entry = ref_entry(ref)
     if entry["kind"] == "text":
         point = refs.center(entry["rect"])
         return point["x"], point["y"]
-    _element, props, _note = resolve(ref)
+    element, props, _note = resolve(ref)
+    check_fresh(ref, props, stale_ok)
     if props["offscreen"]:
         raise UiaError(f"ref {ref} is offscreen; scroll_into_view it first")
     if not props["enabled"]:
         raise UiaError(f"ref {ref} ({props['name']!r}) is disabled")
     point = serialize_element(props)["center"]
+    acted(ref, None, props)
     return point["x"], point["y"]
 
 
@@ -1238,6 +1336,7 @@ def ui_tree(params: dict) -> dict:
     at_depth = [0]              # elements at the depth limit (their children not read)
     seen: set = set()
     ref = ref_of(params)
+    snap = new_snapshot()
 
     def build(element, props, level, window):
         count[0] += 1
@@ -1311,7 +1410,7 @@ def ui_tree(params: dict) -> dict:
         if popups:
             out["popups"] = popups
     # node_count: how many elements tree holds (it was "nodes", which read like a list).
-    out.update({"tree": tree, "node_count": count[0], "truncated": truncated[0]})
+    out.update({"snapshot": snap, "tree": tree, "node_count": count[0], "truncated": truncated[0]})
     if truncated[0]:
         out["not_read"] = {
             "at_least": sum(n for _, n in cuts),
@@ -1361,13 +1460,14 @@ def ui_find(params: dict) -> dict:
                                prune_noise=not (criteria or action or params.get("raw")))
         window = _window_hwnd(params)
     entries = []
+    snap = new_snapshot()
     for element, props in found:
         entry = describe(props, ref=remember(props, props.get("popup_hwnd") or window))
         parent = _parent_summary(element)
         if parent:
             entry["parent"] = parent
         entries.append(entry)
-    out = {"matches": entries, "count": len(entries)}
+    out = {"snapshot": snap, "matches": entries, "count": len(entries)}
     if len(entries) >= limit and not params.get("focused"):
         out["more"] = True
     if not entries and not params.get("focused") and not params.get("ref"):

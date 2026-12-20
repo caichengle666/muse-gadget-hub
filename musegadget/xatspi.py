@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import itertools
 import threading
 import time
+from collections import OrderedDict
 
 from musegadget import raw_input, refs
 from musegadget.xsession import XError
@@ -28,6 +30,21 @@ CLICK_ACTIONS = ("click", "press", "activate", "jump", "toggle")
 ACTIONS = ("get_text", "click", "focus", "set_text", "type")
 
 _LOCK = threading.RLock()
+
+STALE_PX = 8            # a ref moved or resized by more than this is stale
+WAIT_POLL_S = 0.2
+OCR_POLL_S = 1.0        # ui.wait ocr_text: at most one screen read a second
+MAX_SEEN = 5000
+_SNAPSHOTS = itertools.count(1)
+_SEEN: OrderedDict[int, dict] = OrderedDict()     # ref -> how it looked when handed out
+_SEEN_LOCK = threading.Lock()
+
+try:
+    from musegadget import winalias
+    _title_match = winalias.matches
+except ImportError:         # until the alias table lands: plain substring
+    def _title_match(query: str, title: str, process: str = "") -> bool:
+        return query.lower() in title.lower()
 
 
 def _serialized(fn):
@@ -55,7 +72,8 @@ SPECS = {
     },
     "ui.find": {
         "description": ("Find Linux UI elements by AT-SPI name/role and return refs, bounds, state and exposed text. "
-                        "No match: reason no_tree (the window has no AT-SPI tree: use screen.capture) or not_found, with a hint."),
+                        "No match: reason no_tree (the window has no AT-SPI tree: use screen.capture) or not_found, with a hint. "
+                        "Each result has a snapshot number; a ref is refused later if its element changed."),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Window title substring; defaults to foreground."},
@@ -69,9 +87,11 @@ SPECS = {
     },
     "ui.act": {
         "description": (
-            "Act on an AT-SPI element (a ref from ui.find/ui.tree, or name/role). get_text reads "
+            "Act on an AT-SPI element (a ref from ui.find/ui.tree, name/role, or find_text). get_text reads "
             "its text; click runs its click/press/activate action, else clicks its center; "
-            "focus gives it keyboard focus; set_text replaces its text; type types text into it."
+            "focus gives it keyboard focus; set_text replaces its text; type types text into it. "
+            "A ref whose element changed since it was handed out (text, role, moved/resized > 8 px) "
+            "is refused as stale; the result carries the ref's snapshot."
         ),
         "required": {"action": {"type": "string",
                                 "description": "get_text, click, focus, set_text or type."}},
@@ -83,19 +103,31 @@ SPECS = {
             "role": {"type": "string", "description": "AT-SPI role."},
             "exact": {"type": "boolean", "description": "Require an exact name match."},
             "index": {"type": "integer", "description": "Which match, 0-based."},
+            "find_text": {"type": "string", "description": (
+                "Instead of ref: act on the one visible element whose name/text/description contains "
+                "this (an exact match wins); several matches are listed with refs to pick from.")},
+            "stale_ok": {"type": "boolean", "description": "Act on the ref's live element even if it changed."},
         },
     },
     "ui.wait": {
-        "description": "Wait for an AT-SPI element matching name and/or role to appear or disappear.",
+        "description": ("Wait until one condition holds (or, with gone=true, stops holding): an AT-SPI "
+                        "element (name/role, optionally inside window), a top-level window (window "
+                        "alone), or ocr_text on screen. Returns waited_ms and matched; errors on timeout."),
         "required": {},
         "optional": {
-            "window": {"type": "string", "description": "Window title substring."},
+            "window": {"type": "string", "description": "Alone: wait for a window whose title contains this. With name/role: the window to search."},
             "name": {"type": "string", "description": "Name substring."},
             "role": {"type": "string", "description": "AT-SPI role."},
             "exact": {"type": "boolean", "description": "Require an exact name match."},
-            "gone": {"type": "boolean", "description": "Wait for no match instead."},
+            "ocr_text": {"type": "string", "description": "Wait for this text in OCR of the screen (case/space-insensitive); checked about once a second."},
+            "x": {"type": "integer", "description": "ocr_text area: left, screen pixels (with y, width, height)."},
+            "y": {"type": "integer", "description": "ocr_text area: top."},
+            "width": {"type": "integer", "description": "ocr_text area: width."},
+            "height": {"type": "integer", "description": "ocr_text area: height."},
+            "gone": {"type": "boolean", "description": "Wait for the condition to go away instead."},
             "timeout_ms": {"type": "integer", "description": "Default 10000, max 60000."},
         },
+        "timeout_ms": 65_000,
     },
     "ui.element_at": {
         "description": "Read the AT-SPI element at a screen point, when the application exposes component geometry.",
@@ -216,10 +248,74 @@ def _props(node, pyatspi, path: tuple[int, ...]) -> dict:
     }
 
 
-def _entry(node, pyatspi, path: tuple[int, ...]) -> dict:
-    props = _props(node, pyatspi, path)
+def _next_snapshot() -> int:
+    return next(_SNAPSHOTS)
+
+
+def _remember(ref: int, props: dict, snapshot: int) -> None:
+    """What the element behind ref looked like when it was handed out (or last acted on)."""
+    rect = props.get("rect") or {}
+    with _SEEN_LOCK:
+        _SEEN[ref] = {"snapshot": snapshot, "name": props.get("name") or "",
+                      "text": (props.get("text") or "")[:500], "role": props.get("role") or "",
+                      "rect": {k: int(rect.get(k, 0)) for k in ("left", "top", "width", "height")}}
+        _SEEN.move_to_end(ref)
+        while len(_SEEN) > MAX_SEEN:
+            _SEEN.popitem(last=False)
+
+
+def _seen(ref: int) -> dict | None:
+    with _SEEN_LOCK:
+        entry = _SEEN.get(ref)
+        return dict(entry) if entry else None
+
+
+def _hand_out(props: dict, snapshot: int) -> int:
     ref = refs.TABLE.add_element(props, 0, props["role"])
+    _remember(ref, props, snapshot)
+    return ref
+
+
+def _entry(node, pyatspi, path: tuple[int, ...], snapshot: int | None = None) -> dict:
+    props = _props(node, pyatspi, path)
+    ref = _hand_out(props, _next_snapshot() if snapshot is None else snapshot)
     return {k: v for k, v in props.items() if k != "runtime_id"} | {"ref": ref}
+
+
+def _short(text: str, limit: int = 30) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def changes(seen: dict, live: dict, compare_text: bool = True) -> list[str]:
+    """How an element differs from when its ref was handed out (empty: not stale)."""
+    out = []
+    if seen["role"] != (live.get("role") or ""):
+        out.append(f'role "{_short(seen["role"])}"->"{_short(live.get("role") or "")}"')
+    if seen["name"] != (live.get("name") or ""):
+        out.append(f'name "{_short(seen["name"])}"->"{_short(live.get("name") or "")}"')
+    if compare_text and seen["text"] != (live.get("text") or "")[:500]:
+        out.append(f'text "{_short(seen["text"])}"->"{_short(live.get("text") or "")}"')
+    old, new = seen["rect"], live.get("rect") or {}
+    moved = max(abs(int(new.get("left", 0)) - old["left"]), abs(int(new.get("top", 0)) - old["top"]))
+    if moved > STALE_PX:
+        out.append(f"moved {moved} px")
+    if max(abs(int(new.get("width", 0)) - old["width"]),
+           abs(int(new.get("height", 0)) - old["height"])) > STALE_PX:
+        out.append(f'resized {old["width"]}x{old["height"]}->{new.get("width", 0)}x{new.get("height", 0)}')
+    return out
+
+
+def _check_fresh(ref: int, live: dict, compare_text: bool = True) -> dict | None:
+    """XError if the ref's element changed since it was handed out; its remembered state."""
+    seen = _seen(ref)
+    if seen is None:
+        return None
+    diff = changes(seen, live, compare_text)
+    if diff:
+        raise XError(f"ref {ref} is stale (snapshot {seen['snapshot']}): {', '.join(diff)}; "
+                     "run ui.find again (or stale_ok=true to act on it anyway)")
+    return seen
 
 
 def _window_root(params: dict, pyatspi, desktop):
@@ -250,7 +346,7 @@ def _window_root(params: dict, pyatspi, desktop):
         for index, child in reversed(_children(node)):
             stack.append((child, path + (index,)))
     if wanted:
-        matches = [f for f in frames if wanted.lower() in f[2].lower()]
+        matches = [f for f in frames if _title_match(wanted, f[2])]
         if not matches and explicit:
             raise XError(f"no AT-SPI window titled like {wanted!r}")
         if matches:
@@ -332,6 +428,7 @@ def tree(params: dict) -> dict:
     max_depth = _int(params.get("depth"), "depth", 0, MAX_DEPTH, 4)
     limit = _int(params.get("limit"), "limit", 1, MAX_TREE_NODES, 300)
     count, more = 0, False
+    snapshot = _next_snapshot()
     cuts: list = []             # (entry, children not read) where the limit stopped it
     at_depth = [0]
 
@@ -340,7 +437,7 @@ def tree(params: dict) -> dict:
         count += 1
         props = _props(node, pyatspi, path)
         out = {k: v for k, v in props.items() if k != "runtime_id"}
-        out["ref"] = refs.TABLE.add_element(props, 0, props["role"])
+        out["ref"] = _hand_out(props, snapshot)
         children = []
         if depth < max_depth:
             kids = _children(node)
@@ -360,7 +457,8 @@ def tree(params: dict) -> dict:
         return out
 
     entry = build(root, root_path, 0)
-    result = {"element": entry, "more": more, "node_count": count, "backend": "atspi"}
+    result = {"element": entry, "more": more, "node_count": count, "backend": "atspi",
+              "snapshot": snapshot}
     if more:
         # Same shape as Windows ui.tree: where it stopped, and how to go on.
         result["not_read"] = {
@@ -381,8 +479,9 @@ def tree(params: dict) -> dict:
 def find(params: dict) -> dict:
     limit = _int(params.get("limit"), "limit", 1, MAX_FIND, 20)
     pyatspi, found, more = _matches(params, limit)
-    out = {"elements": [_entry(node, pyatspi, path) for node, path, _props_ in found],
-           "more": more, "backend": "atspi"}
+    snapshot = _next_snapshot()
+    out = {"elements": [_entry(node, pyatspi, path, snapshot) for node, path, _props_ in found],
+           "more": more, "backend": "atspi", "snapshot": snapshot}
     if not found:
         out.update(_why_nothing(params, pyatspi))
     return out
@@ -445,22 +544,93 @@ def _resolve_ref(value, pyatspi, desktop):
         children = _children(node)
         child = next((child for i, child in children if i == index), None)
         if child is None:
-            raise XError(f"AT-SPI ref {value} is stale; find the element again")
+            raise XError(f"AT-SPI ref {value} is gone: its element no longer exists; run ui.find again")
         node = child
     return node, path
 
 
+def _desc(node) -> str:
+    try:
+        value = node.description
+        if callable(value):
+            value = value()
+        return str(value or "")
+    except Exception:
+        try:
+            return str(node.getDescription() or "")
+        except Exception:
+            return ""
+
+
+LABEL_ROLES = ("label", "static", "text")
+
+
+def _by_text(params: dict, pyatspi, desktop):
+    """The one visible element find_text names: (node, path, props); XError otherwise."""
+    needle = params.get("find_text")
+    if not isinstance(needle, str) or not needle.strip():
+        raise XError("find_text must be non-empty text")
+    wanted = needle.strip().casefold()
+    role = str(params.get("role") or "").casefold()
+    root, root_path = _window_root(params, pyatspi, desktop)
+    visible, offscreen = [], 0
+    for node, path, _depth in _walk(root, root_path, MAX_DEPTH, MAX_SEARCH_NODES):
+        if path == root_path:
+            continue                        # the window itself
+        props = _props(node, pyatspi, path)
+        if role and role not in props["role"].casefold():
+            continue
+        fields = [f.strip().casefold() for f in (props["name"], props["text"], _desc(node)) if f.strip()]
+        if not any(wanted in f for f in fields):
+            continue
+        if props["offscreen"]:
+            offscreen += 1
+            continue
+        visible.append((node, path, props, wanted in fields))
+    # A button's own label repeats its text: keep the button, not the label inside it.
+    paths = {m[1]: m for m in visible}
+    visible = [m for m in visible
+               if not (m[2]["role"].casefold() in LABEL_ROLES
+                       and any(m[1][:cut] in paths for cut in range(len(root_path) + 1, len(m[1]))))]
+    exact = [m for m in visible if m[3]]
+    if len(exact) == 1:
+        return exact[0][:3]
+    if len(visible) == 1:
+        return visible[0][:3]
+    if not visible:
+        hint = (f"; {offscreen} match{'es are' if offscreen != 1 else ' is'} offscreen; scroll first"
+                if offscreen else "; check the spelling or look with ui.find")
+        raise XError(f"no visible element with text {needle!r}{hint}")
+    snapshot = _next_snapshot()
+    picks = sorted(visible, key=lambda m: not m[3])[:5]
+    listed = []
+    for node, path, props, _exact in picks:
+        ref = _hand_out(props, snapshot)
+        r = props["rect"]
+        listed.append(f'ref {ref} {props["role"]} "{_short(props["name"] or props["text"])}" '
+                      f'at {r["left"]},{r["top"]} {r["width"]}x{r["height"]}')
+    raise XError(f"{len(visible)} visible elements match {needle!r} (snapshot {snapshot}); "
+                 f"pick one with ref: {'; '.join(listed)}")
+
+
 @_serialized
 def act(params: dict) -> dict:
-    action = str(params.get("action") or "").lower()
+    by_text = params.get("find_text") is not None
+    action = str(params.get("action") or ("click" if by_text else "")).lower()
     if action not in ACTIONS:
         raise XError(f"ui.act action must be one of {', '.join(ACTIONS)} on Linux AT-SPI")
     text = params.get("text")
     if action in ("set_text", "type") and not isinstance(text, str):
         raise XError(f"ui.act {action} needs text")
+    if by_text and (params.get("ref") is not None or params.get("name")):
+        raise XError("give find_text or ref/name, not both")
     pyatspi, desktop = _api()
-    if params.get("ref") is not None:
+    number = None
+    if by_text:
+        node, path, props = _by_text(params, pyatspi, desktop)
+    elif params.get("ref") is not None:
         node, path = _resolve_ref(params["ref"], pyatspi, desktop)
+        number = refs.ref_param(params["ref"])
     else:
         index = _int(params.get("index"), "index", 0, MAX_FIND - 1, 0)
         _pyatspi, found, _more = _matches(params, index + 1)
@@ -468,6 +638,10 @@ def act(params: dict) -> dict:
             raise XError("no matching AT-SPI element found")
         node, path, _props_ = found[index]
     props = _props(node, pyatspi, path)
+    seen = _seen(number) if number else None
+    if number and action != "get_text" and not params.get("stale_ok"):
+        # our own typing changes a text field: set_text/type do not compare its text
+        _check_fresh(number, props, compare_text=action not in ("set_text", "type"))
     out = {"action": action, "backend": "atspi"}
     if action == "get_text":
         value = props["text"] or props["name"]
@@ -482,7 +656,13 @@ def act(params: dict) -> dict:
         _focus(node, props)
         _x_input(lambda d: _xsteps()._type(d, text))
         out["method"] = "keyboard"
-    out["element"] = _entry(node, pyatspi, path)
+    snapshot = seen["snapshot"] if seen else _next_snapshot()
+    if by_text:
+        out["matched_by"] = "find_text"
+    out["element"] = _entry(node, pyatspi, path, snapshot)
+    if number and action != "get_text":
+        _remember(number, _props(node, pyatspi, path), snapshot)   # now as we left it
+    out["snapshot"] = snapshot
     return out
 
 
@@ -560,8 +740,9 @@ def _keysym(name: str) -> int:
 
 
 @_serialized
-def ref_point(ref) -> tuple[int, int]:
-    """Screen center of an AT-SPI ref (its live position, else where it was last seen)."""
+def ref_point(ref, stale_ok: bool = False) -> tuple[int, int]:
+    """Screen center of an AT-SPI ref (its live position; where it was last seen when
+    AT-SPI itself is unreachable). A ref whose element is gone or changed is refused."""
     try:
         number = refs.ref_param(ref)
     except ValueError as exc:
@@ -574,12 +755,19 @@ def ref_point(ref) -> tuple[int, int]:
     if entry.get("kind") == "element" and runtime_id[:1] == ("atspi",):
         try:
             pyatspi, desktop = _api()
-            node, _path = _resolve_ref(number, pyatspi, desktop)
-            live = _rect(node, pyatspi)
+        except XError:
+            pyatspi = None          # AT-SPI gone: where it was last seen
+        if pyatspi is not None:
+            node, path = _resolve_ref(number, pyatspi, desktop)     # gone: refused
+            props = _props(node, pyatspi, path)
+            seen = _seen(number)
+            if not stale_ok:
+                _check_fresh(number, props)
+            if seen:
+                _remember(number, props, seen["snapshot"])
+            live = props["rect"]
             if live["width"] > 0 and live["height"] > 0:
                 rect = live
-        except XError:
-            pass                    # stale or AT-SPI gone: where it was last seen
     left, top = rect.get("left", 0), rect.get("top", 0)
     right, bottom = rect.get("right", left), rect.get("bottom", top)
     if right <= left or bottom <= top:
@@ -598,25 +786,127 @@ def availability() -> dict:
     return {"available": True}
 
 
+def _windows_like(query: str) -> list[dict]:
+    """Top-level X11 windows whose title (or program) matches, front-most first,
+    in the Windows shape (hwnd; rect with right/bottom; None when minimized)."""
+    from musegadget import xwindows
+    items = xwindows.windows({})["windows"]
+    query = query.strip()
+    if query.isdigit():
+        found = [i for i in items if str(i.get("id")) == query]
+    else:
+        found = [i for i in items if _title_match(query, i.get("title", ""), i.get("exe", ""))]
+    found.sort(key=lambda i: not i.get("foreground"))
+    out = []
+    for item in found:
+        shaped = dict(item, hwnd=item.get("id"))
+        box = item.get("rect")
+        if box is not None:
+            shaped["rect"] = {"left": box["left"], "top": box["top"],
+                              "right": box["left"] + box["width"], "bottom": box["top"] + box["height"]}
+        out.append(shaped)
+    return out
+
+
+def _wait_condition(params: dict):
+    """(kind, check() -> (met, matched dict), poll seconds, what for messages)."""
+    from musegadget import triggers
+    gone = bool(params.get("gone"))
+    by_node = bool(params.get("name") or params.get("role"))
+    ocr_text = params.get("ocr_text")
+    area_given = [k for k in ("x", "y", "width", "height") if params.get(k) is not None]
+    kinds = [k for k, on in (("element", by_node), ("ocr_text", ocr_text is not None),
+                             ("window", bool(params.get("window")) and not by_node)) if on]
+    if len(kinds) != 1:
+        raise XError("ui.wait needs exactly one condition: name/role (an element), window "
+                     "(a window), or ocr_text (text on screen)")
+    if area_given and kinds[0] != "ocr_text":
+        raise XError("x/y/width/height only go with ocr_text")
+    kind = kinds[0]
+    if kind == "element":
+        def check():
+            with _LOCK:             # per check, not across the sleeps
+                try:
+                    pyatspi, found, _more = _matches(params, 1)
+                except XError as exc:
+                    if params.get("window") and "no AT-SPI window" in str(exc):
+                        found = []  # its window is not open (yet / any more)
+                    else:
+                        raise
+                if found and not gone:
+                    node, path, _props_ = found[0]
+                    return True, {"element": _entry(node, pyatspi, path)}
+                return bool(found) != gone, {"gone": True} if gone else {}
+        what = "element " + ", ".join(f"{k}={params[k]!r}" for k in ("name", "role", "window")
+                                      if params.get(k))
+        return kind, check, WAIT_POLL_S, what
+    if kind == "window":
+        query = str(params["window"])
+        condition = triggers.Window({"window": query, "gone": gone}, find=_windows_like)
+
+        def check():
+            met, _point, info = condition.check()
+            if not met:
+                return False, {}
+            if gone:
+                return True, {"gone": True, "window": query}
+            found = _windows_like(query)
+            item = found[0] if found else {}
+            return True, {"window": {k: item.get(k) for k in ("id", "title", "exe", "rect", "state")
+                                     if k in item} or info}
+        return kind, check, WAIT_POLL_S, f"window {query!r}"
+    if not isinstance(ocr_text, str) or not ocr_text.strip():
+        raise XError("ocr_text must be non-empty text")
+    from musegadget import ocr
+    try:
+        condition = triggers.Text({**{k: params[k] for k in area_given}, "text": ocr_text,
+                                   "gone": gone}, read=lambda: [])
+    except triggers.TriggerError as exc:
+        raise XError(str(exc)) from None
+    area = condition.area
+    grab = ({"x": area["left"], "y": area["top"], "width": area["width"], "height": area["height"]}
+            if area else {})
+
+    def read():
+        try:
+            return ocr.read_area(dict(grab))[0]
+        except ocr.OcrError as exc:
+            raise XError(str(exc)) from None
+    condition.read = read
+
+    def check():
+        met, _point, info = condition.check()
+        if not met:
+            return False, {}
+        if gone:
+            return True, {"gone": True, "ocr_text": ocr_text}
+        return True, {"ocr_text": ocr_text, "line": info.get("line", "")}
+    return kind, check, OCR_POLL_S, f"text {ocr_text!r} on screen"
+
+
 def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
     timeout_ms = _int(params.get("timeout_ms"), "timeout_ms", 0, 60_000, 10_000)
-    if not (params.get("name") or params.get("role") or params.get("window")):
-        raise XError("ui.wait needs window, name or role")
     gone = bool(params.get("gone"))
-    deadline = clock() + timeout_ms / 1000
+    kind, check, poll_s, what = _wait_condition(params)
+    began = clock()
+    deadline = began + timeout_ms / 1000
     while True:
-        with _LOCK:             # per check, not across the sleeps
-            _pyatspi, found, _more = _matches(params, 1)
-            matched = bool(found)
-            if matched != gone:
-                out = {"matched": matched, "backend": "atspi"}
-                if found:
-                    node, path, _props_ = found[0]
-                    out["element"] = _entry(node, _pyatspi, path)
-                return out
-        if clock() >= deadline:
-            return {"matched": matched, "timed_out": True, "backend": "atspi"}
-        sleep(0.2)
+        started = clock()
+        met, matched = check()
+        if met:
+            out = {"ok": True, "waited_ms": round((clock() - began) * 1000), "condition": kind,
+                   "gone": gone, "matched": matched}
+            if kind == "element":
+                out["backend"] = "atspi"
+                if "element" in matched:
+                    out["element"] = matched["element"]     # as before
+            return out
+        now = clock()
+        if now >= deadline:
+            raise XError(f"timed out after {round((now - began) * 1000)} ms waiting for {what} "
+                         f"to {'disappear' if gone else 'appear'}")
+        sleep(max(0.0, min(poll_s - (now - started), deadline - now)) if kind == "ocr_text"
+              else min(poll_s, max(0.0, deadline - now)))
 
 
 @_serialized
@@ -641,7 +931,9 @@ def element_at(params: dict) -> dict:
                 best = (area, node, path)
     if best is None:
         raise XError("no AT-SPI element at that point; the app may not expose component geometry")
-    return {"element": _entry(best[1], pyatspi, best[2]), "backend": "atspi"}
+    snapshot = _next_snapshot()
+    return {"element": _entry(best[1], pyatspi, best[2], snapshot), "backend": "atspi",
+            "snapshot": snapshot}
 
 
 @_serialized
@@ -650,6 +942,7 @@ def text_snapshot(area: dict | None = None) -> list[dict]:
     pyatspi, desktop = _api()
     root, root_path = _window_root({}, pyatspi, desktop)
     out = []
+    snapshot = _next_snapshot()
     for node, path, _depth in _walk(root, root_path, MAX_DEPTH, MAX_SEARCH_NODES):
         props = _props(node, pyatspi, path)
         text = props["text"] or props["name"]
@@ -661,7 +954,7 @@ def text_snapshot(area: dict | None = None) -> list[dict]:
                          rect["top"] < area["top"] + area["height"] and
                          rect["top"] + rect["height"] > area["top"]):
             continue
-        entry = _entry(node, pyatspi, path)
+        entry = _entry(node, pyatspi, path, snapshot)
         out.append({"text": text[:MAX_TEXT_CHARS], "rect": rect, "ref": entry["ref"]})
     return out
 

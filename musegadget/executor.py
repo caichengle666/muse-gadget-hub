@@ -171,6 +171,7 @@ WINDOWS_SPECS = {
             "end_x": {"type": "number", "description": "Drag end X."},
             "end_y": {"type": "number", "description": "Drag end Y."},
             "to_ref": {"type": "integer", "description": "Drag onto this ref instead of end_x/end_y."},
+            "stale_ok": {"type": "boolean", "description": "ref/to_ref: act even if the element changed since it was found."},
             "dx": {"type": "integer", "description": "Scroll horizontal notches, or drag/move_by X offset."},
             "dy": {"type": "integer", "description": "Scroll vertical notches (positive = up), or drag/move_by Y offset."},
             "button": {"type": "string", "description": "left (default)/right/middle."},
@@ -749,6 +750,8 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     if len(network.pool()) > 1:
         health["proxies"] = network.pool()
     health.update(control.health())
+    for account in health.get("accounts") or ():
+        account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox
     return health
 
 

@@ -34,8 +34,9 @@ object Bridge {
             "tree" -> service().nodes.tree(service(), if (a.has("window")) a.getInt("window") else null,
                 a.optInt("max_nodes", 300), a.optBoolean("all", false))
             "find" -> service().nodes.find(service(), a)
-            "act" -> service().act(a.getInt("ref"), a.getString("action"), a.optString("text", ""))
-            "center" -> service().nodes.center(a.getInt("ref"))
+            "act" -> service().act(a.getInt("ref"), a.getString("action"), a.optString("text", ""),
+                a.optBoolean("stale_ok", false))
+            "center" -> service().nodes.center(a.getInt("ref"), a.optBoolean("stale_ok", false))
             "gesture" -> service().gesture(a.getJSONArray("strokes"))
             "type" -> service().typeText(a.getString("text"))
             "key" -> service().key(a.getString("key"))

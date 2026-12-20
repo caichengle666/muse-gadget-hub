@@ -49,7 +49,7 @@ import os
 import threading
 import time
 
-from musegadget import control, host, inputlock, kept, notify, pixels, raw_input, sequence, uia, winmgr
+from musegadget import config, control, host, inputlock, kept, notify, pixels, raw_input, sequence, uia, winmgr
 from musegadget.raw_input import InputError
 from musegadget.xsession import XError
 
@@ -101,8 +101,8 @@ SPECS = {
         "optional": {
             "steps": {"type": "array", "description": "Step objects as for input.sequence."},
             "notify": {"type": "string", "description": "Send this text, with the fire's details, to you as a chat message from this device each time it fires (at most every 5 s) and if it fails."},
-            "notify_chat": {"type": "string", "description": "Chat session id the notify messages go to. Default: the main chat (of notify_account when given)."},
-            "notify_account": {"type": "string", "description": "Send notify to another account paired on this device (its id, e.g. dev1, or the name it is shown as) instead of back to you; it lands in that account's main chat or its notify_chat. Unknown or offline: refused now, with the choices. Marked with who sent it; default at most every 30 s, and at most 60 an hour from you to that account."},
+            "notify_chat": {"type": "string", "description": "Chat session id the notify messages go to. Default: your main chat; with notify_account, that account's message.inbox chat, else its main chat."},
+            "notify_account": {"type": "string", "description": "Send notify to another account paired on this device (its id, e.g. dev1, or the name it is shown as) instead of back to you; it lands in notify_chat, else that account's message.inbox chat, else its main chat. Unknown or offline: refused now, with the choices. Marked with who sent it; default at most every 30 s, and at most 60 an hour from you to that account."},
             "notify_gap_ms": {"type": "integer", "description": "Least time between notify messages. Default 5000, or 30000 with notify_account; at least 5000."},
             "x": {"type": "integer", "description": "pixel point, or area left edge (virtual-desktop px)."},
             "y": {"type": "integer", "description": "pixel point, or area top edge."},
@@ -158,7 +158,18 @@ SPECS = {
             "text": {"type": "string", "description": "What to say."},
         },
         "optional": {
-            "chat": {"type": "string", "description": "That account's chat session id. Default: its main chat."},
+            "chat": {"type": "string", "description": "That account's chat session id. Default: its message.inbox chat, else its main chat."},
+        },
+    },
+    "message.inbox": {
+        "description": ("The default chat message.send and notify_account land in for an account "
+                        "on this device (a device setting). chat = set it, clear = back to the "
+                        "main chat, neither = show. No params at all: every account's."),
+        "required": {},
+        "optional": {
+            "account": {"type": "string", "description": "Whose inbox: id or shown name. Default: yours."},
+            "chat": {"type": "string", "description": "Chat session id (in that account's Muse) to land in."},
+            "clear": {"type": "boolean", "description": "Forget it: messages land in the main chat."},
         },
     },
     "trigger.stop": {
@@ -207,6 +218,7 @@ LINUX_SPECS = {
     "trigger.list": SPECS["trigger.list"],
     "trigger.stop": SPECS["trigger.stop"],
     "message.send": SPECS["message.send"],
+    "message.inbox": SPECS["message.inbox"],
 }
 
 
@@ -1007,8 +1019,9 @@ class Trigger:
             def on_error(text, slot=slot):
                 notify.refund_pair(self.account, target, slot)
                 self._notify_failed(text)
+        chat = self.notify_chat or (notify.inbox(target) if target else None)
         sent = notify.send(notify.compose(self.notify_text, detail), on_error,
-                           self.notify_chat, target or self.account)
+                           chat, target or self.account)
         if sent:
             self.last_notify, self.notify_held = now, 0
             self.notified += 1
@@ -1086,8 +1099,11 @@ class Trigger:
             out["released"] = self.runner.released
         if self.notify_text:
             out["notified"] = self.notified
-            out["notify_to"] = self.notify_chat or "main chat"
+            inbox = None if self.notify_chat else notify.inbox(self.notify_account)
+            out["notify_to"] = self.notify_chat or inbox or "main chat"
             if self.notify_account:
+                out["notify_chat_from"] = ("given" if self.notify_chat
+                                           else "inbox" if inbox else "main")
                 out["notify_account"] = self.notify_account
                 out["notify_account_label"] = control.label(self.notify_account)
         if self.account is not None and control.health():
@@ -1442,13 +1458,62 @@ def send_message(params: dict) -> dict:
         raise TriggerError(wait)
     detail = {"from_account": source, "from": control.label(source), "device": _device_name(),
               "reply_with": f"message.send to_account={source}"}
-    error = notify.send_wait(notify.compose(text, detail), chat.strip() if chat else None, target)
+    if chat:
+        chat, chat_from = chat.strip(), "given"
+    else:
+        chat = notify.inbox(target)
+        chat_from = "inbox" if chat else "main"
+    error = notify.send_wait(notify.compose(text, detail), chat, target)
     if error:
         notify.unsent(source, target)
         raise TriggerError(f"account {target} ({control.label(target)}): {error}")
     return {"sent": True, "to_account": target, "to": control.label(target),
-            "chat": chat.strip() if chat else "main chat"}
+            "chat": chat or "main", "chat_from": chat_from}
+
+
+MAX_CHAT_ID = 200
+
+
+def _inbox_entry(account: str) -> dict:
+    chat = notify.inbox(account)
+    return {"account": account, "label": control.label(account), "chat": chat or "main"}
+
+
+def message_inbox(params: dict) -> dict:
+    """message.inbox: set, clear or show an account's default chat on this device."""
+    chat, clear, name = params.get("chat"), params.get("clear"), params.get("account")
+    if chat is not None and (not isinstance(chat, str) or not chat.strip()
+                             or len(chat.strip()) > MAX_CHAT_ID):
+        raise TriggerError("chat must be a chat session id")
+    if clear is not None and not isinstance(clear, bool):
+        raise TriggerError("clear must be true or false")
+    if chat is not None and clear:
+        raise TriggerError("give chat or clear, not both")
+    source = control.current() or control.primary() or config.MAIN_ACCOUNT
+    if name in (None, ""):
+        if chat is None and not clear:
+            names = list(control.connected()) or [source]
+            return {"inboxes": [_inbox_entry(n) for n in names]}
+        target = source
+    else:
+        try:
+            target = notify.find_account(name)
+        except notify.AccountError as exc:
+            raise TriggerError(str(exc).replace("notify_account", "account")) from None
+    try:
+        if chat is not None:
+            config.set_inbox_chat(target, chat.strip())
+        elif clear:
+            config.set_inbox_chat(target, None)
+    except (OSError, ValueError) as exc:
+        raise TriggerError(f"could not save the inbox of account {target}: {exc}") from None
+    out = _inbox_entry(target)
+    if chat is not None:
+        out["set"] = True
+    elif clear:
+        out["cleared"] = True
+    return out
 
 
 OPERATIONS = {"trigger.start": start, "trigger.list": list_triggers, "trigger.stop": stop,
-              "message.send": send_message}
+              "message.send": send_message, "message.inbox": message_inbox}

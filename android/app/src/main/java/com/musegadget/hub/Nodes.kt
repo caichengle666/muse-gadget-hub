@@ -1,45 +1,128 @@
 package com.musegadget.hub
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.graphics.Rect
 import android.os.Build
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * Accessibility nodes as Muse sees them: a flat list with refs. A ref names a
- * node until the next tree or find, which starts a new set.
+ * node until the next tree or find, which starts a new set (a new snapshot).
+ * Each ref remembers how the node looked when it was handed out, so an action
+ * on a node that changed since (other text, moved) is refused as stale.
  */
 class Nodes {
-    private val refs = HashMap<Int, AccessibilityNodeInfo>()
+    /** A handed-out node and what it looked like then. */
+    private class Kept(val node: AccessibilityNodeInfo, var text: String, var desc: String,
+                       var cls: String, val bounds: Rect)
+
+    private val refs = HashMap<Int, Kept>()
+    private val byNode = HashMap<AccessibilityNodeInfo, Int>()
     private var nextRef = 1
+    private var snapshot = 0
 
     @Synchronized
     private fun reset() {
         refs.clear()
+        byNode.clear()
         nextRef = 1
+        snapshot++
     }
 
     @Synchronized
     private fun keep(node: AccessibilityNodeInfo): Int {
+        byNode[node]?.let { return it }
         val ref = nextRef++
-        refs[ref] = node
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        refs[ref] = Kept(node, label(node.text), label(node.contentDescription), className(node), r)
+        byNode[node] = ref
         return ref
     }
 
+    private fun label(s: CharSequence?): String = s?.toString() ?: ""
+    private fun className(n: AccessibilityNodeInfo): String = n.className?.toString() ?: ""
+
     @Synchronized
-    fun get(ref: Int): AccessibilityNodeInfo {
-        val node = refs[ref] ?: throw BridgeError("no node with ref $ref; run ui.tree or ui.find again")
-        if (!node.refresh()) throw BridgeError("node $ref is gone from the screen; run ui.tree or ui.find again")
-        return node
+    private fun kept(ref: Int): Kept {
+        val k = refs[ref] ?: throw BridgeError("no node with ref $ref; run ui.tree or ui.find again")
+        if (!k.node.refresh()) throw BridgeError("node $ref is gone from the screen; run ui.tree or ui.find again")
+        return k
     }
 
-    fun center(ref: Int): JSONObject {
+    /** The live node, no stale check (read-only use). */
+    fun get(ref: Int): AccessibilityNodeInfo = kept(ref).node
+
+    /** The live node to act on: refused when it no longer looks as it did at ui.tree/ui.find,
+     *  unless staleOk. skipText: the action itself enters text (set_text/clear). */
+    @Synchronized
+    fun checked(ref: Int, staleOk: Boolean, skipText: Boolean = false): AccessibilityNodeInfo {
+        val k = kept(ref)
+        if (staleOk) return k.node
+        val n = k.node
+        val what = ArrayList<String>()
+        if (!skipText) {
+            val text = label(n.text)
+            if (text != k.text) what.add("text \"${k.text.take(40)}\"->\"${text.take(40)}\"")
+            val desc = label(n.contentDescription)
+            if (desc != k.desc) what.add("desc \"${k.desc.take(40)}\"->\"${desc.take(40)}\"")
+        }
+        val cls = className(n)
+        if (cls != k.cls) what.add("class ${k.cls.substringAfterLast('.')}->${cls.substringAfterLast('.')}")
         val r = Rect()
-        get(ref).getBoundsInScreen(r)
+        n.getBoundsInScreen(r)
+        val b = k.bounds
+        val moved = max(abs(r.left - b.left), abs(r.top - b.top))
+        val resized = max(abs(r.width() - b.width()), abs(r.height() - b.height()))
+        if (moved > TOLERANCE) what.add("moved $moved px")
+        if (resized > TOLERANCE) what.add("size changed $resized px")
+        if (what.isNotEmpty())
+            throw BridgeError("ref $ref is stale (snapshot $snapshot): ${what.joinToString(", ")}; run ui.find again")
+        return n
+    }
+
+    /** After a successful action: remember the node as it is now. */
+    @Synchronized
+    fun update(ref: Int) {
+        val k = refs[ref] ?: return
+        if (!k.node.refresh()) return
+        k.text = label(k.node.text)
+        k.desc = label(k.node.contentDescription)
+        k.cls = className(k.node)
+        k.node.getBoundsInScreen(k.bounds)
+    }
+
+    @Synchronized
+    fun snapshot(): Int = snapshot
+
+    fun center(ref: Int, staleOk: Boolean = false): JSONObject {
+        val r = Rect()
+        checked(ref, staleOk).getBoundsInScreen(r)
         if (r.isEmpty) throw BridgeError("node $ref has no area on screen")
-        return JSONObject().put("x", r.centerX()).put("y", r.centerY())
+        // The touch goes to the node as it is now: the next act on it compares with this.
+        update(ref)
+        return JSONObject().put("x", r.centerX()).put("y", r.centerY()).put("snapshot", snapshot())
+    }
+
+    private fun screen(service: AccessibilityService): Rect {
+        val m = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        (service.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(m)
+        return Rect(0, 0, m.widthPixels, m.heightPixels)
+    }
+
+    private fun offscreen(n: AccessibilityNodeInfo, screen: Rect): Boolean {
+        if (!n.isVisibleToUser) return true
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        return r.isEmpty || !Rect.intersects(r, screen)
     }
 
     fun tree(service: AccessibilityService, windowId: Int?, maxNodes: Int, all: Boolean): JSONObject {
@@ -47,59 +130,70 @@ class Nodes {
         else service.windows.firstOrNull { it.id == windowId }?.root
         root ?: throw BridgeError(if (windowId == null) "no active window (screen off or locked?)" else "no window $windowId")
         reset()
+        val shown = screen(service)
         val out = JSONArray()
         var truncated = false
-        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+        fun walk(node: AccessibilityNodeInfo, depth: Int, scroller: AccessibilityNodeInfo?) {
             if (out.length() >= maxNodes) { truncated = true; return }
             val visible = node.isVisibleToUser
             if (!visible && !all) return
-            if (all || worth(node)) out.put(describe(node, depth))
+            if (all || worth(node)) out.put(describe(node, depth, true, scroller, shown))
+            val next = if (node.isScrollable) node else scroller
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
-                walk(child, depth + 1)
+                walk(child, depth + 1, next)
             }
         }
-        walk(root, 0)
+        walk(root, 0, null)
         return JSONObject().put("package", root.packageName?.toString() ?: "")
             .put("nodes", out).put("count", out.length()).put("truncated", truncated)
+            .put("snapshot", snapshot())
     }
 
     fun find(service: AccessibilityService, a: JSONObject): JSONObject {
         val text = a.optString("text", "").lowercase()
         val desc = a.optString("desc", "").lowercase()
+        val any = a.optString("any_text", "").lowercase()     // text or desc (ui.act find_text)
         val id = a.optString("id", "")
         val cls = a.optString("class_name", "").lowercase()
         val pkg = a.optString("package", "")
         val windowId = if (a.has("window")) a.getInt("window") else null
         val clickable = a.optBoolean("clickable", false)
+        val includeOffscreen = a.optBoolean("include_offscreen", false)
         val max = a.optInt("max", 20)
         // keep=false (trigger checks): answer without replacing the refs Muse holds.
         val keepRefs = a.optBoolean("keep", true)
         if (keepRefs) reset()
+        val shown = screen(service)
         val out = JSONArray()
         val roots = service.windows.filter { windowId == null || it.id == windowId }.mapNotNull { it.root }
             .ifEmpty { listOfNotNull(service.rootInActiveWindow) }
+        fun has(s: CharSequence?, needle: String) = s?.toString()?.lowercase()?.contains(needle) ?: false
         fun matches(n: AccessibilityNodeInfo): Boolean {
-            if (text.isNotEmpty() && !(n.text?.toString()?.lowercase()?.contains(text) ?: false)) return false
-            if (desc.isNotEmpty() && !(n.contentDescription?.toString()?.lowercase()?.contains(desc) ?: false)) return false
+            if (text.isNotEmpty() && !has(n.text, text)) return false
+            if (desc.isNotEmpty() && !has(n.contentDescription, desc)) return false
+            if (any.isNotEmpty() && !has(n.text, any) && !has(n.contentDescription, any)) return false
             if (id.isNotEmpty()) {
                 val vid = n.viewIdResourceName ?: return false
                 if (vid != id && !vid.endsWith(":id/$id")) return false
             }
-            if (cls.isNotEmpty() && !(n.className?.toString()?.lowercase()?.contains(cls) ?: false)) return false
+            if (cls.isNotEmpty() && !has(n.className, cls)) return false
             if (clickable && !n.isClickable) return false
-            return n.isVisibleToUser
+            return includeOffscreen || !offscreen(n, shown)
         }
-        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+        fun walk(n: AccessibilityNodeInfo, depth: Int, scroller: AccessibilityNodeInfo?) {
             if (out.length() >= max) return
-            if (matches(n)) out.put(describe(n, depth, keepRefs))
-            for (i in 0 until n.childCount) walk(n.getChild(i) ?: continue, depth + 1)
+            if (matches(n)) out.put(describe(n, depth, keepRefs, scroller, shown))
+            val next = if (n.isScrollable) n else scroller
+            for (i in 0 until n.childCount) walk(n.getChild(i) ?: continue, depth + 1, next)
         }
         for (root in roots) {
             if (pkg.isNotEmpty() && root.packageName?.toString() != pkg) continue
-            walk(root, 0)
+            walk(root, 0, null)
         }
-        return JSONObject().put("nodes", out).put("count", out.length())
+        val o = JSONObject().put("nodes", out).put("count", out.length())
+        if (keepRefs) o.put("snapshot", snapshot())
+        return o
     }
 
     private fun worth(n: AccessibilityNodeInfo): Boolean =
@@ -107,7 +201,8 @@ class Nodes {
             n.isLongClickable || n.isEditable || n.isScrollable || n.isCheckable || n.isFocused ||
             n.viewIdResourceName != null
 
-    private fun describe(n: AccessibilityNodeInfo, depth: Int, keepRef: Boolean = true): JSONObject {
+    private fun describe(n: AccessibilityNodeInfo, depth: Int, keepRef: Boolean,
+                         scroller: AccessibilityNodeInfo?, shown: Rect): JSONObject {
         val r = Rect()
         n.getBoundsInScreen(r)
         val o = JSONObject().put("depth", depth)
@@ -118,6 +213,9 @@ class Nodes {
         n.contentDescription?.toString()?.takeIf { it.isNotEmpty() }?.let { o.put("desc", it.take(300)) }
         n.viewIdResourceName?.let { o.put("id", it.substringAfter(":id/")) }
         o.put("bounds", JSONArray(listOf(r.left, r.top, r.right, r.bottom)))
+        if (offscreen(n, shown)) o.put("offscreen", true)
+        // The nearest thing that scrolls around it: ui.act scroll_forward/backward on that ref.
+        if (keepRef && scroller != null) o.put("scroll", keep(scroller))
         val can = ArrayList<String>()
         if (n.isClickable) can.add("click")
         if (n.isLongClickable) can.add("long")
@@ -130,5 +228,10 @@ class Nodes {
         if (Build.VERSION.SDK_INT >= 26 && n.isPassword) can.add("password")
         if (can.isNotEmpty()) o.put("can", can.joinToString(","))
         return o
+    }
+
+    companion object {
+        /** Pixels a node may move or resize before its ref counts as stale. */
+        const val TOLERANCE = 8
     }
 }

@@ -134,6 +134,74 @@ Muse 里显示的设备名和型号：在状态目录放 `device.json`，如 `{"
 - `message.send {to_account, text, chat?}` 直接给本机另一个已配对账号的 Muse 发一条聊天消息（填 id 或显示名），带上来源账号和设备；同一对账号之间至少隔 5 秒、每小时最多 60 条（和触发器共用），对方不在线、拒收或太频繁时报错说明。
 - 触发器的 notify 发回创建它的账号（给了 `notify_account` 就发给那个账号）；更新结果发给主账号。`device.health` 的 `accounts` 列出各账号是否在线，`control` 显示谁在控制（只有多个账号时才有）。
 
+## v0.2.10: refs, waits, default chat / 新功能
+
+### Default chat and Chinese window names / 默认旁聊与窗口中文名
+
+`message.send` without `chat` lands in the target account's **inbox chat** when one is set, else in its main chat. A trigger's `notify_account` without `notify_chat` lands there too. Set it once per account with `message.inbox` (a device setting; any paired account may set it for any account):
+
+- `message.inbox chat=<chat id>` – your own inbox; add `account=<id or shown name>` for another account's
+- `message.inbox clear=true` – back to the main chat
+- `message.inbox account=<id>` – show one; `message.inbox` with no params – list every account's
+
+An explicit `chat` always wins. The result of `message.send` says `chat` (the id, or `"main"`) and `chat_from` (`given` / `inbox` / `main`); `device.health` shows each account's `inbox`.
+
+`message.send` 不带 `chat` 时，消息发到目标账号设置的**收件会话**；没设置则发到主会话。触发器的 `notify_account` 不带 `notify_chat` 时同样如此。用 `message.inbox` 为每个账号设一次（设备级设置，任何已配对账号都可以为任何账号设置）：
+
+- `message.inbox chat=<会话 id>` – 设置自己的；加 `account=<id 或显示名>` 设置别的账号
+- `message.inbox clear=true` – 恢复为主会话
+- `message.inbox account=<id>` 查看一个；不带参数列出所有账号
+
+明确给出的 `chat` 总是优先。`message.send` 的结果包含 `chat`（会话 id 或 `"main"`）和 `chat_from`（`given` / `inbox` / `main`）；`device.health` 中每个账号显示 `inbox`。
+
+##### Window names in Chinese / 中文窗口名
+
+Every `window=` / `title=` on Windows and Linux also takes common Chinese names: `window=记事本` finds "Untitled - Notepad" and "无标题 - 记事本"; `window=Notepad` finds both too. A plain title substring is tried first, so English queries work exactly as before; aliases also match the program (e.g. `计算器` = CalculatorApp.exe, `浏览器` = msedge/chrome/firefox). Built in: 记事本, 计算器, 画图, 文件资源管理器/资源管理器, 任务管理器, 命令提示符, 终端, 设置, 控制面板, 浏览器, 微信, QQ, 企业微信, 钉钉, 记事本++, 写字板, 截图工具; Linux: 文本编辑器, 终端, 文件.
+
+Add your own in `window-aliases.json` in the state folder (`%LOCALAPPDATA%\MuseGadgetWin` on Windows): `{"我的编辑器": ["Visual Studio Code", "Code.exe"]}` – each value is tried as a title part and as a program name. A bad file is ignored.
+
+Windows 和 Linux 上所有 `window=` / `title=` 参数都支持常用中文名：`window=记事本` 能找到 "Untitled - Notepad" 和 "无标题 - 记事本"，`window=Notepad` 也能找到两者。先按标题子串匹配，英文查询与以前完全一致；别名还会匹配程序名（如 `计算器` = CalculatorApp.exe，`浏览器` = msedge/chrome/firefox）。可在状态目录的 `window-aliases.json` 中添加自定义别名：`{"我的编辑器": ["Visual Studio Code", "Code.exe"]}`，每个值既作为标题片段也作为程序名匹配；文件格式错误时会被忽略。
+
+### Windows: stale refs, ui.wait, find_text
+
+- **Snapshots / stale refs.** `ui.tree`, `ui.find` and `ui.element_at` return a `snapshot` number. Before `ui.act` or `input.mouse ref=`/`to_ref=` (and `input.sequence` / background clicks by ref) uses a ref, the element is read again; if its name, role or class changed, or it moved or resized by more than 8 px, the command is refused: `ref 12 is stale (snapshot 3): text "确定"->"取消", moved 40 px; run ui.find again`. Add `stale_ok: true` (ui.act, input.mouse) to act anyway. A ref whose element is gone keeps the existing "no longer resolves" error. `get_text` and `ui.tree ref=` only read and never refuse. After an action the ref remembers the element as it now is, so typing into a field does not make the next act on it stale. `ui.act` results include the ref's `snapshot`.
+- **ui.wait** takes one condition: `name`/`automation_id`/`control_type` (an element; `window` narrows where), `window` alone (a top-level window by title substring, hwnd, exe, or a Chinese alias such as `记事本` once winalias is present), or `ocr_text` (OCR of the screen or of `x,y,width,height`, case- and space-insensitive, read about once a second). `gone: true` waits for it to go away. Returns `{"ok": true, "waited_ms": n, "matched": {...}}` (plus the old `element`/`window`/`gone`/`was_present` keys); a timeout is an error.
+- **ui.act find_text**: instead of `ref`, give `find_text` (optionally `window`, `role`/`control_type`). The one visible element whose name contains it (case-insensitive; a single exact match wins) is acted on; `action` defaults to click. No visible match: `no visible element with text '下一页'; 1 match is offscreen; scroll first (ui.act scroll_into_view on ref 7)`. Several: up to 5 candidates with ref, role, name and box, so you can pick a ref.
+
+##### Windows（UI Automation）：过期 ref、ui.wait、find_text
+
+- **快照 / 过期 ref。** `ui.tree`、`ui.find`、`ui.element_at` 的结果带 `snapshot` 编号。`ui.act`、`input.mouse` 的 `ref=`/`to_ref=`（以及 `input.sequence`、后台点击中的 ref）在使用 ref 前会重新读取该元素；若名称、角色或类名变了，或位置、大小变化超过 8 像素，就拒绝执行，例如：`ref 12 is stale (snapshot 3): text "确定"->"取消", moved 40 px; run ui.find again`。`ui.act`、`input.mouse` 加 `stale_ok: true` 可强制执行。元素已不存在时仍返回原来的 "no longer resolves" 错误。`get_text` 和 `ui.tree ref=` 只读取，不会拒绝。操作成功后 ref 会记住元素的新状态，所以往输入框打字后再操作同一个 ref 不会被判为过期。`ui.act` 的结果带该 ref 的 `snapshot`。
+- **ui.wait** 每次只给一个条件：`name`/`automation_id`/`control_type`（某个元素，可用 `window` 限定窗口）、单独的 `window`（顶层窗口：标题子串、hwnd、exe 名，或有 winalias 后的中文别名如 `记事本`）、或 `ocr_text`（对全屏或 `x,y,width,height` 区域做 OCR，忽略大小写和空格，约每秒识别一次）。`gone: true` 表示等它消失。返回 `{"ok": true, "waited_ms": n, "matched": {...}}`（原有的 `element`/`window`/`gone`/`was_present` 字段保留），超时则报错。
+- **ui.act find_text**：不给 `ref`，改给 `find_text`（可加 `window`、`role`/`control_type`）。对名称包含该文字的唯一可见元素执行操作（不区分大小写；恰有一个完全相同的匹配时优先用它），`action` 默认 click。没有可见匹配时提示有几个在屏幕外并给出 ref（先 `scroll_into_view`）；多个匹配时列出最多 5 个候选（ref、角色、名称、位置大小）供选择。
+
+### Linux: stale refs, ui.wait, find_text
+
+- **Snapshots / stale refs.** `ui.tree`, `ui.find` and `ui.element_at` return a `snapshot` number. Before `ui.act` (click/focus/set_text/type) or an `input.sequence` step with `ref=` uses a ref, the element is read again; if its name/text/role changed or it moved or resized by more than 8 px, the command is refused: `ref 12 is stale (snapshot 3): name "确定"->"取消"; run ui.find again`. Add `stale_ok: true` to `ui.act` to act anyway. A ref whose element is gone gives the "gone" error. `get_text` and `ui.tree ref=` only read, so they never refuse.
+- **ui.wait** takes exactly one condition: `name`/`role` (an element, optionally inside `window`), `window` alone (a top-level window whose title contains it; Chinese aliases such as `记事本` work when winalias is present), or `ocr_text` (OCR of the screen or of `x,y,width,height`, case- and space-insensitive, read at most once a second). `gone: true` waits for it to go away. Returns `{"ok": true, "waited_ms": n, "matched": {...}}`; a timeout is an error.
+- **ui.act find_text**: instead of `ref`, give `find_text` (and optionally `window`, `role`). The one visible element whose name, text or description contains it is acted on (default action click; an exact match wins). No match says how many are offscreen; several matches list up to 5 refs to pick from.
+
+##### Linux（X11 + AT-SPI）：过期 ref、ui.wait、find_text
+
+- **快照 / 过期 ref。** `ui.tree`、`ui.find`、`ui.element_at` 的结果带 `snapshot` 编号。`ui.act`（click/focus/set_text/type）或 `input.sequence` 中带 `ref=` 的步骤在使用 ref 前会重新读取该元素；若名称/文本/角色变了，或位置、大小变化超过 8 像素，就拒绝执行，例如：`ref 12 is stale (snapshot 3): name "确定"->"取消"; run ui.find again`。`ui.act` 加 `stale_ok: true` 可强制执行。元素已不存在时返回 "gone" 错误。`get_text` 和 `ui.tree ref=` 只读取，不会拒绝。
+- **ui.wait** 每次只能给一个条件：`name`/`role`（某个元素，可用 `window` 限定窗口）、单独的 `window`（标题包含该文字的顶层窗口；有 winalias 时支持 `记事本` 等中文别名）、或 `ocr_text`（对全屏或 `x,y,width,height` 区域做 OCR，忽略大小写和空格，最多每秒识别一次）。`gone: true` 表示等它消失。返回 `{"ok": true, "waited_ms": n, "matched": {...}}`，超时则报错。
+- **ui.act find_text**：不给 `ref`，改给 `find_text`（可加 `window`、`role`）。对名称、文本或描述包含该文字的唯一可见元素执行操作（默认 click；完全相同的匹配优先）。没有匹配时会说明有几个在屏幕外；多个匹配时列出最多 5 个 ref 供选择。
+
+### Android: stale refs, ui.wait, offscreen, find_text
+
+- **Snapshots / stale refs.** `ui.tree` and `ui.find` return `snapshot`. Each ref remembers its text, desc, class and bounds. `ui.act` and `input.touch ref=` re-read the node first and refuse it if it changed: `ref 3 is stale (snapshot 2): text "确定"->"取消", moved 40 px; run ui.find again`. Moving or resizing by up to 8 px is allowed. Pass `stale_ok: true` to act anyway. After a successful action the ref is updated, and `set_text`/`clear` ignore their own text change. `ui.act` returns `snapshot`.
+- **ui.wait.** Give `package` alone to wait for that app to come to the front. With `gone: true` it waits for the app to leave. Used with `text`/`desc`/`id`/`class_name`, `package` still only narrows the node search. `ocr_text` isn't available on Android, so use `text`. A met wait returns `ok`, `waited_ms` and `matched`.
+- **Offscreen.** Nodes get `offscreen: true` when they aren't visible on screen. They also get `scroll: <ref>` for the nearest list around them, so you can run `ui.act scroll_forward` on that ref. By default `ui.find` skips offscreen nodes. Use `include_offscreen: true` to list them too.
+- **ui.act find_text.** Use it instead of `ref`. It's a case-insensitive text/desc substring, and an exact match wins. You can narrow it with `role` (class) and `window` (a window id or app). It acts only when exactly one visible node matches. With no match it says so, and adds a scroll hint when matches are offscreen. With several matches it lists up to 5 (ref, class, text, bounds). `action` defaults to `click`.
+
+---
+
+##### 安卓：过期引用、ui.wait package、屏幕外节点、按文字操作
+
+- **快照 / 过期引用。** `ui.tree` 和 `ui.find` 返回 `snapshot`。每个 ref 都会记住节点的文字、描述、类名和位置。`ui.act` 和 `input.touch ref=` 会先重新读取节点，节点有变化就拒绝执行：`ref 3 is stale (snapshot 2): text "确定"->"取消", moved 40 px; run ui.find again`。位置或大小变化在 8 像素以内不算变化。加上 `stale_ok: true` 可以照样执行。操作成功后会更新 ref 记住的状态，`set_text`/`clear` 不会因为自己改了文字而判为过期。`ui.act` 返回 `snapshot`。
+- **ui.wait。** 只给 `package` 时，会等这个应用到前台；加 `gone: true` 则等它离开前台。和 `text`/`desc`/`id`/`class_name` 一起用时，`package` 仍然只是缩小节点搜索范围。安卓不支持 `ocr_text`，请改用 `text`。等到后返回 `ok`、`waited_ms` 和 `matched`。
+- **屏幕外节点。** 当前看不见的节点会带 `offscreen: true`，并带 `scroll: <ref>` 指向外层最近的可滚动列表，可以对这个 ref 执行 `ui.act scroll_forward`。`ui.find` 默认不返回屏幕外节点，加 `include_offscreen: true` 可以一起列出。
+- **ui.act find_text。** 用来代替 `ref`。它按文字或描述做子串匹配，不分大小写，完全相同的匹配优先。可以用 `role`（类名）和 `window`（窗口 id 或应用）缩小范围。只有恰好一个可见节点匹配时才会执行。没有匹配时会报错；如果匹配的节点在屏幕外，会提示先滚动。有多个匹配时，最多列出 5 个候选（ref、类名、文字、位置）。`action` 默认是 `click`。
+
 ## Linux
 
 同一个包，程序启动时自己判断系统，不用选版本。Linux 上 `system.run` 是 bash，另有 `file.*`、`code.run`、`device.health`、`device.update`、多账号、代理、拦截规则和自定义命令；有 X11 桌面时还会提供 `ui.windows`、`ui.window`、`screen.capture`、`screen.ocr`（需装可选的 PaddleOCR，同 Windows）、`input.mouse`、`input.keyboard`（能打中文）。安装 AT-SPI 后还可用 `ui.tree`、`ui.find`、`ui.wait`、`ui.element_at` 读取应用暴露的控件和文字，`ui.act` 能读文字（get_text）、点击（click）、聚焦（focus）、改写（set_text）和输入（type），这些 ref 也能在 `input.sequence`/触发器步骤里直接点；以 root/systemd 运行时会自动找到桌面用户的 D-Bus 会话（也可用 `MUSEGADGET_DBUS_ADDRESS` 指定），`input.sequence.observe` 可返回画面变化与新出现的无障碍文字。程序自己找到正在用的桌面和它的授权文件，`system.run` 启动的程序也会出现在那个桌面上；要指定桌面，设环境变量 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面仍不支持屏幕控制；没有 AT-SPI 时读取文字的命令会给出安装提示。

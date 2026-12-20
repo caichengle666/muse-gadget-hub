@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import time
 
-from musegadget import focusguard, xsession
+from musegadget import focusguard, winalias, xsession
 from musegadget.xsession import XError
 
 TARGET = focusguard.Target()     # the window being worked on (input.* checks it)
@@ -347,8 +347,7 @@ def pick(items: list[dict], params: dict) -> dict:
         raise XError(f"no window with id {wid}")
     if not isinstance(title, str) or not title.strip():
         raise XError("give title or id")
-    needle = title.strip().lower()
-    matches = [i for i in items if needle in i["title"].lower()]
+    matches = winalias.select(title, items)     # title substring, else 记事本 = Notepad
     if not matches:
         raise XError(f"no window titled like {title!r}; ui.windows lists them")
     matches.sort(key=lambda i: (not i["foreground"], i["state"] == "minimized"))

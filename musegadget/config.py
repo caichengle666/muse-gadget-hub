@@ -50,6 +50,7 @@ ACCOUNTS_DIR = "accounts"
 MAIN_ACCOUNT = "main"
 DEVICE_FILE = "device.json"      # the owner's names for this device, shared by every account
 PRIMARY_FILE = "primary.txt"     # the owner's choice of primary account, one name
+INBOX_FILE = "inbox.json"       # per account: {"chat": id}, where message.send lands by default
 # The owner's notes on accounts, {account: note}, shown beside the account's name.
 NOTES_FILE = "notes.json"
 MAX_NOTE = 32
@@ -339,6 +340,26 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
     # A file replaced from a temp file takes the folder's ACL, and the folder may
     # predate this program (--state-dir): restrict the folder too, once.
     _restrict_acl_once(directory, False)
+
+
+def inbox_chat(name: str, root: Path | None = None) -> str | None:
+    """Account ``name``'s inbox chat (message.inbox); None for its main chat."""
+    try:
+        data = load_json(INBOX_FILE, account_dir(name, root))
+    except (OSError, ValueError):
+        return None
+    chat = (data or {}).get("chat")
+    return chat.strip() if isinstance(chat, str) and chat.strip() else None
+
+
+def set_inbox_chat(name: str, chat: str | None, root: Path | None = None) -> None:
+    """Set account ``name``'s inbox chat; None clears it (back to the main chat)."""
+    directory = account_dir(name, root)
+    if chat:
+        save_json(INBOX_FILE, {"chat": chat}, directory)
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            (directory / INBOX_FILE).unlink()
 
 
 @contextlib.contextmanager

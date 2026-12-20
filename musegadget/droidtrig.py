@@ -94,6 +94,7 @@ SPECS = {
     "trigger.list": triggers.SPECS["trigger.list"],
     "trigger.stop": triggers.SPECS["trigger.stop"],
     "message.send": triggers.SPECS["message.send"],
+    "message.inbox": triggers.SPECS["message.inbox"],
 }
 
 

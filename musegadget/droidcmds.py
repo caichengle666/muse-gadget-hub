@@ -40,6 +40,10 @@ _MATCH = {
     "window": {"type": "integer", "description": "Only this window (ui.windows id)."},
     "clickable": {"type": "boolean", "description": "Only nodes that can be clicked."},
 }
+_STALE_OK = {"type": "boolean", "description": (
+    "Act even if the node changed since ui.tree/ui.find (other text, moved/resized > 8 px). "
+    "Default false: such a ref is refused as stale.")}
+MAX_CANDIDATES = 5
 
 SPECS = {
     "ui.windows": {
@@ -54,7 +58,8 @@ SPECS = {
         "description": (
             "The accessibility nodes of the active app window (or one window): ref, "
             "class, text, desc, id, bounds, and what each can do (click, long, edit, "
-            "scroll, check). Refs last until the next ui.tree or ui.find."
+            "scroll, check). Refs last until the next ui.tree or ui.find (result snapshot). "
+            "offscreen: true = not visible now; scroll: ref of the list around it (ui.act scroll_forward)."
         ),
         "required": {},
         "optional": {
@@ -64,27 +69,40 @@ SPECS = {
         },
     },
     "ui.find": {
-        "description": ("Nodes matching text/desc/id/class in every window (or one), with refs. "
-                        "No match: reason no_tree (the app draws its own UI) or not_found, with a hint."),
+        "description": ("Nodes matching text/desc/id/class in every window (or one), with refs and "
+                        "snapshot. No match: reason no_tree (the app draws its own UI) or not_found, with a hint."),
         "required": {},
-        "optional": {**_MATCH, "max": {"type": "integer", "description": f"Default {DEFAULT_FIND}."}},
+        "optional": {**_MATCH, "max": {"type": "integer", "description": f"Default {DEFAULT_FIND}."},
+                     "include_offscreen": {"type": "boolean", "description": (
+                         "Also nodes not visible now (scrolled away), marked offscreen. Default false.")}},
     },
     "ui.act": {
         "description": (
             "Do an accessibility action on a node: " + "/".join(_ACTIONS) +
-            " (set_text replaces the text with text)."
+            " (set_text replaces the text with text). Give ref, or find_text to act on the one "
+            "visible node with that text. A ref whose node changed since ui.find is refused as stale."
         ),
-        "required": {
+        "required": {},
+        "optional": {
             "ref": {"type": "integer", "description": "Node ref from ui.tree or ui.find."},
-            "action": {"type": "string", "description": "Action name."},
+            "find_text": {"type": "string", "description": (
+                "Instead of ref: text/desc substring (case-insensitive, an exact match wins); "
+                "must match exactly one visible node, else the candidates are listed.")},
+            "role": {"type": "string", "description": "find_text: only this class, e.g. Button."},
+            "window": {"type": "string", "description": "find_text: only this window (ui.windows id) or app (package/title)."},
+            "action": {"type": "string", "description": "Action name. Default click."},
+            "text": {"type": "string", "description": "set_text: the new text."},
+            "stale_ok": _STALE_OK,
         },
-        "optional": {"text": {"type": "string", "description": "set_text: the new text."}},
     },
     "ui.wait": {
-        "description": "Wait until a node matching text/desc/id/class appears (or is gone).",
+        "description": ("Wait until a node matching text/desc/id/class appears (or is gone), or, with "
+                        "package alone, until that app is in front (or not). No ocr_text on Android."),
         "required": {},
         "optional": {
             **_MATCH,
+            "package": {"type": "string", "description": (
+                "With text/desc/id/class: only this app's windows. Alone: wait for this app in front.")},
             "gone": {"type": "boolean", "description": "Wait for it to disappear."},
             "timeout_ms": {"type": "integer", "description": f"Default 10000, max {MAX_WAIT_MS}."},
         },
@@ -120,7 +138,8 @@ SPECS = {
             "action": {"type": "string", "description": "tap (default)/double/long/swipe/drag."},
             "x": {"type": "number", "description": "X coordinate."},
             "y": {"type": "number", "description": "Y coordinate."},
-            "ref": {"type": "integer", "description": "Touch the center of this node instead of x/y."},
+            "ref": {"type": "integer", "description": "Touch the center of this node instead of x/y (refused if stale)."},
+            "stale_ok": _STALE_OK,
             "end_x": {"type": "number", "description": "swipe/drag end X."},
             "end_y": {"type": "number", "description": "swipe/drag end Y."},
             "duration_ms": {"type": "integer", "description": "Gesture length. Defaults: tap 50, long 800, swipe 300, drag 1500."},
@@ -204,7 +223,8 @@ def tree(params: dict) -> dict:
 
 
 def find(params: dict) -> dict:
-    out = droid.call("find", max=_int(params, "max", DEFAULT_FIND, 1, MAX_NODES), **_match(params))
+    extra = {"include_offscreen": True} if params.get("include_offscreen") else {}
+    out = droid.call("find", max=_int(params, "max", DEFAULT_FIND, 1, MAX_NODES), **_match(params), **extra)
     if isinstance(out, dict) and not out.get("nodes"):
         try:
             out.update(_why_nothing())
@@ -240,28 +260,111 @@ def _why_nothing() -> dict:
 
 
 def act(params: dict) -> dict:
-    action = params.get("action")
+    action = params.get("action") or "click"
     if action not in _ACTIONS:
         raise DroidError(f"action must be one of {', '.join(_ACTIONS)}")
     if action == "set_text" and not isinstance(params.get("text"), str):
         raise DroidError("set_text needs text")
-    return droid.call("act", ref=_int(params, "ref", -1, -1, 1 << 30), action=action,
-                      text=params.get("text"))
+    find_text = params.get("find_text")
+    has_ref = params.get("ref") is not None
+    if find_text not in (None, "") and has_ref:
+        raise DroidError("give ref or find_text, not both")
+    found = None
+    if find_text not in (None, ""):
+        found = _find_one(params)
+        ref = found["ref"]
+    elif has_ref:
+        ref = _int(params, "ref", -1, -1, 1 << 30)
+    else:
+        raise DroidError("give ref (from ui.find/ui.tree) or find_text")
+    stale_ok = True if params.get("stale_ok") is True else None
+    out = droid.call("act", ref=ref, action=action, text=params.get("text"), stale_ok=stale_ok)
+    if found is not None and isinstance(out, dict):
+        out = {**out, "ref": ref, "node": found}
+    return out
+
+
+def _window_id(window) -> int | None:
+    """find_text's window: a ui.windows id, or an app by package/title."""
+    if window in (None, ""):
+        return None
+    if isinstance(window, int) or (isinstance(window, str) and window.strip().isdigit()):
+        return int(window)
+    return _named(guard_windows(), window)["id"]
+
+
+def _label(node: dict) -> str:
+    return str(node.get("text") or node.get("desc") or node.get("hint") or "")
+
+
+def _find_one(params: dict) -> dict:
+    """ui.act find_text: the one visible node with this text (an exact match wins)."""
+    needle = str(params["find_text"])
+    query = {"any_text": needle, "include_offscreen": True, "max": MAX_NODES,
+             "class_name": params.get("role") or None, "window": _window_id(params.get("window"))}
+    nodes = droid.call("find", **query).get("nodes") or []
+    visible = [n for n in nodes if not n.get("offscreen")]
+    wanted = needle.strip().casefold()
+    exact = [n for n in visible if wanted in (str(n.get("text") or "").strip().casefold(),
+                                              str(n.get("desc") or "").strip().casefold())]
+    if len(exact) == 1:
+        return exact[0]
+    if len(visible) == 1:
+        return visible[0]
+    if not visible:
+        hidden = len(nodes)
+        hint = f"; {hidden} matches are offscreen; scroll first" if hidden else ""
+        raise DroidError(f"no visible element with text {needle!r}{hint}")
+    pick = exact or visible
+    listed = "; ".join(f"ref {n.get('ref')} {n.get('class', '')} {_label(n)[:40]!r} {n.get('bounds')}"
+                       for n in pick[:MAX_CANDIDATES])
+    more = f" (+{len(pick) - MAX_CANDIDATES} more)" if len(pick) > MAX_CANDIDATES else ""
+    raise DroidError(f"{len(pick)} visible elements match {needle!r}: {listed}{more}; "
+                     "act on one by ref, or narrow with role/window")
+
+
+def _wait_check(params: dict):
+    """ui.wait's one condition, as a function -> the thing seen (or None)."""
+    if params.get("ocr_text") not in (None, ""):
+        raise DroidError("ocr_text is not available on Android; use text")
+    selector = any(params.get(k) not in (None, "") for k in ("text", "desc", "id", "class_name"))
+    package = params.get("package")
+    if not selector and package not in (None, ""):
+        from musegadget.droidtrig import _has        # droidtrig imports this module
+
+        def front_app():
+            front = _front(guard_windows())
+            if front and (front["exe"] == package or _has(front["exe"], package)):
+                return {"package": front["exe"], "title": front["title"], "id": front["id"]}
+            return None
+        return front_app, "app"
+    criteria = _match(params)
+
+    def node():
+        found = droid.call("find", max=1, **criteria).get("nodes") or []
+        return found[0] if found else None
+    return node, "node"
 
 
 def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
-    criteria = _match(params)
+    check, kind = _wait_check(params)
     gone = bool(params.get("gone"))
     timeout = _int(params, "timeout_ms", 10_000, 0, MAX_WAIT_MS) / 1000
     began = clock()
     checks = 0
     while True:
-        found = droid.call("find", max=1, **criteria).get("nodes") or []
+        found = check()
         checks += 1
-        if bool(found) != gone:
-            out = {"met": True, "checks": checks, "waited_ms": round((clock() - began) * 1000)}
-            if found:
-                out["node"] = found[0]
+        if (found is not None) != gone:
+            out = {"ok": True, "met": True, "checks": checks,
+                   "waited_ms": round((clock() - began) * 1000)}
+            if found is not None:
+                out[kind] = found
+                out["matched"] = found
+            elif kind == "app":
+                out["matched"] = {"package": params.get("package"), "gone": True}
+            else:
+                out["matched"] = {"gone": True}
             return out
         if clock() - began >= timeout:
             return {"met": False, "checks": checks, "waited_ms": round((clock() - began) * 1000)}
@@ -419,11 +522,15 @@ def touch(params: dict) -> dict:
     if action not in _TOUCH:
         raise DroidError(f"action must be one of {', '.join(_TOUCH)}")
     start = _point(params)
+    seen_ref = {}
     if params.get("ref") is not None:
         if start is not None:
             raise DroidError("give x/y or ref, not both")
-        center = droid.call("center", ref=_int(params, "ref", -1, -1, 1 << 30))
+        center = droid.call("center", ref=_int(params, "ref", -1, -1, 1 << 30),
+                            stale_ok=True if params.get("stale_ok") is True else None)
         start = (int(center["x"]), int(center["y"]))
+        if center.get("snapshot") is not None:
+            seen_ref = {"ref": params["ref"], "snapshot": center["snapshot"]}
     if start is None:
         raise DroidError("give x/y or ref")
     defaults = {"tap": 50, "double": 50, "long": 800, "swipe": 300, "drag": 1500}
@@ -452,7 +559,7 @@ def touch(params: dict) -> dict:
     answer = droid.call("gesture", strokes=strokes)
     if action in ("tap", "double", "long"):
         _remember_at(*start)
-    return {"action": action, "x": start[0], "y": start[1], **seen, **answer}
+    return {"action": action, "x": start[0], "y": start[1], **seen_ref, **seen, **answer}
 
 
 def check_typing(window=None) -> dict | None:
