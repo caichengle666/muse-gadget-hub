@@ -91,7 +91,9 @@ class MuseAccessibility : AccessibilityService() {
 
     fun act(ref: Int, action: String, text: String, staleOk: Boolean = false): JSONObject {
         // Refused when the node changed since ui.tree/ui.find (stale_ok acts anyway); the
-        // text-entry actions skip the text comparison: changing it is what they do.
+        // text-entry actions skip the text comparison: changing it is what they do. Its
+        // position counts only for a tap on its place (the gesture fallback below): an
+        // action through the node reaches it wherever the layout moved it.
         var node = nodes.checked(ref, staleOk, skipText = action == "set_text" || action == "clear")
         val done: Boolean
         var via = "accessibility"
@@ -107,6 +109,7 @@ class MuseAccessibility : AccessibilityService() {
                     val r = Rect()
                     node.getBoundsInScreen(r)
                     if (r.isEmpty) false else {
+                        nodes.checkPosition(ref, staleOk)
                         via = "gesture"
                         val ms = if (action == "long_click") 800L else 50L
                         tap(r.centerX().toFloat(), r.centerY().toFloat(), ms)

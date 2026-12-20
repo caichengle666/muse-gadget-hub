@@ -14,9 +14,10 @@ import kotlin.math.max
 
 /**
  * Accessibility nodes as Muse sees them: a flat list with refs. A ref names a
- * node until the next tree or find, which starts a new set (a new snapshot).
- * Each ref remembers how the node looked when it was handed out, so an action
- * on a node that changed since (other text, moved) is refused as stale.
+ * node until the next tree or find, which starts a new set (a new snapshot); a
+ * find with add=true adds to the set instead. Each ref remembers how the node
+ * looked when it was handed out, so an action on a node that changed since
+ * (other text; moved, for a tap on its place) is refused as stale.
  */
 class Nodes {
     /** A handed-out node and what it looked like then. */
@@ -38,10 +39,19 @@ class Nodes {
 
     @Synchronized
     private fun keep(node: AccessibilityNodeInfo): Int {
-        byNode[node]?.let { return it }
-        val ref = nextRef++
         val r = Rect()
         node.getBoundsInScreen(r)
+        byNode[node]?.let { ref ->
+            // Handed out again (an added find): it is compared with how it looks now.
+            refs[ref]?.let { k ->
+                k.text = label(node.text)
+                k.desc = label(node.contentDescription)
+                k.cls = className(node)
+                k.bounds.set(r)
+            }
+            return ref
+        }
+        val ref = nextRef++
         refs[ref] = Kept(node, label(node.text), label(node.contentDescription), className(node), r)
         byNode[node] = ref
         return ref
@@ -61,31 +71,58 @@ class Nodes {
     fun get(ref: Int): AccessibilityNodeInfo = kept(ref).node
 
     /** The live node to act on: refused when it no longer looks as it did at ui.tree/ui.find,
-     *  unless staleOk. skipText: the action itself enters text (set_text/clear). */
+     *  unless staleOk. skipText: the action itself enters text (set_text/clear). Text is never
+     *  compared on an editable node (what is typed in it changes it). byPosition: the action
+     *  touches the node's place on screen (a tap), so moving/resizing makes it stale too; an
+     *  action done through the node itself (set_text, focus, scroll, accessibility click) still
+     *  reaches it after the layout moved it (a keyboard pushing a chat box up). */
     @Synchronized
-    fun checked(ref: Int, staleOk: Boolean, skipText: Boolean = false): AccessibilityNodeInfo {
+    fun checked(ref: Int, staleOk: Boolean, skipText: Boolean = false,
+                byPosition: Boolean = false): AccessibilityNodeInfo {
         val k = kept(ref)
         if (staleOk) return k.node
         val n = k.node
         val what = ArrayList<String>()
-        if (!skipText) {
+        if (!skipText && !editable(n, k)) {
             val text = label(n.text)
             if (text != k.text) what.add("text \"${k.text.take(40)}\"->\"${text.take(40)}\"")
+        }
+        if (!skipText) {
             val desc = label(n.contentDescription)
             if (desc != k.desc) what.add("desc \"${k.desc.take(40)}\"->\"${desc.take(40)}\"")
         }
         val cls = className(n)
         if (cls != k.cls) what.add("class ${k.cls.substringAfterLast('.')}->${cls.substringAfterLast('.')}")
-        val r = Rect()
-        n.getBoundsInScreen(r)
-        val b = k.bounds
-        val moved = max(abs(r.left - b.left), abs(r.top - b.top))
-        val resized = max(abs(r.width() - b.width()), abs(r.height() - b.height()))
-        if (moved > TOLERANCE) what.add("moved $moved px")
-        if (resized > TOLERANCE) what.add("size changed $resized px")
+        if (byPosition) moved(n, k)?.let { what.add(it) }
         if (what.isNotEmpty())
             throw BridgeError("ref $ref is stale (snapshot $snapshot): ${what.joinToString(", ")}; run ui.find again")
         return n
+    }
+
+    /** Before touching a node's place on screen (the gesture fallback of a click):
+     *  refused when it moved or resized since it was handed out, unless staleOk. */
+    @Synchronized
+    fun checkPosition(ref: Int, staleOk: Boolean) {
+        if (staleOk) return
+        val k = refs[ref] ?: return
+        moved(k.node, k)?.let {
+            throw BridgeError("ref $ref is stale (snapshot $snapshot): $it; run ui.find again")
+        }
+    }
+
+    private fun editable(n: AccessibilityNodeInfo, k: Kept): Boolean =
+        n.isEditable || k.cls.contains("EditText") || className(n).contains("EditText")
+
+    private fun moved(n: AccessibilityNodeInfo, k: Kept): String? {
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        val b = k.bounds
+        val shift = max(abs(r.left - b.left), abs(r.top - b.top))
+        val resized = max(abs(r.width() - b.width()), abs(r.height() - b.height()))
+        val what = ArrayList<String>()
+        if (shift > TOLERANCE) what.add("moved $shift px")
+        if (resized > TOLERANCE) what.add("size changed $resized px")
+        return if (what.isEmpty()) null else what.joinToString(", ")
     }
 
     /** After a successful action: remember the node as it is now. */
@@ -104,7 +141,7 @@ class Nodes {
 
     fun center(ref: Int, staleOk: Boolean = false): JSONObject {
         val r = Rect()
-        checked(ref, staleOk).getBoundsInScreen(r)
+        checked(ref, staleOk, byPosition = true).getBoundsInScreen(r)
         if (r.isEmpty) throw BridgeError("node $ref has no area on screen")
         // The touch goes to the node as it is now: the next act on it compares with this.
         update(ref)
@@ -161,9 +198,11 @@ class Nodes {
         val clickable = a.optBoolean("clickable", false)
         val includeOffscreen = a.optBoolean("include_offscreen", false)
         val max = a.optInt("max", 20)
-        // keep=false (trigger checks): answer without replacing the refs Muse holds.
+        // keep=false (trigger checks, ui.wait polls): answer without replacing the refs Muse holds.
+        // add=true (ui.act find_text, ui.wait's hit): hand out refs and keep the ones already held.
         val keepRefs = a.optBoolean("keep", true)
-        if (keepRefs) reset()
+        val addRefs = a.optBoolean("add", false)
+        if (keepRefs && !addRefs) reset()
         val shown = screen(service)
         val out = JSONArray()
         val roots = service.windows.filter { windowId == null || it.id == windowId }.mapNotNull { it.root }
