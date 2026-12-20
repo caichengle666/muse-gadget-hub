@@ -49,6 +49,16 @@ class MainActivity : Activity() {
          * Process-wide, so a stop posted by a closing screen still runs after a start in flight.
          */
         private val pairOps = Handler(HandlerThread("muse-pair").apply { start() }.looper)
+        /**
+         * The pairing session as the process has it (GadgetBle and the Python session belong to
+         * the process, not a screen): a recreated or second MainActivity sees the same flags.
+         * Written on the main thread.
+         */
+        @Volatile private var pairing = false
+        /** A start is running on pairOps. */
+        @Volatile private var pairBusy = false
+        /** Stop was pressed while that start was running; its stop is queued behind it on pairOps. */
+        @Volatile private var pairCancelled = false
     }
     private lateinit var updateState: TextView
     private lateinit var updateButton: TextView
@@ -67,11 +77,6 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var statusDetail: TextView
     private val permRows = mutableMapOf<String, Pair<View, TextView>>()
-    private var pairing = false
-    /** A start is running on pairOps; main thread only. */
-    private var pairBusy = false
-    /** Stop was pressed while that start was running; its stop is queued behind it on pairOps. */
-    private var pairCancelled = false
     private var logOpen = false
     private var lastRecoveryAttemptMs = 0L
     private var recoveryStartFailed = false
@@ -92,7 +97,9 @@ class MainActivity : Activity() {
             pendingExportAccount = it.getString(STATE_EXPORT_ACCOUNT)
             // GadgetBle and the Python pairing session belong to the process, not this Activity:
             // a rotation or theme recreate keeps them running, so pick the session back up.
-            pairing = it.getBoolean(STATE_PAIRING, false)
+            // (After the process died the flags start false: the saved one says it was pairing,
+            // and the next refresh sees pair_status idle and cleans up.)
+            if (it.getBoolean(STATE_PAIRING, false)) pairing = true
         }
         Palette.load(this)
         window.statusBarColor = Palette.BG
@@ -673,12 +680,13 @@ class MainActivity : Activity() {
                 try { Py.raw("pair_stop") } catch (x: Exception) {}
             }
             main.post {
+                // Process-wide first: a screen recreated meanwhile picks the session up.
                 pairBusy = false
+                if (started != null && !pairCancelled) pairing = true
                 if (isFinishing || isDestroyed) return@post
                 if (pairCancelled) return@post
                 if (started != null) {
-                    pairing = true
-                    setPair("广播中：$started", Palette.CYAN)
+                    setPair("广播中：${started}", Palette.CYAN)
                 } else {
                     setPair(error ?: "未在配对", Palette.BAD)
                     toast(error ?: "开始配对失败")
@@ -785,12 +793,28 @@ class MainActivity : Activity() {
         if (requestCode != IMPORT_REQUEST || resultCode != RESULT_OK || data == null) return
         val uris = data.clipData?.let { c -> (0 until c.itemCount).map { c.getItemAt(it).uri } } ?: listOfNotNull(data.data)
         val acct = account.text.toString().trim()
+        val texts = uris.map { uri ->
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readNBytesCompat(65536) } ?: ByteArray(0)
+                decodeText(bytes)
+            } catch (e: Exception) { null }
+        }
+        importTexts(acct, texts, force = false)
+    }
+
+    /**
+     * Import the files read (null: could not be read) into ``acct`` and show the result.
+     * A pairing refused because this phone holds newer tokens for it can be imported again
+     * with force from the dialog ("导入旧配对（覆盖）").
+     */
+    private fun importTexts(acct: String, texts: List<String?>, force: Boolean) {
         var gotPairing = false; var gotToken = false
         val problems = mutableListOf<String>()
-        for (uri in uris) {
+        val older = mutableListOf<String>()
+        for (text in texts) {
             val r = try {
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readNBytesCompat(65536) } ?: ByteArray(0)
-                Py.call("import_file", acct, decodeText(bytes))
+                if (text == null) JSONObject().put("error", "读取失败")
+                else Py.call("import_file", acct, text, force)
             } catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
             when (r.optString("imported")) {
                 "pairing" -> gotPairing = true
@@ -798,17 +822,24 @@ class MainActivity : Activity() {
                 else -> problems += when (val e = r.optString("error")) {
                     "already paired" -> "这个账号已有别的配对，先点“忘记这个账号的配对”"
                     "not a pairing.json or SDK token file" -> "有文件不是 pairing.json 或 sdk_token"
+                    "this device already has newer tokens for this pairing" -> {
+                        if (text != null) older += text
+                        "本机这个配对的令牌比导入的文件更新；导入旧文件会用旧令牌覆盖，可能已失效"
+                    }
                     else -> e
                 }
             }
         }
         val done = listOfNotNull("配对".takeIf { gotPairing }, "令牌".takeIf { gotToken }).joinToString("和")
-        val who = if (acct.isEmpty()) "主账号" else "账号 $acct"
+        val who = if (acct.isEmpty()) "主账号" else "账号 ${acct}"
         val msg = (if (done.isNotEmpty()) "已导入${done}到${who}。" else "") + problems.distinct().joinToString("；")
         // A dialog, not a toast: the result stays until it is read (and can be captured).
-        AlertDialog.Builder(this).setTitle(if (gotPairing || gotToken) "导入完成" else "导入失败")
-            .setMessage(msg.ifEmpty { "没有读到文件，没有导入" }).setPositiveButton("好", null).show()
-        android.util.Log.i("MuseGadget", "import into ${if (acct.isEmpty()) "main" else acct}: files=${uris.size} pairing=$gotPairing token=$gotToken problems=${problems.distinct()}")
+        val dialog = AlertDialog.Builder(this).setTitle(if (gotPairing || gotToken) "导入完成" else "导入失败")
+            .setMessage(msg.ifEmpty { "没有读到文件，没有导入" }).setPositiveButton("好", null)
+        if (older.isNotEmpty() && !force)
+            dialog.setNegativeButton("导入旧配对（覆盖）") { _, _ -> importTexts(acct, older, force = true) }
+        dialog.show()
+        android.util.Log.i("MuseGadget", "import into ${if (acct.isEmpty()) "main" else acct}: files=${texts.size} force=${force} pairing=${gotPairing} token=${gotToken} problems=${problems.distinct()}")
         if (gotPairing || gotToken) {
             if (Prefs.wantRunning(this)) DaemonService.stop(this)
             main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)

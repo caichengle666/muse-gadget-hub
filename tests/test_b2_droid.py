@@ -180,28 +180,31 @@ def test_wait_package_in_front(bridge):
                              "active": True, "bounds": [0, 0, 1, 1]}]}
     bridge.answers["windows"] = windows
     out = droidcmds.wait({"package": "com.tencent.mm"}, clock=fake_clock(), sleep=lambda s: None)
-    assert out["ok"] and out["met"] and out["checks"] == 3
-    assert out["matched"]["package"] == "com.tencent.mm"
+    assert out["ok"] and out["checks"] == 3 and out["matched"]["kind"] == "window"
+    assert out["matched"]["package"] == out["window"]["package"] == "com.tencent.mm"
     assert not ops(bridge, "find")
 
 
 def test_wait_package_gone_and_timeout(bridge):
     bridge.answers["windows"] = {"windows": [{"id": 7, "type": "app", "package": "com.tencent.mm",
                                               "layer": 1, "active": True, "bounds": [0, 0, 1, 1]}]}
-    out = droidcmds.wait({"package": "com.tencent.mm", "gone": True, "timeout_ms": 1000},
-                         clock=fake_clock(), sleep=lambda s: None)
-    assert out["met"] is False
+    with pytest.raises(DroidError, match=r"timed out after \d+ ms waiting for window .* to disappear"):
+        droidcmds.wait({"package": "com.tencent.mm", "gone": True, "timeout_ms": 1000},
+                       clock=fake_clock(), sleep=lambda s: None)
     bridge.answers["windows"] = {"windows": []}
     out = droidcmds.wait({"package": "com.tencent.mm", "gone": True}, clock=fake_clock(),
                          sleep=lambda s: None)
-    assert out["met"] and out["matched"] == {"package": "com.tencent.mm", "gone": True}
+    assert out["ok"] and out["gone"] is True and out["was_present"] is False
+    assert out["matched"] == {"kind": "window", "package": "com.tencent.mm"}
 
 
 def test_wait_package_with_selector_still_filters_nodes(bridge):
     bridge.answers["find"] = {"nodes": [{"ref": 9, "text": "OK"}]}
     out = droidcmds.wait({"text": "OK", "package": "com.x"}, clock=fake_clock(), sleep=lambda s: None)
-    assert ops(bridge, "find")[-1] == {"max": 1, "text": "OK", "package": "com.x"}
-    assert out["node"] == out["matched"] == {"ref": 9, "text": "OK"}
+    assert ops(bridge, "find")[0] == {"max": 1, "keep": False, "text": "OK", "package": "com.x"}
+    assert ops(bridge, "find")[-1] == {"max": 1, "add": True, "text": "OK", "package": "com.x"}
+    assert out["element"] == {"ref": 9, "text": "OK"}
+    assert out["matched"] == {"kind": "element", "ref": 9, "text": "OK"}
 
 
 def test_find_text_button_and_its_text_view_are_one_match(monkeypatch):

@@ -132,10 +132,12 @@ def save_token(account: str, token: str) -> dict:
     return {"saved": True}
 
 
-def import_file(account: str, text: str) -> dict:
+def import_file(account: str, text: str, force: bool = False) -> dict:
     """Take one file copied from another device: an SDK token or a pairing.json.
-    A pairing moves with its owner, so it stops working where it came from."""
-    result = transfer.import_text(_account_dir(account), text)
+    A pairing moves with its owner, so it stops working where it came from.
+    ``force``: take a pairing even when this device holds newer tokens for it
+    (the owner chose to overwrite them with the older file)."""
+    result = transfer.import_text(_account_dir(account), text, force=bool(force))
     # Never the contents: which account, what kind, or why it was refused.
     log.info("import into %s: %s", account or config.MAIN_ACCOUNT,
              result.get("imported") or ("error: " + str(result.get("error"))))
@@ -162,6 +164,8 @@ def forget(account: str) -> dict:
     was_primary = config.effective_primary(order, root) == name
     result = transfer.forget(_account_dir(account))
     if "error" not in result:
+        from musegadget import linkstatus
+        linkstatus.forget(name)         # its old connection line must not stay on the screen
         heir = transfer.hand_over_primary(name, order, was_primary, root)
         if heir:
             result["primary"] = heir
@@ -409,9 +413,14 @@ def save_device(display_name: str = "", model_id: str = "", model_name: str = ""
 def status() -> dict:
     """For the app's screen: running, accounts and who holds the controls."""
     from musegadget import linkstatus
-    return {"running": running(), "accounts": accounts(), "control": control.status(),
-            "online": [name for name, up in control.connected().items() if up],
-            "link": linkstatus.snapshot()}
+    connected = control.connected()
+    on = running()
+    # Only the accounts this run connects: a removed or forgotten one (unregistered while
+    # running) or a run that ended leaves no connection line behind.
+    link = {name: e for name, e in linkstatus.snapshot().items() if on and name in connected}
+    return {"running": on, "accounts": accounts(), "control": control.status(),
+            "online": [name for name, up in connected.items() if up],
+            "link": link}
 
 
 APK_ASSET = "muse-gadget-android.apk"

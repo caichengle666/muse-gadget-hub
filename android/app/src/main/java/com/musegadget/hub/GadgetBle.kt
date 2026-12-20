@@ -78,6 +78,12 @@ object GadgetBle {
     @Volatile private var addedStatus = BluetoothGatt.GATT_SUCCESS
     private var rotateTurn = 0
     @Volatile private var advertising = false
+    /** Guards advertising, the rotate timer and [session]: start/stop run on the pairing
+     *  thread, the rotate timer on the main thread. Never held while waiting for anything. */
+    private val advLock = Any()
+    /** Bumped by every start and stop: a rotate tick from an older session does nothing. */
+    private var session = 0
+    private var rotating: Runnable? = null
     @Volatile var lastError: String = ""
         private set
 
@@ -114,15 +120,33 @@ object GadgetBle {
                 return fail("could not add GATT service ${service.uuid} (status $status)")
             }
         }
-        advertise(true)
-        main.postDelayed(rotate, 2000)
+        synchronized(advLock) {
+            val mine = ++session
+            advertise(true)
+            val tick = object : Runnable {
+                override fun run() {
+                    synchronized(advLock) {
+                        // stop() (or a newer start) since: leave advertising as that left it.
+                        if (mine != session || server == null) return
+                        if (device == null) advertise(++rotateTurn % 2 == 0)
+                        main.postDelayed(this, 2000)
+                    }
+                }
+            }
+            rotating = tick
+            main.postDelayed(tick, 2000)
+        }
         return true
     }
 
     @Synchronized
     fun stop(c: Context) {
-        main.removeCallbacks(rotate)
-        stopAdvertising()
+        synchronized(advLock) {
+            session++
+            rotating?.let { main.removeCallbacks(it) }
+            rotating = null
+            stopAdvertising()
+        }
         device?.let { server?.cancelConnection(it) }
         device = null
         server?.close()
@@ -193,6 +217,7 @@ object GadgetBle {
         override fun onStartFailure(errorCode: Int) { lastError = "advertising failed ($errorCode)" }
     }
 
+    /** Called with advLock held. */
     private fun advertise(setupTurn: Boolean) {
         val le = adapter?.bluetoothLeAdvertiser ?: return
         stopAdvertising()
@@ -208,18 +233,11 @@ object GadgetBle {
         advertising = true
     }
 
+    /** Called with advLock held. */
     private fun stopAdvertising() {
         if (advertising) {
             try { adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) } catch (e: Exception) {}
             advertising = false
-        }
-    }
-
-    private val rotate: Runnable = object : Runnable {
-        override fun run() {
-            if (server == null) return
-            if (device == null) advertise(++rotateTurn % 2 == 0)
-            main.postDelayed(this, 2000)
         }
     }
 
@@ -235,7 +253,7 @@ object GadgetBle {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 device = d
                 Log.i(TAG, "connected ${d.address}")
-                main.post { stopAdvertising() }
+                main.post { synchronized(advLock) { stopAdvertising() } }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED && d == device) {
                 device = null
                 synchronized(prepared) { prepared.clear() }

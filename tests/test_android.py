@@ -146,16 +146,18 @@ def test_act_checks(bridge):
 
 
 def test_wait_polls_until_found_or_timeout(bridge):
-    seen = iter([[], [], [{"ref": 9}]])
-    bridge.answers["find"] = lambda args: {"nodes": next(seen)}
+    seen = iter([[], [], [{"text": "OK"}]])
+    bridge.answers["find"] = lambda args: {"nodes": [{"ref": 9, "text": "OK"}]} if args.get("add") \
+        else {"nodes": next(seen)}
     clock = iter(range(100))
     out = droidcmds.wait({"text": "OK"}, clock=lambda: next(clock), sleep=lambda s: None)
-    assert out["met"] and out["checks"] == 3 and out["node"] == {"ref": 9}
+    assert out["ok"] and out["checks"] == 3 and out["element"] == {"ref": 9, "text": "OK"}
+    assert out["matched"] == {"kind": "element", "ref": 9, "text": "OK"} and out["gone"] is False
     bridge.answers["find"] = {"nodes": [{"ref": 1}]}
     clock = iter(range(0, 100000, 1000))
-    out = droidcmds.wait({"text": "OK", "gone": True, "timeout_ms": 2000},
-                         clock=lambda: next(clock) / 1000, sleep=lambda s: None)
-    assert out["met"] is False
+    with pytest.raises(DroidError, match=r"timed out after \d+ ms waiting for element .* to disappear"):
+        droidcmds.wait({"text": "OK", "gone": True, "timeout_ms": 2000},
+                       clock=lambda: next(clock) / 1000, sleep=lambda s: None)
 
 
 def test_capture_area_and_save(bridge, tmp_path):

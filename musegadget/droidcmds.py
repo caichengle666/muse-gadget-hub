@@ -41,8 +41,9 @@ _MATCH = {
     "clickable": {"type": "boolean", "description": "Only nodes that can be clicked."},
 }
 _STALE_OK = {"type": "boolean", "description": (
-    "Act even if the node changed since ui.tree/ui.find (other text, moved/resized > 8 px). "
-    "Default false: such a ref is refused as stale.")}
+    "Act even if the node changed since ui.tree/ui.find (other text; moved/resized > 8 px when "
+    "the action touches its place on screen). Default false: such a ref is refused as stale. "
+    "Text typed into an editable field never makes it stale.")}
 MAX_CANDIDATES = 5
 
 SPECS = {
@@ -97,12 +98,16 @@ SPECS = {
     },
     "ui.wait": {
         "description": ("Wait until a node matching text/desc/id/class appears (or is gone), or, with "
-                        "package alone, until that app is in front (or not). No ocr_text on Android."),
+                        "package alone, until that app is in front (or not), or, with window alone, until "
+                        "that window is open (or closed). Times out with an error. No ocr_text on Android."),
         "required": {},
         "optional": {
             **_MATCH,
             "package": {"type": "string", "description": (
                 "With text/desc/id/class: only this app's windows. Alone: wait for this app in front.")},
+            "window": {"type": "string", "description": (
+                "ui.windows id, or an app by package/title. With text/desc/id/class: only that window. "
+                "Alone: wait for that window.")},
             "gone": {"type": "boolean", "description": "Wait for it to disappear."},
             "timeout_ms": {"type": "integer", "description": f"Default 10000, max {MAX_WAIT_MS}."},
         },
@@ -279,8 +284,14 @@ def act(params: dict) -> dict:
         raise DroidError("give ref (from ui.find/ui.tree) or find_text")
     stale_ok = True if params.get("stale_ok") is True else None
     out = droid.call("act", ref=ref, action=action, text=params.get("text"), stale_ok=stale_ok)
-    if found is not None and isinstance(out, dict):
-        out = {**out, "ref": ref, "node": found}
+    if isinstance(out, dict):
+        # Like Windows: the action and the element acted on (find_text: the node it found).
+        out = {"action": action, **out, "ref": ref}
+        if found is not None:
+            out["node"] = found
+            out["element"] = dict(found)
+        else:
+            out.setdefault("element", {"ref": ref})
     return out
 
 
@@ -321,7 +332,8 @@ def _outermost(nodes: list) -> list:
 def _find_one(params: dict) -> dict:
     """ui.act find_text: the one visible node with this text (an exact match wins)."""
     needle = str(params["find_text"])
-    query = {"any_text": needle, "include_offscreen": True, "max": MAX_NODES,
+    # add: hand out refs without dropping the ones Muse already holds from ui.tree/ui.find.
+    query = {"any_text": needle, "include_offscreen": True, "max": MAX_NODES, "add": True,
              "class_name": params.get("role") or None, "window": _window_id(params.get("window"))}
     nodes = droid.call("find", **query).get("nodes") or []
     visible = _outermost([n for n in nodes if not n.get("offscreen")])
@@ -348,11 +360,13 @@ def _find_one(params: dict) -> dict:
 
 
 def _wait_check(params: dict):
-    """ui.wait's one condition, as a function -> the thing seen (or None)."""
+    """ui.wait's one condition -> (present, kind, what, final): present() is the thing seen
+    now (or None); final(seen) hands out a ref for the hit; kind/what as on Windows."""
     if params.get("ocr_text") not in (None, ""):
         raise DroidError("ocr_text is not available on Android; use text")
     selector = any(params.get(k) not in (None, "") for k in ("text", "desc", "id", "class_name"))
     package = params.get("package")
+    window = params.get("window")
     if not selector and package not in (None, ""):
         from musegadget.droidtrig import _has        # droidtrig imports this module
 
@@ -361,37 +375,79 @@ def _wait_check(params: dict):
             if front and (front["exe"] == package or _has(front["exe"], package)):
                 return {"package": front["exe"], "title": front["title"], "id": front["id"]}
             return None
-        return front_app, "app"
+        return front_app, "window", f"window {{'package': {package!r}}}", None
+    if not selector and window not in (None, ""):
+        def a_window():
+            found = _window_like(guard_windows(), window)
+            if found is None:
+                return None
+            return {"id": found["id"], "title": found["title"], "package": found["exe"],
+                    "type": found["type"]}
+        return a_window, "window", f"window {{'window': {window!r}}}", None
     criteria = _match(params)
+    what = f"element {criteria}"
+
+    def query() -> dict | None:
+        if criteria.get("window") is None:
+            return criteria
+        try:        # an app's window by name: it may not be open yet (or any more)
+            return {**criteria, "window": _window_id(criteria["window"])}
+        except DroidError:
+            return None
 
     def node():
-        found = droid.call("find", max=1, **criteria).get("nodes") or []
+        # keep=False: polling must not replace (or add to) the refs Muse holds.
+        q = query()
+        found = droid.call("find", max=1, keep=False, **q).get("nodes") or [] if q else []
         return found[0] if found else None
-    return node, "node"
+
+    def final(_seen):
+        q = query()
+        found = droid.call("find", max=1, add=True, **q).get("nodes") or [] if q else []
+        return found[0] if found else None
+    return node, "element", what, final
+
+
+def _window_like(windows: list[dict], window) -> dict | None:
+    """ui.wait window alone: the window with this ui.windows id, or an app's window by
+    package/title (not the keyboard)."""
+    if isinstance(window, int) or (isinstance(window, str) and window.strip().isdigit()):
+        return next((w for w in windows if w["id"] == int(window)), None)
+    needle = str(window).strip().lower()
+    return next((w for w in windows if w["type"] != "keyboard" and (
+        needle in str(w["exe"]).lower() or needle in str(w["title"]).lower())), None)
 
 
 def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
-    check, kind = _wait_check(params)
+    check, kind, what, final = _wait_check(params)
     gone = bool(params.get("gone"))
     timeout = _int(params, "timeout_ms", 10_000, 0, MAX_WAIT_MS) / 1000
     began = clock()
     checks = 0
+    was_present = None
     while True:
         found = check()
         checks += 1
+        if gone and was_present is None:
+            was_present = found is not None
+        if found is not None and not gone and final is not None:
+            found = final(found)            # the hit gets a ref (gone between: keep polling)
         if (found is not None) != gone:
-            out = {"ok": True, "met": True, "checks": checks,
-                   "waited_ms": round((clock() - began) * 1000)}
-            if found is not None:
-                out[kind] = found
-                out["matched"] = found
-            elif kind == "app":
-                out["matched"] = {"package": params.get("package"), "gone": True}
+            waited_ms = round((clock() - began) * 1000)
+            out = {"ok": True, "waited_ms": waited_ms, "gone": gone, "checks": checks}
+            if gone:
+                out["was_present"] = bool(was_present)
+                given = {k: params[k] for k in ("text", "desc", "id", "class_name", "package", "window")
+                         if params.get(k) not in (None, "")}
+                out["matched"] = {"kind": kind, **given}
             else:
-                out["matched"] = {"gone": True}
+                out[kind] = found
+                out["matched"] = {"kind": kind, **found}
             return out
         if clock() - began >= timeout:
-            return {"met": False, "checks": checks, "waited_ms": round((clock() - began) * 1000)}
+            waited_ms = round((clock() - began) * 1000)
+            raise DroidError(f"timed out after {waited_ms} ms waiting for "
+                             f"{what} to {'disappear' if gone else 'appear'}")
         sleep(WAIT_POLL_S)
 
 

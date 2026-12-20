@@ -99,6 +99,12 @@ def snapshot() -> dict:
     return {name: get(name) for name in names}
 
 
+def forget(account: str) -> None:
+    """The account was removed or forgotten: drop its entry."""
+    with _lock:
+        _state.pop(account or "main", None)
+
+
 def clear() -> None:
     with _lock:
         _state.clear()
