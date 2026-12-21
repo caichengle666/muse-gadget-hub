@@ -93,6 +93,7 @@ object ApkUpdate {
         return when {
             "no space" in e || "enospc" in e -> "手机存储空间不足，清理后再试。"
             "sha256" in e || "incomplete" in e || "not a zip" in e -> "下载的文件不完整或校验没通过，请再试一次。"
+            "rate limit" in e -> "GitHub 接口限流（不登录每小时 60 次），过一会儿再试，或按下面手动下载。"
             "none of" in e -> "这个版本没有适合本机的安装包（${assetName()}）。"
             else -> "网络或下载出错，检查网络或代理后再试。"
         } + (if (error.isNotBlank()) "（$error）" else "")

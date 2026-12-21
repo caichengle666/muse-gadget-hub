@@ -6,6 +6,7 @@ import json
 import subprocess
 import zipfile
 
+from pathlib import Path
 import pytest
 
 from musegadget import update_helper, updater
@@ -915,3 +916,9 @@ def test_rate_limited_fallback_adds_v_to_version_and_names_rate_limit():
         raise _http_error(url, 404, {})
     with pytest.raises(UpdateError, match=r"rate limit.*no muse-gadget-windows.zip for v0.2.14rc7"):
         updater.fetch_release("0.2.14rc7", get=gone, assets=("muse-gadget-windows.zip",))
+
+
+def test_owner_network_files_survive_update_and_android_names_rate_limit():
+    assert {"proxy.txt", "relay.txt"} <= updater.KEEP
+    kt = (Path(__file__).resolve().parent.parent / "android/app/src/main/java/com/musegadget/hub/ApkUpdate.kt").read_text(encoding="utf-8")
+    assert kt.index('"rate limit" in e') < kt.index('"none of" in e')
