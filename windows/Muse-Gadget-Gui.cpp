@@ -295,7 +295,7 @@ struct AppState {
     bool daemonAlive = false, running = false;
     int daemonPid = 0, proxyLatencyMs = 0, controlLeft = 0;
     double snapshotUpdatedAt = 0, daemonStartedAt = 0;
-    std::wstring version, hostname, proxy, controller;
+    std::wstring version, hostname, proxy, controller, relay;
     std::vector<Account> accounts;
     std::vector<BtAdapter> adapters;
     bool adaptersScanned = false;
@@ -596,6 +596,7 @@ AppState ReadState(TaskCache& cache) {
             state.version = JsonString(diagnostics.get(L"version"), state.version);
             state.hostname = JsonString(diagnostics.get(L"hostname"), state.hostname);
             state.proxy = JsonString(diagnostics.get(L"proxy"), L"direct");
+            state.relay = JsonString(diagnostics.get(L"relay"), L"");
             const Json* proxies = diagnostics.get(L"proxies");
             if (proxies && proxies->kind == Json::Array) for (const auto& entry : proxies->array) {
                 if (entry.kind != Json::Object || !JsonBool(entry.get(L"in_use"))) continue;
@@ -973,6 +974,46 @@ std::vector<std::wstring> ProxyLines() {
     flush();
     return lines;
 }
+// The owner's own relay (relay.txt beside proxy.txt): its first non-comment line, or "" for the
+// official Muse servers. The daemon validates it again (server_hosts.normalize_relay).
+std::wstring RelaySetting() {
+    std::wstring text = ReadText(g_appDir + L"\\relay.txt"), line;
+    for (size_t i = 0; i <= text.size(); ++i) {
+        const wchar_t c = i < text.size() ? text[i] : L'\n';
+        if (c != L'\n') { if (c != L'\r' && c != 0xFEFF) line.push_back(c); continue; }
+        const size_t comment = line.find(L" #"); if (comment != std::wstring::npos) line.resize(comment);
+        while (!line.empty() && iswspace(line.back())) line.pop_back();
+        size_t start = 0; while (start < line.size() && iswspace(line[start])) ++start;
+        if (start < line.size() && line[start] != L'#') return line.substr(start);
+        line.clear();
+    }
+    return L"";
+}
+// A bare domain (host or host:port), lowercased; "" with an error message when not one.
+std::wstring CheckRelay(const std::wstring& raw, std::wstring& error) {
+    std::wstring v; for (wchar_t c : raw) v.push_back(static_cast<wchar_t>(towlower(c)));
+    size_t a = 0, b = v.size(); while (a < b && iswspace(v[a])) ++a; while (b > a && iswspace(v[b - 1])) --b;
+    v = v.substr(a, b - a);
+    if (v.empty()) return L"";
+    if (v.find(L"://") != std::wstring::npos || v.find_first_of(L"/\\?#@[] %") != std::wstring::npos) {
+        error = L"中转只填域名（可带 :端口），不要 https://、路径或用户名。"; return L"";
+    }
+    const size_t colon = v.find(L':');
+    std::wstring host = v.substr(0, colon);
+    if (colon != std::wstring::npos) {
+        const std::wstring port = v.substr(colon + 1);
+        bool digits = !port.empty() && port.size() <= 5;
+        for (wchar_t c : port) if (c < L'0' || c > L'9') digits = false;
+        if (!digits || std::stol(port) < 1 || std::stol(port) > 65535) { error = L"中转端口应为 1-65535。"; return L""; }
+    }
+    bool ok = !host.empty() && host.find(L'.') != std::wstring::npos && host.front() != L'.' && host.find(L"..") == std::wstring::npos;
+    for (wchar_t c : host) if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'.' || c == L'-')) ok = false;
+    if (!ok) { error = L"中转域名只能有字母、数字、- 和点，例如 relay.example.com。"; return L""; }
+    if (host == L"api.muse.ai" || host == L"hatch-api.meta.ai" || host == L"hatch.metaaivm.com") {
+        error = L"这是 Muse 官方地址，不是中转；不用中转就留空。"; return L"";
+    }
+    return v;
+}
 
 int BuildHeading(HDC dc, int width, const std::wstring& title, const std::wstring& subtitle) {
     Text(dc, title, Rc(kPad, 22, width - kPad * 2, 34), C_TEXT, 24, true);
@@ -1038,6 +1079,7 @@ int BuildHome(HDC dc, int width) {
     if (g_state.diagnosticsFresh) {
         if (g_state.proxyLatencyValid) proxy += L"  ·  " + std::to_wstring(g_state.proxyLatencyMs) + L" ms";
         else if (g_state.proxyProbeFailed) proxy += L"  ·  测速失败";
+        if (!g_state.relay.empty()) proxy += L"  ·  中转 " + g_state.relay;
     }
     std::wstring daemon = g_state.diagnosticsFresh && g_state.daemonPid > 0
         ? L"PID " + std::to_wstring(g_state.daemonPid) + L"  ·  已运行 " + DurationText(UnixNowSeconds() - g_state.daemonStartedAt)
@@ -1253,10 +1295,13 @@ int BuildSettings(HDC dc, int width) {
         const std::vector<std::wstring> lines = ProxyLines();
         std::wstring summary = lines.empty() ? L"未设置：直连，或使用系统环境变量里的代理" : ProxyLabel(lines.front());
         if (lines.size() > 1) summary += L" 等 " + std::to_wstring(lines.size()) + L" 条（自动选最快）";
-        const int h = 132; Card(dc, Rc(x, y, w, h));
-        TextL(dc, L"set.proxyTitle", L"", L"网络代理", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        const std::wstring relay = RelaySetting();
+        const std::wstring relayText = relay.empty() ? L"未设置：直连官方服务器" : relay;
+        const int h = 156; Card(dc, Rc(x, y, w, h));
+        TextL(dc, L"set.proxyTitle", L"", L"网络代理与中转", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
         TextL(dc, L"set.proxy", L"代理配置 proxy.txt：" + summary, summary, Rc(x + 22, y + 50, w - 44, 20), lines.empty() ? C_SUB : C_TEXT, 13, true);
-        Place(dc, ACT_EDIT_PROXY, Rc(x + 22, y + 80, 120, 36), L"编辑代理", STYLE_NORMAL, C_CARD);
+        TextL(dc, L"set.relay", L"中转域名 relay.txt：" + relayText, relayText, Rc(x + 22, y + 74, w - 44, 20), relay.empty() ? C_SUB : C_TEXT, 13, true);
+        Place(dc, ACT_EDIT_PROXY, Rc(x + 22, y + 104, 150, 36), L"编辑代理和中转", STYLE_NORMAL, C_CARD);
         y += h + gap;
     }
     // Logs and files
@@ -2179,15 +2224,21 @@ void EditProxy() {
     const std::wstring path = g_appDir + L"\\proxy.txt";
     std::wstring text = ReadText(path); if (!text.empty() && text[0] == 0xFEFF) text.erase(0, 1);
     std::wstring normalized; for (wchar_t c : text) { if (c == L'\r') continue; if (c == L'\n') normalized += L"\r\n"; else normalized.push_back(c); }
-    DialogState ds; ds.title = L"编辑网络代理"; ds.okLabel = L"保存";
+    DialogState ds; ds.title = L"编辑网络代理与中转"; ds.okLabel = L"保存";
     ds.intro = L"每行一个代理，写多行会自动选最快的并在失败时切换。留空表示直连（或使用系统环境变量里的代理）。以 # 开头的行是注释。";
     Field box; box.kind = FIELD_MULTILINE; box.label = L"proxy.txt"; box.value = normalized; box.hint = L"http://192.168.1.10:7890";
     Field note; note.kind = FIELD_NOTE; note.label = L"格式：http://地址:端口、socks5://地址:端口，或 socks5://用户名:密码@地址:端口";
     Field restart; restart.kind = FIELD_CHECK; restart.checked = true;
     restart.label = g_state.running ? L"保存后在后台重启守护进程，让代理立即生效" : L"保存后在后台启动守护进程";
-    ds.fields = {box, note};
+    Field relay; relay.kind = FIELD_TEXT; relay.label = L"中转域名（可选，自备）"; relay.value = RelaySetting(); relay.hint = L"relay.example.com（留空走官方）";
+    Field relayNote; relayNote.kind = FIELD_NOTE;
+    relayNote.label = L"填你自己部署的中转域名，只写域名（可带 :端口）。留空直连官方。中转只转发 Noise 加密数据，配对仍按官方地址校验；设了代理时经代理连中转。";
+    ds.fields = {box, note, relay, relayNote};
     if (!g_state.accounts.empty()) ds.fields.push_back(restart);
     ds.onOk = [path](DialogState& d) -> std::wstring {
+        std::wstring relayError;
+        const std::wstring relayValue = CheckRelay(d.fields[2].value, relayError);
+        if (!relayError.empty()) return relayError;
         std::wstring content; for (wchar_t c : d.fields[0].value) if (c != L'\r') content.push_back(c);
         size_t start = 0;
         while (start < content.size()) {
@@ -2206,11 +2257,15 @@ void EditProxy() {
         }
         if (!content.empty() && content.back() != L'\n') content.push_back(L'\n');
         if (!WriteUtf8File(path, content)) return L"无法写入 proxy.txt。";
+        const std::wstring relayPath = g_appDir + L"\\relay.txt";
+        if (relayValue.empty()) {
+            if (GetFileAttributesW(relayPath.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(relayPath.c_str())) return L"无法删除 relay.txt。";
+        } else if (!WriteUtf8File(relayPath, relayValue + L"\n")) return L"无法写入 relay.txt。";
         return L"";
     };
     if (!RunDialog(ds)) return;
-    const bool apply = ds.fields.size() > 2 && ds.fields[2].checked;
-    SetNotice(apply ? L"代理已保存，正在应用。" : L"代理已保存，下次启动守护进程时生效。", NOTICE_SUCCESS);
+    const bool apply = ds.fields.size() > 4 && ds.fields[4].checked;
+    SetNotice(apply ? L"代理和中转已保存，正在应用。" : L"代理和中转已保存，下次启动守护进程时生效。", NOTICE_SUCCESS);
     LayoutContent();
     if (apply) RestartDaemon();
 }

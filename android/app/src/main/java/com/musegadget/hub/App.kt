@@ -26,7 +26,7 @@ class App : Application() {
             override fun onActivityDestroyed(a: Activity) {}
         })
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
-        Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this))
+        Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this))
     }
 
     companion object {

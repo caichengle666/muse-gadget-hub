@@ -40,6 +40,7 @@ Muse App 设置 > 设备 > 开发者模式里获取 SDK token，或到 https://g
    python .\winpair.py --random-addr
    ```
    直连 Muse 受限的网络把代理地址写进同目录 `proxy.txt`，或加 `--proxy http://PROXY_HOST:PORT`。也支持 SOCKS5：`socks5://地址:端口`，有账号写 `socks5://用户名:密码@地址:端口`（密码里的特殊字符用 % 编码，比如 @ 写成 %40；不写端口默认 1080）。可以写多行（`--proxy` 用逗号隔开）组成代理池，`direct` 表示直连：启动时同时测每个代理连 Muse 的速度，用最快的；连接失败或超时就重测其余的，换到最快的那个，失败的 5 分钟内不再选；连接正常时不会为了更快而断开，每次重连前超过 10 分钟会重新测速。配对、和 Muse 的连接、`device.update` 都走代理，SOCKS5 由代理解析域名；代理不会传给 `system.run` 启动的程序。`device.health` 的 `proxies` 显示每个代理的延迟、错误和是否在用（只有多个代理时才有）。顺序别反：先配对再启动，没配对直接启动会报 `not paired`。
+   **自备中转（可选）**：国内网络直连官方服务器会被重置时，可以填一个**你自己部署**的中转域名（不是公共代理）。默认空，空就和以前完全一样直连官方。填了以后只在连接时把 `api.muse.ai` 和 `hatch.metaaivm.com` 换成你的中转域名，详见下面“自备中转域名”。PC/Linux 写进同目录 `relay.txt`（第一行一个域名，可带 `:端口`；或设环境变量 `MUSEGADGET_RELAY`，设了就以它为准，设成空表示不用中转）；Windows 控制中心在设置页“编辑代理和中转”里填；安卓 App 在账号卡片代理下面的“中转域名（可选，自备）”里填，和代理一起保存。
 3. 手机 Muse App > 添加设备，点 `MuseGadget-XXXXXX`，电脑控制台按回车确认（confirm_press），Wi-Fi 步骤填任意 SSID/密码（电脑本身有网）。
 4. 看到 `pairing saved for gadget-xxxxxx` 即配对成功。
 
@@ -344,6 +345,55 @@ and a failed one sits out 5 minutes. A working link is never dropped for
 a faster proxy; before a reconnect they are timed again after 10 minutes.
 Proxies are not passed on to programs `system.run` starts;
 `device.health` lists them under `proxies` when there are several.
+
+### Own relay domain (optional, self-hosted)
+
+自备中转域名。Where the official servers are reset from inside China, the
+owner may name **their own** relay (never a public one): `relay.txt` next to
+`proxy.txt` (first non-comment line), the Android app's 「中转域名（可选，自备）」
+field, or the Windows control center's 「编辑代理和中转」 form.
+`MUSEGADGET_RELAY` in the environment wins over all of them when set (set
+but empty: no relay). Empty, the default, changes nothing.
+
+The value is a bare domain, optionally `host:port`: lowercase letters,
+digits, `-` and dots, at least one dot, or a whole IPv4 address. No
+`https://`, path, query, user name or brackets; the official host names
+are refused. Port 443 is the default.
+
+Pairing is unchanged: the addresses the Muse app sends (`api_url`,
+`api_url_v2`, `noise_host`) are checked against the official hosts exactly
+as before and saved as such; the relay is never accepted there. Only when
+connecting are the two official hosts swapped for the relay, and with a
+relay set a connection may go only to an official host or to that exact
+relay (host and port). Everything else, including TLS verification (the
+relay's certificate must be valid for the relay's name) and the Noise
+keys and handshake, is unchanged. A proxy, if set, carries the connection
+to the relay as usual; proxies are timed against the relay.
+`device.health` and the app/GUI status show `relay` (the domain only)
+when one is in use.
+
+What the client sends, and what the relay (e.g. your Cloudflare Worker)
+must forward — `<relay>` is the domain as configured, with `:port` when not
+443; TLS SNI and the `Host` header are `<relay>`:
+
+| Client sends | Relay forwards to |
+|---|---|
+| `https://<relay>/api/<path>?<query>` (GET `/api/fetch_vms`, POST `/api/device_token/refresh`) | `https://api.muse.ai/<path>?<query>`: same method, body and headers (`Authorization`, `X-API-Version`, `Content-Type`, `User-Agent`), `Host: api.muse.ai`; response status, headers and body back unchanged |
+| WebSocket upgrade `wss://<relay>/v1/noise?vm_id=<id>` with `Authorization: Bearer <vm token>` | WebSocket `wss://hatch.metaaivm.com/v1/noise?vm_id=<id>` with the same `Authorization` and `User-Agent`; then every binary frame passed through unchanged both ways. An upstream 401/403 on the upgrade should come back as 401/403 |
+
+Notes for the relay:
+
+- Forward only these two routes (strip the `/api` prefix for the first);
+  answer anything else with 404, so the relay is not an open proxy.
+- The client follows a redirect only within the relay's own origin; a
+  `Location` pointing at `api.muse.ai` is not followed (rewrite it to
+  `https://<relay>/api/...` or don't pass 3xx on).
+- The Noise frames after the handshake are encrypted end to end between
+  the device and the Muse VM: the relay passes ciphertext it can neither
+  read nor change. **It does terminate TLS, though**: it sees the
+  HTTPS API requests and replies in the clear (device access and refresh
+  tokens, VM auth tokens in `fetch_vms`) and the upgrade's bearer header.
+  That is why the relay must be your own.
 
 ## Run
 

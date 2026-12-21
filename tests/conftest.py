@@ -21,3 +21,11 @@ def windows_commands(monkeypatch):
     """Most tests exercise the Windows command set; Linux tests pass windows=False."""
     from musegadget import host
     monkeypatch.setattr(host, "WINDOWS", True)
+
+
+@pytest.fixture(autouse=True)
+def no_relay(monkeypatch):
+    """No owner relay unless a test sets one (server_hosts keeps it process-wide)."""
+    from musegadget import server_hosts
+    monkeypatch.delenv(server_hosts.RELAY_ENV, raising=False)
+    monkeypatch.setattr(server_hosts, "_relay", "")

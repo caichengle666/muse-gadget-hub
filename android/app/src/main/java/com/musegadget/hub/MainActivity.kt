@@ -75,6 +75,7 @@ class MainActivity : Activity() {
     private lateinit var account: EditText
     private lateinit var token: EditText
     private lateinit var proxy: EditText
+    private lateinit var relay: EditText
     private lateinit var confirm: TextView
     private lateinit var logView: TextView
     private lateinit var statusDetail: TextView
@@ -175,10 +176,30 @@ class MainActivity : Activity() {
         proxy = ui.field("http://主机:端口 或 socks5://主机:端口")
         proxy.setText(Prefs.proxy(this))
         ui.add(acct, proxy, 8)
-        ui.add(acct, ui.secondary("保存代理") {
-            Prefs.setProxy(this, proxy.text.toString().trim())
-            val r = Py.call("setup", App.stateDir(this).absolutePath, Prefs.proxy(this))
-            toast(if (r.has("error")) r.getString("error") else "已保存")
+        ui.add(acct, ui.text("中转域名（可选，自备）", 12f, Palette.SUB), 14)
+        relay = ui.field("relay.example.com（留空走官方）")
+        relay.setText(Prefs.relay(this))
+        ui.add(acct, relay, 8)
+        ui.add(acct, ui.text("填你自己部署的中转域名，只写域名（可带 :端口），不要 https:// 和路径。" +
+            "留空直连官方。中转只转发加密数据，配对仍按官方地址校验。", 11f, Palette.HINT), 6)
+        ui.add(acct, ui.secondary("保存代理和中转") {
+            val proxyText = proxy.text.toString().trim()
+            val relayText = relay.text.toString().trim()
+            val stateDir = App.stateDir(this).absolutePath
+            val app = applicationContext
+            this@MainActivity.background.post {
+                val r = try { Py.call("setup", stateDir, proxyText, relayText) }
+                        catch (e: Exception) { JSONObject().put("error", e.message ?: "保存出错") }
+                main.post {
+                    if (r.has("error")) {
+                        toast(r.getString("error"))
+                    } else {
+                        Prefs.setProxy(app, proxyText)
+                        Prefs.setRelay(app, relayText)
+                        toast(if (relayText.isEmpty()) "已保存" else "已保存，中转：${r.optString("relay", relayText)}")
+                    }
+                }
+            }
         })
 
         val pair = ui.card(col, "3", "配对",
@@ -760,7 +781,7 @@ class MainActivity : Activity() {
             !batteryUnrestricted -> "后台服务运行中，但电池优化仍限制后台；部分手机还需单独允许自启动。"
             online > 0 -> "后台守护运行中 · $online 个账号在线"
             else -> "后台守护运行中 · 正在连接 Muse" + linkLines(s)
-        }
+        } + (s.optString("relay").let { if (it.isEmpty()) "" else "\n经中转：$it" })
         accountsView.removeAllViews()
         onlineNames = (0 until (s.optJSONArray("online")?.length() ?: 0)).map { s.optJSONArray("online")!!.optString(it) }.toSet()
         val accounts = s.optJSONArray("accounts")

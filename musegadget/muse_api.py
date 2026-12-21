@@ -100,6 +100,15 @@ def _origin(url: str) -> tuple[str, str, int] | None:
     return scheme, host, port if port is not None else _DEFAULT_PORTS[scheme]
 
 
+def _request_url(root: str, path: str) -> str:
+    """``root + path`` as sent: through the owner's relay when one is set
+    (server_hosts.api_connect_root). ValueError for a URL the relay mode refuses."""
+    url = server_hosts.api_connect_root(root) + path
+    if server_hosts.relay() and not server_hosts.connect_allowed(url):
+        raise ValueError("Muse API server not allowed with the relay set")
+    return url
+
+
 def same_origin(url: str, target: str) -> bool:
     """True when ``target`` has ``url``'s scheme, host and port.
 
@@ -213,7 +222,13 @@ def fetch_vms_with_status(
     was obtained. A 401 means the device token was rejected, which a retry
     won't fix; a ``None`` status is a transport failure worth retrying.
     """
-    req = urllib.request.Request(root + FETCH_PATH, method="GET")
+    try:
+        url = _request_url(root, FETCH_PATH)
+    except ValueError as exc:
+        log.error("VM fetch failed: %s", exc)
+        _fail(f"VM fetch: {exc}")
+        return [], None
+    req = urllib.request.Request(url, method="GET")
     req.add_header("Authorization", f"Bearer {access_token}")
     req.add_header("X-API-Version", "1.0.0")
     req.add_header("User-Agent", user_agent())
@@ -270,7 +285,7 @@ def _post_refresh(
     if sdk_token:
         body["sdk_token"] = sdk_token
     req = urllib.request.Request(
-        root + REFRESH_PATH,
+        _request_url(root, REFRESH_PATH),
         data=json.dumps(body).encode(),
         method="POST",
     )
@@ -314,7 +329,7 @@ def refresh_device_token(
             log.warning("token refresh failed: HTTP %d", exc.code)
         _fail(f"token refresh HTTP {exc.code}")
         return None, exc.code
-    except (urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, UnicodeError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, ValueError, OSError) as exc:
         log.warning("token refresh failed: %s", exc)
         _fail(f"token refresh: {type(exc).__name__}: {exc}")
         return None, None

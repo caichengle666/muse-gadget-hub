@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 from musegadget import (__version__, capabilities, config, control, droid, identity, network,
-                        provision, transfer)
+                        provision, server_hosts, transfer)
 from musegadget.ble_setup import SetupController
 from musegadget.pairing import POLICY_BUTTON, PairingSession
 
@@ -73,8 +73,10 @@ class _LogcatHandler(logging.Handler):
             pass
 
 
-def setup(state_dir: str, proxy: str = "") -> dict:
-    """Once at app start: state dir, log file, proxy pool."""
+def setup(state_dir: str, proxy: str = "", relay: str | None = None) -> dict:
+    """Once at app start (and when the owner saves the network card): state dir, log
+    file, proxy pool, and the owner's relay (``relay``: the app's setting; None keeps
+    relay.txt in the state dir)."""
     os.environ[config.STATE_DIR_ENV] = state_dir
     state = Path(state_dir)
     state.mkdir(parents=True, exist_ok=True)
@@ -95,7 +97,14 @@ def setup(state_dir: str, proxy: str = "") -> dict:
         network.apply_proxy(proxy, state)
     except network.ProxyError as exc:
         return {"error": str(exc)}
-    return {"version": __version__, "state_dir": state_dir, "log": str(state / LOG_FILE)}
+    try:
+        used = server_hosts.apply_relay(relay, state)
+    except server_hosts.RelayError as exc:
+        return {"error": str(exc)}
+    result = {"version": __version__, "state_dir": state_dir, "log": str(state / LOG_FILE)}
+    if used:
+        result["relay"] = used
+    return result
 
 
 def clear_log() -> dict:
@@ -678,9 +687,12 @@ def status() -> dict:
     # Only the accounts this run connects: a removed or forgotten one (unregistered while
     # running) or a run that ended leaves no connection line behind.
     link = {name: e for name, e in linkstatus.snapshot().items() if on and name in connected}
-    return {"running": on, "accounts": accounts(), "control": control.status(),
-            "online": [name for name, up in connected.items() if up],
-            "link": link}
+    out = {"running": on, "accounts": accounts(), "control": control.status(),
+           "online": [name for name, up in connected.items() if up],
+           "link": link}
+    if server_hosts.relay():
+        out["relay"] = server_hosts.relay()     # the owner's relay domain in use
+    return out
 
 
 APK_ASSET = "muse-gadget-android.apk"            # arm64-v8a + x86_64

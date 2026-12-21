@@ -8,6 +8,9 @@ object Prefs {
 
     fun proxy(c: Context): String = prefs(c).getString("proxy", "") ?: ""
     fun setProxy(c: Context, v: String) = prefs(c).edit().putString("proxy", v).apply()
+    /** The owner's own relay domain (host or host:port); empty: the official Muse servers. */
+    fun relay(c: Context): String = prefs(c).getString("relay", "") ?: ""
+    fun setRelay(c: Context, v: String) = prefs(c).edit().putString("relay", v).apply()
 
     /** Look: accent index into Palette.accents, and dark / light / system. */
     fun accent(c: Context): Int = prefs(c).getInt("accent", 0)

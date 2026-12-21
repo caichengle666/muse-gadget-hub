@@ -339,8 +339,9 @@ def opener(context: ssl.SSLContext | None = None, *handlers) -> urllib.request.O
 
 
 def is_online(timeout: float = 5.0) -> bool:
+    from musegadget import server_hosts
     try:
-        open_socket(*PROBE_HOST, timeout=timeout).close()
+        open_socket(*server_hosts.probe_host(), timeout=timeout).close()
         return True
     except OSError:
         return False

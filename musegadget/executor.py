@@ -762,6 +762,9 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         health["auto_update"] = autoupdate.status()
     if len(network.pool()) > 1:
         health["proxies"] = network.pool()
+    from musegadget import server_hosts
+    if server_hosts.relay():
+        health["relay"] = server_hosts.relay()      # the owner's relay domain in use
     health.update(control.health())
     for account in health.get("accounts") or ():
         account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox

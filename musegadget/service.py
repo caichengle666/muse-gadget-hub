@@ -188,10 +188,12 @@ class Service:
                                               or self._persist_task.done()):
                 self._persist_task = asyncio.ensure_future(self._persist_rotated())
             api = muse_api.api_root(pairing.get("api_url_v2", ""))
-            network.set_target(server_hosts.noise_host(pairing.get("noise_host")))
+            network.set_target(*server_hosts.connect_target(
+                server_hosts.noise_host(pairing.get("noise_host"))))
             await asyncio.to_thread(network.rerank_if_stale)
             api_proxy = network.current()
-            linkstatus.step(acct, "api", f"{api} via {link_client._via(api_proxy)}")
+            linkstatus.step(acct, "api", f"{server_hosts.api_connect_root(api)} "
+                                         f"via {link_client._via(api_proxy)}")
             (vms, status), fetch_error = await asyncio.to_thread(
                 muse_api.with_error, muse_api.fetch_vms_with_status, pairing["access_token"], api)
             if not self._still(config.pairing_owner(pairing)):

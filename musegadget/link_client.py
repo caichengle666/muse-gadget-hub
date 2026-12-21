@@ -49,7 +49,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Sequence
 from urllib.parse import quote
 
-from musegadget import device_guide, host, network, tls
+from musegadget import device_guide, host, network, server_hosts, tls
 from musegadget.muse_api import MAX_REDIRECTS, same_origin, user_agent
 from musegadget.noise import Header, NoiseTransport, NoiseXXInitiator
 from musegadget.streaming import MAX_BUFFER_BYTES, MAX_BUFFER_CHUNKS, StreamingRequest
@@ -286,7 +286,9 @@ class LinkSession:
         # connected); a failover after it ends benches this one, not whatever
         # another account switched to meanwhile. None: not connected yet.
         self.proxy_used: str | None = None
-        self._url = noise_url(noise_host, vm_id, app_id)
+        # The owner's relay, when set, carries the official Noise host (server_hosts);
+        # the Noise handshake and keys stay end to end.
+        self._url = noise_url(server_hosts.noise_connect_host(noise_host), vm_id, app_id)
         # Windows port: device.guide also returns this device's live state
         # (protocols/DEVICE.md's optional ``capabilities``), read per call.
         self._guide_capabilities = guide_capabilities
@@ -449,6 +451,8 @@ class LinkSession:
     async def _open(self):
         if not self.owned():
             raise ConnectionError("this session's pairing is gone; its bearer isn't sent")
+        if server_hosts.relay() and not server_hosts.connect_allowed(self._url):
+            raise ConnectionError("Noise host not allowed with the relay set; its bearer isn't sent")
         self.proxy_used = network.current()
         connect = self._connect
         headers = {"Authorization": f"Bearer {self._token}"}

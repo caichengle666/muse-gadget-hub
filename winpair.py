@@ -31,7 +31,7 @@ from gatt import MG_CONTROL_UUID, build_database          # noqa: E402
 from hci_transport import (HciTransport, TcpHciDevice, find_patch, open_device,  # noqa: E402
                            open_device_auto)
 from token_wizard import ensure_sdk_token       # noqa: E402
-from musegadget import __version__, config, identity, network, provision  # noqa: E402
+from musegadget import __version__, config, identity, network, provision, server_hosts  # noqa: E402
 from musegadget.ble_setup import SetupController  # noqa: E402
 from musegadget.pairing import PairingSession             # noqa: E402
 
@@ -201,10 +201,12 @@ def main(argv: list[str] | None = None) -> int:
                         datefmt="%H:%M:%S", stream=sys.stdout)
     try:
         proxy = network.apply_proxy(args.proxy, HERE)
-    except network.ProxyError as exc:
+        server_hosts.apply_relay(None, HERE)    # relay.txt beside proxy.txt
+    except (network.ProxyError, server_hosts.RelayError) as exc:
         log(str(exc))
         return 2
-    log(f"proxy: {network.shown(proxy) or '(none, direct)'}; online check: {network.is_online()}")
+    log(f"proxy: {network.shown(proxy) or '(none, direct)'}; "
+        f"relay: {server_hosts.relay() or '(none, official servers)'}; online check: {network.is_online()}")
 
     if args.state_dir:
         # Every module (identity, config) reads the state dir from here.

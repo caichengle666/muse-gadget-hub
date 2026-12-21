@@ -103,7 +103,8 @@ if __name__ == "__main__" and recover_interrupted_update(early_state_dir(sys.arg
 
 
 from musegadget import (__version__, autoupdate, capabilities, commands, config, control,  # noqa: E402
-                        host, kept, guard, identity, network, session, triggers, updater)
+                        host, kept, guard, identity, network, server_hosts, session, triggers,
+                        updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
 from musegadget.service import Service, log_loop_exceptions, log_uncaught, supervise  # noqa: E402
@@ -171,7 +172,8 @@ def main(argv: list[str] | None = None) -> int:
         set_dpi_aware()
     try:
         proxy = network.apply_proxy(args.proxy, HERE)
-    except network.ProxyError as exc:
+        server_hosts.apply_relay(None, HERE)    # relay.txt beside proxy.txt
+    except (network.ProxyError, server_hosts.RelayError) as exc:
         log.error("%s", exc)
         return 2
 
@@ -323,6 +325,8 @@ def _write_daemon_status(state: Path, daemon_started_at: float,
         "proxy": network.shown(proxy) if proxy and proxy != network.DIRECT else "direct",
         "proxies": network.pool(),
     }
+    if server_hosts.relay():
+        data["relay"] = server_hosts.relay()    # the owner's relay domain (no secret in it)
     config._make_dir(state)
     fd, temporary = tempfile.mkstemp(prefix=".daemon-status.", suffix=".tmp", dir=state)
     try:
