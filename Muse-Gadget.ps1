@@ -700,6 +700,49 @@ function Set-DeviceNames {
     Write-Host "已保存。$hint" -ForegroundColor Green
 }
 
+function Set-NetworkRoute {
+    $proxyFile = [IO.Path]::Combine($Here, "proxy.txt")   # may not exist yet
+    $relayFile = [IO.Path]::Combine($Here, "relay.txt")
+    $proxyNow = if (Test-Path $proxyFile) { ((Get-Content -LiteralPath $proxyFile -Encoding UTF8 | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") }) -join "，") } else { "" }
+    $relayNow = if (Test-Path $relayFile) { ((Get-Content -LiteralPath $relayFile -Encoding UTF8 | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") } | Select-Object -First 1)) } else { "" }
+    Write-Host ("  代理：" + $(if ($proxyNow) { $proxyNow } else { "（没设）" }))
+    Write-Host ("  中转：" + $(if ($relayNow) { $relayNow } else { "（没设，直连官方）" }))
+    Write-Host ""
+    Write-Host "  1  填中转域名（自备的 Cloudflare Worker，国内可代替代理）"
+    Write-Host "  2  填代理"
+    $which = (Read-Host "选 1 或 2 后回车（直接回车 = 取消）").Trim()
+    $utf8 = New-Object Text.UTF8Encoding $false
+    if ($which -eq "1") {
+        Write-Host "只填域名，例如 relay.example.com（可带 :端口），不要 https://。部署代码在程序目录 relay-worker 文件夹，或图形界面「中转」页的「部署说明与代码」。"
+        $text = (Read-Host "中转域名（直接回车 = 不变，输入 - = 删除、直连官方）").Trim()
+        if (-not $text) { Write-Host "没有改。"; return }
+        if ($text -eq "-") {
+            Remove-Item -LiteralPath $relayFile -Force -ErrorAction SilentlyContinue
+            Write-Host "已删除中转，改回直连官方。" -ForegroundColor Green
+        } else {
+            $checked = $text | python -c "import sys; from musegadget import server_hosts as s`ntry: print(s.normalize_relay(sys.stdin.read().strip()))`nexcept s.RelayError as e: print(e); sys.exit(2)"
+            if ($LASTEXITCODE -ne 0) { Write-Host "没保存：$checked" -ForegroundColor Red; return }
+            [IO.File]::WriteAllText($relayFile, "$checked`r`n", $utf8)
+            Write-Host "已保存中转：$checked" -ForegroundColor Green
+        }
+    } elseif ($which -eq "2") {
+        Write-Host "格式 http://地址:端口 或 socks5://用户名:密码@地址:端口。多条请直接编辑同目录 proxy.txt（一行一条，自动选最快）。"
+        $text = (Read-Host "代理（直接回车 = 不变，输入 - = 删除）").Trim()
+        if (-not $text) { Write-Host "没有改。"; return }
+        if ($text -eq "-") {
+            Remove-Item -LiteralPath $proxyFile -Force -ErrorAction SilentlyContinue
+            Write-Host "已删除代理。" -ForegroundColor Green
+        } elseif ($text -notmatch '^(http|https|socks5h?)://\S+$') {
+            Write-Host "没保存：要以 http://、https:// 或 socks5:// 开头。" -ForegroundColor Red; return
+        } else {
+            [IO.File]::WriteAllText($proxyFile, "$text`r`n", $utf8)
+            Write-Host "已保存代理。" -ForegroundColor Green
+        }
+    } else { Write-Host "已取消。"; return }
+    $hint = if (Test-Running) { "选 7 停止再选 7 开启后生效。" } else { "下次启动生效；配对（选 1 或 11）也会用它。" }
+    Write-Host $hint
+}
+
 function Invoke-Item([string]$Number) {
     switch ($Number) {
         "1" {
@@ -707,7 +750,7 @@ function Invoke-Item([string]$Number) {
             Write-Host ""
             Write-Host "手机 Muse App - 添加设备 - 点 MuseGadget-XXXXXX。"
             Write-Host "要求确认时在这个窗口按回车；Wi-Fi 步骤随便填（电脑本身有网）。"
-            Write-Host "首次运行会隐藏输入 SDK token。需要代理就写进同目录 proxy.txt（http://地址:端口 或 socks5://用户名:密码@地址:端口，可写多行自动选最快）。"
+            Write-Host "首次运行会隐藏输入 SDK token。国内直连不通时，先选 15 填中转域名（或代理），再来配对。"
             Write-Host ""
             python winpair.py --random-addr
             if ($LASTEXITCODE -eq 0) {
@@ -800,6 +843,7 @@ function Invoke-Item([string]$Number) {
             if ($LASTEXITCODE -eq 0) { Write-Host "已保存，守护进程在运行的话几秒内显示。" -ForegroundColor Green }
             else { Write-Host "没保存：$result" -ForegroundColor Red }
         }
+        "15" { Set-NetworkRoute }
         default { Write-Host "没有这个选项。" }
     }
 }
@@ -808,7 +852,7 @@ if ($Item -eq "tray") { Start-Tray; exit }
 if ($Item -eq "menu") { $Item = "" }
 
 if ($Item) {
-    $interactiveItems = @("1", "8", "9", "11", "12", "13", "14")
+    $interactiveItems = @("1", "8", "9", "11", "12", "13", "14", "15")
     $headlessItems = @("4", "5", "6", "7", "10", "daemon-start", "daemon-stop", "rdp-confirmed")
     $transcriptStarted = $false
     if ($Item -in $headlessItems) {
@@ -846,6 +890,7 @@ while ($true) {
     Write-Host " 12  设定主账号（多账号时，它随时能拿到控制权）"
     Write-Host " 13  改 Muse 里显示的设备名称（不改系统机器名）"
     Write-Host " 14  给账号写备注（显示在账号名字旁边）"
+    Write-Host " 15  网络：代理 / 中转域名（国内直连被重置时用）"
     Write-Host "  0  退出"
     Write-Host ""
     $pick = (Read-Host "请输入数字后回车").Trim()
