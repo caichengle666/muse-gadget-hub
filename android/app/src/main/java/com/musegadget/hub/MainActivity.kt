@@ -183,6 +183,7 @@ class MainActivity : Activity() {
         ui.add(pair, pairButtons, 12)
         ui.add(pair, ui.secondary("导入电脑上的配对文件") { pickImportFiles() }, 10)
         ui.add(pair, ui.flat("没有文件选择器？从文件夹导入", Palette.SUB) { importFromFolders() }, 4)
+        ui.add(pair, ui.flat("粘贴内容导入", Palette.SUB) { importByPaste() }, 2)
         ui.add(pair, ui.text("电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget），选 pairing.json 和 sdk_token。" +
             "导入后电脑那边要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
         ui.add(pair, ui.secondary("导出当前账号配对文件") { confirmExport("pairing") }, 10)
@@ -899,6 +900,31 @@ class MainActivity : Activity() {
                     try { decodeText(f.inputStream().use { it.readNBytesCompat(65536) }) } catch (e: Exception) { null }
                 }
                 importTexts(acct, texts, force = false)
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
+    /** Paste the text of pairing.json or sdk_token (one file at a time); works with no file access at all. */
+    private fun importByPaste() {
+        val acct = account.text.toString().trim()
+        val who = if (acct.isEmpty()) "主账号" else "账号 ${acct}"
+        val field = EditText(this).apply {
+            hint = "粘贴 pairing.json 或 sdk_token 的全部内容"
+            minLines = 4; maxLines = 10
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        val clip = try {
+            (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        } catch (e: Exception) { null }
+        if (!clip.isNullOrBlank() && clip.length < 65536) field.setText(clip)
+        AlertDialog.Builder(this).setTitle("粘贴导入到$who")
+            .setMessage("一次粘一个文件；两个都要导就粘两次。")
+            .setView(field)
+            .setPositiveButton("导入") { _, _ ->
+                val text = field.text.toString().trim()
+                if (text.isEmpty()) toast("没有内容") else importTexts(acct, listOf(text), force = false)
             }
             .setNegativeButton("取消", null).show()
     }
