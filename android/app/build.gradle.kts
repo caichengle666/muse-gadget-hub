@@ -19,7 +19,12 @@ fun museVersionCode(version: String, build: Int): Int {
     require(major in 0..209 && minor in 0..99 && patch in 0..999 && build in 0..99) {
         "version $version / build $build does not fit the versionCode scheme"
     }
-    val code = major * 10_000_000 + minor * 100_000 + patch * 100 + build
+    // Pre-releases count up so each installs over the last: 0.2.13rc7 -> ..07, the final -> ..50
+    // (above every rc of its version, below the next version's rc1).
+    val rc = Regex("(?:rc|a|b|c)(\\d+)$", RegexOption.IGNORE_CASE).find(version)?.groupValues?.get(1)?.toInt()
+    val step = if (rc != null) { require(rc in 1..49) { "pre-release number $rc must be 1..49" }; rc } else 50
+    require(step + build <= 99) { "build $build too large for $version" }
+    val code = major * 10_000_000 + minor * 100_000 + patch * 100 + step + build
     // Last code of the old scheme (0.2.4 -> 20400): never go below it, or updates stop installing.
     check(code > 20_400) { "versionCode $code must stay above 20400 (released 0.2.4)" }
     return code

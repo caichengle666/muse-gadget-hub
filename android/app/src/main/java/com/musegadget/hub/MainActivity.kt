@@ -193,6 +193,17 @@ class MainActivity : Activity() {
         importRow.addView(ui.secondary("粘贴") { importByPaste() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.45f).apply { marginStart = ui.dp(8) })
         ui.add(pair, importRow, 10)
+        // Which account an import goes to: the 账号名 field above (blank = main), said plainly.
+        val importTarget = ui.text("", 12f, Palette.WARN)
+        fun showTarget() { val n = account.text.toString().trim()
+            importTarget.text = "导入/导出对象：" + (if (n.isEmpty()) "主账号（账号名为空）" else "账号 $n") + "，改上面的账号名或点顶部账号切换" }
+        showTarget()
+        account.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { showTarget() }
+        })
+        ui.add(pair, importTarget, 6)
         ui.add(pair, ui.text("选另一台设备导出的 pairing.json 和 sdk_token：另一台手机/电视用下面的导出；" +
             "电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget）。" +
             "导入后原来那台要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
