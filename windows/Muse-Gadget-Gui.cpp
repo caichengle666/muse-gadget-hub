@@ -34,6 +34,7 @@
 #include <windowsx.h>
 #include <objidl.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winreg.h>
@@ -110,9 +111,10 @@ enum Action {
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
     ACT_DLG_CHECK_0 = 210,
     ACT_DLG_TAB_0 = 230,
+    ACT_DLG_BUTTON_0 = 250,  // FIELD_BUTTON fields, by field index
 };
 enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT, STYLE_CHECK, STYLE_ADD_TILE };
-enum FieldKind { FIELD_TEXT, FIELD_PASSWORD, FIELD_MULTILINE, FIELD_COMBO, FIELD_CHECK, FIELD_NOTE, FIELD_LOG };
+enum FieldKind { FIELD_TEXT, FIELD_PASSWORD, FIELD_MULTILINE, FIELD_COMBO, FIELD_CHECK, FIELD_NOTE, FIELD_LOG, FIELD_BUTTON };
 enum NoticeKind { NOTICE_INFO, NOTICE_SUCCESS, NOTICE_WARNING, NOTICE_ERROR };
 
 // ---------------------------------------------------------------------------------------------
@@ -167,6 +169,7 @@ using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
 using AdjustRectForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
 using DwmSetAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
 using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+using TaskDialogIndirectFn = HRESULT(WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
 
 // ---------------------------------------------------------------------------------------------
 // Minimal JSON reader for the daemon's status files
@@ -319,6 +322,7 @@ struct Control {
 };
 struct PendingOp { Action action = ACT_NONE; bool startTarget = false; ULONGLONG since = 0; double sinceUnix = 0; };
 struct Label { HWND hwnd = nullptr, parent = nullptr; RECT rect{}; std::wstring text; bool placed = false; int id = 0; };
+struct DialogState;
 struct Field {
     FieldKind kind = FIELD_TEXT;
     std::wstring label, value, hint;
@@ -329,6 +333,7 @@ struct Field {
     int tab = -1;  // with DialogState::tabs: shown only while that tab is selected (-1 = always)
     HWND hwnd = nullptr, labelHwnd = nullptr;
     RECT rect{};
+    std::function<void(DialogState&)> onClick;  // FIELD_BUTTON: a button inside the form
 };
 struct DialogState {
     HWND hwnd = nullptr, introHwnd = nullptr, statusHwnd = nullptr, errorHwnd = nullptr;
@@ -1952,6 +1957,7 @@ std::wstring WindowText(HWND hwnd) {
     const int length = GetWindowTextLengthW(hwnd); std::wstring text(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
     GetWindowTextW(hwnd, text.data(), length + 1); text.resize(static_cast<size_t>(std::max(0, length))); return text;
 }
+bool FieldHidden(const DialogState& ds, const Field& f);
 void PlaceDialogButtons(DialogState& ds) {
     RECT client{}; GetClientRect(ds.hwnd, &client);
     HWND saved = g_layoutParent; g_layoutParent = ds.hwnd;
@@ -1980,6 +1986,10 @@ void PlaceDialogButtons(DialogState& ds) {
         const std::wstring& name = ds.tabs[static_cast<size_t>(i)];
         Place(nullptr, static_cast<Action>(ACT_DLG_TAB_0 + i), rc, filled ? name + L"  \u25CF" : name, STYLE_SEGMENT, C_BG, true, ds.tab == i,
               name + (filled ? L"（已设置）" : L"（未设置）") + (ds.tab == i ? L"，已选" : L""));
+    }
+    for (size_t i = 0; i < ds.fields.size() && i < 16; ++i) {
+        Field& f = ds.fields[i]; if (f.kind != FIELD_BUTTON || FieldHidden(ds, f)) continue;
+        Place(nullptr, static_cast<Action>(ACT_DLG_BUTTON_0 + static_cast<int>(i)), f.rect, f.label, STYLE_NORMAL, C_BG);
     }
     for (size_t i = 0; i < ds.fields.size(); ++i) {
         Field& f = ds.fields[i]; if (f.kind != FIELD_CHECK) continue;
@@ -2028,6 +2038,11 @@ int LayoutDialog(DialogState& ds, bool create) {
         if (f.kind == FIELD_CHECK) {
             f.rect = RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 30)};
             y += 30 + 14; continue;
+        }
+        if (f.kind == FIELD_BUTTON) {  // left-aligned, as wide as its label
+            const int w = std::min(innerW, std::max(96, ToDip(TextWidthPx(nullptr, f.label, 13, true)) + 36));
+            f.rect = RECT{D(kDialogPad), D(y), D(kDialogPad + w), D(y + 36)};
+            y += 36 + 14; continue;
         }
         if (!f.label.empty()) {
             if (create) f.labelHwnd = make(L"STATIC", f.label, SS_LEFT | SS_NOPREFIX, kDialogLabelBase + static_cast<int>(i), RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 20)});
@@ -2101,6 +2116,11 @@ void DialogCommand(DialogState& ds, Action action) {
     if (code >= ACT_DLG_CHECK_0 && code < ACT_DLG_CHECK_0 + 16) {
         const size_t i = static_cast<size_t>(code - ACT_DLG_CHECK_0);
         if (i < ds.fields.size()) { ds.fields[i].checked = !ds.fields[i].checked; PlaceDialogButtons(ds); }
+        return;
+    }
+    if (code >= ACT_DLG_BUTTON_0 && code < ACT_DLG_BUTTON_0 + 16) {
+        const size_t i = static_cast<size_t>(code - ACT_DLG_BUTTON_0);
+        if (i < ds.fields.size() && ds.fields[i].onClick) ds.fields[i].onClick(ds);
         return;
     }
     if (code >= ACT_DLG_TAB_0 && code < ACT_DLG_TAB_0 + static_cast<int>(ds.tabs.size())) {
@@ -2352,6 +2372,106 @@ void EditDeviceNames() {
     if (apply) RestartDaemon();
 }
 
+// --- Relay Worker guide -----------------------------------------------------------------------
+// 部署说明与代码 (中转 tab of the proxy form): short deploy steps for the user's own Cloudflare
+// Worker relay, a copy-to-clipboard of its code and a link to the Cloudflare dashboard. The code
+// is relay-worker/worker.js, embedded at build time as RCDATA 101 (Muse-Gadget-Gui.rc), so the
+// repo file stays the single source.
+constexpr int kRelayWorkerResource = 101;
+constexpr const wchar_t* kCloudflareDash = L"https://dash.cloudflare.com/";
+std::wstring RelayWorkerSource() {
+    HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(kRelayWorkerResource), RT_RCDATA);
+    if (!res) return L"";
+    HGLOBAL loaded = LoadResource(nullptr, res);
+    const DWORD size = SizeofResource(nullptr, res);
+    const char* bytes = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+    if (!bytes || size == 0) return L"";
+    std::string utf8(bytes, size);
+    if (utf8.size() >= 3 && static_cast<unsigned char>(utf8[0]) == 0xEF && static_cast<unsigned char>(utf8[1]) == 0xBB && static_cast<unsigned char>(utf8[2]) == 0xBF) utf8.erase(0, 3);
+    while (!utf8.empty() && utf8.back() == '\0') utf8.pop_back();  // some resource compilers pad
+    if (utf8.empty()) return L"";
+    const int chars = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0); if (chars <= 0) return L"";
+    std::wstring wide(static_cast<size_t>(chars), L'\0'); MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), chars);
+    std::wstring text; text.reserve(wide.size() + 256);  // CRLF for Windows editors
+    for (wchar_t c : wide) { if (c == L'\r') continue; if (c == L'\n') text += L"\r\n"; else text.push_back(c); }
+    return text;
+}
+bool CopyToClipboard(HWND owner, const std::wstring& text) {
+    bool opened = false;
+    for (int i = 0; i < 10 && !(opened = OpenClipboard(owner) != FALSE); ++i) Sleep(30);  // another app may hold it briefly
+    if (!opened) return false;
+    bool ok = false;
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    if (EmptyClipboard()) {
+        if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            if (void* p = GlobalLock(mem)) {
+                memcpy(p, text.c_str(), bytes); GlobalUnlock(mem);
+                ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+            }
+            if (!ok) GlobalFree(mem);  // on success the clipboard owns it
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+constexpr int kGuideCopy = 101, kGuideOpen = 102, kGuideClose = 103;
+const wchar_t* const kRelayGuideSteps =
+    L"1. 登录 Cloudflare 控制台 → Workers & Pages → 创建 Worker（名字随意）→ 部署。\n"
+    L"2. 点「编辑代码」，把本代码（下面「复制 Worker 代码」）粘贴进去全部替换，再点部署。\n"
+    L"3. Worker 的「设置 → 域和路由」→ 添加自定义域，例如 relay.你的域名（域名需托管在 Cloudflare；*.workers.dev 国内常连不上）。\n"
+    L"4. 把这个域名填到「中转域名」并保存。\n"
+    L"5. 状态显示「经中转」且账号在线，就成功了。\n\n"
+    L"注意：Worker 不记日志，别开日志（实时日志 / Logpush）查看请求头——API 那段含设备令牌。";
+struct RelayGuideState { std::wstring code; };
+HRESULT CALLBACK RelayGuideProc(HWND hwnd, UINT note, WPARAM wp, LPARAM, LONG_PTR data) {
+    if (note != TDN_BUTTON_CLICKED) return S_OK;
+    RelayGuideState* st = reinterpret_cast<RelayGuideState*>(data);
+    const int id = static_cast<int>(wp);
+    auto footer = [hwnd](const std::wstring& t) { SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT, TDE_FOOTER, reinterpret_cast<LPARAM>(t.c_str())); };
+    if (id == kGuideCopy) {
+        if (st->code.empty()) { footer(L"程序里没有 Worker 代码（构建时缺 relay-worker/worker.js）。"); MessageBeep(MB_ICONWARNING); }
+        else if (CopyToClipboard(hwnd, st->code)) footer(L"已复制 Worker 代码（" + std::to_wstring(st->code.size()) + L" 字符），到 Cloudflare 编辑器里全选后粘贴替换。");
+        else { footer(L"复制失败：剪贴板被别的程序占用，请再点一次。"); MessageBeep(MB_ICONWARNING); }
+        return S_FALSE;  // keep the guide open
+    }
+    if (id == kGuideOpen) {
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", kCloudflareDash, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            footer(std::wstring(L"打不开浏览器，请手动打开 ") + kCloudflareDash);
+        else footer(L"已在浏览器打开 Cloudflare 控制台。");
+        return S_FALSE;
+    }
+    return S_OK;  // 关闭 / Esc
+}
+void ShowRelayGuide(HWND owner) {
+    RelayGuideState st; st.code = RelayWorkerSource();
+    static auto taskDialog = LoadProc<TaskDialogIndirectFn>(L"comctl32.dll", "TaskDialogIndirect");
+    if (!taskDialog) {  // no Common Controls 6: the steps in a message box, OK copies the code
+        const std::wstring text = std::wstring(kRelayGuideSteps) + L"\n\n按「确定」复制 Worker 代码到剪贴板。控制台：" + kCloudflareDash;
+        if (MessageBoxW(owner, text.c_str(), L"部署说明与代码", MB_OKCANCEL | MB_ICONINFORMATION) == IDOK)
+            SetNotice(!st.code.empty() && CopyToClipboard(owner, st.code) ? L"已复制 Worker 代码。" : L"没能复制 Worker 代码。", NOTICE_INFO);
+        return;
+    }
+    const TASKDIALOG_BUTTON buttons[] = {{kGuideCopy, L"复制 Worker 代码"}, {kGuideOpen, L"打开 Cloudflare"}, {kGuideClose, L"关闭"}};
+    const std::wstring footer = st.code.empty() ? L"程序里没有 Worker 代码（构建时缺 relay-worker/worker.js）。"
+                                                : L"代码来自 relay-worker/worker.js，" + std::to_wstring(st.code.size()) + L" 字符。";
+    TASKDIALOGCONFIG cfg{};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = owner;
+    cfg.hInstance = g_instance;
+    cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT;
+    cfg.pszWindowTitle = L"部署说明与代码";
+    cfg.pszMainInstruction = L"部署自己的中转（Cloudflare Worker）";
+    cfg.pszContent = kRelayGuideSteps;
+    cfg.cButtons = static_cast<UINT>(sizeof(buttons) / sizeof(buttons[0]));
+    cfg.pButtons = buttons;
+    cfg.nDefaultButton = kGuideCopy;
+    cfg.pszFooter = footer.c_str();
+    cfg.pfCallback = RelayGuideProc;
+    cfg.lpCallbackData = reinterpret_cast<LONG_PTR>(&st);
+    int pressed = 0;
+    taskDialog(&cfg, &pressed, nullptr, nullptr);
+}
+
 // --- Proxy ----------------------------------------------------------------------------------
 void EditProxy() {
     const std::wstring path = g_appDir + L"\\proxy.txt";
@@ -2371,8 +2491,10 @@ void EditProxy() {
     restart.label = g_state.running ? L"保存后在后台重启守护进程，让代理立即生效" : L"保存后在后台启动守护进程";
     Field relay; relay.kind = FIELD_TEXT; relay.label = L"中转域名（可选，自备）"; relay.value = relaySaved; relay.hint = L"relay.example.com（留空走官方）"; relay.tab = 1;
     Field relayNote; relayNote.kind = FIELD_NOTE; relayNote.tab = 1;
-    relayNote.label = L"填你自己部署的中转域名，只写域名（可带 :端口）。留空直连官方。中转只转发 Noise 加密数据，配对仍按官方地址校验；设了代理时经代理连中转。";
-    ds.fields = {box, note, relay, relayNote};
+    relayNote.label = L"填你自己部署的中转域名，只写域名（可带 :端口），留空直连官方。中转转发 API 和 Noise（Noise 端到端加密）；配对仍按官方地址校验；设了代理时经代理连中转。";
+    Field relayGuide; relayGuide.kind = FIELD_BUTTON; relayGuide.label = L"部署说明与代码"; relayGuide.tab = 1;
+    relayGuide.onClick = [](DialogState& d) { ShowRelayGuide(d.hwnd); };
+    ds.fields = {box, note, relay, relayNote, relayGuide};
     ds.tabFilled = [](DialogState& d, int tab) -> bool {
         const Field& f = d.fields[tab == 0 ? 0 : 2];
         const std::wstring text = f.hwnd ? WindowText(f.hwnd) : f.value;
@@ -2416,7 +2538,7 @@ void EditProxy() {
         return L"";
     };
     if (!RunDialog(ds)) return;
-    const bool apply = ds.fields.size() > 4 && ds.fields[4].checked;
+    const bool apply = ds.fields.size() > 5 && ds.fields[5].checked;
     SetNotice(apply ? L"代理和中转已保存，正在应用。" : L"代理和中转已保存，下次启动守护进程时生效。", NOTICE_SUCCESS);
     LayoutContent();
     if (apply) RestartDaemon();

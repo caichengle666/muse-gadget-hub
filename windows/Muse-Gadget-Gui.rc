@@ -5,6 +5,10 @@
 1 ICON "muse-gadget.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "Muse-Gadget-Gui.manifest"
 
+// The relay Worker source for 部署说明与代码 (kRelayWorkerResource in the .cpp). Path is relative
+// to this file (rc.exe, llvm-rc) and found via -I windows by GNU windres run from the repo root.
+101 RCDATA "../relay-worker/worker.js"
+
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION 0,2,8,0
 PRODUCTVERSION 0,2,8,0

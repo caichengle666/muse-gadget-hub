@@ -41,6 +41,8 @@ class MainActivity : Activity() {
         private const val NOTIFICATION_REQUEST = 2
         private const val STORAGE_REQUEST = 3
         private const val STATE_EXPORT_KIND = "export_kind"
+        private const val RELAY_WORKER_ASSET = "relay-worker/worker.js"
+        private const val CLOUDFLARE_DASH = "https://dash.cloudflare.com/"
         private const val STATE_EXPORT_ACCOUNT = "export_account"
         private const val STATE_PAIRING = "pairing"
         private const val STATE_PAIR_TEXT = "pair_text"
@@ -205,8 +207,9 @@ class MainActivity : Activity() {
         relay = ui.field("relay.example.com（留空走官方）")
         relay.setText(Prefs.relay(this))
         ui.add(relayPane, relay, 8)
-        ui.add(relayPane, ui.text("填你自己部署的中转域名，只写域名（可带 :端口），不要 https:// 和路径。" +
-            "留空直连官方。中转只转发加密数据，配对仍按官方地址校验。", 11f, Palette.HINT), 6)
+        ui.add(relayPane, ui.text("填你自己部署的中转域名，只写域名（可带 :端口），留空直连官方。" +
+            "中转转发 API 和 Noise（Noise 端到端加密）；配对仍按官方地址校验；设了代理时经代理连中转。", 11f, Palette.HINT), 6)
+        ui.add(relayPane, ui.secondary("部署说明与代码") { showRelayGuide() }, 10)
         ui.add(net, relayPane, 14)
         val netWatch = object : android.text.TextWatcher {
             override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -1495,13 +1498,83 @@ class MainActivity : Activity() {
     }
 
     /** A link in the browser; devices without one (TV boxes) get the address to type elsewhere. */
-    private fun openUrl(url: String) {
+    private fun openUrl(url: String, extra: String = "\n\n本机请选文件：${ApkUpdate.assetName()}") {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: Exception) {      // ActivityNotFoundException: no browser
             AlertDialog.Builder(this).setTitle("没有可用的浏览器")
-                .setMessage("请在电脑或手机上打开：\n$url\n\n本机请选文件：${ApkUpdate.assetName()}")
+                .setMessage("请在电脑或手机上打开：\n$url$extra")
                 .setPositiveButton("好", null).show()
+        }
+    }
+
+    /** The relay Worker's code, from assets/relay-worker/worker.js (repo relay-worker/worker.js). */
+    @Volatile private var relayWorkerCode: String? = null
+
+    /** 部署说明与代码: deploy steps for the user's own Cloudflare Worker relay, its code to copy or
+     *  save as a file (TV boxes have no easy clipboard sharing) and a link to the dashboard.
+     *  The asset is read on the background thread. */
+    private fun showRelayGuide() {
+        background.post {
+            val code = relayWorkerCode ?: try {
+                assets.open(RELAY_WORKER_ASSET).use { String(it.readBytes(), Charsets.UTF_8) }.also { relayWorkerCode = it }
+            } catch (e: Exception) { null }
+            main.post { if (!isFinishing && !isDestroyed) relayGuideDialog(code) }
+        }
+    }
+
+    private fun relayGuideDialog(code: String?) {
+        val body = ui.column(ui.dp(20)).apply { background = ui.round(Palette.CARD, 0) }
+        body.addView(ui.text("1. Cloudflare 控制台 → Workers & Pages → 创建 Worker（名字随意）→ 部署。\n" +
+            "2. 点「编辑代码」，粘贴本代码全部替换后部署。\n" +
+            "3. Worker 的「设置 → 域和路由」→ 添加自定义域，例如 relay.你的域名（域名需托管在 Cloudflare；workers.dev 国内常连不上）。\n" +
+            "4. 把这个域名填到上面的「中转域名」并保存。\n" +
+            "5. 状态显示「经中转」且账号在线，就成功了。", 14f, Palette.TEXT))
+        ui.add(body, ui.text("Worker 不记日志，别开日志查看请求头（API 段含设备令牌）。", 12f, Palette.WARN), 10)
+        if (code == null) ui.add(body, ui.text("安装包里没有 Worker 代码（构建缺 relay-worker/worker.js）。", 12f, Palette.HINT), 10)
+        val copy = ui.secondary("复制 Worker 代码") {
+            if (code == null) { toast("没有 Worker 代码"); return@secondary }
+            try {
+                (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("worker.js", code))
+                toast("已复制 Worker 代码")
+            } catch (e: Exception) { toast("复制失败：${e.message}") }
+        }
+        val save = ui.secondary("保存为文件") { if (code == null) toast("没有 Worker 代码") else saveRelayWorker(code) }
+        val open = ui.secondary("打开 Cloudflare") { openUrl(CLOUDFLARE_DASH, "") }
+        for ((v, gap) in listOf(copy to 16, save to 8, open to 8)) {
+            v.isEnabled = code != null || v === open
+            ui.add(body, v, gap)
+        }
+        val scrollBody = ScrollView(this).apply { addView(body) }
+        AlertDialog.Builder(this).setTitle("部署自己的中转（Cloudflare Worker）")
+            .setView(scrollBody)
+            .setNegativeButton("关闭", null)
+            .show()
+        (if (code != null) copy else open).requestFocus()   // D-pad starts on the first action
+    }
+
+    /** Same places as the log export: Download when writable (adb / file managers reach it), else our own folder. */
+    private fun saveRelayWorker(code: String) {
+        background.post {
+            val shared = try {
+                File(android.os.Environment.getExternalStorageDirectory(), "Download").takeIf { it.isDirectory && it.canWrite() }
+            } catch (e: Exception) { null }
+            var saved: File? = null
+            var error = "本机没有可写的存储"
+            for (dir in listOfNotNull(shared, getExternalFilesDir("export"))) {
+                try { val f = File(dir, "worker.js"); f.writeText(code, Charsets.UTF_8); saved = f; break }
+                catch (e: Exception) { error = e.message ?: "写入失败" }
+            }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                val f = saved
+                if (f == null) toast("保存失败：$error")
+                else AlertDialog.Builder(this).setTitle("已保存 worker.js")
+                    .setMessage("${f.absolutePath}\n\n用 adb 取出：\nadb pull ${f.absolutePath}\n\n" +
+                        "然后在电脑上打开 Cloudflare 控制台粘贴。")
+                    .setPositiveButton("好", null).show()
+            }
         }
     }
 

@@ -46,5 +46,8 @@ def test_after_update_instance_waits_for_mutex_and_startup_handover():
 
 
 def test_version_bumped():
-    assert '__version__ = "0.2.14rc4"' in (ROOT / "musegadget/__init__.py").read_text(encoding="utf-8")
-    assert 'version = "0.2.14rc4"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    # At least the version that shipped this feature; both files agree (later bumps keep passing).
+    import re
+    pkg = re.search(r'__version__ = "([^"]+)"', (ROOT / "musegadget/__init__.py").read_text(encoding="utf-8")).group(1)
+    assert f'version = "{pkg}"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert pkg != "0.2.14rc3" and not pkg.startswith(("0.2.13", "0.2.14rc1", "0.2.14rc2"))

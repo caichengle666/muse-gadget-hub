@@ -70,6 +70,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // The relay Worker's code (部署说明与代码), copied in by syncRelayWorker below.
+    sourceSets { getByName("main") { assets.srcDir(layout.buildDirectory.dir("relay-assets")) } }
 }
 
 // The daemon's Python: the same package the PC runs, copied in at build time.
@@ -81,6 +83,16 @@ val syncPython by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("python-src"))
 }
 tasks.named("preBuild") { dependsOn(syncPython) }
+
+// The relay Worker's source for 部署说明与代码: repo relay-worker/worker.js (the one copy, also
+// embedded in the Windows GUI) lands in the APK as assets/relay-worker/worker.js.
+val syncRelayWorker by tasks.registering(Sync::class) {
+    from(rootDir.resolve("../relay-worker")) { include("worker.js") }
+    into(layout.buildDirectory.dir("relay-assets/relay-worker"))
+}
+tasks.named("preBuild") { dependsOn(syncRelayWorker) }
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }
+    .configureEach { dependsOn(syncRelayWorker) }
 
 chaquopy {
     defaultConfig {
