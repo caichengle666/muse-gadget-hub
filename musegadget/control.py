@@ -21,6 +21,8 @@ import threading
 import time
 from collections import deque
 
+from musegadget import msglog
+
 log = logging.getLogger(__name__)
 
 HOLD_S = 60.0
@@ -70,6 +72,7 @@ def reset() -> None:
     with _lock:
         _connected.clear()
         _recent.clear()
+        msglog.clear()
         _notes.clear()
         _muse.clear()
         _shown_cache.clear()
@@ -249,7 +252,8 @@ def _snapshot() -> dict:
     return {
         "accounts": [{"name": n, "label": _shown(n), "muse_name": _muse.get(n, ""),
                       "note": _notes.get(n, ""), "connected": c, "primary": n == _primary,
-                      "recent_commands": list(_recent.get(n, ())) }
+                      "recent_commands": list(_recent.get(n, ())),
+                      "recent_message": msglog.latest_for(n)}
                      for n, c in _connected.items()],
         "control": {"holder": holder, "left_s": math.ceil(left)} if holder else None,
     }

@@ -241,7 +241,7 @@ def fire_once(**params):
 def test_offline_target_spends_no_slot_and_is_not_sent_to(monkeypatch, accounts):
     sent = []
     monkeypatch.setattr(triggers.notify, "send",
-                        lambda text, on_error=None, chat=None, account=None:
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None:
                         sent.append(account) or True)
     with control.acting_as("main"):
         trigger = triggers.build({"when": "window", "interval_ms": 20, "max_fires": 1,
@@ -256,7 +256,7 @@ def test_offline_target_spends_no_slot_and_is_not_sent_to(monkeypatch, accounts)
 
 def test_send_refused_refunds_the_slot(monkeypatch, accounts):
     monkeypatch.setattr(triggers.notify, "send",
-                        lambda text, on_error=None, chat=None, account=None: account != "dev1")
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None: account != "dev1")
     fire_once()
     assert not notify._pair_sent.get(("main", "dev1"))
 
@@ -264,7 +264,7 @@ def test_send_refused_refunds_the_slot(monkeypatch, accounts):
 def test_async_failure_refunds_only_the_slot(monkeypatch, accounts):
     errors = []
     monkeypatch.setattr(triggers.notify, "send",
-                        lambda text, on_error=None, chat=None, account=None:
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None:
                         errors.append(on_error) or True)
     notify._last_message[("main", "dev1")] = 123.0          # message.send's own gap
     trigger = fire_once()

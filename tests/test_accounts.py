@@ -161,7 +161,7 @@ def test_trigger_skips_steps_while_another_account_holds(monkeypatch):
     two_accounts()
     sent = []
     monkeypatch.setattr(triggers.notify, "send",
-                        lambda text, on_error=None, chat=None, account=None: sent.append(account) or True)
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None: sent.append(account) or True)
 
     class Once:
         rebases = False

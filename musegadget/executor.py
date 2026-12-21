@@ -127,7 +127,8 @@ WINDOWS_SPECS = {
         "description": ("Device status: hostname, Windows version, uptime, memory, disk, software version, "
                         "elevated (admin: can drive admin windows), session (console/rdp/other, state, "
                         "locked, note when GUI commands cannot work), dpi (scale, awareness), "
-                        "uia (top-level windows UI Automation sees), keep_awake."),
+                        "uia (top-level windows UI Automation sees), keep_awake, "
+                        "recent_messages (latest sends between accounts: who, when, ok; no text)."),
         "required": {},
         "optional": {},
     },
@@ -233,7 +234,7 @@ LINUX_SPECS = {
     "file.list": {**WINDOWS_SPECS["file.list"], "required": {
         "path": {"type": "string", "description": "Absolute directory path."}}},
     "device.health": {
-        "description": "Device status: hostname, OS, uptime, memory, disk, software version, user, root.",
+        "description": "Device status: hostname, OS, uptime, memory, disk, software version, user, root, recent_messages (sends between accounts; no text).",
         "required": {},
         "optional": {},
     },
@@ -265,7 +266,7 @@ ANDROID_SPECS = {
     },
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
     "device.health": {
-        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions.",
+        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text).",
         "required": {},
         "optional": {},
     },
@@ -764,6 +765,9 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     health.update(control.health())
     for account in health.get("accounts") or ():
         account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox
+    from musegadget import msglog
+    # message.send / notify_account between accounts here: who, whom, when, ok (never the text)
+    health["recent_messages"] = msglog.recent(msglog.HEALTH_COUNT)
     return health
 
 

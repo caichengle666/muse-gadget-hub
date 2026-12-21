@@ -28,7 +28,7 @@ def accounts(monkeypatch, tmp_path):
 def capture(monkeypatch, ok=True):
     sent = []
     monkeypatch.setattr(triggers.notify, "send",
-                        lambda text, on_error=None, chat=None, account=None:
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None:
                         sent.append((account, chat, text)) or ok)
     monkeypatch.setattr(triggers.notify, "send_wait",
                         lambda text, chat, account:

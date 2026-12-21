@@ -19,7 +19,7 @@ import os
 import threading
 import time
 
-from musegadget import control
+from musegadget import control, msglog
 
 log = logging.getLogger(__name__)
 
@@ -184,6 +184,18 @@ def refund_pair(source: str | None, target: str, slot: float | None = None) -> N
                 return
 
 
+def log_message(source: str | None, target: str | None, ok: bool, error: str = "",
+                via: str = "message.send", body: str | None = None) -> None:
+    """Note one cross-account delivery (never its text) in the recent-messages
+    ring (msglog) and show it on the account cards at once."""
+    try:
+        msglog.record(source, target, ok, error, from_label=control.label(source),
+                      to_label=control.label(target) if target else "", via=via, body=body)
+        control.publish()
+    except Exception:       # bookkeeping never breaks a delivery
+        log.debug("could not note a message", exc_info=True)
+
+
 def attach(loop: asyncio.AbstractEventLoop, session, account: str | None = None) -> None:
     with _lock:
         _targets[account] = (loop, session)
@@ -212,13 +224,14 @@ def compose(text: str, detail: dict | None = None) -> str:
 
 
 def send(message: str, on_error=None, chat: str | None = None,
-         account: str | None = None) -> bool:
+         account: str | None = None, on_ok=None) -> bool:
     """Queue ``message`` to Muse; False when no session is attached.
 
     ``chat`` is a Muse chat session id (a side chat); None is the main chat.
     ``account`` names whose Muse gets it (see the module docstring).
 
-    ``on_error(text)`` is called (on the session's loop) if posting fails.
+    ``on_error(text)`` is called (on the session's loop) if posting fails,
+    ``on_ok()`` when Muse took it.
     """
     target = _target_for(account if account is not None else control.current())
     if target is None:
@@ -228,13 +241,13 @@ def send(message: str, on_error=None, chat: str | None = None,
         return False            # connected, not yet registered with Muse
 
     try:
-        asyncio.run_coroutine_threadsafe(_post(session, message, chat, on_error), loop)
+        asyncio.run_coroutine_threadsafe(_post(session, message, chat, on_error, on_ok), loop)
     except RuntimeError:            # the loop has closed
         return False
     return True
 
 
-async def _post(session, message: str, chat: str | None, on_error=None) -> str:
+async def _post(session, message: str, chat: str | None, on_error=None, on_ok=None) -> str:
     """Post on ``session``; the error text, empty when Muse took it."""
     try:
         reply = await asyncio.wait_for(session.send_chat(message, chat), SEND_TIMEOUT_S)
@@ -242,6 +255,11 @@ async def _post(session, message: str, chat: str | None, on_error=None) -> str:
         error = f"notify failed: {type(exc).__name__}: {exc}"
     else:
         if not isinstance(reply, dict) or reply.get("ok", True):
+            if on_ok is not None:
+                try:
+                    on_ok()
+                except Exception:
+                    log.debug("on_ok failed", exc_info=True)
             return ""
         error = f"notify failed: Muse answered HTTP {reply.get('status')}"
     log.warning("%s", error)

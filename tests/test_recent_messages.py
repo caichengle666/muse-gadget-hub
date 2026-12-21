@@ -1,0 +1,255 @@
+"""Recent messages between accounts (msglog): memory only, never the text."""
+
+import asyncio
+import json
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from musegadget import control, executor, msglog, notify, triggers
+from musegadget.triggers import TriggerError
+
+from tests.test_triggers import FakeRunner, Script
+
+SECRET = "这是正文 secret-body-42"
+ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
+
+
+@pytest.fixture(autouse=True)
+def accounts(monkeypatch, tmp_path):
+    monkeypatch.setenv("MUSEGADGET_STATE_DIR", str(tmp_path))
+    monkeypatch.delenv("MUSEGADGET_NOTIFY_BLOCK", raising=False)
+    control.reset()
+    control.register("main", primary=True, muse_name="龙王")
+    control.register("dev1", muse_name="小马哥")
+    control.set_connected("main", True)
+    control.set_connected("dev1", True)
+    notify._pair_sent.clear()
+    notify._last_message.clear()
+    yield
+    control.reset()
+    notify._pair_sent.clear()
+    notify._last_message.clear()
+
+
+def no_body_anywhere():
+    blob = json.dumps(msglog.recent(), ensure_ascii=False) + json.dumps(control.status(), ensure_ascii=False)
+    assert SECRET not in blob and "secret-body" not in blob
+
+
+def send(text=SECRET, to="dev1", **extra):
+    with control.acting_as("main"):
+        return triggers.send_message({"to_account": to, "text": text, **extra})
+
+
+# --- the ring itself ---------------------------------------------------------
+
+def test_ring_keeps_only_the_newest_cap_entries():
+    for i in range(msglog.CAP + 25):
+        msglog.record("main", f"t{i}", True)
+    entries = msglog.recent()
+    assert len(entries) == msglog.CAP
+    assert entries[0]["to_account"] == f"t{msglog.CAP + 24}"         # newest first
+    assert entries[-1]["to_account"] == "t25"
+    assert len(msglog.recent(msglog.HEALTH_COUNT)) == 10
+
+
+def test_entry_fields_and_local_time_with_offset():
+    entry = msglog.record("main", "dev1", False, "boom", from_label="龙王", to_label="小马哥")
+    assert set(entry) == {"from_account", "from_label", "to_account", "to_label", "time",
+                          "ok", "via", "error"}
+    assert ISO.match(entry["time"]) and entry["ok"] is False and entry["error"] == "boom"
+    ok = msglog.record("main", "dev1", True, "ignored")
+    assert "error" not in ok
+
+
+def test_body_is_blanked_out_of_an_error():
+    entry = msglog.record("main", "dev1", False, f"Muse said: {SECRET} rejected", body=SECRET)
+    assert SECRET not in entry["error"] and "rejected" in entry["error"]
+
+
+def test_concurrent_records_lose_nothing_and_never_pass_the_cap():
+    msglog.clear()
+    barrier = threading.Barrier(8)
+    errors = []
+
+    def worker(n):
+        try:
+            barrier.wait()
+            for i in range(200):
+                msglog.record(f"a{n}", "b", i % 2 == 0, "x")
+                msglog.recent(5)
+                msglog.latest_for(f"a{n}")
+        except Exception as exc:        # pragma: no cover - the failure itself
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert not errors and len(msglog.recent()) == msglog.CAP
+
+
+def test_reset_clears_and_a_new_process_starts_empty():
+    msglog.record("main", "dev1", True)
+    control.reset()
+    assert msglog.recent() == []
+    root = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, "-c",
+                          "from musegadget import msglog; print(len(msglog.recent()))"],
+                         cwd=root, capture_output=True, text=True, timeout=60)
+    assert out.stdout.strip() == "0"
+
+
+def test_nothing_is_written_to_disk(monkeypatch, tmp_path):
+    monkeypatch.setattr(triggers.notify, "send_wait", lambda text, chat, account: "")
+    send()
+    assert not any(tmp_path.rglob("*"))        # the state dir stays empty
+
+
+# --- message.send --------------------------------------------------------------
+
+def test_message_send_success_is_recorded_without_the_text(monkeypatch):
+    seen = []
+    monkeypatch.setattr(triggers.notify, "send_wait",
+                        lambda text, chat, account: seen.append(text) or "")
+    send()
+    assert SECRET in seen[0]                    # it was really sent...
+    entry = msglog.recent()[0]                  # ...and only who/whom/when/ok kept
+    assert entry["from_account"] == "main" and entry["from_label"] == "龙王"
+    assert entry["to_account"] == "dev1" and entry["to_label"] == "小马哥"
+    assert entry["ok"] is True and entry["via"] == "message.send"
+    no_body_anywhere()
+
+
+def test_message_send_delivery_failure_is_recorded(monkeypatch):
+    monkeypatch.setattr(triggers.notify, "send_wait",
+                        lambda text, chat, account: "notify failed: Muse answered HTTP 403")
+    with pytest.raises(TriggerError):
+        send()
+    entry = msglog.recent()[0]
+    assert entry["ok"] is False and "HTTP 403" in entry["error"]
+    no_body_anywhere()
+
+
+def test_offline_unknown_blocked_and_rate_limited_are_recorded(monkeypatch):
+    monkeypatch.setattr(triggers.notify, "send_wait", lambda text, chat, account: "")
+    send()                                      # ok, then too soon
+    with pytest.raises(TriggerError, match="too soon"):
+        send()
+    assert msglog.recent()[0]["ok"] is False and "too soon" in msglog.recent()[0]["error"]
+    control.set_connected("dev1", False)
+    with pytest.raises(TriggerError, match="not connected"):
+        send()
+    assert msglog.recent()[0]["to_account"] == "dev1" and not msglog.recent()[0]["ok"]
+    with pytest.raises(TriggerError, match="no account"):
+        send(to="nobody")
+    assert msglog.recent()[0]["to_account"] == "nobody"
+    control.set_connected("dev1", True)
+    monkeypatch.setenv("MUSEGADGET_NOTIFY_BLOCK", "dev1")
+    with pytest.raises(TriggerError, match="takes no messages"):
+        send()
+    assert "takes no messages" in msglog.recent()[0]["error"]
+    no_body_anywhere()
+
+
+def test_bad_text_and_self_are_not_messages():
+    with pytest.raises(TriggerError):
+        send(text="")
+    with pytest.raises(TriggerError):
+        send(to="main")
+    assert msglog.recent() == []
+
+
+# --- notify_account ----------------------------------------------------------------
+
+def fire(monkeypatch, **params):
+    params = {"when": "window", "interval_ms": 20, "duration_ms": 2000, "max_fires": 1,
+              "steps": [{"do": "click"}], "notify": SECRET, "notify_account": "dev1", **params}
+    with control.acting_as("main"):
+        trigger = triggers.build(params, condition=Script([True]))
+    trigger.runner = FakeRunner()
+    trigger.start()
+    trigger.thread.join(5)
+    return trigger
+
+
+def test_notify_account_delivered_and_failed_async(monkeypatch):
+    calls = []
+    monkeypatch.setattr(triggers.notify, "send",
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None:
+                        calls.append((on_ok, on_error)) or True)
+    fire(monkeypatch)
+    assert msglog.recent() == []                # queued: nothing known yet
+    on_ok, on_error = calls[0]
+    on_ok()
+    entry = msglog.recent()[0]
+    assert entry["ok"] and entry["via"] == "notify_account" and entry["to_account"] == "dev1"
+    on_error("notify failed: TimeoutError: ")
+    assert msglog.recent()[0]["ok"] is False and "TimeoutError" in msglog.recent()[0]["error"]
+    no_body_anywhere()
+
+
+def test_notify_account_offline_target_is_recorded(monkeypatch):
+    monkeypatch.setattr(triggers.notify, "send",
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None: True)
+    with control.acting_as("main"):
+        trigger = triggers.build({"when": "window", "interval_ms": 20, "max_fires": 1,
+                                  "steps": [{"do": "click"}], "notify": SECRET,
+                                  "notify_account": "dev1"}, condition=Script([True]))
+    trigger.runner = FakeRunner()
+    control.set_connected("dev1", False)
+    trigger.start()
+    trigger.thread.join(5)
+    entry = msglog.recent()[0]
+    assert not entry["ok"] and "is not connected" in entry["error"]
+    no_body_anywhere()
+
+
+def test_notify_account_hourly_cap_is_recorded(monkeypatch):
+    monkeypatch.setenv("MUSEGADGET_NOTIFY_HOURLY", "1")
+    notify.pair_slot("main", "dev1")            # the one slot is gone
+    monkeypatch.setattr(triggers.notify, "send",
+                        lambda text, on_error=None, chat=None, account=None, on_ok=None: True)
+    fire(monkeypatch)
+    assert "hourly cap" in msglog.recent()[0]["error"]
+
+
+def test_real_post_calls_on_ok(monkeypatch):
+    class Session:
+        registered_at = 1
+
+        async def send_chat(self, message, chat):
+            return {"ok": True}
+
+    done = []
+    assert asyncio.run(notify._post(Session(), "m", None, None, lambda: done.append(1))) == ""
+    assert done == [1]
+
+
+# --- where it shows -------------------------------------------------------------------
+
+def test_account_cards_get_their_latest_message(monkeypatch):
+    msglog.record("main", "dev1", True, from_label="龙王", to_label="小马哥")
+    msglog.record("dev1", "main", False, "x", from_label="小马哥", to_label="龙王")
+    accounts = {a["name"]: a for a in control.status()["accounts"]}
+    main, dev1 = accounts["main"]["recent_message"], accounts["dev1"]["recent_message"]
+    assert main["direction"] == "received" and main["ok"] is False and "error" not in main
+    assert dev1["direction"] == "sent" and dev1["to_label"] == "龙王"
+    msglog.clear()
+    assert control.status()["accounts"][0]["recent_message"] is None
+
+
+def test_device_health_has_recent_messages():
+    for i in range(15):
+        msglog.record("main", "dev1", i % 2 == 0, "e")
+    health = executor.device_health(windows=False)
+    assert len(health["recent_messages"]) == msglog.HEALTH_COUNT
+    assert all("time" in e and "ok" in e for e in health["recent_messages"])
+    msglog.clear()
+    assert executor.device_health(windows=False)["recent_messages"] == []

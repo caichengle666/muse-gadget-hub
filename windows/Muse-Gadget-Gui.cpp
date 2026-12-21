@@ -274,6 +274,10 @@ struct Account {
     bool lastOk = false;
     int durationMs = 0;
     std::wstring lastError;   // why the last command failed (start of the daemon's error)
+    // The latest message this account sent to or got from another account (control-status.json
+    // recent_message: who, whom, when, ok; never the text). msgTime empty: none since the daemon started.
+    std::wstring msgFrom, msgTo, msgTime;
+    bool msgOk = false;
     std::wstring Outcome() const {  // 成功 · 12 ms / 失败 · 0 ms · reason
         return std::wstring(lastOk ? L"成功" : L"失败") + L"  ·  " + std::to_wstring(durationMs) + L" ms"
             + (!lastOk && !lastError.empty() ? L"  ·  " + lastError : L"");
@@ -567,6 +571,15 @@ AppState ReadState(TaskCache& cache) {
                 const Json& last = recent->array.front(); a.command = JsonString(last.get(L"command")); a.lastOk = JsonBool(last.get(L"ok"));
                 a.durationMs = static_cast<int>(JsonNumber(last.get(L"duration_ms")));
                 a.lastError = JsonString(last.get(L"error"));
+            }
+            const Json* message = item.get(L"recent_message");
+            if (state.snapshotFresh && message && message->kind == Json::Object) {  // a stopped daemon's is gone
+                a.msgFrom = JsonString(message->get(L"from_label"), JsonString(message->get(L"from_account")));
+                a.msgTo = JsonString(message->get(L"to_label"), JsonString(message->get(L"to_account")));
+                a.msgOk = JsonBool(message->get(L"ok"));
+                // 2026-12-21T17:30:05+08:00 -> 12-21 17:30 (already local time)
+                const std::wstring when = JsonString(message->get(L"time"));
+                a.msgTime = when.size() >= 16 ? when.substr(5, 5) + L" " + when.substr(11, 5) : (when.empty() ? L"—" : when);
             }
             state.accounts.push_back(std::move(a));
         }
@@ -1113,7 +1126,7 @@ int BuildAccounts(HDC dc, int width) {
         TextL(dc, L"acc.emptyHint", L"", L"配对完成后会自动在后台启动守护进程。", Rc(x + 24, y + 128, w - 48, 22), C_ACCENT, 13, true);
         y += h + 16;
     } else {
-        const int cols = w >= 720 ? 2 : 1, gap = 16, cardW = (w - gap * (cols - 1)) / cols, cardH = 150;
+        const int cols = w >= 720 ? 2 : 1, gap = 16, cardW = (w - gap * (cols - 1)) / cols, cardH = 172;
         for (size_t i = 0; i < count; ++i) {
             const Account& a = g_state.accounts[i];
             const int cx = x + static_cast<int>(i % cols) * (cardW + gap), cy = y + static_cast<int>(i / cols) * (cardH + gap);
@@ -1135,8 +1148,13 @@ int BuildAccounts(HDC dc, int width) {
                 : (a.lastOk ? L"执行成功" : L"执行失败") + std::wstring(L" · ") + std::to_wstring(a.durationMs) + L" ms"
                   + (!a.lastOk && !a.lastError.empty() ? L" · " + a.lastError : L"");
             Text(dc, result, Rc(cx + 100, cy + 118, cardW - 122, 18), a.command.empty() ? C_HINT : (a.lastOk ? C_GREEN : C_RED), 12);
+            Text(dc, L"最近消息", Rc(cx + 22, cy + 142, 80, 20), C_HINT, 12);
+            const std::wstring message = a.msgTime.empty() ? L"暂无（发出或收到跨账号消息后显示）"
+                : a.msgFrom + L" → " + a.msgTo + L" · " + a.msgTime + L" · " + (a.msgOk ? L"成功" : L"失败");
+            Text(dc, message, Rc(cx + 100, cy + 142, cardW - 122, 20), a.msgTime.empty() ? C_HINT : (a.msgOk ? C_GREEN : C_RED), 12);
             PlaceLabel(dc, L"acc.card" + std::to_wstring(i), Rc(cx + 16, cy + 14, cardW - 32, cardH - 28),
-                       L"账号 " + a.Shown() + (a.note.empty() ? L"" : L"，备注 " + a.note) + L"，" + state + L"，" + role + L"，最近命令 " + (a.command.empty() ? L"暂无" : a.command + L"，" + result));
+                       L"账号 " + a.Shown() + (a.note.empty() ? L"" : L"，备注 " + a.note) + L"，" + state + L"，" + role + L"，最近命令 " + (a.command.empty() ? L"暂无" : a.command + L"，" + result)
+                       + L"，最近消息 " + (a.msgTime.empty() ? L"暂无" : a.msgFrom + L" 发给 " + a.msgTo + L"，" + a.msgTime + L"，" + (a.msgOk ? L"成功" : L"失败")));
         }
         // A dedicated tile for adding another account, right after the existing ones.
         if (g_state.HasMain()) {

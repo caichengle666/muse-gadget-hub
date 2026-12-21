@@ -1064,17 +1064,23 @@ class Trigger:
             if slot is None:
                 self.notify_held += 1
                 self.error = f"notify: hourly cap to account {target} reached"
+                notify.log_message(self.account, target, False, self.error, via="notify_account")
                 return False
         if self.notify_held:
             detail["fires_not_sent"] = self.notify_held
         on_error = self._notify_failed
+        extra = {}
         if target:
             def on_error(text, slot=slot):
                 notify.refund_pair(self.account, target, slot)
+                notify.log_message(self.account, target, False, text, via="notify_account")
                 self._notify_failed(text)
+
+            extra["on_ok"] = lambda: notify.log_message(self.account, target, True,
+                                                        via="notify_account")
         chat = self.notify_chat or (notify.inbox(target) if target else None)
         sent = notify.send(notify.compose(self.notify_text, detail), on_error,
-                           chat, target or self.account)
+                           chat, target or self.account, **extra)
         if sent:
             self.last_notify, self.notify_held = now, 0
             self.notified += 1
@@ -1096,6 +1102,7 @@ class Trigger:
         """Another account could not be reached: note it and tell the creator once."""
         self.notify_held += 1
         self.error = error
+        notify.log_message(getattr(self, "account", None), getattr(self, "notify_account", None), False, error, via="notify_account")
         if not self.target_down:
             self.target_down = True
             notify.send(notify.compose(self.notify_text, {
@@ -1107,6 +1114,7 @@ class Trigger:
     def _target_gone(self, target: str) -> bool:
         """The account it notifies was deleted: end now (a kept one is forgotten) and say so."""
         error = f"notify: account {target} was deleted from this device; trigger ended"
+        notify.log_message(getattr(self, "account", None), target, False, error, via="notify_account")
         self._end("failed", "account_gone", error)
         if self.kept:
             kept.forget(self.id)
@@ -1506,17 +1514,30 @@ def send_message(params: dict) -> dict:
     if chat is not None and (not isinstance(chat, str) or not chat.strip()):
         raise TriggerError("chat must be a chat session id")
     source = control.current()
+    asked = params.get("to_account")
+
+    def refused(error: str, to=None) -> TriggerError:
+        # A named target that could not be sent to is still a failed message (recent_messages).
+        if to is None and isinstance(asked, str) and asked.strip():
+            try:
+                to = notify.find_account(asked)
+            except notify.AccountError:
+                to = asked.strip()
+        if to is not None:
+            notify.log_message(source, to, False, error, body=text)
+        return TriggerError(error)
+
     try:
-        target = notify.resolve_account(params.get("to_account"), source)
+        target = notify.resolve_account(asked, source)
     except notify.AccountError as exc:
-        raise TriggerError(str(exc).replace("notify_account", "to_account")) from None
+        raise refused(str(exc).replace("notify_account", "to_account")) from None
     if target == source:
         raise TriggerError("to_account is this account itself; name another one")
     if len(text) > MAX_MESSAGE_CHARS:
-        raise TriggerError(f"text is {len(text)} characters; at most {MAX_MESSAGE_CHARS}")
+        raise refused(f"text is {len(text)} characters; at most {MAX_MESSAGE_CHARS}", target)
     wait = notify.message_room(source, target)
     if wait:
-        raise TriggerError(wait)
+        raise refused(wait, target)
     detail = {"from_account": source, "from": control.label(source), "device": _device_name(),
               "reply_with": f"message.send to_account={source}"}
     if chat:
@@ -1527,7 +1548,8 @@ def send_message(params: dict) -> dict:
     error = notify.send_wait(notify.compose(text, detail), chat, target)
     if error:
         notify.unsent(source, target)
-        raise TriggerError(f"account {target} ({control.label(target)}): {error}")
+        raise refused(f"account {target} ({control.label(target)}): {error}", target)
+    notify.log_message(source, target, True)
     return {"sent": True, "to_account": target, "to": control.label(target),
             "chat": chat or "main", "chat_from": chat_from}
 

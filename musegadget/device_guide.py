@@ -43,7 +43,7 @@ Route priority: commands (`system.run`, `file.*`) > accessibility
 - `app.start` opens a program or file and returns the window in front: check its title before typing.
 - `screen.capture` dots are labelled with screen x,y: click those numbers as is; ticks are 1/4 step. E.g. grid_step=100, grid_cols=8, grid="lines"/"off", grid_label_format="{x}:{y}".
 - Start `browser.*` with `browser.start`. `attach=true` controls your Chrome/Edge via remote debugging (Chrome 144+); click Allow after each reconnect.
-- `device.health` reports current capabilities. `device.update` installs the latest release, restarts and rolls back if startup fails.
+- `device.health` reports current capabilities and `recent_messages` (no text). `device.update` installs the latest release, restarts and rolls back if startup fails.
 - Owner commands also exist; results include `duration_ms`.
 
 Limits: the owner's guard may refuse commands; interactive prompts need a person. Run long work in the background with output in a file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
@@ -63,7 +63,8 @@ a task done is up to you.
 - `code.run` runs Python in the daemon that can `call` any command,
   with loops and waits on the computer itself.
 - `device.health`: version, uptime, memory, disk, whether it runs as
-  root (it should); this guide's `capabilities` is the computer's state now.
+  root (it should), `recent_messages` between accounts (no text);
+  this guide's `capabilities` is the computer's state now.
 - `device.update` installs the newest GitHub release and restarts
   (offline ~30 s; rolls back if the new one fails).
 - Commands outside these families are the owner's own.
@@ -99,8 +100,8 @@ done is up to you.
   file and returns the window in front: check its title before typing.
 - `code.run` runs Python in the daemon that can `call` any command,
   with loops and waits on the computer itself.
-- `device.health`: version, uptime, memory, disk, root, and the X
-  display in use; this guide's `capabilities` is the computer's state now.
+- `device.health`: version, uptime, memory, disk, root, the X
+  display in use, `recent_messages`; this guide's `capabilities` is the computer's state now.
 - `device.update` installs the newest GitHub release and restarts
   (offline ~30 s; rolls back if the new one fails).
 - Commands outside these families are the owner's own.
@@ -137,7 +138,8 @@ MediaProjection session.
 - `system.run` is the app's own shell (no root); `file.*` reads,
   writes and lists files the app can reach; `code.run` runs Python in
   the app that can `call` any command, with loops and waits.
-- `device.health`: version, Android, battery, screen, permissions.
+- `device.health`: version, Android, battery, screen, permissions,
+  `recent_messages` between accounts (who, when, ok; no text).
 - Commands outside these families are the owner's own.
 - Results carry `duration_ms`.
 

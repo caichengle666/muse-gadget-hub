@@ -812,6 +812,18 @@ class MainActivity : Activity() {
             accountsView.addView(ui.text(recentText, 11f, Palette.ON_HEAD_SUB).apply {
                 setPadding(ui.dp(17), 0, 0, ui.dp(3))
             })
+            // The latest message this account sent to / got from another account (memory only, no text).
+            val message = runtime?.optJSONObject("recent_message")
+            val messageText = if (message == null) "最近消息：暂无" else {
+                val from = message.optString("from_label").ifEmpty { message.optString("from_account") }
+                val to = message.optString("to_label").ifEmpty { message.optString("to_account") }
+                val time = message.optString("time")   // 2026-12-21T17:30:05+08:00, local
+                val shownTime = if (time.length >= 16) time.substring(5, 10) + " " + time.substring(11, 16) else time
+                "最近消息：$from → $to · $shownTime · ${if (message.optBoolean("ok")) "成功" else "失败"}"
+            }
+            accountsView.addView(ui.text(messageText, 11f, Palette.ON_HEAD_SUB).apply {
+                setPadding(ui.dp(17), 0, 0, ui.dp(3))
+            })
         }
         showPerm("accessibility", accessibilityEnabled && accessibilityConnected, true, when {
             !accessibilityEnabled -> "去开启"
