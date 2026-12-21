@@ -50,4 +50,4 @@ def test_version_bumped():
     import re
     pkg = re.search(r'__version__ = "([^"]+)"', (ROOT / "musegadget/__init__.py").read_text(encoding="utf-8")).group(1)
     assert f'version = "{pkg}"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert pkg != "0.2.14rc3" and not pkg.startswith(("0.2.13", "0.2.14rc1", "0.2.14rc2"))
+    assert pkg != "0.2.14rc3" and pkg not in ("0.2.14rc1", "0.2.14rc2") and not pkg.startswith("0.2.13")

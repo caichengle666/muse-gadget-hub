@@ -69,6 +69,11 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 REGISTER_TIMEOUT_S = 45.0
 HANDSHAKE_TIMEOUT_S = 20
 PING_INTERVAL_S = 20
+# Through the owner's relay (a Cloudflare Worker) WebSocket pings stop at Cloudflare's
+# edge, so the relay-to-Muse leg sees no traffic and is cut after about 120 s idle
+# (rc9 field, 2026-12-21). An empty control message (4 zero bytes, the keepalive the
+# Muse itself sends and the reader skips) is real encrypted data on both legs.
+RELAY_KEEPALIVE_S = 30
 MAX_CONCURRENT_INVOKES = 4
 # Commands never run on the event loop's default pool: asyncio.to_thread and
 # getaddrinfo use it to keep connections up, and hung commands must not stall
@@ -289,6 +294,8 @@ class LinkSession:
         # The owner's relay, when set, carries the official Noise host (server_hosts);
         # the Noise handshake and keys stay end to end.
         self._url = noise_url(server_hosts.noise_connect_host(noise_host), vm_id, app_id)
+        self._relay_keepalive = bool(server_hosts.relay())
+        self._last_sent = time.monotonic()
         # Windows port: device.guide also returns this device's live state
         # (protocols/DEVICE.md's optional ``capabilities``), read per call.
         self._guide_capabilities = guide_capabilities
@@ -371,6 +378,10 @@ class LinkSession:
                 self._step("register", self._device.node_id)
                 await self._open_control_stream()
             reader = asyncio.ensure_future(self._read_loop())
+            if self._relay_keepalive and self._register_device:
+                keepalive = asyncio.ensure_future(self._keepalive_loop())
+                self._tasks.add(keepalive)
+                keepalive.add_done_callback(self._tasks.discard)
             self._transport_ready.set()
             stopper = asyncio.ensure_future(stop.wait())
             if self._register_device:
@@ -881,6 +892,22 @@ class LinkSession:
             self._stream_id, encode_message(message), service=CONTROL_SERVICE,
         ))
 
+    async def _keepalive_loop(self, interval: float = RELAY_KEEPALIVE_S) -> None:
+        """Relay only: an empty control message after ``interval`` s with nothing sent."""
+        while self._running and not self._closed:
+            wait = self._last_sent + interval - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            try:
+                await self._send_encrypted(lambda: self._transport.encrypt_body_chunk(
+                    self._stream_id, struct.pack("<I", 0), service=CONTROL_SERVICE))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:          # the reader reports the session's end
+                log.debug("relay keepalive not sent: %s", exc)
+                return
+
     async def _send_complete(self, encrypt):
         # Chat/TTS cancellation finishes the current batch, then resets only its
         # stream. Duplex voice sends instead fail the connection if interrupted.
@@ -925,6 +952,7 @@ class LinkSession:
                 frames = result.frames if hasattr(result, "frames") else result
                 for frame in frames:
                     await self._ws.send(frame)
+                self._last_sent = time.monotonic()
                 return result
             except BaseException:
                 # Delivery is now ambiguous; never reuse this cipher state.
