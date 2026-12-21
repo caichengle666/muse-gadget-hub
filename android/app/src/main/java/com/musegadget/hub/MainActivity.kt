@@ -181,13 +181,21 @@ class MainActivity : Activity() {
         pairButtons.addView(ui.secondary("停止") { stopPairing("已停止") },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.6f).apply { marginStart = ui.dp(10) })
         ui.add(pair, pairButtons, 12)
-        ui.add(pair, ui.secondary("导入电脑上的配对文件") { pickImportFiles() }, 10)
-        ui.add(pair, ui.flat("没有文件选择器？从文件夹导入", Palette.SUB) { importFromFolders() }, 4)
-        ui.add(pair, ui.flat("粘贴内容导入", Palette.SUB) { importByPaste() }, 2)
+        // One row: the file picker, plus folder and paste for devices without one (TV boxes).
+        val importRow = ui.row()
+        importRow.addView(ui.secondary("导入配对文件") { pickImportFiles() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        importRow.addView(ui.secondary("从文件夹") { importFromFolders() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.62f).apply { marginStart = ui.dp(8) })
+        importRow.addView(ui.secondary("粘贴") { importByPaste() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.45f).apply { marginStart = ui.dp(8) })
+        ui.add(pair, importRow, 10)
         ui.add(pair, ui.text("电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget），选 pairing.json 和 sdk_token。" +
             "导入后电脑那边要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
-        ui.add(pair, ui.secondary("导出当前账号配对文件") { confirmExport("pairing") }, 10)
-        ui.add(pair, ui.secondary("导出当前账号 SDK 令牌") { confirmExport("token") }, 8)
+        val exportRow = ui.row()
+        exportRow.addView(ui.secondary("导出配对文件") { confirmExport("pairing") }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        exportRow.addView(ui.secondary("导出令牌") { confirmExport("token") }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = ui.dp(8) })
+        ui.add(pair, exportRow, 10)
         ui.add(pair, ui.text("配对文件含登录凭据，令牌也可用于账号连接；请只保存到可信位置。导出后可在另一台设备选择这两个文件导入，同一份配对不能同时在线。", 12f, Palette.WARN), 8)
         ui.add(pair, ui.flat("忘记这个账号的配对", Palette.BAD) { forgetPairing() }, 6)
         if (pairing) {
