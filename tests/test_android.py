@@ -420,3 +420,20 @@ def test_delete_account_uses_transfer_delete(tmp_path, monkeypatch):
     assert droidapp.delete_account("b") == {"deleted": "b"}
     assert droidapp.delete_account("") == {"deleted": "main"}
     assert seen == [("b", tmp_path), ("main", tmp_path)]
+
+
+def test_host_detects_android_on_python_3_11(monkeypatch):
+    """Chaquopy's Python 3.11 (32-bit APK) reports sys.platform == "linux"."""
+    import importlib
+    import sys as _sys
+    from musegadget import host as _host
+    monkeypatch.setattr(_sys, "platform", "linux")
+    monkeypatch.setenv("ANDROID_ROOT", "/system")
+    monkeypatch.setenv("ANDROID_DATA", "/data")
+    assert importlib.reload(_host).ANDROID is True
+    monkeypatch.delenv("ANDROID_ROOT")
+    monkeypatch.delenv("ANDROID_DATA")
+    if not hasattr(_sys, "getandroidapilevel"):
+        assert importlib.reload(_host).ANDROID is False
+    monkeypatch.undo()
+    importlib.reload(_host)

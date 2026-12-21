@@ -58,6 +58,8 @@ object Phone {
             .put("screenshots", accessibilityScreenshots || projectionActive)
             .put("battery_unrestricted", pm.isIgnoringBatteryOptimizations(c.packageName))
         if (Build.VERSION.SDK_INT >= 30) o.put("all_files", Environment.isExternalStorageManager())
+        else if (Build.VERSION.SDK_INT >= 23) o.put("all_files",
+            c.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED)
         return o
     }
 

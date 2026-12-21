@@ -1,5 +1,6 @@
 package com.musegadget.hub
 
+import android.os.Build
 import org.json.JSONObject
 
 /**
@@ -55,10 +56,17 @@ object Bridge {
     private fun screenshot(a: JSONObject): JSONObject {
         val accessibility = MuseAccessibility.instance
         if (accessibility != null) try { return accessibility.screenshot(a) } catch (e: BridgeError) {
-            if (ProjectionService.instance == null) throw e
+            if (ProjectionService.instance == null) throw BridgeError(projectionHint(e))
         }
+        if (ProjectionService.instance == null && Build.VERSION.SDK_INT < 30)
+            throw BridgeError("screenshots need Android 11+ through accessibility; on this Android " +
+                "${Build.VERSION.RELEASE} grant 截图备用 (screen recording) in the Muse Gadget app once")
         return ProjectionService.screenshot(a)
     }
+
+    private fun projectionHint(e: BridgeError): String =
+        if (Build.VERSION.SDK_INT < 30) "${e.message}; on this device grant 截图备用 (screen recording) in the Muse Gadget app"
+        else e.message ?: "screenshot failed"
 
     private fun pixels(a: JSONObject): JSONObject {
         val accessibility = MuseAccessibility.instance

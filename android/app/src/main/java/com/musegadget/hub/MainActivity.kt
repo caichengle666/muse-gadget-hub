@@ -39,6 +39,7 @@ class MainActivity : Activity() {
         private const val EXPORT_TOKEN_REQUEST = 10
         const val EXTRA_UPDATE = "update"
         private const val NOTIFICATION_REQUEST = 2
+        private const val STORAGE_REQUEST = 3
         private const val STATE_EXPORT_KIND = "export_kind"
         private const val STATE_EXPORT_ACCOUNT = "export_account"
         private const val STATE_PAIRING = "pairing"
@@ -128,6 +129,9 @@ class MainActivity : Activity() {
         permRow(perm, "notifications", "通知", "显示在线、连接及需处理提醒") { askNotifications() }
         if (Build.VERSION.SDK_INT >= 30) permRow(perm, "all_files", "所有文件访问", "可选：让 Muse 读写手机文件") {
             Phone.openSettings(this, Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, withPackage = true)
+        } else if (Build.VERSION.SDK_INT >= 23) permRow(perm, "all_files", "存储", "可选：让 Muse 读写 Download 等共享文件夹") {
+            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE), STORAGE_REQUEST)
         }
         permRow(perm, "screenshots", "截图备用", "无障碍截图不可用时，可授权独立屏幕录制；只支持截图，不支持远程点击") {
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
@@ -799,7 +803,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startPairing()
-        if (requestCode == NOTIFICATION_REQUEST) refresh()
+        if (requestCode == NOTIFICATION_REQUEST || requestCode == STORAGE_REQUEST) refresh()
     }
 
     @Deprecated("Activity result API needs AndroidX; this app has none")
