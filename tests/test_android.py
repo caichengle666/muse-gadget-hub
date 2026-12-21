@@ -442,5 +442,8 @@ def test_host_detects_android_on_python_3_11(monkeypatch):
 def test_deleted_main_account_is_not_listed(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
     assert droidapp.accounts() == []                                  # fresh install
-    (tmp_path / config.ACCOUNTS_DIR / "longwang6").mkdir(parents=True)
+    (tmp_path / config.ACCOUNTS_DIR / "empty").mkdir(parents=True)
+    assert droidapp.accounts() == []                                  # a bare folder is no account
+    from token_wizard import save_token
+    save_token(tmp_path / config.ACCOUNTS_DIR / "longwang6", TOKEN)
     assert [a["name"] for a in droidapp.accounts()] == ["longwang6"]  # main empty: hidden
