@@ -348,6 +348,8 @@ Proxies are not passed on to programs `system.run` starts;
 
 ### Own relay domain (optional, self-hosted)
 
+现成的 Cloudflare Worker 代码和部署步骤见 [`relay-worker/`](relay-worker/README.md)（只转发下面两类路由，其余 404）。
+
 自备中转域名。Where the official servers are reset from inside China, the
 owner may name **their own** relay (never a public one): `relay.txt` next to
 `proxy.txt` (first non-comment line), the Android app's 「中转域名（可选，自备）」

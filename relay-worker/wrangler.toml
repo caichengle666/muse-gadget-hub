@@ -1,0 +1,6 @@
+name = "muse-gadget-relay"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+# 绑定你自己的域名（推荐，workers.dev 在国内常被干扰）：
+# routes = [{ pattern = "relay.example.com", custom_domain = true }]

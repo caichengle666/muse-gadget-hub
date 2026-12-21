@@ -17,6 +17,10 @@
 //     pairing streams winpair.py output into the form and the daemon is (re)started afterwards.
 //   - Pairing first checks the Bluetooth adapter's driver (SetupAPI) and, when it is not WinUSB
 //     yet, prepares and launches Zadig and waits for the switch; Settings can restore it.
+//   - After an in-app update the running exe was renamed to Muse-Gadget-Gui.exe.old and a new
+//     Muse-Gadget-Gui.exe written beside it. The state thread notices that (own path ends in
+//     .old and the new file exists) and the UI thread relaunches the new exe with
+//     --after-update once no form, menu or job is in progress.
 
 #ifndef UNICODE
 #define UNICODE
@@ -65,6 +69,7 @@ constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kStateMessage = WM_APP + 2;   // lParam: AppState* (owned by receiver)
 constexpr UINT kJobMessage = WM_APP + 3;     // lParam: JobResult* (owned by receiver)
 constexpr UINT kShowMessage = WM_APP + 4;    // sent by a second instance
+constexpr UINT kUpdatedMessage = WM_APP + 5; // state thread: a newer GUI exe replaced this one
 constexpr UINT kDialogOutput = WM_APP + 10;  // lParam: std::wstring* (owned by receiver)
 constexpr UINT kDialogFinished = WM_APP + 11; // wParam: exit code, lParam: success
 constexpr UINT kDialogEvent = WM_APP + 12;    // dialog-specific background events
@@ -358,7 +363,7 @@ std::wstring g_appDir, g_psScript, g_stateDir, g_logFile, g_actionLogFile, g_com
 AppState g_state;
 Page g_page = PAGE_HOME;
 int g_dpi = 96, g_scrollPx = 0, g_contentHeightDip = 0;
-bool g_inLayout = false, g_closeHintShown = false;
+bool g_inLayout = false, g_closeHintShown = false, g_menuOpen = false;
 std::map<int, Control> g_controls;
 std::map<std::wstring, Label> g_labels;
 int g_nextLabelId = 3000;
@@ -371,6 +376,11 @@ Notice g_notice;
 
 HANDLE g_workerThread = nullptr, g_quitEvent = nullptr, g_refreshEvent = nullptr;
 std::atomic<bool> g_windowVisible{true}, g_taskCacheInvalid{false}, g_fastPoll{false}, g_adapterRescan{false};
+// GUI self-restart after an in-app update (see the header comment).
+HANDLE g_mutex = nullptr;                      // single-instance mutex, released just before relaunch
+std::wstring g_selfPath;                       // this process's own exe, set before the state thread starts
+std::atomic<bool> g_updateSeen{false};         // state thread posted kUpdatedMessage (posted once)
+bool g_relaunchPending = false, g_relaunchFailed = false, g_afterUpdate = false;
 
 // ---------------------------------------------------------------------------------------------
 // Small utilities
@@ -641,6 +651,64 @@ AppState ReadState(TaskCache& cache) {
     state.running = state.snapshotFresh || state.taskRunning || state.daemonAlive;
     return state;
 }
+// --- GUI self-restart after update -----------------------------------------------------------
+std::wstring ModulePath() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, &buf[0], static_cast<DWORD>(buf.size()));
+        if (n == 0) return L"";
+        if (n < buf.size()) { buf.resize(n); return buf; }
+        if (buf.size() >= 32768) return L"";
+        buf.resize(buf.size() * 2);
+    }
+}
+bool EndsWithOld(const std::wstring& path) { return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".old") == 0; }
+// True when both paths name the same file on disk (hard links, 8.3 names, different spelling).
+bool SameFile(const std::wstring& a, const std::wstring& b) {
+    auto open = [](const std::wstring& p) { return CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); };
+    HANDLE ha = open(a), hb = open(b);
+    bool same = false;
+    if (ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION ia{}, ib{};
+        if (GetFileInformationByHandle(ha, &ia) && GetFileInformationByHandle(hb, &ib))
+            same = ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber && ia.nFileIndexHigh == ib.nFileIndexHigh && ia.nFileIndexLow == ib.nFileIndexLow;
+    }
+    if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+    if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
+    return same;
+}
+// The exe that replaced this one, or "" when this process is not a renamed-aside .old (never the
+// .old itself, so a relaunch can't loop).
+std::wstring UpdatedExePath(const std::wstring& self) {
+    if (!EndsWithOld(self)) return L"";
+    const std::wstring target = self.substr(0, self.size() - 4);
+    if (target.empty() || EndsWithOld(target) || _wcsicmp(target.c_str(), self.c_str()) == 0) return L"";
+    const DWORD attrs = GetFileAttributesW(target.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return L"";
+    if (SameFile(self, target)) return L"";
+    return target;
+}
+bool LaunchExe(const std::wstring& exe, const std::wstring& args, DWORD* pid = nullptr) {
+    std::wstring cmd = L"\"" + exe + L"\"" + (args.empty() ? L"" : L" " + args);
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(L'\0');
+    std::wstring cwd(MAX_PATH, L'\0');
+    DWORD n = GetCurrentDirectoryW(static_cast<DWORD>(cwd.size()), &cwd[0]);
+    if (n >= cwd.size()) { cwd.resize(n + 1); n = GetCurrentDirectoryW(static_cast<DWORD>(cwd.size()), &cwd[0]); }
+    cwd.resize(n < cwd.size() ? n : 0);
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi)) return false;
+    if (pid) *pid = pi.dwProcessId;
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return true;
+}
+// State thread, every poll: one GetFileAttributes when running as .old, nothing otherwise.
+void CheckForUpdatedExe() {
+    if (g_updateSeen || g_selfPath.empty() || !EndsWithOld(g_selfPath)) return;
+    if (UpdatedExePath(g_selfPath).empty()) return;
+    g_updateSeen = true;
+    if (!PostMessageW(g_hwnd, kUpdatedMessage, 0, 0)) g_updateSeen = false;  // try again next poll
+}
+
 std::vector<BtAdapter> FindBluetoothAdapters();
 const BtAdapter* ReadyAdapter(const std::vector<BtAdapter>& list);
 std::wstring AdapterLine(const BtAdapter& a);
@@ -652,6 +720,7 @@ DWORD WINAPI StateWorker(LPVOID) {
         if (!scanned || GetTickCount64() - adaptersAt > 10000 || g_adapterRescan.exchange(false)) { adapters = FindBluetoothAdapters(); adaptersAt = GetTickCount64(); scanned = true; }
         state->adapters = adapters; state->adaptersScanned = true;
         if (!PostMessageW(g_hwnd, kStateMessage, 0, reinterpret_cast<LPARAM>(state))) delete state;
+        CheckForUpdatedExe();
         const DWORD interval = g_fastPoll ? 1000 : (g_windowVisible ? 2000 : 8000);
         HANDLE events[2] = {g_quitEvent, g_refreshEvent};
         if (WaitForMultipleObjects(2, events, FALSE, interval) == WAIT_OBJECT_0) break;
@@ -3422,7 +3491,9 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | (g_dialog ? MF_GRAYED : 0), 503, L"退出 Muse Gadget Hub");
     SetMenuDefaultItem(menu, 501, FALSE);
     POINT p{}; GetCursorPos(&p); SetForegroundWindow(g_hwnd);
+    g_menuOpen = true;
     UINT selected = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, g_hwnd, nullptr);
+    g_menuOpen = false;
     DestroyMenu(menu); PostMessageW(g_hwnd, WM_NULL, 0, 0);
     switch (selected) {
         case 501: ShowPanel(); break;
@@ -3472,6 +3543,40 @@ LRESULT CALLBACK ContentProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+// The relaunch never interrupts the user: not while a form, a message box or picker (main window
+// disabled), the tray menu or a background job is open. It runs from the outermost message loop
+// only, so no nested modal loop is ever left with a destroyed owner.
+bool RelaunchBlocked() { return g_dialog != nullptr || g_menuOpen || !IsWindowEnabled(g_hwnd) || !g_busy.empty() || DaemonBusy(); }
+void OnUpdatedExe() {
+    if (g_relaunchPending || g_relaunchFailed) return;
+    g_relaunchPending = true;
+    if (RelaunchBlocked()) SetNotice(g_dialog ? L"界面已更新，关闭表单后自动重启界面" : L"界面已更新，当前操作完成后自动重启界面", NOTICE_INFO, 24ULL * 3600 * 1000);
+}
+void RelaunchAfterUpdate() {
+    g_relaunchPending = false;
+    const std::wstring target = UpdatedExePath(g_selfPath);
+    if (target.empty()) { g_notice = Notice{}; InvalidateRect(g_hwnd, nullptr, FALSE); return; }
+    std::wstring args = L"--after-update --page=" + std::to_wstring(static_cast<int>(g_page));
+    if (!IsWindowVisible(g_hwnd)) args += L" --hidden";  // stays in the tray as it was
+    NOTIFYICONDATAW nid{}; nid.cbSize = sizeof(nid); nid.hWnd = g_hwnd; nid.uID = kTrayId; Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (g_mutex) { ReleaseMutex(g_mutex); CloseHandle(g_mutex); g_mutex = nullptr; }
+    DWORD pid = 0;
+    if (!LaunchExe(target, args, &pid)) {
+        const DWORD err = GetLastError();
+        g_relaunchFailed = true;  // keep running the old UI; no retry loop
+        g_mutex = CreateMutexW(nullptr, TRUE, kMutexName);
+        AddTrayIcon();
+        SetNotice(L"界面已更新，但无法启动新版界面（错误 " + std::to_wstring(err) + L"），请手动重新打开。", NOTICE_WARNING, 60000);
+        return;
+    }
+    AllowSetForegroundWindow(pid ? pid : ASFW_ANY);
+    DestroyWindow(g_hwnd);
+}
+// Called by the outermost message loop after each message.
+void MaybeRelaunchAfterUpdate() {
+    if (!g_relaunchPending || !g_hwnd || RelaunchBlocked()) return;
+    RelaunchAfterUpdate();
+}
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbarCreated && g_taskbarCreated) { AddTrayIcon(); return 0; }
     switch (msg) {
@@ -3486,6 +3591,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kStateMessage: OnState(std::unique_ptr<AppState>(reinterpret_cast<AppState*>(lp))); return 0;
         case kJobMessage: OnJobDone(std::unique_ptr<JobResult>(reinterpret_cast<JobResult*>(lp))); return 0;
         case kShowMessage: ShowPanel(); return 0;
+        case kUpdatedMessage: OnUpdatedExe(); return 0;
         case WM_SETTINGCHANGE:
             if (g_themeMode == THEME_SYSTEM && lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) RefreshTheme();
             break;
@@ -3562,7 +3668,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
     if (auto setContext = LoadProc<SetDpiContextFn>(L"user32.dll", "SetProcessDpiAwarenessContext")) setContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));
     else SetProcessDPIAware();
 
+    // Command line: --after-update (relaunched by the old GUI), --page=N, --hidden.
+    bool startHidden = false; int startPage = -1;
+    {
+        int argc = 0;
+        if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+            for (int i = 1; i < argc; ++i) {
+                const std::wstring a = argv[i];
+                if (a == L"--after-update") g_afterUpdate = true;
+                else if (a == L"--hidden") startHidden = true;
+                else if (a.rfind(L"--page=", 0) == 0) startPage = _wtoi(a.c_str() + 7);
+            }
+            LocalFree(argv);
+        }
+    }
+    g_selfPath = ModulePath();
+    // Started as the renamed-aside .old while the updated exe is already there: hand over and exit.
+    {
+        const std::wstring target = UpdatedExePath(g_selfPath);
+        if (!target.empty() && LaunchExe(target, L"--after-update")) return 0;
+    }
+
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kMutexName);
+    // The old GUI releases the mutex just before launching us; allow it a moment to exit.
+    for (int tries = 0; g_afterUpdate && mutex && GetLastError() == ERROR_ALREADY_EXISTS && tries < 50; ++tries) {
+        CloseHandle(mutex); Sleep(100);
+        mutex = CreateMutexW(nullptr, TRUE, kMutexName);
+    }
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND existing = FindWindowW(kClassName, nullptr)) {
             DWORD owner = 0; GetWindowThreadProcessId(existing, &owner);
@@ -3571,6 +3703,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
         }
         CloseHandle(mutex); return 0;
     }
+    g_mutex = mutex;
 
     Gdiplus::GdiplusStartupInput gdiplusInput; Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdiplusInput, nullptr);
     wchar_t module[MAX_PATH]{}; GetModuleFileNameW(nullptr, module, MAX_PATH); g_appDir = module;
@@ -3581,6 +3714,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
     g_settingsFile = g_stateDir + L"\\ui-theme.ini";
     g_commandsDir = GetEnv(L"MUSEGADGET_COMMANDS_DIR"); if (g_commandsDir.empty()) g_commandsDir = g_stateDir + L"\\commands";
     LoadSettings();
+    if (g_afterUpdate) g_closeHintShown = true;  // the tray hint was already given by the previous UI
+    if (startPage >= PAGE_HOME && startPage <= PAGE_SETTINGS) g_page = static_cast<Page>(startPage);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file/folder pickers
     // Child Python processes stream UTF-8 output without buffering (pairing progress).
     SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
@@ -3620,16 +3755,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
     g_quitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr); g_refreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_workerThread = CreateThread(nullptr, 0, StateWorker, nullptr, 0, nullptr);
 
-    ShowWindow(g_hwnd, showCmd == SW_HIDE || showCmd == SW_MINIMIZE || showCmd == SW_SHOWMINNOACTIVE ? SW_SHOWNORMAL : showCmd);
-    UpdateWindow(g_hwnd);
+    if (startHidden) g_windowVisible = false;
+    else if (g_afterUpdate) { ShowWindow(g_hwnd, SW_SHOWNORMAL); SetForegroundWindow(g_hwnd); }
+    else ShowWindow(g_hwnd, showCmd == SW_HIDE || showCmd == SW_MINIMIZE || showCmd == SW_SHOWMINNOACTIVE ? SW_SHOWNORMAL : showCmd);
+    if (!startHidden) UpdateWindow(g_hwnd);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (HandleShortcut(msg)) continue;
+        if (HandleShortcut(msg)) { MaybeRelaunchAfterUpdate(); continue; }
         if (!IsDialogMessageW(g_hwnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        MaybeRelaunchAfterUpdate();  // the 1 s tick timer wakes this loop even when idle
     }
     if (g_iconLarge) DestroyIcon(g_iconLarge);
     if (g_iconSmall) DestroyIcon(g_iconSmall);
     Gdiplus::GdiplusShutdown(g_gdiplusToken);
-    if (mutex) CloseHandle(mutex);
+    if (g_mutex) CloseHandle(g_mutex);
     return static_cast<int>(msg.wParam);
 }
