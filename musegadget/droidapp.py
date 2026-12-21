@@ -94,6 +94,27 @@ def setup(state_dir: str, proxy: str = "") -> dict:
     return {"version": __version__, "state_dir": state_dir, "log": str(state / LOG_FILE)}
 
 
+def clear_log() -> dict:
+    """Empty the log file and drop its rotated copies (the handler keeps appending to the same file)."""
+    state = config.state_dir()
+    freed = 0
+    for name in (LOG_FILE, LOG_FILE + ".1", LOG_FILE + ".2"):
+        path = state / name
+        try:
+            freed += path.stat().st_size
+            if name == LOG_FILE:
+                with open(path, "w", encoding="utf-8"):
+                    pass
+            else:
+                path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return {"error": str(exc)}
+    log.info("log cleared by the owner")
+    return {"cleared": True, "freed_bytes": freed}
+
+
 def _account_dir(account: str) -> Path:
     return config.account_dir(account or config.MAIN_ACCOUNT, config.state_dir())
 

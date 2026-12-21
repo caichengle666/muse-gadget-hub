@@ -271,7 +271,23 @@ class MainActivity : Activity() {
             refresh()
             toggle.text = if (logOpen) "收起" else "展开"
         }
-        ui.add(log, toggle, 4)
+        val logButtons = ui.row()
+        logButtons.addView(toggle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        logButtons.addView(ui.flat("清除日志", Palette.SUB) {
+            AlertDialog.Builder(this).setTitle("清除运行日志？").setMessage("删除本机保存的运行日志（最多约 3 MB），不影响账号和配对。")
+                .setPositiveButton("清除") { _, _ ->
+                    background.post {
+                        val r = try { Py.call("clear_log") } catch (e: Exception) { JSONObject().put("error", e.message ?: "出错了") }
+                        main.post {
+                            if (isFinishing || isDestroyed) return@post
+                            toast(if (r.has("error")) "没清除：${r.optString("error")}"
+                                else "已清除 ${r.optLong("freed_bytes") / 1024} KB")
+                            refresh()
+                        }
+                    }
+                }.setNegativeButton("取消", null).show()
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        ui.add(log, logButtons, 4)
 
         col.addView(ui.text("Muse Gadget · 开源于 GitHub caichengle666/muse-gadget-hub", 11f, Palette.HINT).apply {
             gravity = Gravity.CENTER; setPadding(0, ui.dp(20), 0, ui.dp(8))

@@ -447,3 +447,13 @@ def test_deleted_main_account_is_not_listed(tmp_path, monkeypatch):
     from token_wizard import save_token
     save_token(tmp_path / config.ACCOUNTS_DIR / "longwang6", TOKEN)
     assert [a["name"] for a in droidapp.accounts()] == ["longwang6"]  # main empty: hidden
+
+
+def test_clear_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
+    (tmp_path / droidapp.LOG_FILE).write_text("x" * 100)
+    (tmp_path / (droidapp.LOG_FILE + ".1")).write_text("y" * 50)
+    r = droidapp.clear_log()
+    assert r["cleared"] and r["freed_bytes"] >= 150
+    assert not (tmp_path / (droidapp.LOG_FILE + ".1")).exists()
+    assert (tmp_path / droidapp.LOG_FILE).stat().st_size < 100
