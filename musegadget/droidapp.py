@@ -116,10 +116,10 @@ def accounts() -> list:
             token = False
         out.append({"name": name, "label": view[name]["label"], "note": view[name]["note"], "paired": bool(pairing) and config.pairing_problem(pairing) is None,
                     "node_id": (pairing or {}).get("node_id", ""), "sdk_token": token})
-    # The main account's folder is the state dir and outlives a delete: list it only while it
-    # holds a pairing or a token, or when it is the only account (a fresh install).
+    # The main account's folder is the state dir, not an account: list main only while it
+    # holds a pairing or a token (an empty list shows "no account yet").
     main = out[0]
-    if len(out) > 1 and not main["paired"] and not main["sdk_token"] and not config.load_json(
+    if not main["paired"] and not main["sdk_token"] and not config.load_json(
             config.PAIRING_FILE, config.account_dir(config.MAIN_ACCOUNT, root)):
         out = out[1:]
     return out

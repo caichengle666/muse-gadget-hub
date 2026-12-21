@@ -209,7 +209,7 @@ def test_app_and_clipboard_checks(bridge):
 def test_accounts_tokens_and_forget(state):
     state.mkdir()
     droidapp.setup(str(state))
-    assert droidapp.accounts() == [{"name": "main", "label": "main", "note": "", "paired": False, "node_id": "", "sdk_token": False}]
+    assert droidapp.accounts() == []          # nothing saved yet: no account shown
     assert "error" in droidapp.save_token("", "nope")
     assert droidapp.save_token("", TOKEN) == {"saved": True}
     assert droidapp.save_token("work", TOKEN) == {"saved": True}
@@ -441,6 +441,6 @@ def test_host_detects_android_on_python_3_11(monkeypatch):
 
 def test_deleted_main_account_is_not_listed(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
-    assert [a["name"] for a in droidapp.accounts()] == ["main"]       # fresh install
+    assert droidapp.accounts() == []                                  # fresh install
     (tmp_path / config.ACCOUNTS_DIR / "longwang6").mkdir(parents=True)
     assert [a["name"] for a in droidapp.accounts()] == ["longwang6"]  # main empty: hidden
