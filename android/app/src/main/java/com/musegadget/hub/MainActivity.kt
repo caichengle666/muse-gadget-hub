@@ -189,8 +189,9 @@ class MainActivity : Activity() {
         importRow.addView(ui.secondary("粘贴") { importByPaste() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.45f).apply { marginStart = ui.dp(8) })
         ui.add(pair, importRow, 10)
-        ui.add(pair, ui.text("电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget），选 pairing.json 和 sdk_token。" +
-            "导入后电脑那边要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
+        ui.add(pair, ui.text("选另一台设备导出的 pairing.json 和 sdk_token：另一台手机/电视用下面的导出；" +
+            "电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget）。" +
+            "导入后原来那台要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
         val exportRow = ui.row()
         exportRow.addView(ui.secondary("导出配对文件") { confirmExport("pairing") }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         exportRow.addView(ui.secondary("导出令牌") { confirmExport("token") }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
@@ -932,7 +933,7 @@ class MainActivity : Activity() {
         val who = if (acct.isEmpty()) "主账号" else "账号 ${acct}"
         if (found.isEmpty()) {
             AlertDialog.Builder(this).setTitle("从文件夹导入")
-                .setMessage("没有找到 pairing.json 或 sdk_token。\n\n把文件放到：\n$own\n\n例如在电脑上运行：\n" +
+                .setMessage("没有找到 pairing.json 或 sdk_token。\n\n把文件放到：\n$own\n\n例如用 adb 运行：\n" +
                     "adb push pairing.json $own/\nadb push sdk_token $own/\n\n" +
                     "（也会找共享存储的 Download 和 MuseGadget 文件夹。）放好后点“再找一次”。")
                 .setPositiveButton("再找一次") { _, _ -> importFromFolders() }
@@ -987,7 +988,7 @@ class MainActivity : Activity() {
             val file = File(dir, r.optString("filename").ifEmpty { if (kind == "pairing") "pairing.json" else "sdk_token" })
             file.writeText(text, Charsets.UTF_8)
             AlertDialog.Builder(this).setTitle("已导出到文件夹")
-                .setMessage("这台设备没有文件选择器，文件写到了：\n${file.absolutePath}\n\n在电脑上取出：\n" +
+                .setMessage("这台设备没有文件选择器，文件写到了：\n${file.absolutePath}\n\n用 adb 取出：\n" +
                     "adb pull ${file.absolutePath}\n\n取出后请删掉设备上的这份。")
                 .setPositiveButton("好") { _, _ -> if (kind == "pairing") offerStopAfterExport(acct) }.show()
         } catch (e: Exception) { toast("导出失败：${e.message}") }
