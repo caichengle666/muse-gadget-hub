@@ -28,6 +28,6 @@ wrangler deploy
 
 ## 说明
 
-- 只转发三条路由：`/api/fetch_vms`（GET）、`/api/device_token/refresh`（POST）、`/v1/noise`（WebSocket），其余 404。
+- 只转发：`/api/fetch_vms`（GET）、`/api/device_token/refresh`（POST）及旧地址对应的 `/hatch-api/...` 两条、`/v1/noise`（WebSocket），其余 404。
 - Noise 端到端加密，Worker 只透传密文。HTTPS API 那一段 TLS 在 Cloudflare 解开，请求里有设备令牌：Worker 不记日志，请不要自己加，也别开 Logpush / 实时日志查看请求头。
 - 不需要任何密钥或环境变量。

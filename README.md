@@ -348,7 +348,7 @@ Proxies are not passed on to programs `system.run` starts;
 
 ### Own relay domain (optional, self-hosted)
 
-现成的 Cloudflare Worker 代码和部署步骤见 [`relay-worker/`](relay-worker/README.md)（只转发下面两类路由，其余 404）。
+现成的 Cloudflare Worker 代码和部署步骤见 [`relay-worker/`](relay-worker/README.md)（只转发下面这些路由，其余 404）。
 
 自备中转域名。Where the official servers are reset from inside China, the
 owner may name **their own** relay (never a public one): `relay.txt` next to
@@ -381,6 +381,7 @@ must forward — `<relay>` is the domain as configured, with `:port` when not
 | Client sends | Relay forwards to |
 |---|---|
 | `https://<relay>/api/<path>?<query>` (GET `/api/fetch_vms`, POST `/api/device_token/refresh`) | `https://api.muse.ai/<path>?<query>`: same method, body and headers (`Authorization`, `X-API-Version`, `Content-Type`, `User-Agent`), `Host: api.muse.ai`; response status, headers and body back unchanged |
+| `https://<relay>/hatch-api/<path>?<query>` (the same two paths, when a pairing names the older `hatch-api.meta.ai`) | `https://hatch-api.meta.ai/<path>?<query>`, the same way |
 | WebSocket upgrade `wss://<relay>/v1/noise?vm_id=<id>` with `Authorization: Bearer <vm token>` | WebSocket `wss://hatch.metaaivm.com/v1/noise?vm_id=<id>` with the same `Authorization` and `User-Agent`; then every binary frame passed through unchanged both ways. An upstream 401/403 on the upgrade should come back as 401/403 |
 
 Notes for the relay:

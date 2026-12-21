@@ -98,8 +98,9 @@ def test_rewrites_both_official_hosts():
     assert server_hosts.noise_connect_host("hatch.metaaivm.com") == "relay.example.com"
     assert server_hosts.connect_target("hatch.metaaivm.com") == ("relay.example.com", 443)
     assert server_hosts.probe_host() == ("relay.example.com", 443)
-    # Only those two: other names pass unchanged (and are refused by connect_allowed).
-    assert server_hosts.api_connect_root("https://hatch-api.meta.ai") == "https://hatch-api.meta.ai"
+    assert server_hosts.api_connect_root("https://hatch-api.meta.ai") == "https://relay.example.com/hatch-api"
+    assert server_hosts.api_connect_root("https://hatch-api.meta.ai/") == "https://relay.example.com/hatch-api"
+    # Other names pass unchanged.
     assert server_hosts.noise_connect_host("dev.example") == "dev.example"
 
 

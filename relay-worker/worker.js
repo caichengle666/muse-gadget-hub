@@ -1,20 +1,37 @@
 // Muse Gadget Hub 自备中转 (Cloudflare Worker)
 //
-// 只转发 hub 用到的三条路由，其余一律 404，不是开放代理。
+// 只转发 hub 用到的路由，其余一律 404，不是开放代理。
 //   GET  https://<中转>/api/fetch_vms               -> https://api.muse.ai/fetch_vms
 //   POST https://<中转>/api/device_token/refresh    -> https://api.muse.ai/device_token/refresh
+//   同上两条的旧地址：https://<中转>/hatch-api/...    -> https://hatch-api.meta.ai/...
 //   WS   wss://<中转>/v1/noise?vm_id=...             -> wss://hatch.metaaivm.com/v1/noise?vm_id=...
 //
 // Noise 帧端到端加密，这里只原样透传。HTTPS API 这一段在 Cloudflare 上解开 TLS，
 // 请求里带有设备令牌，所以本脚本不记录任何请求头或内容，也请不要自己加日志。
 
-const API_ORIGIN = "https://api.muse.ai";
 const NOISE_ORIGIN = "https://hatch.metaaivm.com";
 
-const API_ROUTES = {
-  "/api/fetch_vms": "GET",
-  "/api/device_token/refresh": "POST",
+// 前缀 -> 上游。新地址 api.muse.ai，旧配对可能用 hatch-api.meta.ai。
+const API_UPSTREAMS = {
+  "/api": "https://api.muse.ai",
+  "/hatch-api": "https://hatch-api.meta.ai",
 };
+const API_METHODS = {
+  "/fetch_vms": "GET",
+  "/device_token/refresh": "POST",
+};
+
+function apiRoute(path) {
+  for (const prefix of Object.keys(API_UPSTREAMS)) {
+    if (path.startsWith(prefix + "/")) {
+      const rest = path.slice(prefix.length);
+      if (Object.prototype.hasOwnProperty.call(API_METHODS, rest)) {
+        return { prefix, rest, origin: API_UPSTREAMS[prefix], method: API_METHODS[rest] };
+      }
+    }
+  }
+  return null;
+}
 
 const FORWARD_HEADERS = ["authorization", "x-api-version", "content-type", "user-agent", "accept"];
 
@@ -37,21 +54,22 @@ export default {
     const path = url.pathname;
 
     // 1. HTTPS API
-    if (Object.prototype.hasOwnProperty.call(API_ROUTES, path)) {
-      if (request.method !== API_ROUTES[path]) {
+    const route = apiRoute(path);
+    if (route) {
+      if (request.method !== route.method) {
         return new Response("method not allowed", { status: 405 });
       }
-      const target = API_ORIGIN + path.slice("/api".length) + url.search;
+      const target = route.origin + route.rest + url.search;
       const init = { method: request.method, headers: pickHeaders(request.headers), redirect: "manual" };
       if (request.method === "POST") init.body = await request.arrayBuffer();
       const upstream = await fetch(target, init);
       const headers = new Headers(upstream.headers);
-      // 客户端只跟随指向中转自身的重定向：把指向 api.muse.ai 的改写回来。
+      // 客户端只跟随指向中转自身的重定向：把指向上游的改写回来。
       const loc = headers.get("location");
       if (loc) {
         try {
-          const l = new URL(loc, API_ORIGIN);
-          if (l.origin === API_ORIGIN) headers.set("location", url.origin + "/api" + l.pathname + l.search);
+          const l = new URL(loc, route.origin);
+          if (l.origin === route.origin) headers.set("location", url.origin + route.prefix + l.pathname + l.search);
         } catch (_) { /* 保持原样 */ }
       }
       return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers });

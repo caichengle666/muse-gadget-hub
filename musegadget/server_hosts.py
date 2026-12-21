@@ -28,6 +28,7 @@ the hosts above are still what pairing must name and is checked against; only
 when connecting are the official API and Noise host sent to the relay instead:
 
     https://api.muse.ai/<path>            -> https://<relay>/api/<path>
+    https://hatch-api.meta.ai/<path>      -> https://<relay>/hatch-api/<path>
     wss://hatch.metaaivm.com/v1/noise?... -> wss://<relay>/v1/noise?...
 
 TLS is verified against the relay's name as usual, and the Noise handshake
@@ -89,6 +90,9 @@ RELAY_FILE = "relay.txt"
 RELAY_ENV = "MUSEGADGET_RELAY"
 RELAY_API_PREFIX = "/api"       # https://<relay>/api/<path> carries https://api.muse.ai/<path>
 RELAYED_API = "https://api.muse.ai"
+# The older API host some pairings name (api_url): https://<relay>/hatch-api/<path>.
+RELAY_LEGACY_PREFIX = "/hatch-api"
+RELAYED_LEGACY_API = "https://hatch-api.meta.ai"
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _OFFICIAL_HOSTS = frozenset(urllib.parse.urlsplit(u).hostname for u in API_URLS) | set(NOISE_HOSTS)
 
@@ -196,6 +200,8 @@ def api_connect_root(root: str) -> str:
     is set, else ``root`` unchanged."""
     if _relay and root.rstrip("/") == RELAYED_API:
         return f"https://{_relay}{RELAY_API_PREFIX}"
+    if _relay and root.rstrip("/") == RELAYED_LEGACY_API:
+        return f"https://{_relay}{RELAY_LEGACY_PREFIX}"
     return root
 
 
