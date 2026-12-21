@@ -537,6 +537,11 @@ class MainActivity : Activity() {
                 if (paired) "已配对" else "未配对", if (hasToken) "有令牌" else "缺令牌")
             line.addView(ui.text(labels.filterNotNull()
                 .joinToString(" · "), 12f, Palette.ON_HEAD_SUB))
+            // Tap: make it the primary account (and pick it for the fields below).
+            val rowName = a.getString("name")
+            val isPrimary = runtime?.optBoolean("primary") == true
+            line.isClickable = true
+            line.setOnClickListener { choosePrimary(rowName, shownName, paired, isPrimary) }
             accountsView.addView(line)
             val recent = runtime?.optJSONArray("recent_commands")
             val last = recent?.optJSONObject(0)
@@ -709,6 +714,28 @@ class MainActivity : Activity() {
                 refresh()
             }
         }
+    }
+
+    private fun choosePrimary(name: String, shown: String, paired: Boolean, isPrimary: Boolean) {
+        account.setText(if (name == "main") "" else name)
+        if (isPrimary) { toast("$shown 已经是主账号"); return }
+        if (!paired) { toast("$shown 还没配对，不能设为主账号"); return }
+        AlertDialog.Builder(this).setTitle("切换主账号")
+            .setMessage("把 $shown 设为主账号？")
+            .setPositiveButton("切换") { _, _ ->
+                background.post {
+                    val error = try {
+                        val r = Py.call("set_primary", name)
+                        if (r.has("error")) r.optString("error") else ""
+                    } catch (e: Exception) { e.message ?: "出错了" }
+                    main.post {
+                        if (isFinishing || isDestroyed) return@post
+                        toast(if (error.isEmpty()) "已切换，$shown 是主账号" else "没切换成：$error")
+                        main.postDelayed({ refresh() }, 2500)
+                    }
+                }
+            }
+            .setNegativeButton("取消", null).show()
     }
 
     /** Off the main thread: forget rejects bad account names (ValueError) and touches files. */

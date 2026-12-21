@@ -155,6 +155,23 @@ def set_note(account: str, text: str) -> dict:
     return transfer.note(account or config.MAIN_ACCOUNT, text, config.state_dir())
 
 
+def set_primary(account: str) -> dict:
+    """Make a paired account the primary one (primary.txt); a running daemon follows the file."""
+    root = config.state_dir()
+    name = account or config.MAIN_ACCOUNT
+    listed = {a["name"]: a for a in accounts()}
+    if name not in listed:
+        return {"error": f"no account {name}"}
+    if not listed[name]["paired"]:
+        return {"error": "not paired"}
+    try:
+        (root / config.PRIMARY_FILE).write_text(name + "\n", encoding="utf-8")
+    except OSError as exc:
+        return {"error": str(exc)}
+    log.info("primary account set to %s", name)
+    return {"primary": name}
+
+
 def forget(account: str) -> dict:
     """Remove an account's pairing (it pairs again as a new device); when it was
     the primary, the next account takes over."""

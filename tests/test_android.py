@@ -399,3 +399,15 @@ def test_apk_asset_follows_the_process_bitness():
     assert droidapp.apk_asset(8) == "muse-gadget-android.apk"
     assert droidapp.apk_asset(4) == "muse-gadget-android-armv7.apk"
     assert droidapp.apk_asset() in (droidapp.APK_ASSET, droidapp.APK_ASSET_32)
+
+
+def test_set_primary_writes_primary_txt(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(droidapp, "accounts", lambda: [
+        {"name": "main", "paired": True}, {"name": "b", "paired": True}, {"name": "c", "paired": False}])
+    assert droidapp.set_primary("b") == {"primary": "b"}
+    assert config.primary_account(tmp_path) == "b"
+    assert droidapp.set_primary("")["primary"] == "main"
+    assert droidapp.set_primary("c") == {"error": "not paired"}
+    assert "error" in droidapp.set_primary("zz")
+    assert config.primary_account(tmp_path) == "main"
