@@ -193,7 +193,7 @@ def _without_api(version: str | None, get, assets: tuple) -> dict:
     """The release found through github.com itself, which the API rate limit does not
     cover: the latest tag from the /releases/latest redirect, the asset by its
     download URL. No size or sha256 then; unpack still checks the zip."""
-    tag = version
+    tag = tag_name(version) if version else ""
     if not tag:
         with get(f"https://github.com/{REPO}/releases/latest", accept="text/html") as response:
             final = response.geturl()
@@ -201,6 +201,7 @@ def _without_api(version: str | None, get, assets: tuple) -> dict:
         if not found:
             raise UpdateError("could not tell the latest release from github.com")
         tag = urllib.parse.unquote(found.group(1))
+    missing = []
     for name in assets:
         url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
         try:
@@ -208,11 +209,15 @@ def _without_api(version: str | None, get, assets: tuple) -> dict:
                 pass
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
+                missing.append(name)
                 continue
             raise
         return {"tag": tag, "name": tag, "asset": name, "notes": "", "published": None,
                 "url": url, "size": 0, "digest": "", "via": "github.com (API rate-limited)"}
-    raise UpdateError(f"release {tag} has none of {', '.join(assets)}")
+    raise UpdateError(f"GitHub API rate limit reached for this address, and the github.com "
+                      f"fallback found no {', '.join(missing)} for {tag} (HTTP 404); check the "
+                      f"release has that file, or retry after the limit lifts or with a "
+                      f"{TOKEN_FILE} in the state dir")
 
 
 def tag_name(version: str) -> str:

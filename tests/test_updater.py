@@ -890,3 +890,28 @@ def test_android_apk_check_skips_prerelease(tmp_path, monkeypatch):
     get = fake_get(b"apk", tag="v0.3.0RC1", asset=droidapp.APK_ASSET)
     out = droidapp.apk_update(str(tmp_path), download=True, get=get)
     assert out["newer"] is False and "path" not in out
+
+
+def test_rate_limited_fallback_adds_v_to_version_and_names_rate_limit():
+    """rc7 field (2026-12-21): device.update to 0.2.14rc7 while rate-limited reported
+    'release has none of muse-gadget-windows.zip': the fallback looked up tag 0.2.14rc7."""
+    seen = []
+    limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 1800)}
+
+    def get(url, accept=None, method=None):
+        seen.append(url)
+        if "api.github.com" in url:
+            raise _http_error(url, 403, limited)
+        if "/download/v0.2.14rc7/" in url:
+            return Response(b"")
+        raise _http_error(url, 404, {})
+    release = updater.fetch_release("0.2.14rc7", get=get, assets=("muse-gadget-windows.zip",))
+    assert release["tag"] == "v0.2.14rc7"
+    assert release["url"].endswith("/releases/download/v0.2.14rc7/muse-gadget-windows.zip")
+
+    def gone(url, accept=None, method=None):
+        if "api.github.com" in url:
+            raise _http_error(url, 403, limited)
+        raise _http_error(url, 404, {})
+    with pytest.raises(UpdateError, match=r"rate limit.*no muse-gadget-windows.zip for v0.2.14rc7"):
+        updater.fetch_release("0.2.14rc7", get=gone, assets=("muse-gadget-windows.zip",))
