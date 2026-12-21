@@ -437,3 +437,10 @@ def test_host_detects_android_on_python_3_11(monkeypatch):
         assert importlib.reload(_host).ANDROID is False
     monkeypatch.undo()
     importlib.reload(_host)
+
+
+def test_deleted_main_account_is_not_listed(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
+    assert [a["name"] for a in droidapp.accounts()] == ["main"]       # fresh install
+    (tmp_path / config.ACCOUNTS_DIR / "longwang6").mkdir(parents=True)
+    assert [a["name"] for a in droidapp.accounts()] == ["longwang6"]  # main empty: hidden
