@@ -20,7 +20,10 @@ import json
 import logging
 import logging.handlers
 import os
+import re
+import socket
 import threading
+import time
 from pathlib import Path
 
 from musegadget import (__version__, capabilities, config, control, droid, identity, network,
@@ -113,6 +116,182 @@ def clear_log() -> dict:
             return {"error": str(exc)}
     log.info("log cleared by the owner")
     return {"cleared": True, "freed_bytes": freed}
+
+
+# ---------------------------------------------------------------------------
+# Log export and self check (the app's 导出日志 / 一键自检 / 导出诊断)
+# ---------------------------------------------------------------------------
+
+_SECRET_KEYS = (r"access_token|refresh_token|id_token|sdk_token|token|api_key|apikey|secret|"
+                r"password|passwd|authorization|session_key|private_key|psk")
+_REDACTIONS = (
+    # user:pass@ in any URL (proxies, sockets): keep the scheme and host only
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:'\"]+:[^\s/@'\"]*@"), r"\1***:***@"),
+    # Bearer / Basic header values
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 ***"),
+    # key=value, "key": "value", key: value for secret-looking keys
+    (re.compile(r"(?i)([\"']?\b(?:" + _SECRET_KEYS + r")\b[\"']?\s*[:=]\s*[\"']?)([^\s\"',;&}]+)"),
+     r"\1***"),
+    # Muse SDK tokens wherever they appear
+    (re.compile(r"mgst_[A-Za-z0-9_-]{6,}"), "mgst_***"),
+    # JWTs
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), "***"),
+)
+# Anything else that looks like a long secret: 32+ token characters mixing letters and digits.
+_LONG = re.compile(r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{32,}(?![A-Za-z0-9_+/=-])")
+
+
+def redact(text: str) -> str:
+    """Text safe to share: tokens, Bearer values, secret key=values, proxy passwords and
+    long secret-looking strings replaced by ***."""
+    text = str(text or "")
+    for pattern, repl in _REDACTIONS:
+        text = pattern.sub(repl, text)
+
+    def long(match: re.Match) -> str:
+        word = match.group(0)
+        if word.startswith("/"):        # a file path, not a secret
+            return word
+        if sum(c.isdigit() for c in word) >= 4 and sum(c.isalpha() for c in word) >= 4:
+            return "***"
+        return word
+    return _LONG.sub(long, text)
+
+
+def _log_text() -> str:
+    state = config.state_dir()
+    parts = []
+    for name in (LOG_FILE + ".2", LOG_FILE + ".1", LOG_FILE):     # oldest first
+        try:
+            parts.append((state / name).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    return "".join(p if p.endswith("\n") or not p else p + "\n" for p in parts)
+
+
+def export_log(folder: str, summary: str = "") -> dict:
+    """Write the log (rotated copies first) to ``folder`` as muse-gadget-log-<time>.txt, redacted.
+    ``summary``: extra text (the self check's JSON) appended, also redacted."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    body = (f"Muse Gadget {__version__} 日志导出 {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            "（令牌、密码和代理凭据已去除）\n\n" + _log_text())
+    if summary:
+        body += "\n===== 自检 =====\n" + str(summary) + "\n"
+    body = redact(body)
+    try:
+        directory = Path(folder)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"muse-gadget-log-{stamp}.txt"
+        path.write_text(body, encoding="utf-8")
+    except OSError as exc:
+        return {"error": str(exc)}
+    log.info("log exported (%d bytes)", len(body.encode("utf-8")))
+    return {"path": str(path), "bytes": len(body.encode("utf-8"))}
+
+
+PROXY_TIMEOUT_S = 3.0
+
+
+def _proxy_reach(proxy: str = "") -> dict:
+    """{level, detail} for the proxy setting: none, unusable, or a quick TCP connect to each."""
+    try:
+        lines = network.read_lines(proxy or "", config.state_dir())
+    except Exception:
+        lines = []
+    if not lines:
+        return {"level": "ok", "detail": "未设置代理（直连）"}
+    reached, failed = [], []
+    for line in lines:
+        try:
+            url = network.normalize(line)
+        except network.ProxyError as exc:
+            failed.append(f"{network.shown(line)}：格式不对（{exc}）")
+            continue
+        if url == network.DIRECT:
+            reached.append("direct")
+            continue
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+        try:
+            sock = socket.create_connection((host, port), timeout=PROXY_TIMEOUT_S)
+            try:
+                sock.close()
+            except Exception:
+                pass
+            reached.append(f"{host}:{port}")
+        except OSError as exc:
+            failed.append(f"{host}:{port} 连不上（{exc.__class__.__name__}）")
+    if not failed:
+        return {"level": "ok", "detail": "代理可连通：" + "，".join(reached)}
+    return {"level": "warn" if reached else "bad",
+            "detail": "；".join(failed) + (("；可用：" + "，".join(reached)) if reached else "")}
+
+
+def self_check(phone: str | dict = "", proxy: str = "") -> dict:
+    """The app's 一键自检: rows {key, name, level ok/warn/bad, detail, hint, fix}.
+    ``phone``: what only the app can see (JSON): accessibility_connected, accessibility_enabled,
+    battery_unrestricted, all_files, notifications, sdk, screenshot_available,
+    projection_granted, projection_alive. Never contacts Muse; the proxy gets one TCP connect."""
+    if isinstance(phone, str):
+        try:
+            phone = json.loads(phone) if phone.strip() else {}
+        except ValueError:
+            phone = {}
+    phone = phone or {}
+    rows = []
+
+    def row(key, name, level, detail, hint="", fix=""):
+        rows.append({"key": key, "name": name, "level": level, "detail": detail,
+                     "hint": "" if level == "ok" else hint, "fix": "" if level == "ok" else fix})
+
+    if phone.get("accessibility_connected"):
+        row("accessibility", "无障碍服务", "ok", "已连接")
+    elif phone.get("accessibility_enabled"):
+        row("accessibility", "无障碍服务", "bad", "已开启但未连接", "关掉再重新打开无障碍服务", "accessibility")
+    else:
+        row("accessibility", "无障碍服务", "bad", "未开启", "去无障碍设置开启 Muse Gadget", "accessibility")
+    if phone.get("battery_unrestricted", True):
+        row("battery", "电池不受限制", "ok", "已允许")
+    else:
+        row("battery", "电池不受限制", "warn", "受电池优化限制", "允许后台运行，防止被系统杀掉", "battery")
+    if "all_files" in phone:
+        if phone.get("all_files"):
+            row("storage", "存储权限", "ok", "已允许")
+        else:
+            row("storage", "存储权限", "warn", "未允许（可选）", "要让 Muse 读写文件时再开", "storage")
+    if int(phone.get("sdk") or 0) >= 33:
+        if phone.get("notifications"):
+            row("notifications", "通知", "ok", "已允许")
+        else:
+            row("notifications", "通知", "warn", "已关闭", "打开通知，才能看到掉线等提醒", "notifications")
+    reach = _proxy_reach(proxy)
+    row("proxy", "代理", reach["level"], reach["detail"], "检查代理地址或换一个代理", "proxy")
+    try:
+        st = status()
+    except Exception as exc:
+        st = {"error": str(exc)}
+    listed = st.get("accounts") or []
+    online = len(st.get("online") or [])
+    if not listed:
+        row("accounts", "账号在线", "bad", "还没有账号", "先保存令牌再配对", "accounts")
+    elif not st.get("running"):
+        row("accounts", "账号在线", "warn", f"0/{len(listed)} 在线（守护未运行）", "点顶部启动上线", "run")
+    elif online == 0:
+        row("accounts", "账号在线", "warn", f"0/{len(listed)} 在线（连接中）", "稍等，或点重新连接", "run")
+    else:
+        row("accounts", "账号在线", "ok" if online >= len(listed) else "warn",
+            f"{online}/{len(listed)} 在线", "有账号未连上，看日志或重新连接", "run")
+    if phone.get("screenshot_available"):
+        row("screenshots", "截图", "ok", "可用")
+    elif phone.get("projection_granted") and not phone.get("projection_alive"):
+        row("screenshots", "截图", "warn", "截图授权已失效（重启后需重新授权）", "点这里重新授权截图", "screenshots")
+    else:
+        row("screenshots", "截图", "warn", "不可用", "授权截图备用（Android 11+ 无障碍可直接截图）", "screenshots")
+    worst = "bad" if any(r["level"] == "bad" for r in rows) else (
+        "warn" if any(r["level"] == "warn" for r in rows) else "ok")
+    return {"level": worst, "rows": rows, "version": __version__,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
 def _account_dir(account: str) -> Path:

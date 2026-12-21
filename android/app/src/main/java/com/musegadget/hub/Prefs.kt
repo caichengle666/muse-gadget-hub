@@ -34,4 +34,12 @@ object Prefs {
     /** The Bluetooth name the phone had before pairing renamed it. */
     fun savedBtName(c: Context): String? = prefs(c).getString("bt_name", null)
     fun setSavedBtName(c: Context, v: String?) = prefs(c).edit().putString("bt_name", v).apply()
+
+    /** Screenshot capture (MediaProjection) was granted once; it does not survive a reboot. */
+    fun projectionGranted(c: Context): Boolean = prefs(c).getBoolean("projection_granted", false)
+    fun setProjectionGranted(c: Context, v: Boolean) = prefs(c).edit().putBoolean("projection_granted", v).apply()
+
+    /** Why the last in-app update failed, to show once the screen is open (null: nothing to show). */
+    fun updateError(c: Context): String? = prefs(c).getString("update_error", null)
+    fun setUpdateError(c: Context, v: String?) = prefs(c).edit().putString("update_error", v).apply()
 }

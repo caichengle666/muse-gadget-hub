@@ -63,6 +63,7 @@ class MainActivity : Activity() {
     }
     private lateinit var updateState: TextView
     private lateinit var updateButton: TextView
+    private lateinit var updateManual: TextView
     private var updateTag = ""
     private val main = Handler(Looper.getMainLooper())
     private val ui = Ui(this)
@@ -78,6 +79,15 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var statusDetail: TextView
     private val permRows = mutableMapOf<String, Pair<View, TextView>>()
+    /** Each permission row's explanation line and its normal text (the screenshot row swaps it). */
+    private val permWhy = mutableMapOf<String, Pair<TextView, String>>()
+    /** The cards the chips at the top jump to, by chip label. */
+    private val sections = linkedMapOf<String, View>()
+    private lateinit var scroll: ScrollView
+    private lateinit var checkRows: LinearLayout
+    private lateinit var checkState: TextView
+    /** Accounts online at the last refresh (delete / forget warn that they drop at once). */
+    private var onlineNames = setOf<String>()
     private var logOpen = false
     private var accountAutoFilled = false   // the 账号名 field was filled once with the only account
     private var lastRecoveryAttemptMs = 0L
@@ -111,8 +121,14 @@ class MainActivity : Activity() {
             (if (Build.VERSION.SDK_INT >= 26) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
         val col = ui.column(ui.dp(16))
         col.addView(header())
+        // Jump to a card: one compact row, D-pad focusable (filled in once the cards exist).
+        val chips = ui.row().apply { setPadding(0, ui.dp(2), 0, ui.dp(2)) }
+        col.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = ui.dp(12) })
+        quickActions(col)
 
         val perm = ui.card(col, "1", "权限", "点右边按钮去系统设置开启，开好后回到这里自动刷新。")
+        sections["权限"] = perm
         permRow(perm, "accessibility", "无障碍服务", "必需：读屏幕、点击、输入") {
             Phone.openSettings(this, Settings.ACTION_ACCESSIBILITY_SETTINGS)
         }
@@ -131,19 +147,14 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 30) permRow(perm, "all_files", "所有文件访问", "可选：让 Muse 读写手机文件") {
             Phone.openSettings(this, Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, withPackage = true)
         } else if (Build.VERSION.SDK_INT >= 23) permRow(perm, "all_files", "存储", "可选：让 Muse 读写 Download 等共享文件夹") {
-            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE), STORAGE_REQUEST)
+            openStorage()
         }
         permRow(perm, "screenshots", "截图备用", "无障碍截图不可用时，可授权独立屏幕录制；只支持截图，不支持远程点击") {
-            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
-            // Android 14+ offers "single app" capture by default; screenshots need the whole display.
-            val capture = if (Build.VERSION.SDK_INT >= 34)
-                manager.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
-            else manager.createScreenCaptureIntent()
-            startActivityForResult(capture, SCREEN_CAPTURE_REQUEST)
+            requestProjection()
         }
 
         val acct = ui.card(col, "2", "账号与令牌", "令牌在 Muse App 的开发者设置里，mgst_ 开头。")
+        sections["账号"] = acct
         account = ui.field("账号名（留空 = 主账号）")
         ui.add(acct, account, 14)
         token = ui.field("粘贴 SDK 令牌", password = true)
@@ -172,6 +183,7 @@ class MainActivity : Activity() {
 
         val pair = ui.card(col, "3", "配对",
             "用另一台手机打开 Muse App，添加设备，点 MuseGadget-xxxxxx。配对时本机蓝牙名会临时改掉，结束后改回。")
+        sections["配对"] = pair
         val stateRow = ui.row().apply { background = ui.round(Palette.FIELD, 12); setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12)) }
         pairDot = ui.dot(Palette.SUB)
         stateRow.addView(pairDot, LinearLayout.LayoutParams(ui.dp(8), ui.dp(8)).apply { marginEnd = ui.dp(10) })
@@ -214,13 +226,16 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = ui.dp(8) })
         ui.add(pair, exportRow, 10)
         ui.add(pair, ui.text("配对文件含登录凭据，令牌也可用于账号连接；请只保存到可信位置。导出后可在另一台设备选择这两个文件导入，同一份配对不能同时在线。", 12f, Palette.WARN), 8)
-        ui.add(pair, ui.flat("忘记这个账号的配对", Palette.BAD) { forgetPairing() }, 6)
+        ui.add(pair, ui.flat("忘记这个账号的配对", Palette.BAD) {
+            val n = account.text.toString().trim()
+            confirmForget(n.ifEmpty { "main" }, n.ifEmpty { "主账号" })
+        }, 6)
         if (pairing) {
             setPair(savedInstanceState?.getString(STATE_PAIR_TEXT) ?: "配对中…", Palette.CYAN)
             main.post { refresh() }
         }
 
-        appearance(col)
+        sections["外观"] = appearance(col)
 
         val dev = ui.card(col, null, "设备名称", "Muse 里显示的名字。留空用默认，保存后自动重新上线。")
         val saved = try { Py.call("device") } catch (e: Exception) { JSONObject() }
@@ -254,13 +269,18 @@ class MainActivity : Activity() {
         }, 12)
 
         val upd = ui.card(col, null, "更新", "从 GitHub 正式发布的版本更新，装的时候系统会让你确认。")
+        sections["更新"] = upd
         updateState = ui.text("当前 v${packageManager.getPackageInfo(packageName, 0).versionName}", 13f, Palette.SUB)
         ui.add(upd, updateState, 12)
         updateButton = ui.secondary("检查更新") { updateClicked() }
         ui.add(upd, updateButton, 10)
+        updateManual = ui.flat("打开下载页（手动更新）", Palette.ACCENT) { openUrl(ApkUpdate.RELEASES_URL) }
+        updateManual.visibility = View.GONE
+        ui.add(upd, updateManual, 6)
         if (intent?.getBooleanExtra(EXTRA_UPDATE, false) == true || ApkUpdate.due(this)) checkUpdate()
 
         val log = ui.card(col, null, "运行日志")
+        sections["日志"] = log
         logView = ui.text("", 11f, Palette.MONO).apply {
             typeface = Typeface.MONOSPACE; background = ui.round(Palette.FIELD, 12)
             setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10)); setTextIsSelectable(true)
@@ -287,16 +307,29 @@ class MainActivity : Activity() {
                     }
                 }.setNegativeButton("取消", null).show()
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        logButtons.addView(ui.flat("导出日志", Palette.SUB) { confirmExportLog(diagnose = false) },
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         // Buttons first: a long log below them must not push them out of reach (accessibility tree).
         ui.add(log, logButtons, 8)
         ui.add(log, logView, 6)
+
+        val check = ui.card(col, null, "健康自检", "检查权限、代理和账号在线；点黄色或红色的行去处理。")
+        sections["自检"] = check
+        checkState = ui.text("还没自检", 13f, Palette.SUB)
+        ui.add(check, checkState, 12)
+        checkRows = ui.column()
+        ui.add(check, checkRows, 4)
+        ui.add(check, ui.secondary("一键自检") { runSelfCheck() }, 10)
+
+        for ((label, card) in sections) chips.addView(ui.chip(label) { scrollTo(card) },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = ui.dp(8) })
 
         col.addView(ui.text("Muse Gadget · 开源于 GitHub caichengle666/muse-gadget-hub", 11f, Palette.HINT).apply {
             gravity = Gravity.CENTER; setPadding(0, ui.dp(20), 0, ui.dp(8))
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         // A fixed id lets the scroll position survive recreate() after a theme pick.
-        val scroll = ScrollView(this).apply { id = 1; setBackgroundColor(Palette.BG); addView(col); isFillViewport = true }
+        scroll = ScrollView(this).apply { id = 1; setBackgroundColor(Palette.BG); addView(col); isFillViewport = true }
         // Android 15 draws apps edge to edge: keep content clear of the status and navigation bars.
         scroll.setOnApplyWindowInsetsListener { v, insets ->
             @Suppress("DEPRECATION")
@@ -304,10 +337,170 @@ class MainActivity : Activity() {
             insets
         }
         setContentView(scroll)
+        // TV remote: start on the main button, not on the first text field (no keyboard pops up).
+        if (savedInstanceState == null) scroll.post { if (!scroll.isInTouchMode) runButton.requestFocus() }
+    }
+
+    private fun scrollTo(card: View) {
+        scroll.smoothScrollTo(0, (card.top - ui.dp(8)).coerceAtLeast(0))
+        // D-pad: move focus into the card too, so the next key press acts there.
+        if (!scroll.isInTouchMode) card.post { card.requestFocus(View.FOCUS_DOWN) }
+    }
+
+    /** 常用操作: restart the daemon, reconnect, screenshot grant, diagnostics export. */
+    private fun quickActions(col: LinearLayout) {
+        val card = ui.card(col, null, "常用操作")
+        val rowA = ui.row()
+        val rowB = ui.row()
+        fun add(row: LinearLayout, t: String, first: Boolean, action: () -> Unit) =
+            row.addView(ui.secondary(t, action).apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(12), ui.dp(6), ui.dp(12)) },
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (!first) marginStart = ui.dp(8) })
+        add(rowA, "重启守护", true) { restartDaemon("正在重启守护") }
+        add(rowA, "重新连接", false) { reconnect() }
+        add(rowB, "授权截图", true) { requestProjection() }
+        add(rowB, "导出诊断", false) { confirmExportLog(diagnose = true) }
+        ui.add(card, rowA, 12)
+        ui.add(card, rowB, 8)
+    }
+
+    /** Stop the daemon and start it again (all accounts go offline for a moment). */
+    private fun restartDaemon(message: String) {
+        DaemonService.stop(this)
+        recoveryStartFailed = false
+        toast(message)
+        main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
+    }
+
+    /** Accounts waiting to retry try at once (network_up); a stopped daemon is started instead. */
+    private fun reconnect() {
+        if (!Prefs.wantRunning(this) || !DaemonService.alive) { restartDaemon("正在启动守护"); return }
+        background.post {
+            val ok = try { Py.raw("network_up"); true } catch (e: Exception) { false }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                if (ok) toast("正在重新连接") else restartDaemon("重新连接没成功，正在重启守护")
+                main.postDelayed({ refresh() }, 1500)
+            }
+        }
+    }
+
+    /** Screen capture as a fallback for screenshots (MediaProjection). */
+    private fun requestProjection() {
+        try {
+            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
+            // Android 14+ offers "single app" capture by default; screenshots need the whole display.
+            val capture = if (Build.VERSION.SDK_INT >= 34)
+                manager.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+            else manager.createScreenCaptureIntent()
+            startActivityForResult(capture, SCREEN_CAPTURE_REQUEST)
+        } catch (e: Exception) { toast("这台设备不支持屏幕录制授权") }
+    }
+
+    private fun openStorage() {
+        if (Build.VERSION.SDK_INT >= 30)
+            Phone.openSettings(this, Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, withPackage = true)
+        else if (Build.VERSION.SDK_INT >= 23) requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE), STORAGE_REQUEST)
+    }
+
+    /** What only the app can see, for Python's self_check (read off the main thread). */
+    private fun phoneChecks(): JSONObject {
+        val p = try { Phone.permissions(applicationContext) } catch (e: Exception) { JSONObject() }
+        return p.put("notifications", notificationsGranted())
+            .put("sdk", Build.VERSION.SDK_INT)
+            .put("projection_granted", Prefs.projectionGranted(this))
+            .put("projection_alive", ProjectionService.instance != null)
+    }
+
+    private fun selfCheckJson(): JSONObject = try {
+        Py.call("self_check", phoneChecks().toString(), Prefs.proxy(this))
+    } catch (e: Exception) { JSONObject().put("error", e.message ?: "自检出错") }
+
+    private fun runSelfCheck() {
+        checkState.text = "正在自检…（代理最多等 3 秒）"
+        background.post {
+            val r = selfCheckJson()
+            main.post { if (!isFinishing && !isDestroyed) showSelfCheck(r) }
+        }
+    }
+
+    private fun showSelfCheck(r: JSONObject) {
+        checkRows.removeAllViews()
+        if (r.has("error")) { checkState.text = "自检没完成：${r.optString("error")}"; return }
+        val rows = r.optJSONArray("rows") ?: org.json.JSONArray()
+        var bad = 0; var warn = 0
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i) ?: continue
+            val level = row.optString("level")
+            if (level == "bad") bad++ else if (level == "warn") warn++
+            val color = when (level) { "ok" -> Palette.OK; "bad" -> Palette.BAD; else -> Palette.WARN }
+            val line = ui.row().apply { setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8)) }
+            line.addView(ui.dot(color), LinearLayout.LayoutParams(ui.dp(9), ui.dp(9)).apply { marginEnd = ui.dp(12) })
+            val texts = ui.column()
+            texts.addView(ui.text("${row.optString("name")}：${row.optString("detail")}", 14f, Palette.TEXT, true))
+            val hint = row.optString("hint")
+            if (hint.isNotEmpty()) texts.addView(ui.text("→ $hint", 12f, Palette.SUB))
+            line.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            val fix = row.optString("fix")
+            if (level != "ok" && fix.isNotEmpty()) ui.clickable(line, 12) { fixCheck(fix) }
+            ui.add(checkRows, line, 4)
+        }
+        checkState.text = "自检 ${r.optString("time")}：" + when {
+            bad > 0 -> "$bad 项要处理" + (if (warn > 0) "，$warn 项建议处理" else "")
+            warn > 0 -> "$warn 项建议处理"
+            else -> "全部正常"
+        }
+    }
+
+    /** A self-check row's fix: the setting or action the matching permission row opens. */
+    private fun fixCheck(fix: String) {
+        when (fix) {
+            "accessibility" -> Phone.openSettings(this, Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            "battery" -> @Suppress("BatteryLife")
+                Phone.openSettings(this, Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, withPackage = true)
+            "storage" -> openStorage()
+            "notifications" -> askNotifications()
+            "screenshots" -> requestProjection()
+            "proxy" -> { sections["账号"]?.let { scrollTo(it) }; proxy.requestFocus() }
+            "accounts" -> sections["账号"]?.let { scrollTo(it) }
+            "run" -> reconnect()
+        }
+    }
+
+    /** 导出日志 / 导出诊断: warn what it holds, then write a redacted copy. */
+    private fun confirmExportLog(diagnose: Boolean) {
+        AlertDialog.Builder(this).setTitle(if (diagnose) "导出诊断？" else "导出运行日志？")
+            .setMessage("日志可能含设备名、账号名和代理地址；令牌、密码和代理账号密码会去掉。" +
+                (if (diagnose) "\n诊断还会附上一次自检结果。" else "") + "\n只发给你信任的人。")
+            .setPositiveButton("导出") { _, _ -> exportLog(diagnose) }
+            .setNegativeButton("取消", null).show()
+    }
+
+    /** Download when writable (TV boxes: adb or a file manager can reach it), else our own folder. */
+    private fun exportLog(diagnose: Boolean) {
+        toast(if (diagnose) "正在导出诊断…" else "正在导出日志…")
+        background.post {
+            val summary = if (diagnose) selfCheckJson().toString(2) else ""
+            val shared = try {
+                File(android.os.Environment.getExternalStorageDirectory(), "Download").takeIf { it.isDirectory && it.canWrite() }
+            } catch (e: Exception) { null }
+            val folders = listOfNotNull(shared, getExternalFilesDir("export"))
+            var r = JSONObject().put("error", "本机没有可写的存储")
+            for (dir in folders) {
+                r = try { Py.call("export_log", dir.absolutePath, summary) }
+                    catch (e: Exception) { JSONObject().put("error", e.message ?: "写入失败") }
+                if (!r.has("error")) break
+            }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                // No FileProvider in this app, so no share sheet: say where the file is.
+                toast(if (r.has("error")) "导出失败：${r.optString("error")}" else "已保存：${r.optString("path")}")
+            }
+        }
     }
 
     /** Accent colour swatches and dark / light / system; a pick redraws the screen. */
-    private fun appearance(col: LinearLayout) {
+    private fun appearance(col: LinearLayout): View {
         val look = ui.card(col, null, "外观")
         ui.add(look, ui.text("主题色", 12f, Palette.SUB), 14)
         val swatches = ui.row().apply { setPadding(0, ui.dp(4), 0, ui.dp(4)) }
@@ -319,6 +512,7 @@ class MainActivity : Activity() {
                     GradientDrawable().apply { shape = GradientDrawable.OVAL; setStroke(ui.dp(2), acc.a) }, fill,
                 )).apply { val g = ui.dp(5); setLayerInset(1, g, g, g, g) } else fill
                 setOnClickListener { Prefs.setAccent(this@MainActivity, i); recreate() }
+                ui.focus(this, 99, Palette.TEXT)
             }
             swatches.addView(dot, LinearLayout.LayoutParams(ui.dp(42), ui.dp(42)).apply { marginEnd = ui.dp(12) })
         }
@@ -334,9 +528,11 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER; setPadding(0, ui.dp(10), 0, ui.dp(10))
                 if (on) background = ui.gradient(11, Palette.ACCENT, Palette.ACCENT2)
                 setOnClickListener { Prefs.setMode(this@MainActivity, key); recreate() }
+                ui.focus(this, 11)
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
         ui.add(look, seg, 8)
+        return look
     }
 
     /** The top card: logo, name, version, online state, accounts and the big start button. */
@@ -363,6 +559,7 @@ class MainActivity : Activity() {
             setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
             visibility = View.GONE
             setOnClickListener { askNotifications() }
+            ui.focus(this, 12, Palette.ON_HEAD)
         }
         ui.add(card, notifyWarning, 10)
         runButton = ui.text("", 16f, Palette.accent.headA, true).apply {
@@ -376,6 +573,7 @@ class MainActivity : Activity() {
                 } else requestDaemonStart(reportFailure = true)
                 main.postDelayed({ refresh() }, 500)
             }
+            ui.focus(this, 16)
         }
         ui.add(card, runButton, 16)
         return card
@@ -388,11 +586,14 @@ class MainActivity : Activity() {
         row.addView(dot, LinearLayout.LayoutParams(ui.dp(9), ui.dp(9)).apply { marginEnd = ui.dp(12) })
         val texts = ui.column()
         texts.addView(ui.text(name, 15f, Palette.TEXT, true))
-        texts.addView(ui.text(why, 12f, Palette.SUB))
+        val whyView = ui.text(why, 12f, Palette.SUB)
+        texts.addView(whyView)
+        permWhy[key] = whyView to why
         row.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         val state = ui.text("", 13f, Palette.TEXT, true).apply {
             gravity = Gravity.CENTER; setPadding(ui.dp(14), ui.dp(7), ui.dp(14), ui.dp(7))
             if (open != null) setOnClickListener { open() }
+            ui.focus(this, 99)
         }
         row.addView(state)
         ui.add(parent, row, 16)
@@ -405,6 +606,7 @@ class MainActivity : Activity() {
         state.text = label ?: if (ok) "已开启" else if (canOpen) "去开启" else "不可用"
         state.setTextColor(if (ok) Palette.OK else if (canOpen) Palette.ON_HEAD else Palette.SUB)
         state.isClickable = !ok && canOpen
+        state.isFocusable = state.isClickable
         state.background = if (ok) ui.round(0x1A22C55E, 99)
         else if (canOpen) ui.ripple(ui.gradient(99, Palette.ACCENT, Palette.ACCENT2)) else ui.round(Palette.FIELD, 99)
     }
@@ -417,6 +619,7 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
         }
         main.post(ticker)
+        Prefs.updateError(this)?.let { Prefs.setUpdateError(this, null); showUpdateFailure(it) }
     }
 
     private fun notificationsGranted(): Boolean =
@@ -549,6 +752,7 @@ class MainActivity : Activity() {
             else -> "后台守护运行中 · 正在连接 Muse" + linkLines(s)
         }
         accountsView.removeAllViews()
+        onlineNames = (0 until (s.optJSONArray("online")?.length() ?: 0)).map { s.optJSONArray("online")!!.optString(it) }.toSet()
         val accounts = s.optJSONArray("accounts")
         // One account and an empty field: aim imports/exports at it, not at an empty main (once).
         if (!accountAutoFilled && accounts != null && accounts.length() == 1 && account.text.toString().isBlank()) {
@@ -588,8 +792,7 @@ class MainActivity : Activity() {
             // Tap: make it the primary account (and pick it for the fields below).
             val rowName = a.getString("name")
             val isPrimary = runtime?.optBoolean("primary") == true
-            line.isClickable = true
-            line.setOnClickListener { choosePrimary(rowName, shownName, paired, isPrimary) }
+            ui.clickable(line, 10, Palette.ON_HEAD) { choosePrimary(rowName, shownName, paired, isPrimary, onlineNow) }
             accountsView.addView(line)
             val recent = runtime?.optJSONArray("recent_commands")
             val last = recent?.optJSONObject(0)
@@ -616,15 +819,27 @@ class MainActivity : Activity() {
             p.optBoolean("accessibility_screenshots") -> "无障碍截图可用"
             else -> "授权截图"
         })
+        // MediaProjection never survives a reboot (or the app being killed): say so plainly.
+        val projectionLost = Prefs.projectionGranted(this) && ProjectionService.instance == null
+        permWhy["screenshots"]?.let { (view, normal) ->
+            view.text = if (projectionLost) "截图授权已失效（重启后需重新授权）" else normal
+            view.setTextColor(if (projectionLost) Palette.WARN else Palette.SUB)
+        }
+        if (projectionLost && !p.optBoolean("accessibility_screenshots"))
+            showPerm("screenshots", false, true, "重新授权")
         if (p.optBoolean("media_projection_session_alive")) {
             permRows["screenshots"]?.second?.apply {
                 text = "停止"
                 isClickable = true
+                isFocusable = true
                 setTextColor(Palette.BAD)
                 background = ui.ripple(ui.round(0x22EF4444, 99))
-                setOnClickListener { ProjectionService.stop(this@MainActivity); main.postDelayed({ refresh() }, 500) }
+                setOnClickListener {
+                    Prefs.setProjectionGranted(this@MainActivity, false)     // stopped on purpose: no "lost" prompt
+                    ProjectionService.stop(this@MainActivity); main.postDelayed({ refresh() }, 500)
+                }
             }
-        }
+        } else permRows["screenshots"]?.second?.setOnClickListener { requestProjection() }
         if (p.has("all_files")) showPerm("all_files", p.getBoolean("all_files"), true)
         val ps = snap.pair
         if (pairing && ps != null && ps.optString("phase") == "idle") {
@@ -764,25 +979,48 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Tap on an account at the top: make it primary, or delete it (asks twice). */
-    private fun choosePrimary(name: String, shown: String, paired: Boolean, isPrimary: Boolean) {
+    /** Tap on an account at the top: make it primary, forget its pairing, or delete it. */
+    private fun choosePrimary(name: String, shown: String, paired: Boolean, isPrimary: Boolean, online: Boolean) {
         account.setText(if (name == "main") "" else name)
-        val state = when { isPrimary -> "已经是主账号。"; !paired -> "还没配对，不能设为主账号。"; else -> "" }
-        val dialog = AlertDialog.Builder(this).setTitle(shown).setMessage(state.ifEmpty { "把 $shown 设为主账号？" })
-            .setNeutralButton("删除这个账号") { _, _ -> confirmDelete(name, shown) }
-            .setNegativeButton("取消", null)
-        if (paired && !isPrimary) dialog.setPositiveButton("设为主账号") { _, _ -> runAccountCall("set_primary", name) {
-            "已切换，$shown 是主账号" } }
-        dialog.show()
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (paired && !isPrimary) actions += "设为主账号\n没指定账号的消息都发给它；不删除任何东西" to {
+            runAccountCall("set_primary", name) { "已切换，$shown 是主账号" } }
+        if (paired) actions += "忘记配对\n删掉本机这份配对，令牌保留；之后重新配对或导入" to { confirmForget(name, shown) }
+        actions += "删除这个账号\n删掉本机的配对和令牌；Muse 云端仍列着这台设备，需在 Muse App 里移除" to {
+            confirmDelete(name, shown) }
+        val state = when { isPrimary -> "（主账号）"; !paired -> "（未配对）"; else -> "" } +
+            (if (online) " · 在线" else "")
+        AlertDialog.Builder(this).setTitle(shown + state)
+            .setItems(actions.map { it.first }.toTypedArray()) { _, i -> actions[i].second() }
+            .setNegativeButton("取消", null).show()
+    }
+
+    /** One more question when the account is online now: the action cuts it off at once. */
+    private fun confirmIfOnline(name: String, shown: String, what: String, go: () -> Unit) {
+        if (name !in onlineNames && !(name == "main" && "main" in onlineNames)) { go(); return }
+        AlertDialog.Builder(this).setTitle("$shown 正在线上")
+            .setMessage("${what}后它会立即断开，Muse 发给它的命令会失败。")
+            .setPositiveButton("仍然$what") { _, _ -> go() }
+            .setNegativeButton("取消", null).show()
     }
 
     private fun confirmDelete(name: String, shown: String) {
-        val what = if (name == "main") "主账号会删掉配对和令牌（文件夹保留）。"
-            else "会删掉这个账号的配对、令牌、备注和文件夹。"
+        val what = if (name == "main") "删掉主账号在本机的配对和令牌（文件夹保留）。"
+            else "删掉这个账号在本机的配对、令牌、备注和文件夹。"
         AlertDialog.Builder(this).setTitle("删除 $shown？")
-            .setMessage(what + "删除后要重新配对；Muse App 里的设备记录需在 App 里另外移除。")
-            .setPositiveButton("删除") { _, _ -> runAccountCall("delete_account", name) {
-                if (it.has("primary")) "已删除，主账号换成 ${it.optString("primary")}" else "已删除 $shown" } }
+            .setMessage(what + "要再用需重新配对。\nMuse 云端仍会列出这台设备，需在 Muse App 里另外移除。" +
+                "\n只想换主账号请用“设为主账号”，不会删除任何东西。")
+            .setPositiveButton("删除") { _, _ -> confirmIfOnline(name, shown, "删除") {
+                runAccountCall("delete_account", name) {
+                    if (it.has("primary")) "已删除，主账号换成 ${it.optString("primary")}" else "已删除 $shown" } } }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun confirmForget(name: String, shown: String) {
+        AlertDialog.Builder(this).setTitle("忘记 $shown 的配对？")
+            .setMessage("删掉本机这份配对，令牌保留；之后可重新配对或导入配对文件。\nMuse 云端的设备记录不受影响。")
+            .setPositiveButton("忘记配对") { _, _ -> confirmIfOnline(name, shown, "忘记配对") {
+                forgetPairing(if (name == "main") "" else name) } }
             .setNegativeButton("取消", null).show()
     }
 
@@ -799,8 +1037,7 @@ class MainActivity : Activity() {
     }
 
     /** Off the main thread: forget rejects bad account names (ValueError) and touches files. */
-    private fun forgetPairing() {
-        val name = account.text.toString().trim()
+    private fun forgetPairing(name: String) {
         background.post {
             val error = try {
                 val r = Py.call("forget", name)
@@ -846,8 +1083,9 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == SCREEN_CAPTURE_REQUEST) {
             if (resultCode == RESULT_OK && data != null) {
-                toast(if (ProjectionService.start(this, resultCode, data))
-                    "屏幕录制授权已提交；只可截图，远程点击仍需无障碍服务"
+                val started = ProjectionService.start(this, resultCode, data)
+                if (started) Prefs.setProjectionGranted(this, true)
+                toast(if (started) "屏幕录制授权已提交；只可截图，远程点击仍需无障碍服务"
                     else "系统未能启动屏幕截图服务")
                 main.postDelayed({ refresh() }, 800)
             } else toast("未授权屏幕截图")
@@ -1125,7 +1363,7 @@ class MainActivity : Activity() {
             val r = ApkUpdate.check(this)      // records the attempt (and backs off after failures)
             main.post {
                 when {
-                    r.has("error") -> updateState.text = "检查失败：${r.optString("error")}"
+                    r.has("error") -> updateState.text = "检查失败：" + ApkUpdate.downloadFailureText(r.optString("error"))
                     r.optBoolean("newer") -> {
                         updateTag = r.optString("latest")
                         updateState.text = "有新版 v$updateTag（当前 v${r.optString("current")}）\n" + r.optString("notes").take(300)
@@ -1148,13 +1386,39 @@ class MainActivity : Activity() {
         Thread {
             val r = try { ApkUpdate.check(this, download = true) } catch (e: Exception) { JSONObject().put("error", e.message) }
             val path = r.optString("path")
-            val error = if (path.isEmpty()) r.optString("error", "没有可装的新版") else
-                try { ApkUpdate.install(this, File(path)); "" } catch (e: Exception) { e.message ?: "安装失败" }
+            val error = when {
+                r.has("error") -> ApkUpdate.downloadFailureText(r.optString("error"))
+                path.isEmpty() -> "没有可装的新版。"
+                else -> try { ApkUpdate.install(this, File(path)); "" } catch (e: Exception) { ApkUpdate.installErrorText(e) }
+            }
             main.post {
+                if (isFinishing || isDestroyed) return@post
                 updateButton.isEnabled = true
-                updateState.text = if (error.isEmpty()) "已下载，按系统提示安装；装好后自动重新上线" else "没更新：$error"
+                if (error.isEmpty()) updateState.text = "已下载，按系统提示安装；装好后自动重新上线"
+                else showUpdateFailure(error)
             }
         }.start()
+    }
+
+    /** Why the update failed, the manual download page and the file this device needs. */
+    private fun showUpdateFailure(reason: String) {
+        updateState.text = "没更新：$reason"
+        updateManual.visibility = View.VISIBLE
+        AlertDialog.Builder(this).setTitle("更新没装上")
+            .setMessage(reason + "\n\n" + ApkUpdate.manualHint())
+            .setPositiveButton("打开下载页") { _, _ -> openUrl(ApkUpdate.RELEASES_URL) }
+            .setNegativeButton("好", null).show()
+    }
+
+    /** A link in the browser; devices without one (TV boxes) get the address to type elsewhere. */
+    private fun openUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {      // ActivityNotFoundException: no browser
+            AlertDialog.Builder(this).setTitle("没有可用的浏览器")
+                .setMessage("请在电脑或手机上打开：\n$url\n\n本机请选文件：${ApkUpdate.assetName()}")
+                .setPositiveButton("好", null).show()
+        }
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()

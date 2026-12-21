@@ -457,3 +457,105 @@ def test_clear_log(tmp_path, monkeypatch):
     assert r["cleared"] and r["freed_bytes"] >= 150
     assert not (tmp_path / (droidapp.LOG_FILE + ".1")).exists()
     assert (tmp_path / droidapp.LOG_FILE).stat().st_size < 100
+
+
+def test_redact_removes_tokens_and_proxy_credentials():
+    text = ("Authorization: Bearer abcdefgh12345678 sdk mgst_" + "B" * 43 + "\n"
+            "proxy http://bob:pa55word@10.0.0.2:8080 socks5://u:p@h:1080\n"
+            '{"access_token": "at-123", "refresh_token": "rt-456"} token=xyz\n'
+            "secret " + "a1b2c3d4" * 5 + " jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl\n"
+            "[12:00:01] musegadget.service: connected path /storage/emulated/0/Android/data/x")
+    out = droidapp.redact(text)
+    for secret in ("abcdefgh12345678", "B" * 43, "bob", "pa55word", "u:p@", "at-123", "rt-456",
+                   "xyz", "a1b2c3d4" * 5, "eyJhbGci"):
+        assert secret not in out
+    assert "10.0.0.2:8080" in out and "http://***:***@" in out      # host kept, user:pass gone
+    assert "[12:00:01] musegadget.service: connected" in out          # ordinary lines kept
+    assert "/storage/emulated/0/Android/data/x" in out                # paths are not secrets
+    assert droidapp.redact("") == ""
+
+
+def test_export_log_joins_rotations_and_redacts(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(config, "state_dir", lambda: state)
+    (state / (droidapp.LOG_FILE + ".2")).write_text("oldest\n")
+    (state / (droidapp.LOG_FILE + ".1")).write_text("older token=" + TOKEN + "\n")
+    (state / droidapp.LOG_FILE).write_text("newest http://a:b@proxy:3128\n")
+    r = droidapp.export_log(str(tmp_path / "out"), summary='{"refresh_token": "zzz9"}')
+    path = r["path"]
+    assert path.endswith(".txt") and "muse-gadget-log-" in path
+    body = open(path, encoding="utf-8").read()
+    assert body.index("oldest") < body.index("older") < body.index("newest")
+    assert TOKEN not in body and "a:b@" not in body and "zzz9" not in body
+    assert "proxy:3128" in body and "自检" in body
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    assert "error" in droidapp.export_log(str(blocked / "sub"))       # not a folder: error, no raise
+
+
+class _FakeSock:
+    def close(self):
+        pass
+
+
+def _rows(result):
+    return {r["key"]: r for r in result["rows"]}
+
+
+@pytest.fixture(autouse=True)
+def _no_env_proxy(monkeypatch):
+    for name in ("https_proxy", "HTTPS_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_self_check_rows_without_proxy(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
+    calls = []
+    monkeypatch.setattr(droidapp.socket, "create_connection", lambda *a, **k: calls.append(a) or _FakeSock())
+    phone = {"accessibility_connected": True, "battery_unrestricted": False, "all_files": True,
+             "sdk": 33, "notifications": False, "screenshot_available": False,
+             "projection_granted": True, "projection_alive": False}
+    r = droidapp.self_check(json.dumps(phone), "")
+    rows = _rows(r)
+    assert not calls                                                   # no proxy: nothing contacted
+    assert rows["accessibility"]["level"] == "ok" and rows["accessibility"]["hint"] == ""
+    assert rows["battery"]["level"] == "warn" and rows["battery"]["fix"] == "battery"
+    assert rows["notifications"]["level"] == "warn"
+    assert rows["proxy"]["level"] == "ok"
+    assert rows["accounts"]["level"] == "bad"                          # no account yet
+    assert "失效" in rows["screenshots"]["detail"]
+    assert r["level"] == "bad"
+    old = _rows(droidapp.self_check({"accessibility_enabled": True, "sdk": 28}, ""))
+    assert "notifications" not in old and "storage" not in old         # 13+ only; absent key
+    assert old["accessibility"]["level"] == "bad"
+
+
+def test_self_check_tcp_connects_to_the_proxy(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
+    seen = []
+
+    def connect(address, timeout=None):
+        seen.append((address, timeout))
+        if address[0] == "bad.example":
+            raise ConnectionRefusedError("no")
+        return _FakeSock()
+    monkeypatch.setattr(droidapp.socket, "create_connection", connect)
+    ok = _rows(droidapp.self_check({}, "http://user:pw@good.example:3128"))["proxy"]
+    assert ok["level"] == "ok" and seen == [(("good.example", 3128), droidapp.PROXY_TIMEOUT_S)]
+    assert "pw" not in json.dumps(ok)
+    bad = _rows(droidapp.self_check({}, "socks5://bad.example:1080"))["proxy"]
+    assert bad["level"] == "bad" and bad["fix"] == "proxy"
+    mixed = _rows(droidapp.self_check({}, "bad.example:1, good.example:2"))["proxy"]
+    assert mixed["level"] == "warn"
+    assert _rows(droidapp.self_check({}, "ftp://x:1"))["proxy"]["level"] == "bad"   # unusable
+
+
+def test_self_check_counts_online_accounts(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(droidapp, "status", lambda: {"running": True, "accounts": [{"name": "a"}, {"name": "b"}],
+                                                     "online": ["a"]})
+    row = _rows(droidapp.self_check({}, ""))["accounts"]
+    assert row["level"] == "warn" and row["detail"].startswith("1/2")
+    monkeypatch.setattr(droidapp, "status", lambda: {"running": True, "accounts": [{"name": "a"}], "online": ["a"]})
+    assert _rows(droidapp.self_check({}, ""))["accounts"]["level"] == "ok"

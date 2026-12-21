@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -67,10 +68,33 @@ object Palette {
 class Ui(private val c: Context) {
     fun dp(v: Number) = (v.toFloat() * c.resources.displayMetrics.density).toInt()
 
-    fun round(color: Int, radius: Number, stroke: Int? = null) = GradientDrawable().apply {
+    fun round(color: Int, radius: Number, stroke: Int? = null, strokeWidth: Number = 1) = GradientDrawable().apply {
         setColor(color); cornerRadius = dp(radius).toFloat()
-        if (stroke != null) setStroke(dp(1), stroke)
+        if (stroke != null) setStroke(dp(strokeWidth), stroke)
     }
+
+    /**
+     * D-pad / TV remote: the view takes focus and shows a ring while focused (a foreground,
+     * so backgrounds swapped later by status updates keep it). [ring] defaults to the accent.
+     */
+    fun <T : View> focus(v: T, radius: Number = 14, ring: Int = Palette.ACCENT): T = v.apply {
+        isFocusable = true
+        foreground = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), round(0, radius, ring, 2.5f))
+            addState(intArrayOf(), round(0, radius))
+        }
+    }
+
+    /** A tappable row or chip: clickable, focusable with a ring, runs [action]. */
+    fun <T : View> clickable(v: T, radius: Number = 12, ring: Int = Palette.ACCENT, action: () -> Unit): T =
+        focus(v, radius, ring).apply { isClickable = true; setOnClickListener { action() } }
+
+    /** A small rounded chip (section jumps, quick actions). */
+    fun chip(t: String, action: () -> Unit) = clickable(text(t, 13f, Palette.TEXT, true).apply {
+        gravity = Gravity.CENTER; maxLines = 1
+        background = ripple(round(Palette.FIELD, 99, Palette.LINE))
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+    }, 99, action = action)
 
     fun gradient(radius: Number, vararg colors: Int) =
         GradientDrawable(GradientDrawable.Orientation.TL_BR, colors).apply { cornerRadius = dp(radius).toFloat() }
@@ -114,11 +138,16 @@ class Ui(private val c: Context) {
     private fun button(t: String, color: Int, bg: Drawable, action: () -> Unit) = text(t, 15f, color, true).apply {
         gravity = Gravity.CENTER; background = bg; isClickable = true
         setPadding(dp(16), dp(13), dp(16), dp(13)); setOnClickListener { action() }
+        focus(this, 14)
     }
 
     fun field(hint: String, password: Boolean = false) = EditText(c).apply {
         this.hint = hint; textSize = 15f; setTextColor(Palette.TEXT); setHintTextColor(Palette.HINT)
-        background = round(Palette.FIELD, 14, Palette.LINE); setPadding(dp(14), dp(13), dp(14), dp(13))
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), round(Palette.FIELD, 14, Palette.ACCENT, 2))
+            addState(intArrayOf(), round(Palette.FIELD, 14, Palette.LINE))
+        }
+        setPadding(dp(14), dp(13), dp(14), dp(13))
         isSingleLine = true
         inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         else InputType.TYPE_CLASS_TEXT

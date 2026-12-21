@@ -11,12 +11,16 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_LOCKED_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED, "android.intent.action.QUICKBOOT_POWERON" -> Unit
+            Intent.ACTION_MY_PACKAGE_REPLACED, "android.intent.action.QUICKBOOT_POWERON",
+            "com.htc.intent.action.QUICKBOOT_POWERON" -> Unit
             DaemonService.ACTION_WATCHDOG -> Unit     // an alarm set by an older version (cancelled on next start)
             else -> return                            // anything else another app sends is ignored
         }
         if (!Prefs.wantRunning(context)) return
-        DaemonService.scheduleWatchdog(context)
+        // The daemon's run() brings back every paired account and the kept triggers (kept.restore).
+        try { DaemonService.scheduleWatchdog(context) } catch (e: Exception) {
+            android.util.Log.w("BootReceiver", "watchdog alarm", e)  // still start the daemon below
+        }
         if (!DaemonService.alive) DaemonService.startFromBackground(context)
     }
 }

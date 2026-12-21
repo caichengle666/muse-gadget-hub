@@ -75,9 +75,50 @@ object ApkUpdate {
         }
     }
 
+    /** Where the owner downloads a release by hand when the in-app update cannot finish. */
+    const val RELEASES_URL = "https://github.com/caichengle666/muse-gadget-hub/releases/latest"
+
+    /** The release APK that fits this process (32-bit armeabi-v7a or 64-bit). */
+    fun assetName(): String = try {
+        Py.raw("apk_asset")?.toString() ?: throw IllegalStateException()
+    } catch (e: Exception) {
+        if (Build.VERSION.SDK_INT >= 23 && !android.os.Process.is64Bit()) "muse-gadget-android-armv7.apk"
+        else "muse-gadget-android.apk"
+    }
+
+    /** The manual-download line shown under every failure. */
+    fun manualHint(): String = "可以手动下载安装：\n$RELEASES_URL\n本机请选文件：${assetName()}"
+
+    /** A check or download that failed (Python's error), in words the owner can act on. */
+    fun downloadFailureText(error: String): String {
+        val e = error.lowercase()
+        return when {
+            "no space" in e || "enospc" in e -> "手机存储空间不足，清理后再试。"
+            "sha256" in e || "incomplete" in e || "not a zip" in e -> "下载的文件不完整或校验没通过，请再试一次。"
+            "none of" in e -> "这个版本没有适合本机的安装包（${assetName()}）。"
+            else -> "网络或下载出错，检查网络或代理后再试。"
+        } + (if (error.isNotBlank()) "（$error）" else "")
+    }
+
+    /** An exception while handing the APK to the installer. */
+    fun installErrorText(e: Exception): String {
+        val m = (e.message ?: e.javaClass.simpleName)
+        return if ("space" in m.lowercase() || "ENOSPC" in m) "手机存储空间不足，清理后再试。（$m）"
+        else "交给系统安装时出错（$m）"
+    }
+
     /** The installer's status, in words the owner can act on. */
     fun failureText(status: Int, message: String?): String {
         val detail = message?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: ""
+        val m = message.orEmpty()
+        when {      // the system's own reason is more precise than the status code
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in m || "INCONSISTENT_CERTIFICATES" in m ->
+                return "签名不一致：新版和已装的 App 不是同一个签名，系统拒绝覆盖。请先卸载再装新版" +
+                    "（卸载会清掉本机配对，需要重新配对或导入）。$detail"
+            "INSTALL_FAILED_NO_MATCHING_ABIS" in m ->
+                return "CPU 架构不符：这个安装包不支持本机，本机需要 ${assetName()}。$detail"
+            "INSUFFICIENT_STORAGE" in m -> return "手机存储空间不足，清理空间后再试。$detail"
+        }
         return when (status) {
             PackageInstaller.STATUS_FAILURE_CONFLICT ->
                 "新版和已装的 App 签名不一致或包名冲突，系统拒绝覆盖安装。请先卸载当前 App 再安装新版，" +
@@ -87,7 +128,7 @@ object ApkUpdate {
             PackageInstaller.STATUS_FAILURE_STORAGE -> "手机存储空间不足，清理空间后再试。"
             PackageInstaller.STATUS_FAILURE_INVALID -> "安装包无效或下载不完整，请重新检查更新再试。"
             PackageInstaller.STATUS_FAILURE_BLOCKED -> "系统或安全软件阻止了安装，请在设置里允许本 App 安装应用后再试。"
-            PackageInstaller.STATUS_FAILURE_ABORTED -> "安装已取消。"
+            PackageInstaller.STATUS_FAILURE_ABORTED -> "你取消了安装。"
             else -> "安装失败（代码 $status）"
         } + detail
     }
@@ -118,6 +159,11 @@ class InstallReceiver : BroadcastReceiver() {
                 Alerts.cancel(context, Alerts.ID_INSTALL)
                 val text = ApkUpdate.failureText(status, intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE))
                 Toast.makeText(context, "更新没装上：$text", Toast.LENGTH_LONG).show()
+                // The screen shows it with the manual download link (now, or the next time it opens).
+                Prefs.setUpdateError(context, text)
+                if (App.foreground) try {
+                    context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {}
                 if (status != PackageInstaller.STATUS_FAILURE_ABORTED)
                     Alerts.attention(context, Alerts.ID_INSTALL, "Muse Gadget 更新没装上", text,
                         Intent(context, MainActivity::class.java))

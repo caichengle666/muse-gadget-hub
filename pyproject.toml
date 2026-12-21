@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "muse-gadget-hub"
-version = "0.2.13rc14"
+version = "0.2.13rc15"
 description = "Pair a Windows or Linux computer as a Muse gadget over HCI-direct Bluetooth; one daemon serves several Muse accounts"
 readme = "README.md"
 requires-python = ">=3.10"
