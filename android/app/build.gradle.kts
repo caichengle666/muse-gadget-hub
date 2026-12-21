@@ -25,6 +25,10 @@ fun museVersionCode(version: String, build: Int): Int {
     return code
 }
 
+// -PmuseAbi32=true builds the 32-bit ARM APK (armeabi-v7a: older TVs and displays).
+// Chaquopy ships 32-bit ABIs only for Python 3.11 and older, so that build uses 3.11.
+val abi32: Boolean = (findProperty("museAbi32") as String?) == "true"
+
 android {
     namespace = "com.musegadget.hub"
     compileSdk = 35
@@ -34,7 +38,7 @@ android {
         targetSdk = 35
         versionName = pkgVersion
         versionCode = museVersionCode(pkgVersion, (findProperty("museBuild") as String?)?.toInt() ?: 0)
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        ndk { abiFilters += if (abi32) listOf("armeabi-v7a") else listOf("arm64-v8a", "x86_64") }
     }
     // Release signing key from ~/.gradle/gradle.properties (or -P): museKeystore,
     // museKeystorePassword, museKeyAlias. Kept out of the repo; one key for every
@@ -75,7 +79,7 @@ tasks.named("preBuild") { dependsOn(syncPython) }
 
 chaquopy {
     defaultConfig {
-        version = "3.13"
+        version = if (abi32) "3.11" else "3.13"
         pip {
             install("cryptography==42.0.8")
             install("websockets>=15")

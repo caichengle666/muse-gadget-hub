@@ -2,7 +2,8 @@ name: Release
 
 # Push a tag vX.Y.Z whose version equals musegadget/__init__.py __version__:
 # tests run, the APK, the control center and both zips are built here, and a
-# GitHub release is published with muse-gadget-android.apk,
+# GitHub release is published with muse-gadget-android.apk (64-bit),
+# muse-gadget-android-armv7.apk (32-bit ARM, Python 3.11),
 # muse-gadget-windows.zip and muse-gadget-linux.zip.
 # Run it by hand (workflow_dispatch) for a dry run: same build, artifacts only.
 #
@@ -49,6 +50,11 @@ jobs:
   apk:
     needs: version
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - {python: "3.13", abi32: "false", out: muse-gadget-android.apk, artifact: apk}
+          - {python: "3.11", abi32: "true", out: muse-gadget-android-armv7.apk, artifact: apk32}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -57,7 +63,7 @@ jobs:
           java-version: "17"
       - uses: actions/setup-python@v5   # Chaquopy's build Python (chaquopy.version in app/build.gradle.kts)
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
       - uses: gradle/actions/setup-gradle@v4
       - name: Release key
         env:
@@ -87,13 +93,13 @@ jobs:
           if [ -f "$RUNNER_TEMP/signing.properties" ]; then
             while IFS= read -r line; do props+=("-P$line"); done < "$RUNNER_TEMP/signing.properties"
           fi
-          bash ./gradlew --no-daemon assembleRelease "${props[@]}"
+          bash ./gradlew --no-daemon assembleRelease "-PmuseAbi32=${{ matrix.abi32 }}" "${props[@]}"
           apk=$(ls app/build/outputs/apk/release/*.apk | head -n1)
-          cp "$apk" "$GITHUB_WORKSPACE/muse-gadget-android.apk"
+          cp "$apk" "$GITHUB_WORKSPACE/${{ matrix.out }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: apk
-          path: muse-gadget-android.apk
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.out }}
           if-no-files-found: error
 
   zips:
@@ -131,12 +137,12 @@ jobs:
         run: |
           ls -l out
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/muse-gadget-android.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip --clobber --repo "$GITHUB_REPOSITORY"
           else
             # A tag like v0.2.8rc1 / v0.2.8b2 / v0.2.8-dev is a pre-release: never "latest",
             # so device.update without version= keeps installing the last real release.
             pre=""
             if echo "${TAG#v}" | grep -Eiq '(a|b|c|rc|dev|alpha|beta|pre)[0-9]*$|-'; then pre="--prerelease"; fi
-            gh release create "$TAG" out/muse-gadget-android.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip \
+            gh release create "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip \
               --title "$TAG" --generate-notes --verify-tag $pre --repo "$GITHUB_REPOSITORY"
           fi

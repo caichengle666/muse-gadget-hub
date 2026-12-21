@@ -393,3 +393,9 @@ def test_poke_cuts_a_retry_wait_short():
         await service._sleep(5)
         return time.monotonic() - started
     assert asyncio.run(go()) < 1
+
+
+def test_apk_asset_follows_the_process_bitness():
+    assert droidapp.apk_asset(8) == "muse-gadget-android.apk"
+    assert droidapp.apk_asset(4) == "muse-gadget-android-armv7.apk"
+    assert droidapp.apk_asset() in (droidapp.APK_ASSET, droidapp.APK_ASSET_32)

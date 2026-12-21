@@ -423,7 +423,14 @@ def status() -> dict:
             "link": link}
 
 
-APK_ASSET = "muse-gadget-android.apk"
+APK_ASSET = "muse-gadget-android.apk"            # arm64-v8a + x86_64
+APK_ASSET_32 = "muse-gadget-android-armv7.apk"  # armeabi-v7a (Python 3.11)
+
+
+def apk_asset(pointer_bytes: int | None = None) -> str:
+    """The release APK this app updates from: the 32-bit one when it runs as a 32-bit process."""
+    import struct
+    return APK_ASSET_32 if (pointer_bytes or struct.calcsize("P")) == 4 else APK_ASSET
 
 
 def apk_update(folder: str, download: bool = False, get=None) -> dict:
@@ -432,13 +439,14 @@ def apk_update(folder: str, download: bool = False, get=None) -> dict:
     from musegadget import updater
     try:
         get = get or updater._get
-        release = updater.fetch_release(get=get, assets=(APK_ASSET,))
+        asset = apk_asset()
+        release = updater.fetch_release(get=get, assets=(asset,))
         newer = (not updater.is_prerelease(release["tag"])     # never auto-offer a pre-release
                  and updater.version_tuple(release["tag"]) > updater.version_tuple(__version__))
         out = {"current": __version__, "latest": updater.plain_version(release["tag"]), "newer": newer,
                "notes": release["notes"]}
         if download and newer:
-            out["path"] = str(updater.download(release, Path(folder) / APK_ASSET, get))
+            out["path"] = str(updater.download(release, Path(folder) / asset, get))
     except updater.UpdateError as exc:
         return {"error": str(exc)}
     return out
