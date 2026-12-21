@@ -76,6 +76,11 @@ class MainActivity : Activity() {
     private lateinit var token: EditText
     private lateinit var proxy: EditText
     private lateinit var relay: EditText
+    private lateinit var proxyTab: TextView
+    private lateinit var relayTab: TextView
+    private lateinit var proxyPane: LinearLayout
+    private lateinit var relayPane: LinearLayout
+    private var netRelay = false
     private lateinit var confirm: TextView
     private lateinit var logView: TextView
     private lateinit var statusDetail: TextView
@@ -172,17 +177,46 @@ class MainActivity : Activity() {
             val r = Py.call("set_note", account.text.toString().trim(), note.text.toString())
             toast(if (r.has("error")) "没保存：${r.getString("error")}" else "已保存")
         }, 8)
-        ui.add(acct, ui.text("代理（可选，多个用逗号隔开，重启生效）", 12f, Palette.SUB), 18)
+        // Network: one card, two side-by-side toggles (代理 / 中转) choosing which input shows.
+        // Both values are kept and saved together; with both set the relay goes through the proxy.
+        val net = ui.card(col, null, "网络代理与中转", "两项都可选，可以同时设置：同时设置时中转经代理连接。")
+        sections["网络"] = net
+        val tabs = ui.row()
+        proxyTab = ui.text("", 14f, Palette.TEXT, true).apply {
+            gravity = Gravity.CENTER; maxLines = 1; setPadding(ui.dp(12), ui.dp(11), ui.dp(12), ui.dp(11))
+        }
+        relayTab = ui.text("", 14f, Palette.TEXT, true).apply {
+            gravity = Gravity.CENTER; maxLines = 1; setPadding(ui.dp(12), ui.dp(11), ui.dp(12), ui.dp(11))
+        }
+        ui.clickable(proxyTab, 12) { selectNet(false) }
+        ui.clickable(relayTab, 12) { selectNet(true) }
+        tabs.addView(proxyTab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ui.dp(5) })
+        tabs.addView(relayTab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = ui.dp(5) })
+        ui.add(net, tabs, 14)
+        proxyPane = ui.column()
+        proxyPane.addView(ui.text("代理（可选，多个用逗号隔开，重启生效）", 12f, Palette.SUB))
         proxy = ui.field("http://主机:端口 或 socks5://主机:端口")
         proxy.setText(Prefs.proxy(this))
-        ui.add(acct, proxy, 8)
-        ui.add(acct, ui.text("中转域名（可选，自备）", 12f, Palette.SUB), 14)
+        ui.add(proxyPane, proxy, 8)
+        ui.add(proxyPane, ui.text("支持 http:// 和 socks5://，可带账号密码；留空不走代理。", 11f, Palette.HINT), 6)
+        ui.add(net, proxyPane, 14)
+        relayPane = ui.column()
+        relayPane.addView(ui.text("中转域名（可选，自备）", 12f, Palette.SUB))
         relay = ui.field("relay.example.com（留空走官方）")
         relay.setText(Prefs.relay(this))
-        ui.add(acct, relay, 8)
-        ui.add(acct, ui.text("填你自己部署的中转域名，只写域名（可带 :端口），不要 https:// 和路径。" +
+        ui.add(relayPane, relay, 8)
+        ui.add(relayPane, ui.text("填你自己部署的中转域名，只写域名（可带 :端口），不要 https:// 和路径。" +
             "留空直连官方。中转只转发加密数据，配对仍按官方地址校验。", 11f, Palette.HINT), 6)
-        ui.add(acct, ui.secondary("保存代理和中转") {
+        ui.add(net, relayPane, 14)
+        val netWatch = object : android.text.TextWatcher {
+            override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: android.text.Editable?) { paintNetTabs() }
+        }
+        selectNet(Prefs.relay(this).isNotEmpty())
+        proxy.addTextChangedListener(netWatch)
+        relay.addTextChangedListener(netWatch)
+        ui.add(net, ui.secondary("保存") {
             val proxyText = proxy.text.toString().trim()
             val relayText = relay.text.toString().trim()
             val stateDir = App.stateDir(this).absolutePath
@@ -196,11 +230,12 @@ class MainActivity : Activity() {
                     } else {
                         Prefs.setProxy(app, proxyText)
                         Prefs.setRelay(app, relayText)
+                        paintNetTabs()
                         toast(if (relayText.isEmpty()) "已保存" else "已保存，中转：${r.optString("relay", relayText)}")
                     }
                 }
             }
-        })
+        }, 14)
 
         val pair = ui.card(col, "3", "配对",
             "用另一台手机打开 Muse App，添加设备，点 MuseGadget-xxxxxx。配对时本机蓝牙名会临时改掉，结束后改回。")
@@ -492,7 +527,7 @@ class MainActivity : Activity() {
             "storage" -> openStorage()
             "notifications" -> askNotifications()
             "screenshots" -> requestProjection()
-            "proxy" -> { sections["账号"]?.let { scrollTo(it) }; proxy.requestFocus() }
+            "proxy" -> { selectNet(false); sections["网络"]?.let { scrollTo(it) }; proxy.requestFocus() }
             "accounts" -> sections["账号"]?.let { scrollTo(it) }
             "run" -> reconnect()
         }
@@ -1471,4 +1506,24 @@ class MainActivity : Activity() {
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+
+    /** Show the proxy input (false) or the relay input (true) in the network card. */
+    private fun selectNet(relayOn: Boolean) {
+        netRelay = relayOn
+        proxyPane.visibility = if (relayOn) View.GONE else View.VISIBLE
+        relayPane.visibility = if (relayOn) View.VISIBLE else View.GONE
+        paintNetTabs()
+    }
+
+    /** Segmented toggles: the selected one in the accent; a ✓ on each whose value is filled in. */
+    private fun paintNetTabs() {
+        fun paint(tab: TextView, label: String, set: Boolean, on: Boolean) {
+            tab.text = if (set) "$label ✓" else label
+            tab.background = ui.ripple(if (on) ui.gradient(12, Palette.ACCENT, Palette.ACCENT2)
+                                       else ui.round(Palette.FIELD, 12, Palette.LINE))
+            tab.setTextColor(if (on) Palette.ON_HEAD else Palette.TEXT)
+        }
+        paint(proxyTab, "代理", proxy.text.toString().isNotBlank(), !netRelay)
+        paint(relayTab, "中转", relay.text.toString().isNotBlank(), netRelay)
+    }
 }

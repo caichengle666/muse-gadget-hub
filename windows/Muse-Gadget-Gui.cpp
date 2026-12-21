@@ -104,6 +104,7 @@ enum Action {
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
     ACT_DLG_CHECK_0 = 210,
+    ACT_DLG_TAB_0 = 230,
 };
 enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT, STYLE_CHECK, STYLE_ADD_TILE };
 enum FieldKind { FIELD_TEXT, FIELD_PASSWORD, FIELD_MULTILINE, FIELD_COMBO, FIELD_CHECK, FIELD_NOTE, FIELD_LOG };
@@ -320,6 +321,7 @@ struct Field {
     int selected = 0;
     bool checked = false;
     int minHeight = 0;
+    int tab = -1;  // with DialogState::tabs: shown only while that tab is selected (-1 = always)
     HWND hwnd = nullptr, labelHwnd = nullptr;
     RECT rect{};
 };
@@ -328,6 +330,13 @@ struct DialogState {
     std::wstring title, intro, okLabel = L"确定", cancelLabel = L"取消", extraLabel;
     bool okEnabled = true, extraEnabled = true, keepOpenOnOk = false, done = false, accepted = false;
     std::vector<Field> fields;
+    // Optional segmented toggle at the top of the form; fields with a matching Field::tab show
+    // only under their tab. tabFilled puts a marker on a tab whose value is filled in.
+    std::vector<std::wstring> tabs;
+    int tab = 0;
+    RECT tabsRect{};
+    std::vector<bool> tabMarks;
+    std::function<bool(DialogState&, int)> tabFilled;
     std::function<std::wstring(DialogState&)> onOk;
     std::function<void(DialogState&)> onExtra, onShown;
     std::function<bool(DialogState&)> onCancel;
@@ -1297,11 +1306,15 @@ int BuildSettings(HDC dc, int width) {
         if (lines.size() > 1) summary += L" 等 " + std::to_wstring(lines.size()) + L" 条（自动选最快）";
         const std::wstring relay = RelaySetting();
         const std::wstring relayText = relay.empty() ? L"未设置：直连官方服务器" : relay;
-        const int h = 156; Card(dc, Rc(x, y, w, h));
+        // Which one the daemon uses: relay (through the proxy when both are set), proxy, or direct.
+        const std::wstring inUse = !relay.empty() ? (lines.empty() ? L"中转" : L"中转（经代理连接）")
+                                 : (lines.empty() ? L"直连（未设代理和中转）" : L"代理");
+        const int h = 180; Card(dc, Rc(x, y, w, h));
         TextL(dc, L"set.proxyTitle", L"", L"网络代理与中转", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
-        TextL(dc, L"set.proxy", L"代理配置 proxy.txt：" + summary, summary, Rc(x + 22, y + 50, w - 44, 20), lines.empty() ? C_SUB : C_TEXT, 13, true);
-        TextL(dc, L"set.relay", L"中转域名 relay.txt：" + relayText, relayText, Rc(x + 22, y + 74, w - 44, 20), relay.empty() ? C_SUB : C_TEXT, 13, true);
-        Place(dc, ACT_EDIT_PROXY, Rc(x + 22, y + 104, 150, 36), L"编辑代理和中转", STYLE_NORMAL, C_CARD);
+        TextL(dc, L"set.netUse", L"当前使用：" + inUse, L"当前使用：" + inUse, Rc(x + 22, y + 50, w - 44, 20), (relay.empty() && lines.empty()) ? C_SUB : C_ACCENT, 13, true);
+        TextL(dc, L"set.proxy", L"代理 proxy.txt：" + summary, L"代理：" + summary, Rc(x + 22, y + 74, w - 44, 20), lines.empty() ? C_SUB : C_TEXT, 13, true);
+        TextL(dc, L"set.relay", L"中转 relay.txt：" + relayText, L"中转：" + relayText, Rc(x + 22, y + 98, w - 44, 20), relay.empty() ? C_SUB : C_TEXT, 13, true);
+        Place(dc, ACT_EDIT_PROXY, Rc(x + 22, y + 128, 150, 36), L"编辑代理和中转", STYLE_NORMAL, C_CARD);
         y += h + gap;
     }
     // Logs and files
@@ -1887,6 +1900,18 @@ void PlaceDialogButtons(DialogState& ds) {
         const int w = std::max(96, ToDip(TextWidthPx(nullptr, ds.extraLabel, 13, true)) + 36);
         Place(nullptr, ACT_DLG_EXTRA, RECT{D(kDialogPad), D(by), D(kDialogPad + w), D(by + 38)}, ds.extraLabel, STYLE_PRIMARY, C_BG, ds.extraEnabled);
     }
+    const int tabCount = static_cast<int>(ds.tabs.size());
+    ds.tabMarks.assign(ds.tabs.size(), false);
+    for (int i = 0; i < tabCount; ++i) {
+        const int gapPx = D(8), span = ds.tabsRect.right - ds.tabsRect.left;
+        const int tw = (span - gapPx * (tabCount - 1)) / tabCount;
+        const RECT rc{ds.tabsRect.left + i * (tw + gapPx), ds.tabsRect.top, ds.tabsRect.left + i * (tw + gapPx) + tw, ds.tabsRect.bottom};
+        const bool filled = ds.tabFilled && ds.tabFilled(ds, i);
+        ds.tabMarks[static_cast<size_t>(i)] = filled;
+        const std::wstring& name = ds.tabs[static_cast<size_t>(i)];
+        Place(nullptr, static_cast<Action>(ACT_DLG_TAB_0 + i), rc, filled ? name + L"  \u25CF" : name, STYLE_SEGMENT, C_BG, true, ds.tab == i,
+              name + (filled ? L"（已设置）" : L"（未设置）") + (ds.tab == i ? L"，已选" : L""));
+    }
     for (size_t i = 0; i < ds.fields.size(); ++i) {
         Field& f = ds.fields[i]; if (f.kind != FIELD_CHECK) continue;
         Place(nullptr, static_cast<Action>(ACT_DLG_CHECK_0 + static_cast<int>(i)), f.rect, f.label, STYLE_CHECK, C_BG, true, f.checked,
@@ -1910,8 +1935,22 @@ int LayoutDialog(DialogState& ds, bool create) {
         if (create) ds.introHwnd = make(L"STATIC", ds.intro, SS_LEFT | SS_NOPREFIX, kDialogIntroId, RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + h)});
         y += h + 16;
     }
+    if (!ds.tabs.empty()) {
+        ds.tabsRect = RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 36)};
+        y += 36 + 18;
+    }
+    // Tabbed fields (contiguous, grouped by Field::tab) share one area: each tab's group starts at
+    // the same y, and the form is as tall as its tallest group.
+    int groupTop = -1, groupBottom = 0, groupTab = -1;
     for (size_t i = 0; i < ds.fields.size(); ++i) {
         Field& f = ds.fields[i];
+        groupBottom = std::max(groupBottom, y);
+        if (f.tab >= 0) {
+            if (groupTop < 0) groupTop = y;
+            if (f.tab != groupTab) { groupTab = f.tab; y = groupTop; }
+        } else if (groupTop >= 0) {
+            y = groupBottom; groupTop = -1; groupTab = -1;
+        }
         if (f.kind == FIELD_NOTE) {
             const int h = std::max(f.minHeight, ToDip(MeasureWrapped(f.label, D(innerW), 12)) + 4);
             if (create) f.labelHwnd = make(L"STATIC", f.label, SS_LEFT | SS_NOPREFIX, kDialogLabelBase + static_cast<int>(i), RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + h)});
@@ -1952,6 +1991,7 @@ int LayoutDialog(DialogState& ds, bool create) {
         }
         y += h + 14;
     }
+    y = std::max(y, groupBottom);
     if (create) ds.statusHwnd = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kDialogStatusId, RECT{D(kDialogPad), D(y), D(kDialogPad + innerW), D(y + 22)});
     if (create) ds.errorHwnd = make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kDialogErrorId, RECT{D(kDialogPad), D(y + 22), D(kDialogPad + innerW), D(y + 88)});
     y += 88 + 8;
@@ -1959,6 +1999,17 @@ int LayoutDialog(DialogState& ds, bool create) {
 }
 void SetDialogError(DialogState& ds, const std::wstring& text) { if (ds.errorHwnd) { SetWindowTextW(ds.errorHwnd, text.c_str()); InvalidateRect(ds.errorHwnd, nullptr, TRUE); } }
 void SetDialogStatus(DialogState& ds, const std::wstring& text) { if (ds.statusHwnd) { SetWindowTextW(ds.statusHwnd, text.c_str()); InvalidateRect(ds.statusHwnd, nullptr, TRUE); } }
+bool FieldHidden(const DialogState& ds, const Field& f) { return !ds.tabs.empty() && f.tab >= 0 && f.tab != ds.tab; }
+// Shows the selected tab's fields and hides the others' (hidden edits keep their text and are saved).
+void ShowDialogTab(DialogState& ds) {
+    for (auto& f : ds.fields) {
+        if (f.tab < 0) continue;
+        const int show = FieldHidden(ds, f) ? SW_HIDE : SW_SHOW;
+        if (f.hwnd) ShowWindow(f.hwnd, show);
+        if (f.labelHwnd) ShowWindow(f.labelHwnd, show);
+    }
+    if (ds.hwnd) InvalidateRect(ds.hwnd, nullptr, FALSE);
+}
 void ReadDialogValues(DialogState& ds) {
     for (auto& f : ds.fields) {
         if (!f.hwnd) continue;
@@ -1981,6 +2032,12 @@ void DialogCommand(DialogState& ds, Action action) {
     if (code >= ACT_DLG_CHECK_0 && code < ACT_DLG_CHECK_0 + 16) {
         const size_t i = static_cast<size_t>(code - ACT_DLG_CHECK_0);
         if (i < ds.fields.size()) { ds.fields[i].checked = !ds.fields[i].checked; PlaceDialogButtons(ds); }
+        return;
+    }
+    if (code >= ACT_DLG_TAB_0 && code < ACT_DLG_TAB_0 + static_cast<int>(ds.tabs.size())) {
+        ds.tab = code - ACT_DLG_TAB_0;
+        ShowDialogTab(ds);
+        PlaceDialogButtons(ds);
         return;
     }
     if (action == ACT_DLG_OK) {
@@ -2007,6 +2064,7 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const HWND focus = GetFocus();
                 for (const auto& f : ds->fields) {
                     if (f.kind != FIELD_TEXT && f.kind != FIELD_PASSWORD && f.kind != FIELD_MULTILINE && f.kind != FIELD_LOG) continue;
+                    if (FieldHidden(*ds, f)) continue;
                     const bool focused = f.hwnd && focus == f.hwnd;
                     RoundRectFill(dc, f.rect, C_CARD, focused ? C_ACCENT : C_LINE, 8);
                     if (focused) RoundRectFill(dc, RECT{f.rect.left + D(8), f.rect.bottom - D(2), f.rect.right - D(8), f.rect.bottom}, C_ACCENT, C_ACCENT, 1, 0);
@@ -2034,6 +2092,11 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (LOWORD(wp) == IDCANCEL) { DialogCommand(*ds, ACT_DLG_CANCEL); return 0; }
             if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) InvalidateRect(hwnd, nullptr, FALSE);
+            if (HIWORD(wp) == EN_CHANGE && ds->tabFilled && !ds->tabs.empty()) {
+                // Re-place the tabs only when a marker flips, not on every keystroke.
+                for (size_t i = 0; i < ds->tabs.size(); ++i)
+                    if (i >= ds->tabMarks.size() || ds->tabFilled(*ds, static_cast<int>(i)) != ds->tabMarks[i]) { PlaceDialogButtons(*ds); break; }
+            }
             break;
         case WM_CLOSE: if (ds) DialogCommand(*ds, ACT_DLG_CANCEL); return 0;
         case kDialogOutput: {
@@ -2067,10 +2130,11 @@ bool RunDialog(DialogState& ds) {
     const int fw = frame.right - frame.left, fh = frame.bottom - frame.top;
     SetWindowPos(ds.hwnd, nullptr, owner.left + (owner.right - owner.left - fw) / 2, owner.top + (owner.bottom - owner.top - fh) / 2, fw, fh, SWP_NOZORDER | SWP_NOACTIVATE);
     LayoutDialog(ds, true);
+    ShowDialogTab(ds);
     PlaceDialogButtons(ds);
     EnableWindow(g_hwnd, FALSE);
     ShowWindow(ds.hwnd, SW_SHOW); SetForegroundWindow(ds.hwnd);
-    for (auto& f : ds.fields) if (f.hwnd && f.kind != FIELD_LOG) { SetFocus(f.hwnd); if (f.kind != FIELD_COMBO) SendMessageW(f.hwnd, EM_SETSEL, 0, -1); break; }
+    for (auto& f : ds.fields) if (f.hwnd && f.kind != FIELD_LOG && !FieldHidden(ds, f)) { SetFocus(f.hwnd); if (f.kind != FIELD_COMBO) SendMessageW(f.hwnd, EM_SETSEL, 0, -1); break; }
     if (ds.onShown) ds.onShown(ds);
     if (ds.onTimer) SetTimer(ds.hwnd, kDialogTimer, 1500, nullptr);
     MSG msg{}; bool quit = false;
@@ -2225,15 +2289,34 @@ void EditProxy() {
     std::wstring text = ReadText(path); if (!text.empty() && text[0] == 0xFEFF) text.erase(0, 1);
     std::wstring normalized; for (wchar_t c : text) { if (c == L'\r') continue; if (c == L'\n') normalized += L"\r\n"; else normalized.push_back(c); }
     DialogState ds; ds.title = L"编辑网络代理与中转"; ds.okLabel = L"保存";
-    ds.intro = L"每行一个代理，写多行会自动选最快的并在失败时切换。留空表示直连（或使用系统环境变量里的代理）。以 # 开头的行是注释。";
-    Field box; box.kind = FIELD_MULTILINE; box.label = L"proxy.txt"; box.value = normalized; box.hint = L"http://192.168.1.10:7890";
-    Field note; note.kind = FIELD_NOTE; note.label = L"格式：http://地址:端口、socks5://地址:端口，或 socks5://用户名:密码@地址:端口";
+    // Two toggles at the top: 代理 shows proxy.txt, 中转 shows the relay domain. Both are kept
+    // and saved together by the one 保存 button; with both set the relay is reached through the proxy.
+    const std::wstring relaySaved = RelaySetting();
+    ds.tabs = {L"代理", L"中转"};
+    ds.tab = relaySaved.empty() ? 0 : 1;
+    Field box; box.kind = FIELD_MULTILINE; box.label = L"代理（可选）proxy.txt"; box.value = normalized; box.hint = L"http://192.168.1.10:7890"; box.tab = 0;
+    Field note; note.kind = FIELD_NOTE; note.tab = 0;
+    note.label = L"每行一个代理，写多行会自动选最快的并在失败时切换。留空表示直连（或使用系统环境变量里的代理）。以 # 开头的行是注释。"
+                 L"格式：http://地址:端口、socks5://地址:端口，或 socks5://用户名:密码@地址:端口";
     Field restart; restart.kind = FIELD_CHECK; restart.checked = true;
     restart.label = g_state.running ? L"保存后在后台重启守护进程，让代理立即生效" : L"保存后在后台启动守护进程";
-    Field relay; relay.kind = FIELD_TEXT; relay.label = L"中转域名（可选，自备）"; relay.value = RelaySetting(); relay.hint = L"relay.example.com（留空走官方）";
-    Field relayNote; relayNote.kind = FIELD_NOTE;
+    Field relay; relay.kind = FIELD_TEXT; relay.label = L"中转域名（可选，自备）"; relay.value = relaySaved; relay.hint = L"relay.example.com（留空走官方）"; relay.tab = 1;
+    Field relayNote; relayNote.kind = FIELD_NOTE; relayNote.tab = 1;
     relayNote.label = L"填你自己部署的中转域名，只写域名（可带 :端口）。留空直连官方。中转只转发 Noise 加密数据，配对仍按官方地址校验；设了代理时经代理连中转。";
     ds.fields = {box, note, relay, relayNote};
+    ds.tabFilled = [](DialogState& d, int tab) -> bool {
+        const Field& f = d.fields[tab == 0 ? 0 : 2];
+        const std::wstring text = f.hwnd ? WindowText(f.hwnd) : f.value;
+        if (tab != 0) return !Trim(text).empty();
+        size_t start = 0;  // proxy: any line that is not blank or a # comment
+        while (start <= text.size()) {
+            size_t end = text.find(L'\n', start); if (end == std::wstring::npos) end = text.size();
+            const std::wstring line = Trim(text.substr(start, end - start));
+            if (!line.empty() && line[0] != L'#') return true;
+            start = end + 1;
+        }
+        return false;
+    };
     if (!g_state.accounts.empty()) ds.fields.push_back(restart);
     ds.onOk = [path](DialogState& d) -> std::wstring {
         std::wstring relayError;
