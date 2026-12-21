@@ -559,3 +559,96 @@ def test_self_check_counts_online_accounts(tmp_path, monkeypatch):
     assert row["level"] == "warn" and row["detail"].startswith("1/2")
     monkeypatch.setattr(droidapp, "status", lambda: {"running": True, "accounts": [{"name": "a"}], "online": ["a"]})
     assert _rows(droidapp.self_check({}, ""))["accounts"]["level"] == "ok"
+
+
+def _fake_daemon(state, monkeypatch, on_load=None, after_stop=None):
+    import asyncio
+    from musegadget import service
+
+    class FakeService:
+        ran = False
+
+        def __init__(self, **kwargs):
+            self.done = asyncio.Event()
+
+        async def run(self):
+            FakeService.ran = True
+            await self.done.wait()
+            if after_stop:
+                after_stop()
+
+        def stop(self):
+            self.done.set()
+
+    monkeypatch.setattr(service, "Service", FakeService)
+    monkeypatch.setattr(config, "pairing_problem", lambda data: None)
+    monkeypatch.setattr(droidapp.identity, "load_or_create", lambda d: on_load() if on_load else None)
+    state.mkdir()
+    (state / config.PAIRING_FILE).write_text("{}")
+    droidapp.setup(str(state))
+    return FakeService
+
+
+def test_stop_while_run_is_starting_keeps_it_offline(state, monkeypatch):
+    """stop() before run() has a loop (the app's 重启守护 / service destroyed during start):
+    that run must not go online afterwards beside the next one."""
+    fake = _fake_daemon(state, monkeypatch, on_load=droidapp.stop)
+    assert droidapp.run("phone") == {"stopped": True}
+    assert fake.ran is False and droidapp.running() is False
+    # The next run (the restart) is not affected by the earlier stop.
+    import threading
+    monkeypatch.setattr(droidapp.identity, "load_or_create", lambda d: None)
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(droidapp.run("phone")))
+    worker.start()
+    for _ in range(200):
+        if droidapp.running():
+            break
+        worker.join(0.01)
+    assert droidapp.running() is True
+    droidapp.stop()
+    worker.join(5)
+    assert result == {"stopped": True} and fake.ran is True
+
+
+def test_an_ending_run_leaves_a_newer_runs_entry(state, monkeypatch):
+    """The old run's cleanup must not clear the entry a newer run registered meanwhile,
+    or stop() / network_up() could no longer reach the newer one."""
+    import threading
+    newer = object()
+    fake = _fake_daemon(state, monkeypatch,
+                        after_stop=lambda: droidapp._run.update(loop=newer, services=[]))
+    worker = threading.Thread(target=lambda: droidapp.run("phone"))
+    worker.start()
+    for _ in range(200):
+        if droidapp.running():
+            break
+        worker.join(0.01)
+    droidapp.stop()
+    worker.join(5)
+    try:
+        assert fake.ran and droidapp._run.get("loop") is newer
+    finally:
+        droidapp._run.clear()
+
+
+def test_redact_quoted_values_and_base64_with_a_leading_slash():
+    out = droidapp.redact('password="hello world" next \'secret\': \'a b\', "token": "" end')
+    assert "hello" not in out and "world" not in out and "a b" not in out
+    assert 'password="***" next' in out and "'secret': '***'," in out and out.endswith("end")
+    b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD2wBDAAgGBgcGBQgHBwc1234"
+    assert b64 not in droidapp.redact("key " + b64)
+    path = "/storage/emulated/0/Download/muse-gadget-log-20261221-152100"
+    assert droidapp.redact("saved " + path + ".txt") == "saved " + path + ".txt"
+
+
+def test_kotlin_apk_asset_matches_python_and_never_calls_python():
+    from pathlib import Path
+    hub = Path(__file__).resolve().parents[1] / "android/app/src/main/java/com/musegadget/hub"
+    src = (hub / "ApkUpdate.kt").read_text(encoding="utf-8")
+    start = src.index("fun assetName()")
+    body = src[start:src.index("\n\n", start)]
+    assert "Py." not in body                       # runs on the main thread and in InstallReceiver
+    assert f'"{droidapp.APK_ASSET_32}"' in body and f'"{droidapp.APK_ASSET}"' in body
+    assert "is64Bit()" in body
+    assert droidapp.apk_asset(4) == droidapp.APK_ASSET_32 and droidapp.apk_asset(8) == droidapp.APK_ASSET

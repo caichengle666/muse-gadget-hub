@@ -78,13 +78,11 @@ object ApkUpdate {
     /** Where the owner downloads a release by hand when the in-app update cannot finish. */
     const val RELEASES_URL = "https://github.com/caichengle666/muse-gadget-hub/releases/latest"
 
-    /** The release APK that fits this process (32-bit armeabi-v7a or 64-bit). */
-    fun assetName(): String = try {
-        Py.raw("apk_asset")?.toString() ?: throw IllegalStateException()
-    } catch (e: Exception) {
-        if (Build.VERSION.SDK_INT >= 23 && !android.os.Process.is64Bit()) "muse-gadget-android-armv7.apk"
-        else "muse-gadget-android.apk"
-    }
+    /** The release APK that fits this process (32-bit armeabi-v7a or 64-bit), the same rule as
+     *  droidapp.apk_asset (the process's pointer size). Plain Kotlin, never Python: it runs on the
+     *  main thread (dialogs, InstallReceiver), where a Python call waits for the daemon's GIL. */
+    fun assetName(): String =
+        if (!android.os.Process.is64Bit()) "muse-gadget-android-armv7.apk" else "muse-gadget-android.apk"
 
     /** The manual-download line shown under every failure. */
     fun manualHint(): String = "可以手动下载安装：\n$RELEASES_URL\n本机请选文件：${assetName()}"

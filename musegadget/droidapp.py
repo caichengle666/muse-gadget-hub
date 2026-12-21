@@ -40,6 +40,7 @@ BLE_MTU_DEFAULT = 23
 _lock = threading.Lock()
 _pair: dict = {}            # the one pairing in progress
 _run: dict = {}             # the daemon: loop and services
+_stops = 0                  # stop() calls so far: a run started before one never goes online
 
 
 class _LogcatHandler(logging.Handler):
@@ -129,9 +130,12 @@ _REDACTIONS = (
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:'\"]+:[^\s/@'\"]*@"), r"\1***:***@"),
     # Bearer / Basic header values
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 ***"),
-    # key=value, "key": "value", key: value for secret-looking keys
-    (re.compile(r"(?i)([\"']?\b(?:" + _SECRET_KEYS + r")\b[\"']?\s*[:=]\s*[\"']?)([^\s\"',;&}]+)"),
-     r"\1***"),
+    # key=value, "key": "value", key: value for secret-looking keys; a quoted value goes whole
+    # (a password with a space in it must not leave its second half behind)
+    (re.compile(r"(?i)(\b(?:" + _SECRET_KEYS + r")\b[\"']?\s*[:=]\s*)"
+                r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;&}]+)"),
+     lambda m: m.group(1) + (m.group(2)[0] + "***" + m.group(2)[0] if m.group(2)[:1] in ("'", '"')
+                             else "***")),
     # Muse SDK tokens wherever they appear
     (re.compile(r"mgst_[A-Za-z0-9_-]{6,}"), "mgst_***"),
     # JWTs
@@ -139,6 +143,19 @@ _REDACTIONS = (
 )
 # Anything else that looks like a long secret: 32+ token characters mixing letters and digits.
 _LONG = re.compile(r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{32,}(?![A-Za-z0-9_+/=-])")
+
+
+def _random_part(part: str) -> bool:
+    """A piece that reads as random (base64): long, mixing upper, lower case and digits."""
+    return (len(part) >= 12 and sum(c.isupper() for c in part) >= 2
+            and sum(c.islower() for c in part) >= 2 and sum(c.isdigit() for c in part) >= 2)
+
+
+def _looks_like_path(word: str) -> bool:
+    """/storage/emulated/0/Download/... but not base64 that happens to start with "/"."""
+    if not word.startswith("/") or "+" in word or "=" in word or "//" in word:
+        return False
+    return not any(_random_part(part) for part in word.split("/"))
 
 
 def redact(text: str) -> str:
@@ -150,7 +167,7 @@ def redact(text: str) -> str:
 
     def long(match: re.Match) -> str:
         word = match.group(0)
-        if word.startswith("/"):        # a file path, not a secret
+        if _looks_like_path(word):      # a file path, not a secret
             return word
         if sum(c.isdigit() for c in word) >= 4 and sum(c.isalpha() for c in word) >= 4:
             return "***"
@@ -548,6 +565,8 @@ def run(display_name: str) -> dict:
     from musegadget.executor import Executor
     from musegadget.service import Service
 
+    with _lock:
+        stops_at_start = _stops
     state = config.state_dir()
     paired = [(name, d) for name, d in config.accounts(state)
               if config.pairing_problem(config.load_json(config.PAIRING_FILE, d)) is None]
@@ -574,8 +593,13 @@ def run(display_name: str) -> dict:
                                 guide_capabilities=capabilities.read, account=name,
                                 directory=directory))
     log.info("musegadget (android) %s: %s", __version__, ", ".join(accounts_on))
-    loop = asyncio.new_event_loop()
     with _lock:
+        # stop() came while this run was starting (it had no loop to reach yet): end here,
+        # or the app's restart would leave this run online beside the next one.
+        if _stops != stops_at_start:
+            log.info("daemon stopped before it went online")
+            return {"stopped": True}
+        loop = asyncio.new_event_loop()
         _run.update(loop=loop, services=services)
     kept.restore()              # trigger.start keep=true ones from last time
     try:
@@ -583,7 +607,8 @@ def run(display_name: str) -> dict:
     finally:
         triggers.stop_all()
         with _lock:
-            _run.clear()
+            if _run.get("loop") is loop:    # never the entry of a run started after this one
+                _run.clear()
         loop.close()
     return {"stopped": True}
 
@@ -605,7 +630,9 @@ async def _run_all(services: list, state: Path | None = None, names: list | None
 
 
 def stop() -> None:
+    global _stops
     with _lock:
+        _stops += 1
         loop, services = _run.get("loop"), list(_run.get("services") or ())
     if loop is not None:
         for service in services:

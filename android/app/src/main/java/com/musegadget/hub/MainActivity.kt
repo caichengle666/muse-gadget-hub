@@ -368,7 +368,17 @@ class MainActivity : Activity() {
         DaemonService.stop(this)
         recoveryStartFailed = false
         toast(message)
-        main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
+        // The old run must end before the new one starts: two runs side by side would connect
+        // every account twice and the old one's cleanup would stop the new one's triggers.
+        Thread({
+            val until = SystemClock.elapsedRealtime() + 10_000
+            try {
+                Thread.sleep(1500)
+                while (SystemClock.elapsedRealtime() < until &&
+                    (try { Py.raw("running")?.toBoolean() == true } catch (e: Exception) { false })) Thread.sleep(300)
+            } catch (e: InterruptedException) {}
+            main.post { requestDaemonStart(reportFailure = true); if (!isFinishing && !isDestroyed) refresh() }
+        }, "muse-restart").start()
     }
 
     /** Accounts waiting to retry try at once (network_up); a stopped daemon is started instead. */
@@ -820,13 +830,14 @@ class MainActivity : Activity() {
             else -> "授权截图"
         })
         // MediaProjection never survives a reboot (or the app being killed): say so plainly.
-        val projectionLost = Prefs.projectionGranted(this) && ProjectionService.instance == null
+        // (Not when accessibility screenshots work: nothing is lost then, as self_check says.)
+        val projectionLost = Prefs.projectionGranted(this) && ProjectionService.instance == null &&
+            !p.optBoolean("accessibility_screenshots")
         permWhy["screenshots"]?.let { (view, normal) ->
             view.text = if (projectionLost) "截图授权已失效（重启后需重新授权）" else normal
             view.setTextColor(if (projectionLost) Palette.WARN else Palette.SUB)
         }
-        if (projectionLost && !p.optBoolean("accessibility_screenshots"))
-            showPerm("screenshots", false, true, "重新授权")
+        if (projectionLost) showPerm("screenshots", false, true, "重新授权")
         if (p.optBoolean("media_projection_session_alive")) {
             permRows["screenshots"]?.second?.apply {
                 text = "停止"
@@ -839,7 +850,12 @@ class MainActivity : Activity() {
                     ProjectionService.stop(this@MainActivity); main.postDelayed({ refresh() }, 500)
                 }
             }
-        } else permRows["screenshots"]?.second?.setOnClickListener { requestProjection() }
+        } else permRows["screenshots"]?.second?.apply {
+            // setOnClickListener makes a view clickable: keep showPerm's choice (not when already OK).
+            val clickable = isClickable
+            setOnClickListener { requestProjection() }
+            isClickable = clickable
+        }
         if (p.has("all_files")) showPerm("all_files", p.getBoolean("all_files"), true)
         val ps = snap.pair
         if (pairing && ps != null && ps.optString("phase") == "idle") {
