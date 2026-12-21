@@ -172,6 +172,18 @@ def set_primary(account: str) -> dict:
     return {"primary": name}
 
 
+def delete_account(account: str) -> dict:
+    """Remove an account from this device (main: pairing and token; others: the whole folder).
+    A running daemon drops it within seconds; the next account takes over as primary."""
+    name = account or config.MAIN_ACCOUNT
+    result = transfer.delete(name, config.state_dir())
+    if "error" not in result:
+        from musegadget import linkstatus
+        linkstatus.forget(name)
+        log.info("account %s deleted", name)
+    return result
+
+
 def forget(account: str) -> dict:
     """Remove an account's pairing (it pairs again as a new device); when it was
     the primary, the next account takes over."""

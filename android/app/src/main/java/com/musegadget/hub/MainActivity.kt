@@ -716,26 +716,38 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Tap on an account at the top: make it primary, or delete it (asks twice). */
     private fun choosePrimary(name: String, shown: String, paired: Boolean, isPrimary: Boolean) {
         account.setText(if (name == "main") "" else name)
-        if (isPrimary) { toast("$shown 已经是主账号"); return }
-        if (!paired) { toast("$shown 还没配对，不能设为主账号"); return }
-        AlertDialog.Builder(this).setTitle("切换主账号")
-            .setMessage("把 $shown 设为主账号？")
-            .setPositiveButton("切换") { _, _ ->
-                background.post {
-                    val error = try {
-                        val r = Py.call("set_primary", name)
-                        if (r.has("error")) r.optString("error") else ""
-                    } catch (e: Exception) { e.message ?: "出错了" }
-                    main.post {
-                        if (isFinishing || isDestroyed) return@post
-                        toast(if (error.isEmpty()) "已切换，$shown 是主账号" else "没切换成：$error")
-                        main.postDelayed({ refresh() }, 2500)
-                    }
-                }
-            }
+        val state = when { isPrimary -> "已经是主账号。"; !paired -> "还没配对，不能设为主账号。"; else -> "" }
+        val dialog = AlertDialog.Builder(this).setTitle(shown).setMessage(state.ifEmpty { "把 $shown 设为主账号？" })
+            .setNeutralButton("删除这个账号") { _, _ -> confirmDelete(name, shown) }
+            .setNegativeButton("取消", null)
+        if (paired && !isPrimary) dialog.setPositiveButton("设为主账号") { _, _ -> runAccountCall("set_primary", name) {
+            "已切换，$shown 是主账号" } }
+        dialog.show()
+    }
+
+    private fun confirmDelete(name: String, shown: String) {
+        val what = if (name == "main") "主账号会删掉配对和令牌（文件夹保留）。"
+            else "会删掉这个账号的配对、令牌、备注和文件夹。"
+        AlertDialog.Builder(this).setTitle("删除 $shown？")
+            .setMessage(what + "删除后要重新配对；Muse App 里的设备记录需在 App 里另外移除。")
+            .setPositiveButton("删除") { _, _ -> runAccountCall("delete_account", name) {
+                if (it.has("primary")) "已删除，主账号换成 ${it.optString("primary")}" else "已删除 $shown" } }
             .setNegativeButton("取消", null).show()
+    }
+
+    private fun runAccountCall(fn: String, name: String, done: (JSONObject) -> String) {
+        background.post {
+            val r = try { Py.call(fn, name) } catch (e: Exception) { JSONObject().put("error", e.message ?: "出错了") }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                toast(if (r.has("error")) "没成功：${r.optString("error")}" else done(r))
+                if (!r.has("error") && fn == "delete_account") account.setText("")
+                main.postDelayed({ refresh() }, 2500)
+            }
+        }
     }
 
     /** Off the main thread: forget rejects bad account names (ValueError) and touches files. */

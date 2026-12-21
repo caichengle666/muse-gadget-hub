@@ -411,3 +411,12 @@ def test_set_primary_writes_primary_txt(tmp_path, monkeypatch):
     assert droidapp.set_primary("c") == {"error": "not paired"}
     assert "error" in droidapp.set_primary("zz")
     assert config.primary_account(tmp_path) == "main"
+
+
+def test_delete_account_uses_transfer_delete(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "state_dir", lambda: tmp_path)
+    seen = []
+    monkeypatch.setattr(droidapp.transfer, "delete", lambda name, root: seen.append((name, root)) or {"deleted": name})
+    assert droidapp.delete_account("b") == {"deleted": "b"}
+    assert droidapp.delete_account("") == {"deleted": "main"}
+    assert seen == [("b", tmp_path), ("main", tmp_path)]
