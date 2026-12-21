@@ -193,6 +193,7 @@ def _reset(endpoint):
     if browser._conn:
         browser._conn.close()
     browser._conn, browser._endpoint = None, endpoint
+    browser._started_port = None
 
 
 @pytest.fixture
@@ -372,7 +373,9 @@ def test_attach_reads_devtools_active_port_and_keeps_one_connection(user_chrome)
 def test_attach_without_remote_debugging_says_where_to_turn_it_on(chrome, tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setattr(browser, "LINUX", False)    # Windows layout (test_browser_linux has Linux's)
-    with pytest.raises(BrowserError, match=r"not on; open chrome://inspect/#remote-debugging"):
+    monkeypatch.setattr(browser, "debug_ports_from_processes", lambda: [])
+    monkeypatch.setattr(browser, "SCAN_PORTS", range(0))
+    with pytest.raises(BrowserError, match=r"not on: no DevToolsActivePort.*open chrome://inspect/#remote-debugging"):
         browser.start({"attach": True})
     with pytest.raises(BrowserError, match=r"edge://inspect"):
         browser.start({"attach": True, "browser": "edge"})
@@ -434,3 +437,69 @@ def test_concurrent_commands_dial_once(user_chrome):
     for thread in threads:
         thread.join()
     assert not errors and len(results) == 5 and user_chrome.dials == 1
+
+
+def test_attach_without_active_port_uses_the_debugging_port(chrome, tmp_path, monkeypatch):
+    """Brave/Chrome started with a fixed --remote-debugging-port write no DevToolsActivePort."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(browser, "LINUX", False)
+    monkeypatch.setattr(browser, "debug_ports_from_processes", lambda: [("chrome", chrome.port)])
+    monkeypatch.setattr(browser, "SCAN_PORTS", range(0))
+    started = browser.start({"attach": True})
+    assert started["mode"] == "attach" and started["port"] == chrome.port
+    assert started["found_by"] == "command line"
+    assert browser.tabs({})["tabs"][0]["title"] == "Shop"
+
+
+def test_attach_finds_the_port_browser_start_used(chrome, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(browser, "LINUX", False)
+    monkeypatch.setattr(browser, "debug_ports_from_processes", lambda: [])
+    monkeypatch.setattr(browser, "SCAN_PORTS", range(0))
+    assert browser.start({"port": chrome.port})["mode"] == "port"
+    started = browser.start({"attach": True})
+    assert (started["mode"], started["port"], started["found_by"]) == ("attach", chrome.port, "browser.start")
+    assert started["reused"] is True and chrome.dials == 1      # the same connection
+
+
+def test_failed_attach_keeps_the_browser_we_had(chrome, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(browser, "LINUX", False)
+    monkeypatch.setattr(browser, "debug_ports_from_processes", lambda: [])
+    monkeypatch.setattr(browser, "SCAN_PORTS", range(0))
+    browser.start({"port": chrome.port})
+    browser._started_port = None
+    with pytest.raises(BrowserError, match="not on"):
+        browser.start({"attach": True})
+    assert browser._endpoint == ("port", chrome.port)
+    assert browser.tabs({})["tabs"][0]["title"] == "Shop"       # still the port browser
+    chrome.active_port_file(tmp_path, port=_free_port())        # stale file: dial fails
+    with pytest.raises(BrowserError, match="not running"):
+        browser.start({"attach": True})
+    assert browser._endpoint == ("port", chrome.port) and browser._conn.alive
+    assert browser.tabs({})["tabs"][0]["title"] == "Shop"
+
+
+def test_find_debug_port_order_and_other_browsers(monkeypatch):
+    up = {9223, 9224, 9300}
+    def probe(port):
+        if port not in up:
+            raise BrowserError("no")
+    monkeypatch.setattr(browser, "LINUX", True)
+    monkeypatch.setattr(browser, "_started_port", None)
+    # Brave asked; Chrome owns 9223, Brave runs on 9300 (outside the scan)
+    procs = [("chrome", 9223), ("brave", 9300)]
+    assert browser.find_debug_port("brave", procs, probe) == ("brave", 9300, "command line")
+    # no process info: the scan skips nothing and finds 9223
+    assert browser.find_debug_port("brave", [], probe) == ("brave", 9223, "scan")
+    # Chrome's port is not taken for Brave
+    assert browser.find_debug_port("brave", [("chrome", 9223)], probe) == ("brave", 9224, "scan")
+    assert browser.find_debug_port("brave", [], lambda p: (_ for _ in ()).throw(BrowserError("x"))) is None
+
+
+def test_exe_names():
+    assert browser._exe_name("/opt/brave.com/brave/brave") == "brave"
+    assert browser._exe_name("/usr/lib/chromium/chromium") == "chromium"
+    assert browser._exe_name("/opt/google/chrome/chrome") == "chrome"
+    assert browser._exe_name(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe") == "edge"
+    assert browser._exe_name("/usr/bin/firefox") is None

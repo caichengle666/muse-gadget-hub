@@ -92,7 +92,7 @@ SPECS = {
         ),
         "required": {},
         "optional": {
-            "attach": {"type": "boolean", "description": "Take over the user's running browser and its default profile."},
+            "attach": {"type": "boolean", "description": "Take over the user's running browser and its profile: through DevToolsActivePort (inspect switch, asks Allow), else a debugging port it was started with (its command line, the last browser.start port, 9222-9229). A failed attach keeps the previous browser."},
             "browser": {"type": "string", "description": "chrome or edge (Linux also chromium, brave). Default: chrome if installed (attach: if its remote debugging is on), else edge (Linux: then chromium, brave)."},
             "port": {"type": "integer", "description": f"Debugging port (not with attach). Default {DEFAULT_PORT}."},
             "profile": {"type": "string", "description": "Profile name (kept between runs; not with attach). Default muse."},
@@ -329,6 +329,84 @@ def active_port(name: str, directory: Path) -> str:
     except (OSError, ValueError, IndexError):
         raise BrowserError(f"cannot read {directory / 'DevToolsActivePort'}; {attach_hint(name)}") from None
     return f"ws://{HOST}:{port}{path}"
+
+
+# A browser started with a fixed --remote-debugging-port writes no
+# DevToolsActivePort (Chromium writes it only for port 0 or the inspect
+# switch), so attach also looks for a debugging port it can reach directly.
+SCAN_PORTS = range(9222, 9230)
+EXE_MARKS = {"chrome": ("chrome",), "chromium": ("chromium",), "edge": ("msedge", "microsoft-edge"),
+             "brave": ("brave",)}
+_started_port: int | None = None        # the last port browser.start used
+
+
+def _exe_name(exe: str) -> str | None:
+    base = os.path.basename(exe.replace("\\", "/")).lower()
+    path = exe.lower()
+    for name in ("brave", "edge", "chromium", "chrome"):    # chrome last: others contain it in paths
+        if any(mark in base for mark in EXE_MARKS[name]) or (name == "brave" and "brave" in path):
+            return name
+    return None
+
+
+def debug_ports_from_processes() -> list[tuple[str, int]]:
+    """(browser, port) for each running browser started with --remote-debugging-port=N."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    found = []
+    try:
+        processes = list(psutil.process_iter(["cmdline"]))
+    except Exception:
+        return []
+    for process in processes:
+        try:
+            cmdline = process.info.get("cmdline") or []
+        except Exception:
+            continue
+        if not cmdline or any(a.startswith("--type=") for a in cmdline):
+            continue        # renderers and helpers
+        for arg in cmdline[1:]:
+            if arg.startswith("--remote-debugging-port="):
+                try:
+                    port = int(arg.split("=", 1)[1])
+                except ValueError:
+                    continue
+                name = _exe_name(cmdline[0])
+                if port > 0 and name and (name, port) not in found:
+                    found.append((name, port))
+    return found
+
+
+def find_debug_port(which: str | None, processes=None, probe=None) -> tuple[str, int, str] | None:
+    """(browser, port, where) of a debugging port that answers /json/version:
+    a running browser's --remote-debugging-port (the one asked for), the port
+    browser.start last used, then 9222-9229. None when none answers."""
+    processes = debug_ports_from_processes() if processes is None else processes
+    probe = probe or version
+    names = _check_which(which)
+    candidates: list[tuple[str, int, str]] = []
+    for name, port in processes:
+        if name in names:
+            candidates.append((name, port, "command line"))
+    others = {port for name, port in processes if name not in names}
+    if _started_port and _started_port not in others:
+        candidates.append((which or names[0], _started_port, "browser.start"))
+    for port in SCAN_PORTS:
+        if port not in others:
+            candidates.append((which or names[0], port, "scan"))
+    tried = set()
+    for name, port, where in candidates:
+        if port in tried:
+            continue
+        tried.add(port)
+        try:
+            probe(port)
+        except BrowserError:
+            continue
+        return name, port, where
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -595,13 +673,20 @@ def connection(endpoint: tuple | None = None) -> tuple[Connection, bool]:
     global _conn, _endpoint
     with _lock:
         if endpoint and endpoint != _endpoint:
+            # Dial first: a failed switch keeps the browser we had (and its mode).
+            new = _dial(endpoint)
             if _conn:
                 _conn.close()
-            _conn, _endpoint = None, endpoint
+            _conn, _endpoint = new, endpoint
+            return _conn, False
         if _conn is not None and _conn.alive:
             return _conn, True
-        _conn = _dial_port(_endpoint[1]) if _endpoint[0] == "port" else _dial_attach(*_endpoint[1:])
+        _conn = _dial(_endpoint)
         return _conn, False
+
+
+def _dial(endpoint: tuple) -> Connection:
+    return _dial_port(endpoint[1]) if endpoint[0] == "port" else _dial_attach(*endpoint[1:])
 
 
 def describe_tabs(targets: list[dict]) -> list[dict]:
@@ -949,11 +1034,24 @@ def start(params: dict, spawn=None, sleep=time.sleep) -> dict:
     if params.get("attach"):
         if params.get("port") or params.get("profile"):
             raise BrowserError("attach uses the browser's own port and profile; drop port/profile")
-        name, directory = user_data_dir(str(params.get("browser") or "").lower() or None)
+        which = str(params.get("browser") or "").lower() or None
+        name, directory = user_data_dir(which)
         endpoint = ("attach", name, directory)
+        via = None
+        if not (directory / "DevToolsActivePort").is_file():
+            found = find_debug_port(which)
+            if found is None:
+                raise BrowserError(
+                    f"{name.capitalize()} remote debugging is not on: no DevToolsActivePort in "
+                    f"{directory} and no debugging port answered (looked at running browsers' "
+                    f"--remote-debugging-port, the last browser.start port and "
+                    f"{SCAN_PORTS.start}-{SCAN_PORTS.stop - 1}); {attach_hint(name)}, or start it "
+                    f"with --remote-debugging-port=9222")
+            name, port, via = found
+            endpoint = ("port", port)
     else:
         port = port_param(params.get("port"))
-        endpoint = ("port", port)
+        endpoint, via = ("port", port), None
         if not (_conn and _conn.alive and _endpoint == endpoint):
             try:
                 version(port)
@@ -961,16 +1059,22 @@ def start(params: dict, spawn=None, sleep=time.sleep) -> dict:
                 _launch(params, port, url, spawn, sleep)
                 launched = True
     conn, reused = connection(endpoint)
+    global _started_port
+    if not params.get("attach"):
+        _started_port = endpoint[1]
     if url and not launched:
         conn.call("Target.createTarget", {"url": url}, 10)
     if not conn.product:
         conn.product = conn.call("Browser.getVersion", {}, 5).get("product", "")
     # reused: port mode, a browser was already listening; attach, no new Allow prompt
-    result = {"mode": endpoint[0], "reused": reused if params.get("attach") else not launched,
+    result = {"mode": "attach" if params.get("attach") else "port",
+              "reused": reused if params.get("attach") else not launched,
               "browser": conn.product,
               "tabs": describe_tabs(conn.targets())}
     if endpoint[0] == "port":
         result["port"] = endpoint[1]
+    if via:
+        result["found_by"] = via        # attach through the debugging port: command line|browser.start|scan
     return result
 
 
