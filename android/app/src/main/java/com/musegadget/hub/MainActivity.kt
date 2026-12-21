@@ -181,12 +181,8 @@ class MainActivity : Activity() {
         pairButtons.addView(ui.secondary("停止") { stopPairing("已停止") },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.6f).apply { marginStart = ui.dp(10) })
         ui.add(pair, pairButtons, 12)
-        ui.add(pair, ui.secondary("导入电脑上的配对文件") {
-            // pairing.json and sdk_token from the PC's state folder; several at once.
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            }, IMPORT_REQUEST)
-        }, 10)
+        ui.add(pair, ui.secondary("导入电脑上的配对文件") { pickImportFiles() }, 10)
+        ui.add(pair, ui.flat("没有文件选择器？从文件夹导入", Palette.SUB) { importFromFolders() }, 4)
         ui.add(pair, ui.text("电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget），选 pairing.json 和 sdk_token。" +
             "导入后电脑那边要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
         ui.add(pair, ui.secondary("导出当前账号配对文件") { confirmExport("pairing") }, 10)
@@ -847,6 +843,83 @@ class MainActivity : Activity() {
         refresh()
     }
 
+    /**
+     * The system file picker, else any app that offers files (GET_CONTENT), else the folders.
+     * TV boxes and displays often ship without DocumentsUI: starting the picker there throws.
+     */
+    private fun pickImportFiles() {
+        // pairing.json and sdk_token from the PC's state folder; several at once.
+        val intents = listOf(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            },
+            Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            })
+        for (intent in intents) {
+            try { startActivityForResult(intent, IMPORT_REQUEST); return }
+            catch (e: Exception) { android.util.Log.w("MuseGadget", "import picker ${intent.action}: ${e.javaClass.simpleName}") }
+        }
+        importFromFolders()
+    }
+
+    /** Where pairing.json / sdk_token are looked for without a picker: our own folder first (adb can push
+     *  there, no permission needed), then Download and MuseGadget on shared storage when readable. */
+    private fun importFolders(): List<File> {
+        val shared = try { android.os.Environment.getExternalStorageDirectory() } catch (e: Exception) { null }
+        return listOfNotNull(getExternalFilesDir("import"),
+            shared?.let { File(it, "Download") }, shared?.let { File(it, "MuseGadget") })
+    }
+
+    private fun importFromFolders() {
+        val folders = importFolders()
+        val found = mutableMapOf<String, File>()
+        for (dir in folders) for (name in listOf("pairing.json", "sdk_token")) {
+            val f = File(dir, name)
+            val ok = try { f.isFile && f.canRead() } catch (e: Exception) { false }
+            if (ok && name !in found) found[name] = f
+        }
+        val own = folders.firstOrNull()?.absolutePath ?: "（本机没有可用的外部存储）"
+        val acct = account.text.toString().trim()
+        val who = if (acct.isEmpty()) "主账号" else "账号 ${acct}"
+        if (found.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("从文件夹导入")
+                .setMessage("没有找到 pairing.json 或 sdk_token。\n\n把文件放到：\n$own\n\n例如在电脑上运行：\n" +
+                    "adb push pairing.json $own/\nadb push sdk_token $own/\n\n" +
+                    "（也会找共享存储的 Download 和 MuseGadget 文件夹。）放好后点“再找一次”。")
+                .setPositiveButton("再找一次") { _, _ -> importFromFolders() }
+                .setNegativeButton("取消", null).show()
+            return
+        }
+        AlertDialog.Builder(this).setTitle("导入到$who？")
+            .setMessage(found.values.joinToString("\n") { it.absolutePath } +
+                "\n\n文件含账号凭据，导入后建议从这台设备上删掉。")
+            .setPositiveButton("导入") { _, _ ->
+                val texts = found.values.map { f ->
+                    try { decodeText(f.inputStream().use { it.readNBytesCompat(65536) }) } catch (e: Exception) { null }
+                }
+                importTexts(acct, texts, force = false)
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
+    /** Export without a picker: write into our own folder, which adb can pull. */
+    private fun exportToFolder(acct: String, kind: String) {
+        try {
+            val r = Py.call("export_file", acct, kind)
+            if (r.has("error")) throw IllegalStateException(r.optString("error"))
+            val text = r.optString("text")
+            if (text.isEmpty()) throw IllegalStateException("没有可导出的内容")
+            val dir = getExternalFilesDir("export") ?: throw IllegalStateException("本机没有可用的外部存储")
+            val file = File(dir, r.optString("filename").ifEmpty { if (kind == "pairing") "pairing.json" else "sdk_token" })
+            file.writeText(text, Charsets.UTF_8)
+            AlertDialog.Builder(this).setTitle("已导出到文件夹")
+                .setMessage("这台设备没有文件选择器，文件写到了：\n${file.absolutePath}\n\n在电脑上取出：\n" +
+                    "adb pull ${file.absolutePath}\n\n取出后请删掉设备上的这份。")
+                .setPositiveButton("好") { _, _ -> if (kind == "pairing") offerStopAfterExport(acct) }.show()
+        } catch (e: Exception) { toast("导出失败：${e.message}") }
+    }
+
     /** A file saved on Windows may be UTF-16 (PowerShell) or carry a BOM. */
     private fun decodeText(b: ByteArray): String = when {
         b.size >= 2 && b[0] == 0xFF.toByte() && b[1] == 0xFE.toByte() -> String(b, 2, b.size - 2, Charsets.UTF_16LE)
@@ -877,11 +950,17 @@ class MainActivity : Activity() {
             .setPositiveButton("选择保存位置") { _, _ ->
                 pendingExportKind = kind
                 pendingExportAccount = acct
-                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = result.optString("mime", "application/octet-stream")
-                    putExtra(Intent.EXTRA_TITLE, result.optString("filename"))
-                }, request)
+                try {
+                    startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = result.optString("mime", "application/octet-stream")
+                        putExtra(Intent.EXTRA_TITLE, result.optString("filename"))
+                    }, request)
+                } catch (e: Exception) {        // no DocumentsUI (TV boxes, displays)
+                    pendingExportKind = null
+                    pendingExportAccount = null
+                    exportToFolder(acct, kind)
+                }
             }.show()
     }
 

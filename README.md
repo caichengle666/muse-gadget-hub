@@ -244,7 +244,7 @@ btmon -r /tmp/pair.snoop | grep -nE "Status:|Disallowed|Connection Complete|Remo
 
 把一台安卓手机（7.0 以上，免 root）变成 Muse 能控制的设备：读屏幕控件、点击、滑动、输入、截图（11 以上）、打开 App、剪贴板、`file.*`、`code.run`、触发器（控件、窗口、像素、区域变化、切到前台、来通知、文件），多账号和代理同电脑版。
 
-- 安装：从 Release 下载 `muse-gadget-android.apk` 装上；32 位设备（CPU 是 armeabi-v7a 的老电视、显示器，装 64 位包会报 INSTALL_FAILED_NO_MATCHING_ABIS）下载 `muse-gadget-android-armv7.apk`，功能相同，App 内更新会自动取对应的包。以后在 App 的「更新」卡片一键更新（每天自动查两次，有新版会发通知），也可以手动覆盖安装：`adb install -r muse-gadget-android.apk`，连着多台设备（如蓝叠模拟器加真机）时加 `-s`，如 `adb -s 127.0.0.1:5555 install -r muse-gadget-android.apk`。每版 APK 用同一把发布密钥签名，覆盖安装保留令牌和配对；同版本号重新构建时「更新」卡片不会提示，用覆盖安装，`device.health` 的 `build` 显示装的是哪次提交。
+- 安装：从 Release 下载 `muse-gadget-android.apk` 装上；32 位设备（CPU 是 armeabi-v7a 的老电视、显示器，装 64 位包会报 INSTALL_FAILED_NO_MATCHING_ABIS）下载 `muse-gadget-android-armv7.apk`，功能相同，App 内更新会自动取对应的包。没有系统文件选择器的电视盒子/显示器：点「导入电脑上的配对文件」会自动退到其他文件应用，再不行就从文件夹导入（`adb push pairing.json sdk_token /sdcard/Android/data/com.musegadget.hub/files/import/`，也找共享存储的 Download 和 MuseGadget）；导出同理写到 `.../files/export/` 用 `adb pull` 取。以后在 App 的「更新」卡片一键更新（每天自动查两次，有新版会发通知），也可以手动覆盖安装：`adb install -r muse-gadget-android.apk`，连着多台设备（如蓝叠模拟器加真机）时加 `-s`，如 `adb -s 127.0.0.1:5555 install -r muse-gadget-android.apk`。每版 APK 用同一把发布密钥签名，覆盖安装保留令牌和配对；同版本号重新构建时「更新」卡片不会提示，用覆盖安装，`device.health` 的 `build` 显示装的是哪次提交。
 - 打开 App 按顺序：1 权限（开启无障碍服务「Muse Gadget」，电池设为不受限制，可选所有文件访问、通知）；部分国产系统还要在厂商设置允许自启动和后台运行；2 填 SDK 令牌并保存（加第二个账号时先填账号名）；3 开始配对，用另一台手机的 Muse App 添加设备，点出现的 MuseGadget-xxxxxx；4 点「启动」。之后开机时会尝试自动上线。
 - 配对需要手机有真蓝牙（模拟器、云手机配不了）。没蓝牙或想搬过来：在配对卡片点「导入电脑上的配对文件」，选电脑状态目录里的 `pairing.json` 和 `sdk_token`，导入后自动上线；也可分别导出当前账号的配对文件和 SDK 令牌，再到另一台设备导入。配对凭据很敏感，请只保存到可信位置；同一份配对只能一台在线，切换设备前先停止旧设备。
 - App 账号列表显示每个账号在线状态、主账号/当前控制者和最近一条命令；命令历史不含参数或返回内容。
