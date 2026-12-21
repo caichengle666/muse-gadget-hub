@@ -79,6 +79,7 @@ class MainActivity : Activity() {
     private lateinit var statusDetail: TextView
     private val permRows = mutableMapOf<String, Pair<View, TextView>>()
     private var logOpen = false
+    private var accountAutoFilled = false   // the 账号名 field was filled once with the only account
     private var lastRecoveryAttemptMs = 0L
     private var recoveryStartFailed = false
     /** The export waiting for its save location: kind and account, kept across process death. */
@@ -264,7 +265,6 @@ class MainActivity : Activity() {
             typeface = Typeface.MONOSPACE; background = ui.round(Palette.FIELD, 12)
             setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10)); setTextIsSelectable(true)
         }
-        ui.add(log, logView, 12)
         val toggle = ui.flat("展开", Palette.SUB) {}
         toggle.setOnClickListener {
             logOpen = !logOpen
@@ -287,7 +287,9 @@ class MainActivity : Activity() {
                     }
                 }.setNegativeButton("取消", null).show()
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        ui.add(log, logButtons, 4)
+        // Buttons first: a long log below them must not push them out of reach (accessibility tree).
+        ui.add(log, logButtons, 8)
+        ui.add(log, logView, 6)
 
         col.addView(ui.text("Muse Gadget · 开源于 GitHub caichengle666/muse-gadget-hub", 11f, Palette.HINT).apply {
             gravity = Gravity.CENTER; setPadding(0, ui.dp(20), 0, ui.dp(8))
@@ -468,7 +470,7 @@ class MainActivity : Activity() {
         if (refreshing) { refreshAgain = true; return }
         refreshing = true
         val wantPair = pairing
-        val logLines = if (logOpen) 200 else 8
+        val logLines = if (logOpen) 60 else 8
         val app = applicationContext
         background.post {
             val snap = try {
@@ -548,6 +550,12 @@ class MainActivity : Activity() {
         }
         accountsView.removeAllViews()
         val accounts = s.optJSONArray("accounts")
+        // One account and an empty field: aim imports/exports at it, not at an empty main (once).
+        if (!accountAutoFilled && accounts != null && accounts.length() == 1 && account.text.toString().isBlank()) {
+            accountAutoFilled = true
+            val only = accounts.getJSONObject(0).optString("name")
+            if (only.isNotEmpty() && only != "main") account.setText(only)
+        }
         if (accounts == null || accounts.length() == 0)
             accountsView.addView(ui.text("还没有账号：先保存令牌，再配对", 13f, Palette.ON_HEAD_SUB))
         else for (i in 0 until accounts.length()) {
