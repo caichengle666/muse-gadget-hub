@@ -533,6 +533,17 @@ struct ContentView: View {
                         Text(keep.note).font(.footnote).foregroundStyle(.secondary)
                     }
                     Text("上划关掉 App、重启手机后要重新打开一次").font(.footnote).foregroundStyle(.secondary)
+                    Toggle("定位保活（锁屏更稳）", isOn: Binding(get: { keep.locationKeep }, set: { keep.locationKeep = $0 }))
+                    if keep.locationKeep {
+                        Text("定位权限：\(keep.locationStatus)").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if !keep.events.isEmpty {
+                        DisclosureGroup("后台记录") {
+                            ForEach(Array(keep.events.suffix(20).reversed().enumerated()), id: \.offset) { _, line in
+                                Text(line).font(.caption.monospaced())
+                            }
+                        }
+                    }
                 }
                 Section {
                     DisclosureGroup("手动测试", isExpanded: $showTools) {

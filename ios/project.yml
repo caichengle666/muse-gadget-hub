@@ -14,7 +14,9 @@ targets:
         CFBundleDisplayName: Muse Gadget
         UILaunchScreen: {}
         NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
-        UIBackgroundModes: [audio, bluetooth-peripheral]
+        UIBackgroundModes: [audio, bluetooth-peripheral, location]
+        NSLocationWhenInUseUsageDescription: 定位保活：让 Muse Gadget 锁屏后也保持在线（位置不保存、不上传）
+        NSLocationAlwaysAndWhenInUseUsageDescription: 定位保活：让 Muse Gadget 锁屏后也保持在线（位置不保存、不上传）
         NSBluetoothAlwaysUsageDescription: 用蓝牙和 Muse App 配对这台设备
         NSLocalNetworkUsageDescription: 查找并连接本机开发者服务（10.7.0.1）来截图和点按
         NSBonjourServices: [_remotepairing._tcp, _remotepairing-manual-pairing._tcp, _remotepairing-pairable-host._tcp]

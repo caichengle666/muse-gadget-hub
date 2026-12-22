@@ -673,7 +673,7 @@ extension Commands {
             var present = false
             var hit: [String: Any]? = nil
             if !ocrText.isEmpty {
-                let r = await ocr(area: nil, fast: true)
+                let r = await ocr(area: nil, fast: ocrText.allSatisfy { $0.isASCII })
                 if let e = r.error { return fail(e) }
                 if let line = r.lines.first(where: { squash($0.text).contains(squash(ocrText)) }) {
                     present = true
@@ -754,7 +754,7 @@ extension Commands {
         let result: Result<[VNRecognizedTextObservation], Error> = await Task.detached(priority: .userInitiated) {
             let req = VNRecognizeTextRequest()
             req.recognitionLevel = fast ? .fast : .accurate
-            req.recognitionLanguages = ["zh-Hans", "en-US"]
+            req.recognitionLanguages = fast ? ["en-US"] : ["zh-Hans", "en-US"]
             req.usesLanguageCorrection = !fast
             do {
                 try VNImageRequestHandler(cgImage: source, options: [:]).perform([req])
@@ -783,7 +783,10 @@ extension Commands {
     }
 
     static func screenOCR(_ params: [String: Any]) async -> [String: Any] {
-        let r = await ocr(area: area(params), fast: (params["fast"] as? Bool) ?? false)
+        let wantFast = (params["fast"] as? Bool) ?? false
+        let needle = params["text"] as? String ?? ""
+        // Vision's fast level reads Latin script only: Chinese always uses accurate.
+        let r = await ocr(area: area(params), fast: wantFast && !needle.isEmpty && needle.allSatisfy { $0.isASCII })
         if let e = r.error { return fail(e) }
         var payload: [String: Any] = ["image_width": Int(imageSize.width), "image_height": Int(imageSize.height)]
         if let t = params["text"] as? String, !t.isEmpty {
@@ -956,7 +959,7 @@ extension Commands {
     /// Check an expect condition once: (holds, point in image px where it matched).
     static func check(_ cond: [String: Any]) async -> (Bool, CGPoint?, String?) {
         if let t = cond["text"] as? String, !t.isEmpty, cond["element"] == nil {
-            let r = await ocr(area: area(cond), fast: true)
+            let r = await ocr(area: area(cond), fast: t.allSatisfy { $0.isASCII })   // .fast reads Latin only
             if let e = r.error { return (false, nil, e) }
             if let l = r.lines.first(where: { squash($0.text).contains(squash(t)) }) { return (true, CGPoint(x: l.rect.midX, y: l.rect.midY), nil) }
             return (false, nil, nil)
@@ -1255,6 +1258,8 @@ enum Triggers {
         var fires = 0
         var lastError = ""
         var lastFire: Date?
+        var checks = 0
+        var lastCheck: Date?
         var task: Task<Void, Never>?
         init(id: String, params: [String: Any]) { self.id = id; self.params = params }
     }
@@ -1308,7 +1313,9 @@ enum Triggers {
             var wasHolding = false
             while !Task.isCancelled, Date() < end, item.fires < maxFires {
                 let (holds, at, err) = await Commands.check(cond)
-                if let err { item.lastError = err }
+                item.checks += 1
+                item.lastCheck = Date()
+                if let err { item.lastError = err } else { item.lastError = "" }
                 let now = holds != gone
                 // Fire on the change into the condition, not on every check while it holds.
                 if now && !wasHolding && err == nil {
@@ -1334,7 +1341,8 @@ enum Triggers {
     }
 
     static func describe(_ i: Item) -> [String: Any] {
-        var d: [String: Any] = ["trigger_id": i.id, "when": i.params["when"] ?? "", "state": i.state, "fires": i.fires]
+        var d: [String: Any] = ["trigger_id": i.id, "when": i.params["when"] ?? "", "state": i.state, "fires": i.fires, "checks": i.checks]
+        if let t = i.lastCheck { d["last_check"] = ISO8601DateFormatter().string(from: t) }
         if !i.lastError.isEmpty { d["last_error"] = i.lastError }
         if let t = i.lastFire { d["last_fire"] = ISO8601DateFormatter().string(from: t) }
         return d

@@ -134,6 +134,8 @@ enum Commands {
             p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")
             p["relay"] = MuseServerHosts.relay
             p["keep_alive"] = KeepAlive.shared.running
+            p["location_keepalive"] = KeepAlive.shared.locationKeep
+            p["background_events"] = Array(KeepAlive.shared.events.suffix(12))
             return ok(p)
         default:
             return await runMore(command, params, link: link)

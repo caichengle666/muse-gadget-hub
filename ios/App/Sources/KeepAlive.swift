@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import Foundation
 import UIKit
 
@@ -20,6 +21,56 @@ final class KeepAlive: ObservableObject {
     private var timer: Timer?
     @Published private(set) var running = false
     @Published private(set) var note = ""
+    /// What happened to the app in the background, newest last, kept across launches
+    /// (so a kill shows up as a gap followed by "启动").
+    @Published private(set) var events: [String] = UserDefaults.standard.stringArray(forKey: "keep_events") ?? []
+
+    func event(_ text: String) {
+        let t = DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium)
+        events.append("\(t) \(text)")
+        if events.count > 40 { events.removeFirst(events.count - 40) }
+        UserDefaults.standard.set(events, forKey: "keep_events")
+    }
+
+    // Location keepalive: iOS keeps an app that receives background location
+    // updates running, also while the phone is locked. Needs "Always" permission.
+    static let locationKey = "keep_location"
+    private let location = CLLocationManager()
+    private var locationDelegate: LocationDelegate?
+    var locationKeep: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.locationKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.locationKey)
+            objectWillChange.send()
+            if newValue { startLocation() } else { location.stopUpdatingLocation(); event("定位保活关闭") }
+        }
+    }
+    var locationStatus: String {
+        switch location.authorizationStatus {
+        case .authorizedAlways: return "始终允许"
+        case .authorizedWhenInUse: return "仅使用期间（锁屏会失效，请改成「始终」）"
+        case .denied, .restricted: return "未允许（去 设置 › Muse Gadget › 位置 改成「始终」）"
+        default: return "未询问"
+        }
+    }
+
+    private func startLocation() {
+        if locationDelegate == nil {
+            let d = LocationDelegate()
+            locationDelegate = d
+            location.delegate = d
+        }
+        location.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        location.distanceFilter = kCLDistanceFilterNone
+        location.pausesLocationUpdatesAutomatically = false
+        location.allowsBackgroundLocationUpdates = true
+        location.showsBackgroundLocationIndicator = false
+        if location.authorizationStatus == .notDetermined || location.authorizationStatus == .authorizedWhenInUse {
+            location.requestAlwaysAuthorization()
+        }
+        location.startUpdatingLocation()
+        event("定位保活开启（\(locationStatus)）")
+    }
 
     static let residentKey = "keep_resident"
     var resident: Bool {
@@ -44,10 +95,27 @@ final class KeepAlive: ObservableObject {
         nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in KeepAlive.shared.revive() }
         }
+        let watched: [(Notification.Name, String)] = [
+            (UIApplication.didEnterBackgroundNotification, "进入后台"),
+            (UIApplication.willEnterForegroundNotification, "回到前台"),
+            (UIApplication.protectedDataWillBecomeUnavailableNotification, "锁屏"),
+            (UIApplication.protectedDataDidBecomeAvailableNotification, "解锁"),
+            (UIApplication.didReceiveMemoryWarningNotification, "内存警告"),
+            (UIApplication.willTerminateNotification, "即将被结束"),
+        ]
+        for (name, text) in watched {
+            nc.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in KeepAlive.shared.event(text) }
+            }
+        }
     }
 
     /// Call once at launch: starts it when resident is on.
-    func boot() { if resident { start() } }
+    func boot() {
+        event("启动")
+        if resident { start() }
+        if locationKeep { startLocation() }
+    }
 
     func start() {
         wanted = true
@@ -78,7 +146,8 @@ final class KeepAlive: ObservableObject {
             if player == nil {
                 let p = try AVAudioPlayer(data: Self.silentWav(seconds: 2))
                 p.numberOfLoops = -1
-                p.volume = 0
+                // The samples are silent; a non-zero volume keeps iOS counting it as playing.
+                p.volume = 0.01
                 player = p
             }
             if player?.isPlaying != true { player?.play() }
@@ -98,6 +167,7 @@ final class KeepAlive: ObservableObject {
         } else {
             running = false
             note = "保活被打断（来电、Siri 或别的 App 占用声音），结束后自动恢复"
+            event("声音保活被打断")
         }
     }
 
@@ -126,5 +196,12 @@ final class KeepAlive: ObservableObject {
         d.append(Data("data".utf8)); u32(dataBytes)
         d.append(Data(count: Int(dataBytes)))
         return d
+    }
+}
+
+/// Location updates only keep the app alive; nothing is stored or sent.
+final class LocationDelegate: NSObject, CLLocationManagerDelegate {
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor in KeepAlive.shared.objectWillChange.send() }
     }
 }
