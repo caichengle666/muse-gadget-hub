@@ -493,6 +493,64 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
 
 // ---- touch and keys ---------------------------------------------------------
 
+/// Tunables for the HID auth gate (input.hid_config), so a new iOS can be probed
+/// without a rebuild.
+static HID_CFG: Lazy<StdMutex<Value>> = Lazy::new(|| StdMutex::new(json!({
+    "settle_ms": 600, "keep_stream": false, "audio": true,
+    "device_type": "Mac17,7", "framework_version": "2205.3.1", "os_version": "25F71",
+})));
+/// The stream kept up between gestures when keep_stream is on.
+static KEPT: Lazy<Mutex<Option<Stream>>> = Lazy::new(|| Mutex::new(None));
+
+fn cfg_str(k: &str) -> String { HID_CFG.lock().unwrap()[k].as_str().unwrap_or("").to_string() }
+fn cfg_u64(k: &str) -> u64 { HID_CFG.lock().unwrap()[k].as_u64().unwrap_or(0) }
+fn gate_kept() -> bool { cfg_bool("keep_stream") }
+fn cfg_bool(k: &str) -> bool { HID_CFG.lock().unwrap()[k].as_bool().unwrap_or(false) }
+
+/// Merge a JSON object into the HID tunables; "{}" just reads them.
+#[no_mangle]
+pub extern "C" fn mg_hid_config(json_in: *const c_char) -> *mut c_char {
+    let text = arg(json_in);
+    let patch: Value = serde_json::from_str(if text.is_empty() { "{}" } else { &text }).unwrap_or(json!({}));
+    {
+        let mut c = HID_CFG.lock().unwrap();
+        if let (Some(dst), Some(src)) = (c.as_object_mut(), patch.as_object()) {
+            for (k, v) in src { if dst.contains_key(k) { dst.insert(k.clone(), v.clone()); } }
+        }
+    }
+    let keep = cfg_bool("keep_stream");
+    guarded(async move {
+        if !keep {
+            if let Some(mut s) = KEPT.lock().await.take() { let _ = s.client.stop_media_stream().await; }
+        }
+        Ok(json!({"config": HID_CFG.lock().unwrap().clone(), "stream_kept": KEPT.lock().await.is_some()}))
+    })
+}
+
+/// Open the auth gate: None when the kept stream is (now) up, else a stream just for this call.
+async fn gate_open(c: &mut Conn) -> Result<Option<Stream>, String> {
+    if cfg_bool("keep_stream") {
+        let mut kept = KEPT.lock().await;
+        if kept.is_none() { *kept = Some(start_stream(c).await?); }
+        return Ok(None);
+    }
+    Ok(Some(start_stream(c).await?))
+}
+
+/// Close what gate_open opened; a failure also drops the kept stream so the next call starts fresh.
+async fn gate_close(s: Option<Stream>, failed: bool) {
+    match s {
+        Some(mut s) => {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = s.client.stop_media_stream().await;
+        }
+        None if failed => {
+            if let Some(mut k) = KEPT.lock().await.take() { let _ = k.client.stop_media_stream().await; }
+        }
+        None => {}
+    }
+}
+
 struct Stream {
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
     _audio: idevice::tcp::handle::UdpSocketHandle,
@@ -513,9 +571,9 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
     let info = CallInfoBlob {
         call_id: 0,
         client_version: 1,
-        device_type: "Mac17,7".into(),
-        framework_version: "2205.3.1".into(),
-        os_version: "25F71".into(),
+        device_type: cfg_str("device_type"),
+        framework_version: cfg_str("framework_version"),
+        os_version: cfg_str("os_version"),
         device_name: None,
         audio_device_uid: None,
     };
@@ -532,7 +590,7 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
                                               CLIENT_SUPPORTED_FEATURES, 1, session);
     client.start_media_stream(params).await.map_err(|e| format!("video stream: {e:?}"))?;
     // backboardd re-matches the HID surfaces against the authenticated stream.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(cfg_u64("settle_ms"))).await;
     Ok(Stream { client, _audio: audio, _video: video })
 }
 
@@ -567,7 +625,7 @@ async fn touch_report(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id:
 async fn touch(g: Gesture) -> Result<Value, String> {
     let mut guard = conn().await?;
     let c = guard.as_mut().unwrap();
-    let mut stream = start_stream(c).await?;
+    let gate = gate_open(c).await?;
     let result = async {
         let mut h = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
             .await
@@ -594,12 +652,10 @@ async fn touch(g: Gesture) -> Result<Value, String> {
                 touch_report(&mut h, id, UP, x2, y2).await?;
             }
         }
-        // Let backboardd take the last report before the stream (the auth gate) goes.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces_json(&list)}))
+        Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces_json(&list), "kept_stream": gate_kept()}))
     }
     .await;
-    let _ = stream.client.stop_media_stream().await;
+    gate_close(gate, result.is_err()).await;
     result
 }
 
@@ -725,7 +781,7 @@ async fn press(k: &mut IndigoHidClient<Box<dyn ReadWrite>>, usage: u64, modifier
 async fn keys(what: Keys) -> Result<Value, String> {
     let mut guard = conn().await?;
     let c = guard.as_mut().unwrap();
-    let mut stream = start_stream(c).await?;
+    let gate = gate_open(c).await?;
     let result = async {
         let mut k = IndigoHidClient::connect_rsd(&mut c.adapter, &mut c.handshake)
             .await
@@ -750,7 +806,7 @@ async fn keys(what: Keys) -> Result<Value, String> {
         Ok::<Value, String>(json!({"skipped": skipped}))
     }
     .await;
-    let _ = stream.client.stop_media_stream().await;
+    gate_close(gate, result.is_err()).await;
     result
 }
 

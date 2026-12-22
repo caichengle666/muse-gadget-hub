@@ -32,8 +32,21 @@ enum Commands {
                 "direction": ["type": "string", "description": "swipe without coordinates: up / down / left / right (scrolls the content that way)."],
                 "duration_ms": ["type": "integer", "description": "swipe or long length. Defaults: swipe 400, long 800."],
                 "unit": ["type": "string", "description": "pixels (default) or fraction."],
+                "via": ["type": "string", "description": "auto (default: WebDriverAgent when it is running, else the CoreDevice HID path) or hid."],
             ],
             "timeout_ms": 30000,
+        ],
+        "input.hid_config": [
+            "description": "Read or change how the CoreDevice HID path opens its auth gate (for probing a new iOS): settle_ms (wait after starting the screen stream), keep_stream (keep the stream up between gestures), device_type / framework_version / os_version (the host the stream claims to be). No params just reads them.",
+            "required": [String: Any](),
+            "optional": [
+                "settle_ms": ["type": "integer", "description": "Default 600."],
+                "keep_stream": ["type": "boolean", "description": "Default false."],
+                "device_type": ["type": "string", "description": "Default Mac17,7."],
+                "framework_version": ["type": "string", "description": "Default 2205.3.1."],
+                "os_version": ["type": "string", "description": "Default 25F71."],
+            ],
+            "timeout_ms": 15000,
         ],
         "input.keyboard": [
             "description": "Type text into the focused field (any language: ASCII is typed, anything else is pasted) or press keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
@@ -123,6 +136,11 @@ enum Commands {
             return ok(["set": true])
         case "clipboard.get":
             return ok(["text": UIPasteboard.general.string ?? ""])
+        case "input.hid_config":
+            var patch = params; patch.removeValue(forKey: "device")
+            let data = (try? JSONSerialization.data(withJSONObject: patch)) ?? Data("{}".utf8)
+            let r = await off { Bridge.hidConfig(String(decoding: data, as: UTF8.self)) }
+            return bridgeError(r) ?? ok(r.filter { $0.key != "ok" })
         case "device.health":
             let r = await off { Bridge.connect() }
             var p: [String: Any] = ["connected": (r["ok"] as? Bool) == true,
@@ -208,12 +226,26 @@ enum Commands {
             default: return fail("direction must be up, down, left or right")
             }
             let ms = UInt32(number(params["duration_ms"]) ?? 400)
+            if params["via"] as? String != "hid", let w = await wdaTouch("swipe", x1, y1, x2, y2, ms: Int(ms)) {
+                return (w["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "wda"]) : w
+            }
             let r = await off { Bridge.drag(x1, y1, x2, y2, ms: ms) }
             return bridgeError(r) ?? ok(["swiped": dir])
         }
         guard let x = number(params["x"]), let y = number(params["y"]) else { return fail("x and y are required") }
         guard let (ux, uy) = unit(x, y, fraction: fraction) else {
             return fail("call screen.capture first (x/y are its image pixels), or pass unit=fraction")
+        }
+        // WebDriverAgent, when it is running, synthesizes touches through XCTest
+        // (works where the CoreDevice HID path is gated, e.g. iOS 27.2).
+        if params["via"] as? String != "hid" {
+            var ex: Double? = nil, ey: Double? = nil
+            if let a = number(params["end_x"]), let b = number(params["end_y"]), let (c, d) = unit(a, b, fraction: fraction) { ex = c; ey = d }
+            let defMs = action == "long" ? 800 : (action == "drag" ? 1200 : 400)
+            if let r = await wdaTouch(action, ux, uy, ex, ey, ms: Int(number(params["duration_ms"]) ?? Double(defMs))) {
+                if (r["ok"] as? Bool) != true { return r }
+                return ok(["tapped": [x, y], "action": action, "via": "wda"])
+            }
         }
         switch action {
         case "tap":
@@ -246,7 +278,10 @@ enum Commands {
     static func keyboard(_ params: [String: Any]) async -> [String: Any] {
         var done: [String] = []
         if let text = params["text"] as? String, !text.isEmpty {
-            if text.allSatisfy({ $0.isASCII }) {
+            if params["via"] as? String != "hid", let r = await wdaType(text) {
+                if (r["ok"] as? Bool) != true { return r }
+                done.append("typed_wda")
+            } else if text.allSatisfy({ $0.isASCII }) {
                 let r = await off { Bridge.type(text) }
                 if let e = bridgeError(r) { return e }
                 done.append("typed")

@@ -260,6 +260,57 @@ extension Commands {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
+    // MARK: - Input through WebDriverAgent (XCTest event synthesis)
+
+    static var wdaSession: String?
+
+    /// A WDA session for W3C actions and typing (made once, remade when WDA restarts).
+    static func wdaSessionId() async -> String? {
+        if let s = wdaSession, let r = await http("GET", "/session/\(s)", timeout: 3),
+           (r["value"] as? [String: Any])?["error"] == nil { return s }
+        wdaSession = nil
+        guard let r = await http("POST", "/session", body: ["capabilities": ["alwaysMatch": [String: Any](), "firstMatch": [[String: Any]()]] as [String: Any]], timeout: 20) else { return nil }
+        let sid = (r["sessionId"] as? String) ?? ((r["value"] as? [String: Any])?["sessionId"] as? String)
+        wdaSession = sid
+        return sid
+    }
+
+    static func wdaOK(_ r: [String: Any]?) -> String? {
+        guard let r else { return "WebDriverAgent did not answer" }
+        if let v = r["value"] as? [String: Any], let e = v["error"] as? String { return "\(e): \(v["message"] as? String ?? "")" }
+        return nil
+    }
+
+    /// Touch through WDA: (fx, fy) fractions of the screen. nil when WDA is not running.
+    static func wdaTouch(_ action: String, _ fx: Double, _ fy: Double, _ ex: Double?, _ ey: Double?, ms: Int) async -> [String: Any]? {
+        guard await wdaAlive(), let sid = await wdaSessionId() else { return nil }
+        let size = await MainActor.run { UIScreen.main.bounds.size }
+        func pt(_ a: Double, _ b: Double) -> [String: Any] { ["x": Int(a * Double(size.width)), "y": Int(b * Double(size.height))] }
+        var steps: [[String: Any]] = []
+        func move(_ p: [String: Any], _ d: Int) { var m = p; m["type"] = "pointerMove"; m["duration"] = d; m["origin"] = "viewport"; steps.append(m) }
+        let down: [String: Any] = ["type": "pointerDown", "button": 0], up: [String: Any] = ["type": "pointerUp", "button": 0]
+        func pause(_ d: Int) { steps.append(["type": "pause", "duration": d]) }
+        switch action {
+        case "tap": move(pt(fx, fy), 0); steps.append(down); pause(60); steps.append(up)
+        case "double": for _ in 0..<2 { move(pt(fx, fy), 0); steps.append(down); pause(50); steps.append(up); pause(80) }
+        case "long": move(pt(fx, fy), 0); steps.append(down); pause(ms); steps.append(up)
+        default:
+            guard let ex, let ey else { return nil }
+            move(pt(fx, fy), 0); steps.append(down); pause(action == "drag" ? 500 : 50); move(pt(ex, ey), ms); steps.append(up)
+        }
+        let finger: [String: Any] = ["type": "pointer", "id": "finger1", "parameters": ["pointerType": "touch"], "actions": steps]
+        let body: [String: Any] = ["actions": [finger]]
+        if let e = wdaOK(await http("POST", "/session/\(sid)/actions", body: body)) { wdaSession = nil; return fail("WebDriverAgent touch: \(e)") }
+        return ok(["via": "wda"])
+    }
+
+    /// Type through WDA (any script, no pasteboard). nil when WDA is not running.
+    static func wdaType(_ text: String) async -> [String: Any]? {
+        guard await wdaAlive(), let sid = await wdaSessionId() else { return nil }
+        if let e = wdaOK(await http("POST", "/session/\(sid)/wda/keys", body: ["value": text.map { String($0) }])) { wdaSession = nil; return fail("WebDriverAgent typing: \(e)") }
+        return ok(["via": "wda"])
+    }
+
     static func wdaAlive() async -> Bool {
         await http("GET", "/status", timeout: 1.5) != nil
     }
