@@ -16,7 +16,7 @@ targets:
         UIBackgroundModes: [audio, bluetooth-peripheral]
         NSBluetoothAlwaysUsageDescription: 用蓝牙和 Muse App 配对这台设备
         NSLocalNetworkUsageDescription: 查找并连接本机开发者服务（10.7.0.1）来截图和点按
-        NSBonjourServices: [_remotepairing._tcp, _remotepairing-manual-pairing._tcp]
+        NSBonjourServices: [_remotepairing._tcp, _remotepairing-manual-pairing._tcp, _remotepairing-pairable-host._tcp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

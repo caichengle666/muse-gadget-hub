@@ -213,22 +213,20 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
         let n = arg(name);
         if n.trim().is_empty() { HOST_NAME.to_string() } else { n }
     };
-    let listener = match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
-        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-        0,
-    ))) {
-        Ok(l) => l,
-        Err(_) => match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            0,
-        ))) {
-            Ok(l) => l,
+    // Listen on IPv6 and IPv4 with the same port; the phone may use either.
+    let v6 = RT
+        .block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)))
+        .ok();
+    let first_port = v6.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(0);
+    let v4 = RT
+        .block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), first_port)))
+        .ok();
+    let port = match (&v6, &v4) {
+        (Some(l), _) | (None, Some(l)) => match l.local_addr() {
+            Ok(a) => a.port(),
             Err(e) => return out(err(format!("cannot listen: {e}"))),
         },
-    };
-    let port = match listener.local_addr() {
-        Ok(a) => a.port(),
-        Err(e) => return out(err(format!("cannot listen: {e}"))),
+        (None, None) => return out(err("cannot listen on a port")),
     };
     let mut file = RpPairingFile::generate(&name);
     let info = PairableHostInfo::generate(name.clone(), "Mac17,7");
@@ -241,8 +239,19 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
     set_pair_state(json!({"state": "waiting"}));
     RT.spawn(async move {
         let result = async {
-            let accepted = tokio::time::timeout(Duration::from_secs(600), listener.accept())
-                .await
+            async fn one(l: &Option<tokio::net::TcpListener>) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+                match l {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            }
+            let accepted = tokio::time::timeout(Duration::from_secs(600), async {
+                tokio::select! {
+                    r = one(&v6) => r,
+                    r = one(&v4) => r,
+                }
+            })
+            .await
                 .map_err(|_| "nobody connected within 10 minutes".to_string())?
                 .map_err(|e| format!("accept: {e}"))?;
             set_pair_state(json!({"state": "connected"}));

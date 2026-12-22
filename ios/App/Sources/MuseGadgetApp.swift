@@ -21,6 +21,7 @@ final class Lab: ObservableObject {
     @Published var showPin = ""
     @Published var hostPairing = false
     private var advert: NetService?
+    private var advertWatch: AdvertWatch?
     @Published var pin = ""
     @Published var shot: UIImage?
     @Published var paired = false
@@ -90,8 +91,12 @@ final class Lab: ObservableObject {
         let txt = (r["txt"] as? [String: String]) ?? [:]
         let svc = NetService(domain: "local.", type: "_remotepairing-pairable-host._tcp.", name: service, port: Int32(port))
         svc.setTXTRecord(NetService.data(fromTXTRecord: txt.mapValues { Data($0.utf8) }))
+        let watch = AdvertWatch { [weak self] text in self?.say(text) }
+        svc.delegate = watch
+        advertWatch = watch
         svc.publish()
         advert = svc
+        say("配对：已在本机广播「Muse Gadget」（端口 \(port)）")
         busy = true
         hostPairing = true
         KeepAlive.shared.start()   // stay alive while the user is in Settings
@@ -420,5 +425,18 @@ struct ContentView: View {
             }
             .navigationTitle("Muse Gadget")
         }
+    }
+}
+
+
+/// Reports whether the Bonjour advertisement went out.
+final class AdvertWatch: NSObject, NetServiceDelegate {
+    let report: (String) -> Void
+    init(_ report: @escaping (String) -> Void) { self.report = report }
+    func netServiceDidPublish(_ sender: NetService) {
+        report("配对：广播成功，去设置里找「Muse Gadget」")
+    }
+    func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        report("配对：广播失败 \(errorDict)（检查 设置 › 隐私与安全性 › 本地网络 里 Muse Gadget 是否打开）")
     }
 }
