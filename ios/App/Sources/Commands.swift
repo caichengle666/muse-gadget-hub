@@ -7,7 +7,9 @@ import UIKit
 /// developer services.
 @MainActor
 enum Commands {
-    static let specs: [String: Any] = [
+    static var specs: [String: Any] { baseSpecs.merging(moreSpecs) { a, _ in a } }
+
+    static let baseSpecs: [String: Any] = [
         "screen.capture": [
             "description": "Screenshot of the whole iPhone screen as a JPEG. Returns width/height in image pixels; input.touch takes the same pixels. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
             "required": [String: Any](),
@@ -80,8 +82,15 @@ enum Commands {
     3. Type: `input.keyboard text=...` into the focused field (tap the field first). Chinese and emoji are pasted.
     4. Check: `screen.capture` again after each step; screens change.
 
+    5. Find things: `ui.find text=...` / `ui.tree` (accessibility elements with bounds and center, through
+       WebDriverAgent), then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait` waits for one. Text the app
+       draws itself: `screen.ocr text=...`. Pictures: `screen.find_image`.
+    6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
+    7. Several steps in one go: `input.sequence`; react later: `trigger.start`.
+    8. Also: `location.set` / `location.clear`, `device.log`, `device.info`.
+
     Notes: each touch or key takes about a second (the phone opens a short screen session for input).
-    The app must stay running in the background and the loopback VPN on.
+    The app must stay running in the background and the loopback VPN on. No passcode entry or unlock.
     """
 
     /// The last screenshot's size in image pixels (what x/y refer to).
@@ -122,9 +131,12 @@ enum Commands {
                                     "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background"]
             if let e = r["error"] as? String { p["error"] = e }
             if !lastError.isEmpty { p["last_error"] = lastError }
+            p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")
+            p["relay"] = MuseServerHosts.relay
+            p["keep_alive"] = KeepAlive.shared.running
             return ok(p)
         default:
-            return fail("unknown command \(command)")
+            return await runMore(command, params, link: link)
         }
     }
 

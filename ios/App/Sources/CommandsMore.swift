@@ -1,0 +1,1200 @@
+import Foundation
+import UIKit
+import Vision
+
+/// The rest of the iPhone commands, named and shaped like the hub's Android
+/// gadget: ui.* (accessibility tree through WebDriverAgent), screen.ocr and
+/// screen.find_image (on the phone), input.sequence, trigger.*, app.*,
+/// location.*, device.log and device.info.
+extension Commands {
+    static let matchSpec: [String: Any] = [
+        "text": ["type": "string", "description": "Text substring (label or value, case-insensitive)."],
+        "desc": ["type": "string", "description": "Accessibility label substring."],
+        "id": ["type": "string", "description": "Accessibility identifier (exact or substring)."],
+        "class_name": ["type": "string", "description": "Element type substring, e.g. Button, TextField, Cell."],
+        "clickable": ["type": "boolean", "description": "Only elements that can be tapped."],
+    ]
+    static let staleSpec: [String: Any] = ["type": "boolean", "description": "Act even if the element changed or moved more than 8 px since ui.tree/ui.find. Default false: refused as stale."]
+
+    static var moreSpecs: [String: Any] {
+        var d: [String: Any] = [:]
+        d["ui.windows"] = [
+            "description": "The app in front (iOS shows one app at a time): bundle id, name, pid.",
+            "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
+        ] as [String: Any]
+        d["ui.tree"] = [
+            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check). Refs last until the next ui.tree or ui.find. Needs the WebDriverAgent runner installed (device.health wda); started automatically.",
+            "required": [String: Any](),
+            "optional": [
+                "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],
+                "all": ["type": "boolean", "description": "Also invisible and empty layout elements. Default false."],
+            ],
+            "timeout_ms": 60000,
+        ] as [String: Any]
+        d["ui.find"] = [
+            "description": "Elements matching text/desc/id/class_name, with refs. No match: reason not_found (with a hint) or no_tree.",
+            "required": [String: Any](),
+            "optional": matchSpec.merging([
+                "max": ["type": "integer", "description": "Default 20."],
+                "include_offscreen": ["type": "boolean", "description": "Also elements not visible now. Default false."],
+            ]) { a, _ in a },
+            "timeout_ms": 60000,
+        ] as [String: Any]
+        d["ui.act"] = [
+            "description": "Act on an element: click, long_click, set_text (replace its text with text), clear, focus, scroll_forward, scroll_backward, check, select, show_on_screen. Give ref, or find_text for the one visible element with that text. A ref whose element changed is refused as stale.",
+            "required": [String: Any](),
+            "optional": [
+                "ref": ["type": "integer", "description": "Element ref from ui.tree or ui.find."],
+                "find_text": ["type": "string", "description": "Instead of ref: text/desc substring (an exact match wins); must match one visible element, else the candidates are listed."],
+                "role": ["type": "string", "description": "find_text: only this class, e.g. Button."],
+                "action": ["type": "string", "description": "Default click."],
+                "text": ["type": "string", "description": "set_text: the new text."],
+                "stale_ok": staleSpec,
+            ],
+            "timeout_ms": 60000,
+        ] as [String: Any]
+        d["ui.wait"] = [
+            "description": "Wait until an element matching text/desc/id/class_name appears (or is gone), or with package alone until that app is in front (or not), or with ocr_text until that text shows on screen (OCR, no WebDriverAgent needed). Times out with an error.",
+            "required": [String: Any](),
+            "optional": matchSpec.merging([
+                "package": ["type": "string", "description": "Bundle id. Alone: wait for this app in front."],
+                "ocr_text": ["type": "string", "description": "Wait for this text on screen by OCR."],
+                "gone": ["type": "boolean", "description": "Wait for it to disappear."],
+                "timeout_ms": ["type": "integer", "description": "Default 10000, max 120000."],
+            ]) { a, _ in a },
+            "timeout_ms": 130000,
+        ] as [String: Any]
+        d["screen.ocr"] = [
+            "description": "Read the text on screen (Apple Vision on the phone, Chinese and English): lines with text, rect {x, y, width, height}, center in the pixels input.touch uses, and confidence. With text: only the lines containing it (found true/false).",
+            "required": [String: Any](),
+            "optional": [
+                "text": ["type": "string", "description": "Find this text (space- and case-insensitive)."],
+                "x": ["type": "integer", "description": "Area left (with y, width, height)."],
+                "y": ["type": "integer", "description": "Area top."],
+                "width": ["type": "integer", "description": "Area width."],
+                "height": ["type": "integer", "description": "Area height."],
+                "fast": ["type": "boolean", "description": "Quicker, less accurate recognition. Default false."],
+            ],
+            "timeout_ms": 45000,
+        ] as [String: Any]
+        d["screen.find_image"] = [
+            "description": "Find a picture on screen. The template is cut from the screen now (template_rect, optionally kept with save_as) or a saved one (template = its name). Returns matches with ref, rect, center and score (0-1), best first.",
+            "required": [String: Any](),
+            "optional": [
+                "template": ["type": "string", "description": "A saved template's name."],
+                "template_rect": ["type": "object", "description": "Cut the template from the screen now: {x, y, width, height} in input.touch pixels."],
+                "save_as": ["type": "string", "description": "Keep the template_rect picture under this name."],
+                "threshold": ["type": "number", "description": "Least score to count, 0-1. Default 0.8."],
+                "max_matches": ["type": "integer", "description": "Default 5, max 20."],
+                "list": ["type": "boolean", "description": "Only list the saved templates."],
+                "delete": ["type": "string", "description": "Delete this saved template."],
+            ],
+            "timeout_ms": 45000,
+        ] as [String: Any]
+        d["input.sequence"] = [
+            "description": "Run many steps back to back in one call. steps is an array of objects with do = tap/double/long/swipe/drag (x, y, end_x, end_y, duration_ms, unit), key (keys as for input.keyboard), type (text) or wait (ms); any step may add repeat, gap_ms and expect ({text} by OCR, {element: {text/desc/id/class_name}}, {image: template name}, gone, timeout_ms; checked before the step; a pointer step without x/y acts where it matched). A run that stops returns completed=false, stopped_at and error.",
+            "required": ["steps": ["type": "array", "description": "Step objects, run in order."]],
+            "optional": [String: Any](),
+            "timeout_ms": 300000,
+        ] as [String: Any]
+        d["trigger.start"] = [
+            "description": "Watch the phone in the background and react when a condition holds: when = text (OCR finds text), element (an element by text/desc/id/class_name appears), image (a saved template shows), foreground (app package comes to front); gone=true reacts when it disappears. steps run as for input.sequence (pointer steps without x/y act on the matched point); no steps = just record. Checks every interval_ms until max_fires, duration_ms or trigger.stop; wait=true returns when done.",
+            "required": ["when": ["type": "string", "description": "text / element / image / foreground."]],
+            "optional": [
+                "text": ["type": "string", "description": "text: what to find; element: text substring."],
+                "desc": ["type": "string", "description": "element: label substring."],
+                "id": ["type": "string", "description": "element: identifier."],
+                "class_name": ["type": "string", "description": "element: type substring."],
+                "template": ["type": "string", "description": "image: saved template name."],
+                "package": ["type": "string", "description": "foreground: bundle id."],
+                "gone": ["type": "boolean", "description": "Fire when it disappears instead."],
+                "steps": ["type": "array", "description": "Steps as for input.sequence."],
+                "trigger_id": ["type": "string", "description": "Name it (default t1, t2...)."],
+                "interval_ms": ["type": "integer", "description": "Default 1500, min 500."],
+                "max_fires": ["type": "integer", "description": "Default 1."],
+                "duration_ms": ["type": "integer", "description": "Default 600000 (10 min), max 86400000."],
+                "wait": ["type": "boolean", "description": "Return when it is done. Default false."],
+            ],
+            "timeout_ms": 900000,
+        ] as [String: Any]
+        d["trigger.stop"] = [
+            "description": "Stop a trigger (trigger_id) or all of them.",
+            "required": [String: Any](),
+            "optional": ["trigger_id": ["type": "string", "description": "Which one. Default all."]],
+            "timeout_ms": 10000,
+        ] as [String: Any]
+        d["trigger.list"] = [
+            "description": "Triggers with their state, fires and last error.",
+            "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 10000,
+        ] as [String: Any]
+        d["app.list"] = [
+            "description": "Installed apps: bundle_id (package), name, version.",
+            "required": [String: Any](),
+            "optional": [
+                "query": ["type": "string", "description": "Name or bundle id substring."],
+                "system": ["type": "boolean", "description": "Include Apple's built-in apps. Default true."],
+                "running": ["type": "boolean", "description": "Also say which are running."],
+            ],
+            "timeout_ms": 30000,
+        ] as [String: Any]
+        d["app.start"] = [
+            "description": "Open an app by bundle id (package) or name, or open a link (https:, tel:, an app's own scheme).",
+            "required": [String: Any](),
+            "optional": [
+                "package": ["type": "string", "description": "Bundle id, e.g. com.apple.mobilesafari."],
+                "name": ["type": "string", "description": "App name substring."],
+                "uri": ["type": "string", "description": "Link to open."],
+                "restart": ["type": "boolean", "description": "Close a running copy first."],
+            ],
+            "timeout_ms": 30000,
+        ] as [String: Any]
+        d["app.stop"] = [
+            "description": "Close (kill) an app by bundle id or name.",
+            "required": [String: Any](),
+            "optional": [
+                "package": ["type": "string", "description": "Bundle id."],
+                "name": ["type": "string", "description": "App name substring."],
+            ],
+            "timeout_ms": 30000,
+        ] as [String: Any]
+        d["app.install"] = [
+            "description": "Install a signed .ipa from an https url, or from a file in this app's Documents folder (path). The ipa must be signed for this iPhone.",
+            "required": [String: Any](),
+            "optional": [
+                "url": ["type": "string", "description": "https link to the .ipa."],
+                "path": ["type": "string", "description": "File name in this app's Documents folder."],
+            ],
+            "timeout_ms": 600000,
+        ] as [String: Any]
+        d["app.uninstall"] = [
+            "description": "Delete an app by bundle id.",
+            "required": ["package": ["type": "string", "description": "Bundle id."]],
+            "optional": [String: Any](),
+            "timeout_ms": 60000,
+        ] as [String: Any]
+        d["location.set"] = [
+            "description": "Simulate the GPS position (every app sees it) until location.clear.",
+            "required": [
+                "latitude": ["type": "number", "description": "Latitude, -90..90."],
+                "longitude": ["type": "number", "description": "Longitude, -180..180."],
+            ],
+            "optional": [String: Any](),
+            "timeout_ms": 30000,
+        ] as [String: Any]
+        d["location.clear"] = [
+            "description": "Back to the real GPS position.",
+            "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 15000,
+        ] as [String: Any]
+        d["device.log"] = [
+            "description": "System log lines for a few seconds: time, process, level, subsystem, message.",
+            "required": [String: Any](),
+            "optional": [
+                "seconds": ["type": "integer", "description": "How long to collect, 1-30. Default 5."],
+                "filter": ["type": "string", "description": "Only lines whose process, subsystem or text contain this."],
+                "max_lines": ["type": "integer", "description": "Default 200, max 2000."],
+            ],
+            "timeout_ms": 45000,
+        ] as [String: Any]
+        d["device.info"] = [
+            "description": "Model, iOS version, name, battery, storage, screen size, low power mode, locked.",
+            "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 15000,
+        ] as [String: Any]
+        return d
+    }
+
+    static func runMore(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        switch command {
+        case "ui.windows": return await uiWindows()
+        case "ui.tree": return await uiTree(params)
+        case "ui.find": return await uiFind(params)
+        case "ui.act": return await uiAct(params)
+        case "ui.wait": return await uiWait(params)
+        case "screen.ocr": return await screenOCR(params)
+        case "screen.find_image": return await findImage(params)
+        case "input.sequence": return await sequence(params)
+        case "trigger.start": return await Triggers.start(params)
+        case "trigger.stop": return Triggers.stop(params)
+        case "trigger.list": return Triggers.list()
+        case "app.list": return await appList(params)
+        case "app.start": return await appStart(params)
+        case "app.stop": return await appStop(params)
+        case "app.install": return await appInstall(params)
+        case "app.uninstall": return await appUninstall(params)
+        case "location.set":
+            guard let lat = number(params["latitude"] ?? params["lat"]), let lon = number(params["longitude"] ?? params["lon"]) else {
+                return fail("latitude and longitude are required")
+            }
+            let r = await off { Bridge.locationSet(lat, lon) }
+            return bridgeError(r) ?? ok(["latitude": lat, "longitude": lon])
+        case "location.clear":
+            let r = await off { Bridge.locationClear() }
+            return bridgeError(r) ?? ok(["cleared": true, "was_simulating": r["was_simulating"] ?? false])
+        case "device.log":
+            let seconds = Int(number(params["seconds"]) ?? 5)
+            let maxLines = Int(number(params["max_lines"]) ?? 200)
+            let filter = params["filter"] as? String ?? ""
+            let r = await off { Bridge.syslog(seconds: seconds, filter: filter, max: maxLines) }
+            if let e = bridgeError(r) { return e }
+            return ok(["lines": r["lines"] ?? [], "scanned": r["scanned"] ?? 0, "truncated": r["truncated"] ?? false])
+        case "device.info": return await deviceInfo()
+        default:
+            return fail("unknown command \(command)")
+        }
+    }
+
+    // MARK: - WebDriverAgent (accessibility tree)
+
+    static let wdaPort = 8100
+    static let wdaBundleKey = "wda_bundle"
+    static var wdaBase: String { "http://127.0.0.1:\(wdaPort)" }
+
+    static func http(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 30) async -> [String: Any]? {
+        guard let url = URL(string: wdaBase + path) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method
+        if let body {
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    static func wdaAlive() async -> Bool {
+        await http("GET", "/status", timeout: 1.5) != nil
+    }
+
+    /// The installed WebDriverAgent runner: the saved choice, else any *.xctrunner app.
+    static func wdaRunner() async -> String? {
+        if let saved = UserDefaults.standard.string(forKey: wdaBundleKey), !saved.isEmpty { return saved }
+        let r = await off { Bridge.apps(all: false) }
+        let apps = r["apps"] as? [[String: Any]] ?? []
+        let found = apps.compactMap { $0["bundle_id"] as? String }.first { $0.lowercased().hasSuffix(".xctrunner") }
+        if let found { UserDefaults.standard.set(found, forKey: wdaBundleKey) }
+        return found
+    }
+
+    /// WDA answering on 127.0.0.1:8100, starting its runner when needed. nil = ready, else the error.
+    static func ensureWDA() async -> String? {
+        if await wdaAlive() { return nil }
+        guard let bundle = await wdaRunner() else {
+            return "WebDriverAgent is not installed: sign and install WebDriverAgentRunner (its bundle id ends in .xctrunner) with the same Apple ID as this app, then try again"
+        }
+        let r = await off { Bridge.wdaStart(bundle, port: UInt16(wdaPort)) }
+        if (r["ok"] as? Bool) != true { return "WebDriverAgent did not start: \(r["error"] ?? "unknown")" }
+        let deadline = Date().addingTimeInterval(45)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if await wdaAlive() { return nil }
+            let s = await off { Bridge.wdaState() }
+            if (s["state"] as? String) == "stopped" {
+                return "WebDriverAgent stopped: \(s["error"] as? String ?? "no reason given"). Is it signed with this Apple ID and trusted (Settings › General › VPN & Device Management)?"
+            }
+        }
+        return "WebDriverAgent did not answer within 45 s"
+    }
+
+    struct Node {
+        var ref: Int
+        var cls: String
+        var label: String
+        var name: String
+        var value: String
+        var rect: CGRect      // points
+        var enabled: Bool
+        var visible: Bool
+        var actions: [String]
+        var text: String { !label.isEmpty ? label : value }
+    }
+
+    static var lastNodes: [Int: Node] = [:]
+    static var rootSize = CGSize(width: 0, height: 0)
+    static var activeApp: [String: Any] = [:]
+
+    static let clickTypes: Set<String> = ["Button", "Cell", "Link", "Icon", "Image", "StaticText", "Tab", "MenuItem", "Key", "SegmentedControl", "Switch", "Toggle", "Stepper", "PickerWheel", "SearchField", "TextField", "SecureTextField", "TextView", "CheckBox", "RadioButton", "PageIndicator", "Slider"]
+    static let editTypes: Set<String> = ["TextField", "SecureTextField", "SearchField", "TextView"]
+    static let scrollTypes: Set<String> = ["ScrollView", "Table", "CollectionView", "WebView", "Picker"]
+
+    static func rect(_ d: Any?) -> CGRect {
+        guard let d = d as? [String: Any] else { return .zero }
+        return CGRect(x: number(d["x"]) ?? 0, y: number(d["y"]) ?? 0, width: number(d["width"]) ?? 0, height: number(d["height"]) ?? 0)
+    }
+
+    /// Read the tree of the app in front. nil + error when WDA is not there.
+    static func readTree() async -> (nodes: [Node], error: String?) {
+        if let e = await ensureWDA() { return ([], e) }
+        guard let r = await http("GET", "/source?format=json", timeout: 45), let root = r["value"] as? [String: Any] else {
+            return ([], "WebDriverAgent gave no tree")
+        }
+        var nodes: [Node] = []
+        func walk(_ d: [String: Any]) {
+            let type = (d["type"] as? String ?? "").replacingOccurrences(of: "XCUIElementType", with: "")
+            let cls = type.isEmpty ? "Other" : type
+            let label = d["label"] as? String ?? ""
+            let name = (d["name"] as? String) ?? (d["rawIdentifier"] as? String) ?? ""
+            let value: String
+            if let v = d["value"] as? String { value = v } else if let v = d["value"] as? NSNumber { value = v.stringValue } else { value = "" }
+            let enabled = (d["isEnabled"] as? Bool) ?? ((d["isEnabled"] as? String) != "0")
+            let visible = (d["isVisible"] as? Bool) ?? ((d["isVisible"] as? String) != "0")
+            var actions: [String] = []
+            if clickTypes.contains(cls) { actions.append("click") }
+            if editTypes.contains(cls) { actions.append("edit") }
+            if scrollTypes.contains(cls) { actions.append("scroll") }
+            if cls == "Switch" || cls == "Toggle" || cls == "CheckBox" { actions.append("check") }
+            nodes.append(Node(ref: nodes.count + 1, cls: cls, label: label, name: name, value: value,
+                              rect: rect(d["rect"] ?? d["frame"]), enabled: enabled, visible: visible, actions: actions))
+            for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
+        }
+        walk(root)
+        if let first = nodes.first, first.rect.width > 0 {
+            rootSize = first.rect.size
+            activeApp = ["name": first.label, "class": first.cls]
+        }
+        if imageSize.width <= 0, rootSize.width > 0 { imageSize = rootSize }
+        return (nodes, nil)
+    }
+
+    /// Points -> the pixels input.touch uses (the last screen.capture image).
+    static func px(_ p: CGFloat, _ axis: CGFloat, _ img: CGFloat) -> Int {
+        guard axis > 0 else { return Int(p) }
+        return Int((p / axis * img).rounded())
+    }
+
+    static func bounds(_ r: CGRect) -> [Int] {
+        [px(r.minX, rootSize.width, imageSize.width), px(r.minY, rootSize.height, imageSize.height),
+         px(r.maxX, rootSize.width, imageSize.width), px(r.maxY, rootSize.height, imageSize.height)]
+    }
+
+    static func describe(_ n: Node) -> [String: Any] {
+        let b = bounds(n.rect)
+        var d: [String: Any] = ["ref": n.ref, "class": n.cls, "bounds": b, "center": [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]]
+        if !n.label.isEmpty { d["text"] = n.label }
+        if !n.value.isEmpty && n.value != n.label { d["value"] = n.value }
+        if !n.name.isEmpty && n.name != n.label { d["id"] = n.name }
+        if !n.label.isEmpty { d["desc"] = n.label }
+        if !n.enabled { d["enabled"] = false }
+        if !n.visible || !onScreen(n.rect) { d["offscreen"] = true }
+        if !n.actions.isEmpty { d["actions"] = n.actions }
+        return d
+    }
+
+    static func onScreen(_ r: CGRect) -> Bool {
+        guard rootSize.width > 0 else { return true }
+        return r.width > 0 && r.height > 0 && r.intersects(CGRect(origin: .zero, size: rootSize))
+    }
+
+    static func treeError(_ e: String) -> [String: Any] {
+        var r = fail(e)
+        r["reason"] = "no_tree"
+        return r
+    }
+
+    static func uiWindows() async -> [String: Any] {
+        if let e = await ensureWDA() { return treeError(e) }
+        let info = (await http("GET", "/wda/activeAppInfo"))?["value"] as? [String: Any] ?? [:]
+        let bundle = info["bundleId"] as? String ?? ""
+        return ok(["windows": [["id": 0, "package": bundle, "title": info["name"] as? String ?? bundle,
+                                "pid": info["pid"] ?? 0, "active": true]]])
+    }
+
+    static func uiTree(_ params: [String: Any]) async -> [String: Any] {
+        let (nodes, error) = await readTree()
+        if let error { return treeError(error) }
+        let all = (params["all"] as? Bool) ?? false
+        let maxNodes = max(1, min(Int(number(params["max_nodes"]) ?? 300), 2000))
+        lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
+        var out: [[String: Any]] = []
+        var skipped = 0
+        for n in nodes {
+            if !all {
+                if !n.visible || !onScreen(n.rect) { skipped += 1; continue }
+                if n.cls == "Other" && n.label.isEmpty && n.value.isEmpty && n.name.isEmpty { skipped += 1; continue }
+            }
+            if out.count >= maxNodes { skipped += 1; continue }
+            out.append(describe(n))
+        }
+        return ok(["nodes": out, "count": out.count, "skipped": skipped,
+                   "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
+                   "app": activeApp["name"] ?? ""])
+    }
+
+    static func contains(_ hay: String, _ needle: String) -> Bool {
+        hay.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+    }
+
+    static func matches(_ n: Node, _ p: [String: Any]) -> Bool {
+        if let t = p["text"] as? String, !t.isEmpty, !(contains(n.label, t) || contains(n.value, t)) { return false }
+        if let t = p["desc"] as? String, !t.isEmpty, !contains(n.label, t) { return false }
+        if let t = p["id"] as? String, !t.isEmpty, !contains(n.name, t) { return false }
+        if let t = p["class_name"] as? String, !t.isEmpty, !contains(n.cls, t) { return false }
+        if (p["clickable"] as? Bool) == true, !n.actions.contains("click") { return false }
+        return true
+    }
+
+    static func hasCriteria(_ p: [String: Any]) -> Bool {
+        ["text", "desc", "id", "class_name"].contains { !((p[$0] as? String) ?? "").isEmpty } || (p["clickable"] as? Bool) == true
+    }
+
+    static func uiFind(_ params: [String: Any]) async -> [String: Any] {
+        guard hasCriteria(params) else { return fail("give text, desc, id or class_name") }
+        let (nodes, error) = await readTree()
+        if let error { return treeError(error) }
+        lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
+        let offscreen = (params["include_offscreen"] as? Bool) ?? false
+        let maxN = max(1, min(Int(number(params["max"]) ?? 20), 200))
+        let hits = nodes.filter { matches($0, params) && (offscreen || ($0.visible && onScreen($0.rect))) }
+        if hits.isEmpty {
+            var r = fail("not_found")
+            r["reason"] = "not_found"
+            r["hint"] = "No element matched in \(activeApp["name"] ?? "the app in front"). Try a shorter text, ui.tree, or screen.ocr for text the app draws itself."
+            return r
+        }
+        return ok(["nodes": hits.prefix(maxN).map(describe), "element_count": hits.count])
+    }
+
+    /// The element for ui.act now, checked against its snapshot. (node, error)
+    static func target(_ params: [String: Any]) async -> (Node?, [String: Any]?) {
+        let (nodes, error) = await readTree()
+        if let error { return (nil, treeError(error)) }
+        if let findText = params["find_text"] as? String, !findText.isEmpty {
+            let role = params["role"] as? String ?? ""
+            var hits = nodes.filter { $0.visible && onScreen($0.rect) && (contains($0.label, findText) || contains($0.value, findText)) && (role.isEmpty || contains($0.cls, role)) }
+            let exact = hits.filter { $0.label.caseInsensitiveCompare(findText) == .orderedSame || $0.value.caseInsensitiveCompare(findText) == .orderedSame }
+            if exact.count == 1 { hits = exact }
+            // Prefer the tappable one when a label sits inside its button.
+            if hits.count > 1 {
+                let tappable = hits.filter { $0.cls != "StaticText" && $0.cls != "Other" }
+                if tappable.count == 1 { hits = tappable }
+            }
+            if hits.count == 1 { return (hits[0], nil) }
+            lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
+            if hits.isEmpty {
+                var r = fail("no visible element with text \(findText)")
+                r["reason"] = "not_found"
+                return (nil, r)
+            }
+            var r = fail("\(hits.count) elements match \(findText); give ref")
+            r["candidates"] = hits.prefix(5).map(describe)
+            return (nil, r)
+        }
+        guard let ref = number(params["ref"]).map({ Int($0) }) else { return (nil, fail("give ref or find_text")) }
+        guard let old = lastNodes[ref] else { return (nil, fail("unknown ref \(ref): call ui.tree or ui.find first")) }
+        let staleOK = (params["stale_ok"] as? Bool) ?? false
+        let same = nodes.filter { $0.cls == old.cls && $0.label == old.label && $0.name == old.name }
+        let best = same.min { a, b in dist(a.rect, old.rect) < dist(b.rect, old.rect) }
+        guard let now = best else {
+            if staleOK, let n = nodes.first(where: { $0.ref == ref }) { return (n, nil) }
+            var r = fail("stale: element ref \(ref) (\(old.cls) \(old.label)) is gone; call ui.find again")
+            r["reason"] = "stale"
+            return (nil, r)
+        }
+        let moved = dist(now.rect, old.rect) * (rootSize.width > 0 ? imageSize.width / rootSize.width : 1)
+        if moved > 8 && !staleOK {
+            var r = fail("stale: element ref \(ref) moved \(Int(moved)) px since ui.find; call ui.find again or pass stale_ok")
+            r["reason"] = "stale"
+            return (nil, r)
+        }
+        return (now, nil)
+    }
+
+    static func dist(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        hypot(a.midX - b.midX, a.midY - b.midY)
+    }
+
+    static func frac(_ p: CGPoint) -> (Double, Double) {
+        guard rootSize.width > 0, rootSize.height > 0 else { return (0.5, 0.5) }
+        return (Double(p.x / rootSize.width), Double(p.y / rootSize.height))
+    }
+
+    static func uiAct(_ params: [String: Any]) async -> [String: Any] {
+        let action = (params["action"] as? String ?? "click").lowercased()
+        let (found, err) = await target(params)
+        guard let n = found else { return err ?? fail("no element") }
+        if !onScreen(n.rect) && action != "show_on_screen" {
+            return fail("element ref \(n.ref) is off screen; scroll first (ui.act scroll_forward on its list, or show_on_screen)")
+        }
+        let center = CGPoint(x: n.rect.midX, y: n.rect.midY)
+        let (cx, cy) = frac(center)
+        func tap() async -> [String: Any]? { bridgeError(await off { Bridge.tap(cx, cy) }) }
+        switch action {
+        case "click", "check", "select", "focus":
+            if let e = await tap() { return e }
+        case "long_click":
+            if let e = bridgeError(await off { Bridge.drag(cx, cy, cx, cy, ms: 900) }) { return e }
+        case "set_text", "clear":
+            if let e = await tap() { return e }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            for k in ["select_all", "backspace"] {
+                if let e = bridgeError(await off { Bridge.key(k) }) { return e }
+            }
+            if action == "set_text", let text = params["text"] as? String, !text.isEmpty {
+                let r = await keyboard(["text": text])
+                if (r["ok"] as? Bool) != true { return r }
+            }
+        case "scroll_forward", "scroll_backward":
+            let r = n.rect.insetBy(dx: n.rect.width * 0.1, dy: n.rect.height * 0.2)
+            let top = frac(CGPoint(x: r.midX, y: r.minY)), bottom = frac(CGPoint(x: r.midX, y: r.maxY))
+            let (a, b) = action == "scroll_forward" ? (bottom, top) : (top, bottom)
+            if let e = bridgeError(await off { Bridge.drag(a.0, a.1, b.0, b.1, ms: 400) }) { return e }
+        case "show_on_screen":
+            if onScreen(n.rect) { return ok(["ref": n.ref, "already": true]) }
+            let down = n.rect.midY > rootSize.height
+            for _ in 0..<8 {
+                let (a, b) = down ? ((0.5, 0.75), (0.5, 0.3)) : ((0.5, 0.3), (0.5, 0.75))
+                _ = await off { Bridge.drag(a.0, a.1, b.0, b.1, ms: 400) }
+                let (nodes, _) = await readTree()
+                if let m = nodes.first(where: { $0.cls == n.cls && $0.label == n.label && $0.name == n.name }), onScreen(m.rect) {
+                    lastNodes[n.ref] = Node(ref: n.ref, cls: m.cls, label: m.label, name: m.name, value: m.value, rect: m.rect, enabled: m.enabled, visible: m.visible, actions: m.actions)
+                    return ok(["ref": n.ref, "shown": true, "bounds": bounds(m.rect)])
+                }
+            }
+            return fail("could not scroll ref \(n.ref) into view")
+        default:
+            return fail("action must be click, long_click, set_text, clear, focus, scroll_forward, scroll_backward, check, select or show_on_screen")
+        }
+        return ok(["ref": n.ref, "action": action, "class": n.cls, "text": n.text, "center": [(bounds(n.rect)[0] + bounds(n.rect)[2]) / 2, (bounds(n.rect)[1] + bounds(n.rect)[3]) / 2]])
+    }
+
+    static func uiWait(_ params: [String: Any]) async -> [String: Any] {
+        let timeout = Double(max(100, min(Int(number(params["timeout_ms"]) ?? 10000), 120000))) / 1000
+        let gone = (params["gone"] as? Bool) ?? false
+        let deadline = Date().addingTimeInterval(timeout)
+        let started = Date()
+        let ocrText = params["ocr_text"] as? String ?? ""
+        let package = params["package"] as? String ?? ""
+        if ocrText.isEmpty && package.isEmpty && !hasCriteria(params) { return fail("give text/desc/id/class_name, package or ocr_text") }
+        while true {
+            var present = false
+            var hit: [String: Any]? = nil
+            if !ocrText.isEmpty {
+                let r = await ocr(area: nil, fast: true)
+                if let e = r.error { return fail(e) }
+                if let line = r.lines.first(where: { squash($0.text).contains(squash(ocrText)) }) {
+                    present = true
+                    hit = lineDict(line)
+                }
+            } else if !hasCriteria(params) {
+                if let e = await ensureWDA() { return treeError(e) }
+                let info = (await http("GET", "/wda/activeAppInfo"))?["value"] as? [String: Any] ?? [:]
+                present = (info["bundleId"] as? String) == package
+            } else {
+                let (nodes, error) = await readTree()
+                if let error { return treeError(error) }
+                if let n = nodes.first(where: { matches($0, params) && $0.visible && onScreen($0.rect) }) {
+                    present = true
+                    lastNodes[n.ref] = n
+                    hit = describe(n)
+                }
+            }
+            if present != gone {
+                var p: [String: Any] = ["waited_ms": Int(Date().timeIntervalSince(started) * 1000)]
+                p[gone ? "gone" : "found"] = true
+                if let hit { p["node"] = hit }
+                return ok(p)
+            }
+            if Date() >= deadline {
+                var r = fail("timeout after \(Int(timeout * 1000)) ms: \(gone ? "still there" : "not found")")
+                r["reason"] = "timeout"
+                return r
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+    }
+
+    // MARK: - Screen: fresh full-size screenshot, OCR, find image
+
+    /// The screen now at full resolution; sets imageSize like screen.capture when unset.
+    static func freshScreen() async -> (CGImage?, String?) {
+        let url = Bridge.supportDir.appendingPathComponent("muse-screen.png")
+        let r = await off { Bridge.screenshot(to: url) }
+        if let e = r["error"] as? String, (r["ok"] as? Bool) != true { return (nil, e) }
+        guard let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage else { return (nil, "screenshot could not be read") }
+        if imageSize.width <= 0 {
+            let scale = min(1, 720 / CGFloat(cg.width))
+            imageSize = CGSize(width: (CGFloat(cg.width) * scale).rounded(), height: (CGFloat(cg.height) * scale).rounded())
+        }
+        return (cg, nil)
+    }
+
+    struct Line { var text: String; var rect: CGRect; var confidence: Float }   // rect in image px
+
+    static func squash(_ s: String) -> String {
+        s.lowercased().filter { !$0.isWhitespace }
+    }
+
+    static func lineDict(_ l: Line) -> [String: Any] {
+        ["text": l.text,
+         "rect": ["x": Int(l.rect.minX), "y": Int(l.rect.minY), "width": Int(l.rect.width), "height": Int(l.rect.height)],
+         "center": [Int(l.rect.midX), Int(l.rect.midY)],
+         "confidence": (Double(l.confidence) * 100).rounded() / 100]
+    }
+
+    /// OCR the screen (area in image px). Lines in image px.
+    static func ocr(area: CGRect?, fast: Bool) async -> (lines: [Line], error: String?) {
+        let (shot, e) = await freshScreen()
+        guard let cg = shot else { return ([], e) }
+        let img = imageSize
+        let sx = CGFloat(cg.width) / img.width, sy = CGFloat(cg.height) / img.height
+        var source = cg
+        var offset = CGPoint.zero
+        if let area {
+            let crop = CGRect(x: area.minX * sx, y: area.minY * sy, width: area.width * sx, height: area.height * sy).integral
+                .intersection(CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            guard !crop.isEmpty, let c = cg.cropping(to: crop) else { return ([], "the area is off screen") }
+            source = c
+            offset = crop.origin
+        }
+        let w = CGFloat(source.width), h = CGFloat(source.height)
+        let result: Result<[VNRecognizedTextObservation], Error> = await Task.detached(priority: .userInitiated) {
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = fast ? .fast : .accurate
+            req.recognitionLanguages = ["zh-Hans", "en-US"]
+            req.usesLanguageCorrection = !fast
+            do {
+                try VNImageRequestHandler(cgImage: source, options: [:]).perform([req])
+                return .success(req.results ?? [])
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .failure(let err): return ([], "OCR failed: \(err.localizedDescription)")
+        case .success(let obs):
+            let lines: [Line] = obs.compactMap { o in
+                guard let top = o.topCandidates(1).first else { return nil }
+                let b = o.boundingBox   // normalized, origin bottom-left
+                let r = CGRect(x: (offset.x + b.minX * w) / sx, y: (offset.y + (1 - b.maxY) * h) / sy,
+                               width: b.width * w / sx, height: b.height * h / sy)
+                return Line(text: top.string, rect: r, confidence: top.confidence)
+            }
+            return (lines.sorted { abs($0.rect.minY - $1.rect.minY) > 6 ? $0.rect.minY < $1.rect.minY : $0.rect.minX < $1.rect.minX }, nil)
+        }
+    }
+
+    static func area(_ p: [String: Any]) -> CGRect? {
+        guard let x = number(p["x"]), let y = number(p["y"]), let w = number(p["width"]), let h = number(p["height"]), w > 0, h > 0 else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    static func screenOCR(_ params: [String: Any]) async -> [String: Any] {
+        let r = await ocr(area: area(params), fast: (params["fast"] as? Bool) ?? false)
+        if let e = r.error { return fail(e) }
+        var payload: [String: Any] = ["image_width": Int(imageSize.width), "image_height": Int(imageSize.height)]
+        if let t = params["text"] as? String, !t.isEmpty {
+            let hits = r.lines.filter { squash($0.text).contains(squash(t)) }
+            payload["found"] = !hits.isEmpty
+            payload["lines"] = hits.map(lineDict)
+            if hits.isEmpty { payload["all_text"] = String(r.lines.map(\.text).joined(separator: "\n").prefix(2000)) }
+        } else {
+            payload["lines"] = r.lines.map(lineDict)
+            payload["text"] = r.lines.map(\.text).joined(separator: "\n")
+        }
+        return ok(payload)
+    }
+
+    static var templateDir: URL {
+        let d = Bridge.supportDir.appendingPathComponent("templates", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    static func safeName(_ s: String) -> String? {
+        let n = s.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty, n.count <= 64, !n.contains("/"), !n.contains(".."), !n.hasPrefix(".") else { return nil }
+        return n
+    }
+
+    /// Gray pixels of a CGImage scaled to w x h.
+    nonisolated static func gray(_ cg: CGImage, _ w: Int, _ h: Int) -> [Float] {
+        var bytes = [UInt8](repeating: 0, count: w * h)
+        let ctx = CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        ctx?.interpolationQuality = .medium
+        ctx?.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return bytes.map { Float($0) }
+    }
+
+    /// Normalized cross-correlation of template t (tw x th) at (x, y) in s (sw wide).
+    nonisolated static func ncc(_ s: [Float], _ sw: Int, _ t: [Float], _ tw: Int, _ th: Int, _ tMean: Float, _ tNorm: Float, _ x: Int, _ y: Int, step: Int = 1) -> Float {
+        var sum: Float = 0, sum2: Float = 0, cross: Float = 0, n: Float = 0
+        var j = 0
+        while j < th {
+            let row = (y + j) * sw + x, trow = j * tw
+            var i = 0
+            while i < tw {
+                let v = s[row + i], tv = t[trow + i] - tMean
+                sum += v; sum2 += v * v; cross += v * tv; n += 1
+                i += step
+            }
+            j += step
+        }
+        let varS = sum2 - sum * sum / n
+        guard varS > 1, tNorm > 1 else { return tNorm <= 1 && varS <= 1 ? 1 : 0 }
+        return cross / (sqrt(varS) * tNorm)
+    }
+
+    nonisolated static func match(screen: CGImage, template: CGImage, threshold: Float, maxMatches: Int) -> [(CGRect, Float)] {
+        // screen is already in image px (the input.touch space); coarse at 1/3 then refine.
+        let sw = screen.width, sh = screen.height
+        let tw = template.width, th = template.height
+        guard tw >= 4, th >= 4, tw < sw, th < sh else { return [] }
+        let s = gray(screen, sw, sh), t = gray(template, tw, th)
+        let tMean = t.reduce(0, +) / Float(t.count)
+        let tNorm = sqrt(t.reduce(0) { $0 + ($1 - tMean) * ($1 - tMean) })
+        // coarse: every 3rd position, every 2nd template pixel
+        let step = 3
+        var tSub: [Float] = [], tsw = 0, tsh = 0
+        var y = 0
+        while y < th { var x = 0; tsw = 0; while x < tw { tSub.append(t[y * tw + x]); x += 2; tsw += 1 }; y += 2; tsh += 1 }
+        let subMean = tSub.reduce(0, +) / Float(tSub.count)
+        let subNorm = sqrt(tSub.reduce(0) { $0 + ($1 - subMean) * ($1 - subMean) })
+        var coarse: [(Int, Int, Float)] = []
+        var cy = 0
+        while cy <= sh - th {
+            var cx = 0
+            while cx <= sw - tw {
+                // sample the screen at stride 2 to line up with tSub
+                var sum: Float = 0, sum2: Float = 0, cross: Float = 0, n: Float = 0
+                var jj = 0, j = 0
+                while jj < tsh {
+                    let row = (cy + j) * sw + cx
+                    var ii = 0, i = 0
+                    while ii < tsw {
+                        let v = s[row + i], tv = tSub[jj * tsw + ii] - subMean
+                        sum += v; sum2 += v * v; cross += v * tv; n += 1
+                        ii += 1; i += 2
+                    }
+                    jj += 1; j += 2
+                }
+                let varS = sum2 - sum * sum / n
+                let score: Float = (varS > 1 && subNorm > 1) ? cross / (sqrt(varS) * subNorm) : 0
+                if score > threshold - 0.2 { coarse.append((cx, cy, score)) }
+                cx += step
+            }
+            cy += step
+        }
+        coarse.sort { $0.2 > $1.2 }
+        var found: [(CGRect, Float)] = []
+        for (x0, y0, _) in coarse.prefix(200) {
+            if found.count >= maxMatches { break }
+            if found.contains(where: { abs($0.0.minX - CGFloat(x0)) < CGFloat(tw) / 2 && abs($0.0.minY - CGFloat(y0)) < CGFloat(th) / 2 }) { continue }
+            var best = (x0, y0, Float(-1))
+            for dy in -step...step {
+                for dx in -step...step {
+                    let x = x0 + dx, y = y0 + dy
+                    guard x >= 0, y >= 0, x <= sw - tw, y <= sh - th else { continue }
+                    let sc = ncc(s, sw, t, tw, th, tMean, tNorm, x, y)
+                    if sc > best.2 { best = (x, y, sc) }
+                }
+            }
+            if best.2 >= threshold {
+                found.append((CGRect(x: best.0, y: best.1, width: tw, height: th), best.2))
+            }
+        }
+        return found.sorted { $0.1 > $1.1 }
+    }
+
+    /// The screen scaled to image px.
+    static func scaled(_ cg: CGImage) -> CGImage? {
+        let w = Int(imageSize.width), h = Int(imageSize.height)
+        guard w > 0, h > 0, let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+
+    static func findImage(_ params: [String: Any]) async -> [String: Any] {
+        let dir = templateDir
+        let saved = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".png") }.map { String($0.dropLast(4)) }.sorted()
+        if (params["list"] as? Bool) == true { return ok(["templates": saved]) }
+        if let del = params["delete"] as? String {
+            guard let name = safeName(del), saved.contains(name) else { return fail("no saved template \(del)") }
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name + ".png"))
+            return ok(["deleted": name])
+        }
+        let (shot, e) = await freshScreen()
+        guard let full = shot, let screen = scaled(full) else { return fail(e ?? "screenshot failed") }
+        var template: CGImage?
+        var name = ""
+        if let r = params["template_rect"] as? [String: Any], let a = area(r) {
+            guard let cut = screen.cropping(to: a.integral) else { return fail("template_rect is off screen") }
+            template = cut
+            if let s = params["save_as"] as? String {
+                guard let n = safeName(s) else { return fail("save_as: a short name without / or ..") }
+                if let png = UIImage(cgImage: cut).pngData() { try? png.write(to: dir.appendingPathComponent(n + ".png")) }
+                name = n
+            }
+        } else if let t = params["template"] as? String {
+            guard let n = safeName(t), let img = UIImage(contentsOfFile: dir.appendingPathComponent(n + ".png").path)?.cgImage else {
+                return fail("no saved template \(t); saved: \(saved.joined(separator: ", "))")
+            }
+            template = img
+            name = n
+        }
+        guard let tmpl = template else { return fail("give template_rect {x, y, width, height} or template (a saved name)") }
+        let threshold = Float(max(0.3, min(number(params["threshold"]) ?? 0.8, 1)))
+        let maxM = max(1, min(Int(number(params["max_matches"]) ?? 5), 20))
+        let found = await Task.detached(priority: .userInitiated) { match(screen: screen, template: tmpl, threshold: threshold, maxMatches: maxM) }.value
+        let list: [[String: Any]] = found.enumerated().map { i, m in
+            ["ref": i + 1, "rect": ["x": Int(m.0.minX), "y": Int(m.0.minY), "width": Int(m.0.width), "height": Int(m.0.height)],
+             "center": [Int(m.0.midX), Int(m.0.midY)], "score": (Double(m.1) * 1000).rounded() / 1000]
+        }
+        var p: [String: Any] = ["matches": list, "found": !list.isEmpty, "template_size": [tmpl.width, tmpl.height]]
+        if !name.isEmpty { p["template"] = name }
+        return ok(p)
+    }
+
+    // MARK: - input.sequence
+
+    /// Check an expect condition once: (holds, point in image px where it matched).
+    static func check(_ cond: [String: Any]) async -> (Bool, CGPoint?, String?) {
+        if let t = cond["text"] as? String, !t.isEmpty, cond["element"] == nil {
+            let r = await ocr(area: area(cond), fast: true)
+            if let e = r.error { return (false, nil, e) }
+            if let l = r.lines.first(where: { squash($0.text).contains(squash(t)) }) { return (true, CGPoint(x: l.rect.midX, y: l.rect.midY), nil) }
+            return (false, nil, nil)
+        }
+        if let el = cond["element"] as? [String: Any] {
+            let (nodes, error) = await readTree()
+            if let error { return (false, nil, error) }
+            if let n = nodes.first(where: { matches($0, el) && $0.visible && onScreen($0.rect) }) {
+                let b = bounds(n.rect)
+                return (true, CGPoint(x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2), nil)
+            }
+            return (false, nil, nil)
+        }
+        if let img = cond["image"] as? String {
+            let r = await findImage(["template": img, "threshold": cond["threshold"] ?? 0.8, "max_matches": 1])
+            if (r["ok"] as? Bool) != true { return (false, nil, r["error"] as? String) }
+            if let m = ((r["payload"] as? [String: Any])?["matches"] as? [[String: Any]])?.first, let c = m["center"] as? [Int] {
+                return (true, CGPoint(x: c[0], y: c[1]), nil)
+            }
+            return (false, nil, nil)
+        }
+        if let pkg = cond["package"] as? String {
+            if let e = await ensureWDA() { return (false, nil, e) }
+            let info = (await http("GET", "/wda/activeAppInfo"))?["value"] as? [String: Any] ?? [:]
+            return ((info["bundleId"] as? String) == pkg, nil, nil)
+        }
+        return (false, nil, "expect needs text, element, image or package")
+    }
+
+    /// Wait for an expect condition. (point, error)
+    static func expect(_ cond: [String: Any]) async -> (CGPoint?, String?) {
+        let gone = (cond["gone"] as? Bool) ?? false
+        let timeout = Double(max(0, min(Int(number(cond["timeout_ms"]) ?? 5000), 120000))) / 1000
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            let (holds, at, err) = await check(cond)
+            if let err { return (nil, err) }
+            if holds != gone { return (at, nil) }
+            if Date() >= deadline { return (nil, "expect not met within \(Int(timeout * 1000)) ms") }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+    }
+
+    static func runStep(_ step: [String: Any], at: CGPoint?) async -> [String: Any] {
+        let what = (step["do"] as? String ?? "").lowercased()
+        switch what {
+        case "tap", "click", "double", "long", "swipe", "drag":
+            var p = step
+            p["action"] = ["click": "tap"][what] ?? what
+            if p["x"] == nil, p["direction"] == nil, let at {
+                p["x"] = Double(at.x); p["y"] = Double(at.y); p["unit"] = "pixels"
+            }
+            return await touch(p)
+        case "key":
+            return await keyboard(["keys": step["keys"] ?? step["key"] ?? ""])
+        case "type":
+            return await keyboard(["text": step["text"] ?? ""])
+        case "wait":
+            let ms = max(0, min(Int(number(step["ms"]) ?? 500), 60000))
+            try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+            return ok()
+        default:
+            return fail("step do must be tap, double, long, swipe, drag, key, type or wait")
+        }
+    }
+
+    static func runSteps(_ steps: [[String: Any]], matched: CGPoint? = nil) async -> [String: Any] {
+        var done = 0
+        for (i, step) in steps.enumerated() {
+            let repeats = max(1, min(Int(number(step["repeat"]) ?? 1), 100))
+            let gap = max(0, min(Int(number(step["gap_ms"]) ?? 0), 60000))
+            var at = matched
+            if let cond = step["expect"] as? [String: Any] {
+                let (p, err) = await expect(cond)
+                if let err { return ["ok": true, "payload": ["completed": false, "stopped_at": i, "steps_done": done, "error": err]] }
+                if let p { at = p }
+            }
+            for k in 0..<repeats {
+                let r = await runStep(step, at: at)
+                if (r["ok"] as? Bool) != true {
+                    return ["ok": true, "payload": ["completed": false, "stopped_at": i, "steps_done": done, "error": r["error"] ?? "failed"]]
+                }
+                if gap > 0 && (k < repeats - 1 || i < steps.count - 1) {
+                    try? await Task.sleep(nanoseconds: UInt64(gap) * 1_000_000)
+                }
+            }
+            done += 1
+        }
+        return ok(["completed": true, "steps_done": done])
+    }
+
+    static func sequence(_ params: [String: Any]) async -> [String: Any] {
+        guard let steps = params["steps"] as? [[String: Any]], !steps.isEmpty else { return fail("steps (an array of step objects) is required") }
+        guard steps.count <= 200 else { return fail("at most 200 steps") }
+        return await runSteps(steps)
+    }
+
+    // MARK: - apps
+
+    static func findApp(_ params: [String: Any]) async -> (String?, [String: Any]?) {
+        if let p = (params["package"] ?? params["bundle_id"]) as? String, !p.isEmpty { return (p, nil) }
+        guard let name = params["name"] as? String, !name.isEmpty else { return (nil, fail("give package (bundle id) or name")) }
+        let r = await off { Bridge.apps(all: true) }
+        if let e = bridgeError(r) { return (nil, e) }
+        let apps = r["apps"] as? [[String: Any]] ?? []
+        let hits = apps.filter { contains($0["name"] as? String ?? "", name) }
+        let exact = hits.filter { ($0["name"] as? String ?? "").caseInsensitiveCompare(name) == .orderedSame }
+        let pick = exact.count == 1 ? exact : hits
+        if pick.count == 1, let b = pick[0]["bundle_id"] as? String { return (b, nil) }
+        if pick.isEmpty { return (nil, fail("no app named \(name); see app.list")) }
+        var e = fail("\(pick.count) apps match \(name); give package")
+        e["candidates"] = pick.prefix(8).map { ["package": $0["bundle_id"] ?? "", "name": $0["name"] ?? ""] }
+        return (nil, e)
+    }
+
+    static func appList(_ params: [String: Any]) async -> [String: Any] {
+        let system = (params["system"] as? Bool) ?? true
+        let r = await off { Bridge.apps(all: system) }
+        if let e = bridgeError(r) { return e }
+        var apps = r["apps"] as? [[String: Any]] ?? []
+        if let q = params["query"] as? String, !q.isEmpty {
+            apps = apps.filter { contains($0["name"] as? String ?? "", q) || contains($0["bundle_id"] as? String ?? "", q) }
+        }
+        var running: Set<String> = []
+        if (params["running"] as? Bool) == true {
+            let pr = await off { Bridge.processes() }
+            let paths = (pr["processes"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+            for a in apps {
+                let base = (a["path"] as? String ?? "").replacingOccurrences(of: "file://", with: "")
+                if !base.isEmpty, paths.contains(where: { $0.replacingOccurrences(of: "file://", with: "").hasPrefix(base) }) {
+                    running.insert(a["bundle_id"] as? String ?? "")
+                }
+            }
+        }
+        let list: [[String: Any]] = apps.map { a in
+            var d: [String: Any] = ["package": a["bundle_id"] ?? "", "label": a["name"] ?? "", "version": a["version"] ?? ""]
+            if (a["system"] as? Bool) == true { d["system"] = true }
+            if (params["running"] as? Bool) == true { d["running"] = running.contains(a["bundle_id"] as? String ?? "") }
+            return d
+        }.sorted { ($0["label"] as? String ?? "") < ($1["label"] as? String ?? "") }
+        return ok(["apps": list, "count": list.count])
+    }
+
+    static func appStart(_ params: [String: Any]) async -> [String: Any] {
+        if let uri = params["uri"] as? String, !uri.isEmpty {
+            guard let url = URL(string: uri) else { return fail("not a link: \(uri)") }
+            if UIApplication.shared.applicationState == .active {
+                let opened = await UIApplication.shared.open(url)
+                return opened ? ok(["opened": uri]) : fail("no app opens \(uri)")
+            }
+            // In the background iOS won't open links for us: use Safari for web links.
+            if url.scheme == "http" || url.scheme == "https" {
+                let r = await off { Bridge.appLaunch("com.apple.mobilesafari", restart: false) }
+                if let e = bridgeError(r) { return e }
+                return fail("this app is in the background, so iOS will not open links for it; Safari is open now: type the address there (input.keyboard)")
+            }
+            return fail("this app is in the background, so iOS will not open \(url.scheme ?? "") links for it")
+        }
+        let (bundle, err) = await findApp(params)
+        guard let bundle else { return err ?? fail("no app") }
+        let restart = (params["restart"] as? Bool) ?? false
+        let r = await off { Bridge.appLaunch(bundle, restart: restart) }
+        return bridgeError(r) ?? ok(["package": bundle, "pid": r["pid"] ?? 0])
+    }
+
+    static func appStop(_ params: [String: Any]) async -> [String: Any] {
+        let (bundle, err) = await findApp(params)
+        guard let bundle else { return err ?? fail("no app") }
+        if bundle == Bundle.main.bundleIdentifier { return fail("refusing to close Muse Gadget itself") }
+        let r = await off { Bridge.appKill(bundle) }
+        return bridgeError(r) ?? ok(["package": bundle, "was_running": r["was_running"] ?? false])
+    }
+
+    static func appInstall(_ params: [String: Any]) async -> [String: Any] {
+        var file: URL
+        if let u = params["url"] as? String, !u.isEmpty {
+            guard let url = URL(string: u), url.scheme == "https" else { return fail("url must be an https link") }
+            do {
+                let (tmp, resp) = try await URLSession.shared.download(from: url)
+                if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { return fail("download: HTTP \(h.statusCode)") }
+                file = FileManager.default.temporaryDirectory.appendingPathComponent("install-\(UUID().uuidString).ipa")
+                try FileManager.default.moveItem(at: tmp, to: file)
+            } catch {
+                return fail("download failed: \(error.localizedDescription)")
+            }
+        } else if let p = params["path"] as? String, let name = safeName((p as NSString).lastPathComponent) {
+            file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: file.path) else { return fail("no file \(name) in this app's Documents folder (Files app › On My iPhone › Muse Gadget)") }
+        } else {
+            return fail("give url (https .ipa) or path (a file in this app's Documents folder)")
+        }
+        let path = file.path
+        let r = await off { Bridge.install(path) }
+        if params["url"] != nil { try? FileManager.default.removeItem(at: file) }
+        return bridgeError(r) ?? ok(["installed": true])
+    }
+
+    static func appUninstall(_ params: [String: Any]) async -> [String: Any] {
+        guard let bundle = params["package"] as? String, !bundle.isEmpty else { return fail("package (bundle id) is required") }
+        if bundle == Bundle.main.bundleIdentifier { return fail("refusing to delete Muse Gadget itself") }
+        let r = await off { Bridge.appUninstall(bundle) }
+        return bridgeError(r) ?? ok(["uninstalled": bundle])
+    }
+
+    // MARK: - device.info
+
+    static func deviceInfo() async -> [String: Any] {
+        let dev = UIDevice.current
+        dev.isBatteryMonitoringEnabled = true
+        var sys = utsname()
+        uname(&sys)
+        let model = withUnsafeBytes(of: &sys.machine) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        let states: [UIDevice.BatteryState: String] = [.charging: "charging", .full: "full", .unplugged: "unplugged", .unknown: "unknown"]
+        var p: [String: Any] = [
+            "model": model, "kind": dev.model, "system": "\(dev.systemName) \(dev.systemVersion)", "name": dev.name,
+            "battery": dev.batteryLevel < 0 ? -1 : Int((dev.batteryLevel * 100).rounded()),
+            "battery_state": states[dev.batteryState] ?? "unknown",
+            "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "screen_points": [Int(UIScreen.main.bounds.width), Int(UIScreen.main.bounds.height)],
+            "screen_scale": UIScreen.main.scale,
+            "protected_data": UIApplication.shared.isProtectedDataAvailable,
+        ]
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()) {
+            if let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value { p["storage_free_gb"] = Double(free / 10_000_000) / 100 }
+            if let total = (attrs[.systemSize] as? NSNumber)?.int64Value { p["storage_total_gb"] = Double(total / 10_000_000) / 100 }
+        }
+        if await wdaAlive(), let r = await http("GET", "/wda/locked"), let locked = r["value"] as? Bool {
+            p["locked"] = locked
+        } else {
+            p["locked"] = !UIApplication.shared.isProtectedDataAvailable
+        }
+        return ok(p)
+    }
+}
+
+// MARK: - triggers
+
+@MainActor
+enum Triggers {
+    final class Item {
+        let id: String
+        let params: [String: Any]
+        var state = "running"
+        var fires = 0
+        var lastError = ""
+        var lastFire: Date?
+        var task: Task<Void, Never>?
+        init(id: String, params: [String: Any]) { self.id = id; self.params = params }
+    }
+
+    static var items: [String: Item] = [:]
+    static var counter = 0
+
+    static func condition(_ p: [String: Any]) -> [String: Any]? {
+        let when = (p["when"] as? String ?? "").lowercased()
+        var c: [String: Any] = [:]
+        switch when {
+        case "text":
+            guard let t = p["text"] as? String, !t.isEmpty else { return nil }
+            c["text"] = t
+            for k in ["x", "y", "width", "height"] { if let v = p[k] { c[k] = v } }
+        case "element":
+            var el: [String: Any] = [:]
+            for k in ["text", "desc", "id", "class_name"] { if let v = p[k] as? String, !v.isEmpty { el[k] = v } }
+            guard !el.isEmpty else { return nil }
+            c["element"] = el
+        case "image":
+            guard let t = p["template"] as? String, !t.isEmpty else { return nil }
+            c["image"] = t
+            if let th = p["threshold"] { c["threshold"] = th }
+        case "foreground":
+            guard let pkg = p["package"] as? String, !pkg.isEmpty else { return nil }
+            c["package"] = pkg
+        default:
+            return nil
+        }
+        return c
+    }
+
+    static func start(_ p: [String: Any]) async -> [String: Any] {
+        guard let cond = condition(p) else {
+            return Commands.fail("when must be text (with text), element (text/desc/id/class_name), image (template) or foreground (package)")
+        }
+        if items.values.filter({ $0.state == "running" }).count >= 10 { return Commands.fail("at most 10 triggers run at once; trigger.stop one") }
+        counter += 1
+        let id = (p["trigger_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "t\(counter)"
+        items[id]?.task?.cancel()
+        let item = Item(id: id, params: p)
+        items[id] = item
+        let interval = max(500, min(Int(Commands.number(p["interval_ms"]) ?? 1500), 600000))
+        let maxFires = max(1, min(Int(Commands.number(p["max_fires"]) ?? 1), 10000))
+        let duration = max(1000, min(Int(Commands.number(p["duration_ms"]) ?? 600000), 86_400_000))
+        let gone = (p["gone"] as? Bool) ?? false
+        let steps = p["steps"] as? [[String: Any]] ?? []
+        item.task = Task { @MainActor in
+            let end = Date().addingTimeInterval(Double(duration) / 1000)
+            var wasHolding = false
+            while !Task.isCancelled, Date() < end, item.fires < maxFires {
+                let (holds, at, err) = await Commands.check(cond)
+                if let err { item.lastError = err }
+                let now = holds != gone
+                // Fire on the change into the condition, not on every check while it holds.
+                if now && !wasHolding && err == nil {
+                    item.fires += 1
+                    item.lastFire = Date()
+                    if !steps.isEmpty {
+                        let r = await Commands.runSteps(steps, matched: at)
+                        if let pl = r["payload"] as? [String: Any], (pl["completed"] as? Bool) == false {
+                            item.lastError = pl["error"] as? String ?? "steps stopped"
+                        }
+                    }
+                }
+                wasHolding = now
+                try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000)
+            }
+            if item.state == "running" { item.state = Task.isCancelled ? "stopped" : "done" }
+        }
+        if (p["wait"] as? Bool) == true {
+            await item.task?.value
+            return Commands.ok(describe(item))
+        }
+        return Commands.ok(["trigger_id": id, "state": "running", "interval_ms": interval])
+    }
+
+    static func describe(_ i: Item) -> [String: Any] {
+        var d: [String: Any] = ["trigger_id": i.id, "when": i.params["when"] ?? "", "state": i.state, "fires": i.fires]
+        if !i.lastError.isEmpty { d["last_error"] = i.lastError }
+        if let t = i.lastFire { d["last_fire"] = ISO8601DateFormatter().string(from: t) }
+        return d
+    }
+
+    static func stop(_ p: [String: Any]) -> [String: Any] {
+        let id = p["trigger_id"] as? String ?? ""
+        var stopped: [String] = []
+        for (k, i) in items where id.isEmpty || k == id {
+            if i.state == "running" { i.task?.cancel(); i.state = "stopped"; stopped.append(k) }
+        }
+        if !id.isEmpty && items[id] == nil { return Commands.fail("no trigger \(id)") }
+        return Commands.ok(["stopped": stopped])
+    }
+
+    static func list() -> [String: Any] {
+        Commands.ok(["triggers": items.values.sorted { $0.id < $1.id }.map(describe)])
+    }
+}

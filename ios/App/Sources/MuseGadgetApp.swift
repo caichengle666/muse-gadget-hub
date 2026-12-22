@@ -271,6 +271,25 @@ final class Lab: ObservableObject {
         }
     }
 
+    @Published var wdaBundle = UserDefaults.standard.string(forKey: Commands.wdaBundleKey) ?? ""
+
+    /// Start WebDriverAgent (if needed) and count the elements on screen.
+    func startWDA() {
+        UserDefaults.standard.set(wdaBundle.trimmingCharacters(in: .whitespaces), forKey: Commands.wdaBundleKey)
+        busy = true
+        say("WDA：启动中（最多 45 秒）…")
+        Task {
+            if let e = await Commands.ensureWDA() {
+                say("WDA：\(e)")
+            } else {
+                let (nodes, error) = await Commands.readTree()
+                if let error { say("WDA：读树失败 \(error)") } else { say("WDA：已运行，当前界面 \(nodes.count) 个元素") }
+                wdaBundle = UserDefaults.standard.string(forKey: Commands.wdaBundleKey) ?? wdaBundle
+            }
+            busy = false
+        }
+    }
+
     /// Wait a few seconds so the user can switch to the Home Screen first.
     func delayed(_ title: String, _ work: @escaping () -> [String: Any]) {
         run(title + "（3 秒后，先切到桌面）", {
@@ -502,6 +521,14 @@ struct ContentView: View {
                         Button("按 Home") { lab.delayed("按 Home") { Bridge.button("home") } }.disabled(lab.busy)
                         Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
                         Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
+                    }
+                    DisclosureGroup("控件树（WebDriverAgent）") {
+                        TextField("Runner 包名（留空自动找 .xctrunner）", text: $lab.wdaBundle)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text("读控件树（ui.tree / ui.find / ui.act）要先用同一个 Apple ID 签名安装 WebDriverAgentRunner，并在 设置 › 通用 › VPN 与设备管理 里信任。Muse 第一次调用时会自动启动。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("启动 WDA 并读一次控件树") { lab.startWDA() }.disabled(lab.busy)
+                        Button("停止 WDA") { lab.run("停止 WDA", { Bridge.wdaStop() }) }.disabled(lab.busy)
                     }
                 }
                 if let shot = lab.shot {
