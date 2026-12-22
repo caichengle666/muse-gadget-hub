@@ -503,23 +503,69 @@ async fn drop_conn() {
 
 /// Open (or reopen) the tunnel; the developer services the phone offers now.
 /// Without the Developer Disk Image there is no DVT, displayservice or HID.
+fn service_summary(c: &Conn) -> Value {
+    let mut names: Vec<String> = c.handshake.services.keys().cloned().collect();
+    names.sort();
+    let has = |part: &str| names.iter().any(|n| n.contains(part));
+    let missing: Vec<&str> = [
+        ("instruments", "com.apple.instruments.dtservicehub"),
+        ("appservice", "com.apple.coredevice.appservice"),
+        ("hid", "com.apple.coredevice.hid.universalhidservice"),
+    ]
+    .iter()
+    .filter(|(part, _)| !has(part))
+    .map(|(_, full)| *full)
+    .collect();
+    json!({
+        "services": names.len(),
+        "screenshot": has("instruments"),
+        "display": has("displayservice"),
+        "hid": has("hid"),
+        // Mounted only counts when the services commands use are really offered.
+        "ddi_mounted": (has("instruments") || has("dtuhid")) && missing.is_empty(),
+        "missing": missing,
+        "names": names,
+    })
+}
+
+/// Open (or reopen) the tunnel; the developer services the phone offers now.
+/// Without the Developer Disk Image there is no DVT, displayservice or HID.
 #[no_mangle]
 pub extern "C" fn mg_connect() -> *mut c_char {
     guarded(async {
         drop_conn().await;
         let guard = conn().await?;
-        let c = guard.as_ref().unwrap();
-        let mut names: Vec<String> = c.handshake.services.keys().cloned().collect();
-        names.sort();
-        let has = |part: &str| names.iter().any(|n| n.contains(part));
-        Ok(json!({
-            "services": names.len(),
-            "screenshot": has("instruments"),
-            "display": has("displayservice"),
-            "hid": has("hid"),
-            "ddi_mounted": has("instruments") || has("dtuhid"),
-            "names": names,
-        }))
+        Ok(service_summary(guard.as_ref().unwrap()))
+    })
+}
+
+/// Status without disturbing a working tunnel: probe it with a lockdown
+/// connection; only when that fails (VPN switched, phone slept) reopen it.
+#[no_mangle]
+pub extern "C" fn mg_status() -> *mut c_char {
+    guarded(async {
+        {
+            let mut guard = conn().await?;
+            let c = guard.as_mut().unwrap();
+            let alive = tokio::time::timeout(
+                Duration::from_secs(5),
+                LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+            let services_ok = service_summary(c)["missing"].as_array().map(|m| m.is_empty()).unwrap_or(false);
+            if alive && services_ok {
+                let mut v = service_summary(c);
+                v["reopened"] = Value::Bool(false);
+                return Ok(v);
+            }
+        }
+        drop_conn().await;
+        let guard = conn().await?;
+        let mut v = service_summary(guard.as_ref().unwrap());
+        v["reopened"] = Value::Bool(true);
+        Ok(v)
     })
 }
 

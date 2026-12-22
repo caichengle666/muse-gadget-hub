@@ -142,9 +142,11 @@ enum Commands {
             let r = await off { Bridge.hidConfig(String(decoding: data, as: UTF8.self)) }
             return bridgeError(r) ?? ok(r.filter { $0.key != "ok" })
         case "device.health":
-            let r = await off { Bridge.connect() }
+            let r = await off { Bridge.status() }
             var p: [String: Any] = ["connected": (r["ok"] as? Bool) == true,
                                     "ddi_mounted": (r["ddi_mounted"] as? Bool) == true,
+                                    "missing_services": r["missing"] ?? [],
+                                    "tunnel_reopened": r["reopened"] ?? false,
                                     "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
                                     "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background"]
             if let e = r["error"] as? String { p["error"] = e }

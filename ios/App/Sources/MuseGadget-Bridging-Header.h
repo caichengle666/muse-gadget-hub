@@ -13,6 +13,7 @@ char *mg_set_rp_port(unsigned short port);
 char *mg_host_pair_begin(const char *name);
 char *mg_host_advert(const char *name);
 char *mg_connect(void);
+char *mg_status(void);
 char *mg_disconnect(void);
 char *mg_mount_ddi(const char *image, const char *trust_cache, const char *manifest);
 char *mg_screenshot(const char *path);

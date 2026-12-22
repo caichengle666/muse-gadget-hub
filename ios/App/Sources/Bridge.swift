@@ -2,7 +2,27 @@ import Foundation
 
 /// Swift side of the Rust bridge: each call blocks, so run them off the main thread.
 enum Bridge {
+    /// Errors that mean the developer tunnel went stale (VPN switched, phone
+    /// slept, services re-registered): drop it, wait a moment, try once more.
+    private static let staleMarks = ["ServiceNotFound", "cannot reach 10.7.0.1", "RSD", "TLS-PSK", "tunnel",
+                                     "Broken pipe", "Connection reset", "connection reset", "BrokenPipe",
+                                     "ConnectionReset", "UnexpectedEof", "Socket", "timed out"]
+    static func isStale(_ r: [String: Any]) -> Bool {
+        guard (r["ok"] as? Bool) != true, let e = r["error"] as? String else { return false }
+        return staleMarks.contains { e.contains($0) }
+    }
+
     static func call(_ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
+        let r = once(body)
+        guard isStale(r) else { return r }
+        _ = once { mg_disconnect() }
+        Thread.sleep(forTimeInterval: 1.5)
+        var again = once(body)
+        if (again["ok"] as? Bool) == true { again["reconnected"] = true }
+        return again
+    }
+
+    static func once(_ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
         guard let p = body() else { return ["ok": false, "error": "no answer"] }
         defer { mg_free(p) }
         let text = String(cString: p)
@@ -27,6 +47,7 @@ enum Bridge {
     static func hostPairBegin(_ name: String) -> [String: Any] { call { mg_host_pair_begin(name) } }
     static func hostAdvert(_ name: String) -> [String: Any] { call { mg_host_advert(name) } }
     static func connect() -> [String: Any] { call { mg_connect() } }
+    static func status() -> [String: Any] { call { mg_status() } }
     static func mountDDI(image: URL, trustCache: URL, manifest: URL) -> [String: Any] {
         call { mg_mount_ddi(image.path, trustCache.path, manifest.path) }
     }

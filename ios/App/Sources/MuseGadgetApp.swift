@@ -35,6 +35,31 @@ final class Lab: ObservableObject {
         let r = Bridge.initialize()
         paired = (r["paired"] as? Bool) ?? false
         say(paired ? "已配对过，可以直接点「连接」" : "还没配对：先开好回环 VPN 和 Wi-Fi，再点「配对」")
+        // The status rows must show what is true now, not what the last 连接 saw:
+        // re-check each time the app comes to the front (VPN may have switched).
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.recheck() }
+        }
+    }
+
+    /// Quietly re-open the tunnel and refresh 连接 / 挂载 (no log line unless something changed).
+    func recheck() {
+        guard paired, !busy else { return }
+        Task.detached {
+            let r = Bridge.status()
+            let ok = (r["ok"] as? Bool) == true
+            let mounted = ok && (r["ddi_mounted"] as? Bool) == true
+            let missing = (r["missing"] as? [String]) ?? []
+            let error = r["error"] as? String
+            await MainActor.run {
+                if ok != self.connected || mounted != self.ddiMounted {
+                    if !ok { self.say("开发者服务断开了：\(error ?? "")，点「连接」重试") }
+                    else if !mounted, !missing.isEmpty { self.say("开发者服务不全：缺 \(missing.joined(separator: "、"))") }
+                }
+                self.connected = ok
+                self.ddiMounted = mounted
+            }
+        }
     }
 
     func say(_ line: String) {
