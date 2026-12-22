@@ -33,3 +33,5 @@ char *mg_wda_start(const char *bundle_id, uint16_t port);
 char *mg_wda_state(void);
 char *mg_wda_stop(void);
 char *mg_app_names(void);
+char *mg_xct_authorize(uint64_t pid);
+char *mg_xct_release(void);

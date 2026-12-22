@@ -41,6 +41,8 @@ enum Bridge {
 
     static func apps(all: Bool) -> [String: Any] { call { mg_apps(all ? 1 : 0) } }
     static func appNames() -> [String: Any] { call { mg_app_names() } }
+    static func xctAuthorize(_ pid: UInt64) -> [String: Any] { call { mg_xct_authorize(pid) } }
+    static func xctRelease() -> [String: Any] { call { mg_xct_release() } }
     static func processes() -> [String: Any] { call { mg_processes() } }
     static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { call { mg_app_launch(bundle, restart ? 1 : 0) } }
     static func appKill(_ bundle: String) -> [String: Any] { call { mg_app_kill(bundle) } }

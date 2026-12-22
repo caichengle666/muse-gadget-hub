@@ -480,3 +480,62 @@ pub extern "C" fn mg_app_names() -> *mut c_char {
         Ok(json!({"names": names}))
     })
 }
+
+// ---- experiment: UI automation inside this app (no WebDriverAgent) ----------
+
+static XCT_HOLD: StdMutex<Option<tokio::task::JoinHandle<()>>> = StdMutex::new(None);
+
+/// Authorize process `pid` (this app) for UI automation and keep the session
+/// open in the background. Then the app loads XCTest from the Developer Disk
+/// Image and reads other apps' accessibility trees itself.
+#[no_mangle]
+pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
+    if let Some(t) = XCT_HOLD.lock().unwrap().take() {
+        t.abort();
+    }
+    let prep = RT.block_on(async {
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let mut lockdown = idevice::lockdown::LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("lockdown: {e:?}"))?;
+        let major: u8 = lockdown
+            .get_value(Some("ProductVersion"), None)
+            .await
+            .ok()
+            .and_then(|v| v.as_string().and_then(|s| s.split('.').next()).and_then(|s| s.parse().ok()))
+            .unwrap_or(17);
+        Ok::<_, String>((major, c.adapter.clone(), c.handshake.clone()))
+    });
+    let (major, adapter, handshake) = match prep {
+        Ok(v) => v,
+        Err(e) => return out(json!({"ok": false, "error": e})),
+    };
+    let r = RT.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            XCUITestService::authorize_pid_on_rsd(adapter, handshake, major, pid),
+        )
+        .await
+    });
+    match r {
+        Ok(Ok(held)) => {
+            let task = RT.spawn(async move {
+                let _held = held;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+            });
+            *XCT_HOLD.lock().unwrap() = Some(task);
+            out(json!({"ok": true, "pid": pid, "ios": major}))
+        }
+        Ok(Err(e)) => out(json!({"ok": false, "error": format!("authorize: {e:?}")})),
+        Err(_) => out(json!({"ok": false, "error": "authorize timed out (30 s)"})),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mg_xct_release() -> *mut c_char {
+    let had = XCT_HOLD.lock().unwrap().take().map(|t| t.abort()).is_some();
+    out(json!({"ok": true, "released": had}))
+}

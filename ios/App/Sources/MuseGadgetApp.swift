@@ -273,6 +273,27 @@ final class Lab: ObservableObject {
 
     @Published var wdaBundle = UserDefaults.standard.string(forKey: Commands.wdaBundleKey) ?? ""
 
+    /// Experiment: read the tree inside this app and log each step.
+    func tryInProcess() {
+        busy = true
+        say("内置读取：5 秒后开始，先切到要读的 App（比如设置）")
+        Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            Commands.xctError = ""
+            let (nodes, error) = await Commands.readTreeInProcess()
+            for line in Commands.xctLog { say("内置读取：\(line)") }
+            Commands.xctLog.removeAll()
+            if let error {
+                say("内置读取失败：\(error)")
+            } else {
+                let app = Commands.activeApp["bundle_id"] as? String ?? ""
+                let sample = nodes.filter { !$0.label.isEmpty }.prefix(5).map { "\($0.cls) \($0.label)" }.joined(separator: "、")
+                say("内置读取成功：\(app) 共 \(nodes.count) 个元素，例如 \(sample)")
+            }
+            busy = false
+        }
+    }
+
     /// Start WebDriverAgent (if needed) and count the elements on screen.
     func startWDA() {
         UserDefaults.standard.set(wdaBundle.trimmingCharacters(in: .whitespaces), forKey: Commands.wdaBundleKey)
@@ -521,6 +542,11 @@ struct ContentView: View {
                         Button("按 Home") { lab.delayed("按 Home") { Bridge.button("home") } }.disabled(lab.busy)
                         Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
                         Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
+                    }
+                    DisclosureGroup("控件树（实验：不装 WDA）") {
+                        Text("先挂好 DDI。App 直接加载开发者镜像里的 XCTest 并给自己授权，读前台 App 的控件树。成功后 ui.* 就不需要 WebDriverAgent。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("试一次内置读取") { lab.tryInProcess() }.disabled(lab.busy)
                     }
                     DisclosureGroup("控件树（WebDriverAgent）") {
                         TextField("Runner 包名（留空自动找 .xctrunner）", text: $lab.wdaBundle)

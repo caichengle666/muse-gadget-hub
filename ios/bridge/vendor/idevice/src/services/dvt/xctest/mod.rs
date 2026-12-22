@@ -1969,6 +1969,23 @@ impl XCUITestService {
         Self { provider }
     }
 
+    /// Muse Gadget addition (experiment): authorize a process that is already
+    /// running (by pid) for UI automation, over an RSD tunnel the caller holds.
+    /// The returned client keeps the testmanagerd control session open; drop it
+    /// to end the authorization.
+    pub async fn authorize_pid_on_rsd(
+        mut handle: crate::tcp::handle::AdapterHandle,
+        handshake: RsdHandshake,
+        ios_major_version: u8,
+        pid: u64,
+    ) -> Result<(RemoteServerClient<Box<dyn ReadWrite>>, crate::tcp::handle::AdapterHandle), IdeviceError> {
+        let mut ctrl = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "testmanagerd-ctrl", false).await?;
+        let mut proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
+        proxy.init_ctrl_session(ios_major_version).await?;
+        proxy.authorize_test(ios_major_version, pid).await?;
+        Ok((ctrl, handle))
+    }
+
     /// Muse Gadget addition: run the XCTest bundle over an RSD tunnel the
     /// caller already holds (RemotePairing, no lockdown pairing record).
     pub async fn run_on_rsd<L: XCUITestListener>(

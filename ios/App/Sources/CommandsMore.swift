@@ -320,8 +320,105 @@ extension Commands {
         return CGRect(x: number(d["x"]) ?? 0, y: number(d["y"]) ?? 0, width: number(d["width"]) ?? 0, height: number(d["height"]) ?? 0)
     }
 
+    // MARK: experiment: the tree read inside this app (XCTest from the DDI, no WDA)
+
+    static var xctReady = false
+    static var xctError = ""
+    static var xctLog: [String] = []
+
+    static let xcTypes: [String] = ["Any", "Other", "Application", "Group", "Window", "Sheet", "Drawer", "Alert", "Dialog", "Button",
+        "RadioButton", "RadioGroup", "CheckBox", "DisclosureTriangle", "PopUpButton", "ComboBox", "MenuButton", "ToolbarButton", "Popover", "Keyboard",
+        "Key", "NavigationBar", "TabBar", "TabGroup", "Toolbar", "StatusBar", "Table", "TableRow", "TableColumn", "Outline",
+        "OutlineRow", "Browser", "CollectionView", "Slider", "PageIndicator", "ProgressIndicator", "ActivityIndicator", "SegmentedControl", "Picker", "PickerWheel",
+        "Switch", "Toggle", "Link", "Image", "Icon", "SearchField", "ScrollView", "ScrollBar", "StaticText", "TextField",
+        "SecureTextField", "DatePicker", "TextView", "Menu", "MenuItem", "MenuBar", "MenuBarItem", "Map", "WebView", "IncrementArrow",
+        "DecrementArrow", "Timeline", "RatingIndicator", "ValueIndicator", "SplitGroup", "Splitter", "RelevanceIndicator", "ColorWell", "HelpTag", "Matte",
+        "DockItem", "Ruler", "RulerMarker", "Grid", "LevelIndicator", "Cell", "LayoutArea", "LayoutItem", "Handle", "Stepper",
+        "Tab", "TouchBar", "StatusItem"]
+
+    static func xctNote(_ line: String) {
+        xctLog.append(line)
+        if xctLog.count > 30 { xctLog.removeFirst() }
+    }
+
+    /// Set up in-process UI automation once. nil = ready, else why not.
+    static func ensureInProcess() async -> String? {
+        if xctReady { return nil }
+        if !xctError.isEmpty { return xctError }
+        if let e = MGXCT.loadFrameworks() { xctError = "load: \(e)"; xctNote(xctError); return xctError }
+        xctNote("XCTest loaded")
+        let pid = UInt64(getpid())
+        let r = await off { Bridge.xctAuthorize(pid) }
+        if (r["ok"] as? Bool) != true { xctError = "authorize: \(r["error"] ?? "?")"; xctNote(xctError); return xctError }
+        xctNote("pid \(pid) authorized")
+        if let e = MGXCT.prepare() { xctError = "prepare: \(e)"; xctNote(xctError); return xctError }
+        var err: NSString?
+        let state = MGXCT.state(of: "com.apple.springboard", error: &err)
+        if state < 0 { xctError = "springboard state: \(err ?? "?")"; xctNote(xctError); return xctError }
+        xctNote("springboard state \(state)")
+        xctReady = true
+        return nil
+    }
+
+    /// The app in front: a running app whose XCUIApplication state is 4 (foreground).
+    static func frontmostBundle() async -> String {
+        let pr = await off { Bridge.processes() }
+        let paths = (pr["processes"] as? [[String: Any]] ?? []).compactMap { ($0["path"] as? String)?.replacingOccurrences(of: "file://", with: "") }
+        let ar = await off { Bridge.apps(all: true) }
+        let apps = ar["apps"] as? [[String: Any]] ?? []
+        let mine = Bundle.main.bundleIdentifier ?? ""
+        for a in apps {
+            guard let b = a["bundle_id"] as? String, b != mine else { continue }
+            let base = (a["path"] as? String ?? "").replacingOccurrences(of: "file://", with: "")
+            guard !base.isEmpty, paths.contains(where: { $0.hasPrefix(base) }) else { continue }
+            var err: NSString?
+            if MGXCT.state(of: b, error: &err) == 4 { return b }
+        }
+        return "com.apple.springboard"
+    }
+
+    static func readTreeInProcess() async -> (nodes: [Node], error: String?) {
+        if let e = await ensureInProcess() { return ([], e) }
+        let bundle = await frontmostBundle()
+        var err: NSString?
+        guard let root = MGXCT.tree(of: bundle, error: &err) as? [String: Any] else {
+            return ([], "tree of \(bundle): \(err ?? "?")")
+        }
+        var nodes: [Node] = []
+        func walk(_ d: [String: Any]) {
+            let t = Int(number(d["type"]) ?? 0)
+            let cls = t >= 0 && t < xcTypes.count ? xcTypes[t] : "Other"
+            let label = d["label"] as? String ?? ""
+            let title = d["title"] as? String ?? ""
+            let value = d["value"] as? String ?? ""
+            var actions: [String] = []
+            if clickTypes.contains(cls) { actions.append("click") }
+            if editTypes.contains(cls) { actions.append("edit") }
+            if scrollTypes.contains(cls) { actions.append("scroll") }
+            if cls == "Switch" || cls == "Toggle" || cls == "CheckBox" { actions.append("check") }
+            let r = rect(d["frame"])
+            nodes.append(Node(ref: nodes.count + 1, cls: cls, label: label.isEmpty ? title : label, name: d["identifier"] as? String ?? "",
+                              value: value, rect: r, enabled: (d["enabled"] as? Bool) ?? true,
+                              visible: r.width > 0 && r.height > 0, actions: actions))
+            for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
+        }
+        walk(root)
+        if let first = nodes.first, first.rect.width > 0 {
+            rootSize = first.rect.size
+            activeApp = ["name": first.label, "bundle_id": bundle]
+        }
+        if imageSize.width <= 0, rootSize.width > 0 { imageSize = rootSize }
+        return (nodes, nil)
+    }
+
     /// Read the tree of the app in front. nil + error when WDA is not there.
     static func readTree() async -> (nodes: [Node], error: String?) {
+        // Experiment first: inside this app, no WebDriverAgent needed.
+        if UserDefaults.standard.object(forKey: "xct_inprocess") as? Bool ?? true {
+            let r = await readTreeInProcess()
+            if r.error == nil { return r }
+            if await wdaRunner() == nil { return ([], "built-in tree (experiment) failed: \(r.error ?? "") ; and no WebDriverAgent installed") }
+        }
         if let e = await ensureWDA() { return ([], e) }
         guard let r = await http("GET", "/source?format=json", timeout: 45), let root = r["value"] as? [String: Any] else {
             return ([], "WebDriverAgent gave no tree")
@@ -389,12 +486,21 @@ extension Commands {
         return r
     }
 
-    static func uiWindows() async -> [String: Any] {
-        if let e = await ensureWDA() { return treeError(e) }
+    /// The bundle id of the app in front: built-in (experiment) first, else WebDriverAgent.
+    static func activeBundle() async -> (String?, String?) {
+        if UserDefaults.standard.object(forKey: "xct_inprocess") as? Bool ?? true, await ensureInProcess() == nil {
+            return (await frontmostBundle(), nil)
+        }
+        if let e = await ensureWDA() { return (nil, e) }
         let info = (await http("GET", "/wda/activeAppInfo"))?["value"] as? [String: Any] ?? [:]
-        let bundle = info["bundleId"] as? String ?? ""
-        return ok(["windows": [["id": 0, "package": bundle, "title": info["name"] as? String ?? bundle,
-                                "pid": info["pid"] ?? 0, "active": true]]])
+        return (info["bundleId"] as? String ?? "", nil)
+    }
+
+    static func uiWindows() async -> [String: Any] {
+        let (bundle, e) = await activeBundle()
+        guard let bundle else { return treeError(e ?? "no tree") }
+        let names = await localizedNames()
+        return ok(["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]])
     }
 
     static func uiTree(_ params: [String: Any]) async -> [String: Any] {
@@ -574,9 +680,9 @@ extension Commands {
                     hit = lineDict(line)
                 }
             } else if !hasCriteria(params) {
-                if let e = await ensureWDA() { return treeError(e) }
-                let info = (await http("GET", "/wda/activeAppInfo"))?["value"] as? [String: Any] ?? [:]
-                present = (info["bundleId"] as? String) == package
+                let (bundle, e) = await activeBundle()
+                guard let bundle else { return treeError(e ?? "no tree") }
+                present = bundle == package
             } else {
                 let (nodes, error) = await readTree()
                 if let error { return treeError(error) }
@@ -873,9 +979,9 @@ extension Commands {
             return (false, nil, nil)
         }
         if let pkg = cond["package"] as? String {
-            if let e = await ensureWDA() { return (false, nil, e) }
-            let info = (await http("GET", "/wda/activeAppInfo"))?["value"] as? [String: Any] ?? [:]
-            return ((info["bundleId"] as? String) == pkg, nil, nil)
+            let (bundle, e) = await activeBundle()
+            guard let bundle else { return (false, nil, e) }
+            return (bundle == pkg, nil, nil)
         }
         return (false, nil, "expect needs text, element, image or package")
     }
