@@ -12,7 +12,6 @@
 
 use serde::Deserialize;
 use std::{borrow::Cow, collections::BTreeSet, fmt};
-use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     IdeviceError, ReadWrite, RemoteXpcClient, obf,
@@ -381,11 +380,14 @@ pub struct TouchscreenContact {
 /// cares about monotonicity and inter-frame deltas, so wall-clock nanoseconds
 /// (truncated to 48 bits) are sufficient.
 fn default_timestamp() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos & ((1u64 << 48) - 1)
+    // The phone reads this field in mach time units: 24 MHz ticks on every
+    // iPhone that runs iOS 27. Nanoseconds make every interval look 41.7x
+    // longer (a 60 ms tap reads as a 2.5 s press, a 12 ms key press as half a
+    // second). Only deltas matter, so the origin is this process's first
+    // report. (Found by Pinky, Apache-2.0, internal/driver/ios/hid.go.)
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ns = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64;
+    (ns / 125 * 3) & ((1u64 << 48) - 1)
 }
 
 /// Build a 19-byte gesture/pointer HID report

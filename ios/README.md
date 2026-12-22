@@ -25,3 +25,16 @@ Background: "后台常驻" (on by default) keeps the app alive with a silent mix
 Build: CI (.github/workflows/ios.yml) makes MuseGadget-unsigned.ipa; sign it
 with Sideloadly. ios/bridge is the Rust side (idevice, vendored in ios/bridge/vendor/idevice with XCUITestService::run_on_rsd added), ios/App the SwiftUI app,
 ios/project.yml the XcodeGen project.
+
+## Credits / 参考
+
+Input timing (HID timestamps in 24 MHz mach ticks), typing through a registered
+virtual keyboard instead of Indigo key events, keeping one display stream up for
+the whole session (and reading it), the lock state from lockdown's
+`PasswordProtected`, and the LocalDevVPN address check follow what
+[Pinky](https://github.com/DIYgod/pinky) (Apache-2.0, DIYgod) found and documents
+in `internal/driver/ios` and `docs/notes/iphone-app.md`. No Pinky code is copied;
+the behaviour is reimplemented on idevice.
+
+触摸时间戳单位、虚拟键盘打字、整段会话保持一条显示流、锁屏状态、LocalDevVPN 地址检查，
+参考了 Pinky（Apache-2.0）的实测结论，代码为在 idevice 上重新实现。

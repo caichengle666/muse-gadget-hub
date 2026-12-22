@@ -143,12 +143,14 @@ struct HeaderCard: View {
                     .background(Capsule().fill(pillColor.opacity(0.85)))
             }
             HStack(spacing: 14) {
+                dot("VPN", lab.vpn == .on || (lab.vpn == .otherVPN && lab.connected))
                 dot("配对", lab.paired)
                 dot("服务", lab.connected)
                 dot("DDI", lab.ddiMounted)
                 dot("Muse", link.connected)
             }
-            Text(link.status).font(.caption).foregroundStyle(.white.opacity(0.8)).lineLimit(2)
+            Text(lab.vpn == .on || lab.connected ? link.status : LoopbackVPN.hint(lab.vpn))
+                .font(.caption).foregroundStyle(.white.opacity(0.8)).lineLimit(2)
             Button {
                 online.set(!online.on)
             } label: {

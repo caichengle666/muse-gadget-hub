@@ -38,6 +38,9 @@ final class Lab: ObservableObject {
     /// Developer-services tunnel is open / the Developer Disk Image is mounted.
     @Published var connected = false
     @Published var ddiMounted = false
+    /// The loopback VPN as the interfaces show it, checked every 2 s in front.
+    @Published var vpn: LoopbackVPN.State = LoopbackVPN.state()
+    private var vpnTimer: Timer?
     /// Services the phone did not offer at the last check (empty = all there).
     @Published var missing: [String] = []
 
@@ -50,7 +53,33 @@ final class Lab: ObservableObject {
         // The status rows must show what is true now, not what the last 连接 saw:
         // re-check each time the app comes to the front (VPN may have switched).
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.recheck() }
+            Task { @MainActor in
+                self?.watchVPN(true)
+                self?.recheck()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.watchVPN(false) }
+        }
+        watchVPN(true)
+    }
+
+    /// While the app is in front, look at the VPN every 2 s; when it comes up
+    /// (or gets the right address), connect at once instead of waiting.
+    func watchVPN(_ on: Bool) {
+        vpnTimer?.invalidate(); vpnTimer = nil
+        guard on else { return }
+        vpnTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let now = LoopbackVPN.state()
+                guard now != self.vpn else { return }
+                let was = self.vpn
+                self.vpn = now
+                self.say("VPN：\(LoopbackVPN.hint(now))")
+                if now == .on || (was == .off && now == .otherVPN) { self.recheck() }
+                if now == .off { self.connected = false; self.ddiMounted = false }
+            }
         }
     }
 

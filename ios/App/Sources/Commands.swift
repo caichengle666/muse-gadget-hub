@@ -49,10 +49,11 @@ enum Commands {
             "timeout_ms": 15000,
         ],
         "input.keyboard": [
-            "description": "Type text into the focused field (any language: ASCII is typed, anything else is pasted) or press keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
+            "description": "Type text into the focused field (any language; pasted by default, so the input method never changes it) or press keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
+                "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste)."],
                 "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\")."],
             ],
             "timeout_ms": 60000,
@@ -147,6 +148,9 @@ enum Commands {
                                     "ddi_mounted": (r["ddi_mounted"] as? Bool) == true,
                                     "missing_services": r["missing"] ?? [],
                                     "tunnel_reopened": r["reopened"] ?? false,
+                                    "locked": r["locked"] ?? NSNull(),
+                                    "hid_stream": r["hid_stream"] ?? false,
+                                    "vpn": LoopbackVPN.describe(LoopbackVPN.state()),
                                     "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
                                     "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background"]
             if let e = r["error"] as? String { p["error"] = e }
@@ -283,13 +287,20 @@ enum Commands {
             if params["via"] as? String != "hid", let r = await wdaType(text) {
                 if (r["ok"] as? Bool) != true { return r }
                 done.append("typed_wda")
-            } else if text.allSatisfy({ $0.isASCII }) {
+            } else if params["method"] as? String == "keys" {
+                // Key by key (ASCII only). Letters go through the active input
+                // method, so a Chinese keyboard turns them into pinyin candidates.
                 let r = await off { Bridge.type(text) }
                 if let e = bridgeError(r) { return e }
                 done.append("typed")
             } else {
+                // Paste (any language, not touched by the input method), then put
+                // back what the pasteboard held, as Pinky does.
+                let saved = UIPasteboard.general.string
                 UIPasteboard.general.string = text
                 let r = await off { Bridge.key("paste") }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if let saved { UIPasteboard.general.string = saved }
                 if let e = bridgeError(r) { return e }
                 done.append("pasted")
             }

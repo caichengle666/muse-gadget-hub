@@ -494,7 +494,12 @@ async fn conn() -> Result<tokio::sync::MutexGuard<'static, Option<Conn>>, String
 }
 
 async fn drop_conn() {
-    *CONN.lock().await = None;
+    // A kept HID stream belongs to the tunnel that is going away: keeping it
+    // would make the next gesture skip the auth gate and be dropped silently.
+    // Same lock order as the gestures (CONN, then KEPT).
+    let mut conn = CONN.lock().await;
+    KEPT.lock().await.take();
+    *conn = None;
 }
 
 /// Open (or reopen) the tunnel; the developer services the phone offers now.
@@ -543,26 +548,43 @@ pub extern "C" fn mg_status() -> *mut c_char {
         {
             let mut guard = conn().await?;
             let c = guard.as_mut().unwrap();
-            let alive = tokio::time::timeout(
+            let probe = tokio::time::timeout(
                 Duration::from_secs(5),
                 LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake),
             )
-            .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false);
+            .await;
             let services_ok = service_summary(c)["missing"].as_array().map(|m| m.is_empty()).unwrap_or(false);
-            if alive && services_ok {
+            if let (Ok(Ok(mut lockdown)), true) = (probe, services_ok) {
                 let mut v = service_summary(c);
                 v["reopened"] = Value::Bool(false);
+                v["locked"] = locked(&mut lockdown).await;
+                v["hid_stream"] = Value::Bool(KEPT.lock().await.is_some() && stream_alive());
                 return Ok(v);
             }
         }
         drop_conn().await;
-        let guard = conn().await?;
-        let mut v = service_summary(guard.as_ref().unwrap());
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let mut v = service_summary(c);
         v["reopened"] = Value::Bool(true);
+        if let Ok(Ok(mut lockdown)) =
+            tokio::time::timeout(Duration::from_secs(5), LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)).await
+        {
+            v["locked"] = locked(&mut lockdown).await;
+        }
+        v["hid_stream"] = Value::Bool(false);
         Ok(v)
     })
+}
+
+/// Whether the phone needs its passcode now (lockdown's PasswordProtected, as
+/// devicectl's passcodeRequired; iOS 27's disk image has no getlockstate). A
+/// phone with no passcode always reads false. Null when it cannot be read.
+async fn locked(l: &mut LockdownClient) -> Value {
+    match tokio::time::timeout(Duration::from_secs(3), l.get_value(Some("PasswordProtected"), None)).await {
+        Ok(Ok(v)) => v.as_boolean().map(Value::Bool).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
 }
 
 #[no_mangle]
@@ -641,7 +663,7 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
 /// Tunables for the HID auth gate (input.hid_config), so a new iOS can be probed
 /// without a rebuild.
 static HID_CFG: Lazy<StdMutex<Value>> = Lazy::new(|| StdMutex::new(json!({
-    "settle_ms": 600, "keep_stream": false, "audio": true,
+    "settle_ms": 600, "keep_stream": true, "audio": true,
     "device_type": "Mac17,7", "framework_version": "2205.3.1", "os_version": "25F71",
 })));
 /// The stream kept up between gestures when keep_stream is on.
@@ -676,6 +698,9 @@ pub extern "C" fn mg_hid_config(json_in: *const c_char) -> *mut c_char {
 async fn gate_open(c: &mut Conn) -> Result<Option<Stream>, String> {
     if cfg_bool("keep_stream") {
         let mut kept = KEPT.lock().await;
+        if kept.is_some() && !stream_alive() {
+            if let Some(mut old) = kept.take() { let _ = old.client.stop_media_stream().await; }
+        }
         if kept.is_none() { *kept = Some(start_stream(c).await?); }
         return Ok(None);
     }
@@ -698,8 +723,35 @@ async fn gate_close(s: Option<Stream>, failed: bool) {
 
 struct Stream {
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
-    _audio: idevice::tcp::handle::UdpSocketHandle,
-    _video: idevice::tcp::handle::UdpSocketHandle,
+    /// Tasks that read and drop the RTP/RTCP the phone sends: the tunnel's UDP
+    /// queues are unbounded, so an unread stream grows memory until iOS kills
+    /// the app. They also stamp LAST_PACKET, which tells a live stream.
+    drains: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        for d in &self.drains { d.abort(); }
+    }
+}
+
+/// Milliseconds since RT start when the stream last sent anything.
+static LAST_PACKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RT_START: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
+fn now_ms() -> u64 { RT_START.elapsed().as_millis() as u64 }
+
+fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> tokio::task::JoinHandle<()> {
+    RT.spawn(async move {
+        while sock.recv().await.is_ok() {
+            LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        }
+    })
+}
+
+/// The kept stream is alive when the phone sent something in the last 10 s
+/// (RTCP sender reports come every second even on a still screen).
+fn stream_alive() -> bool {
+    now_ms().saturating_sub(LAST_PACKET.load(std::sync::atomic::Ordering::Relaxed)) < 10_000
 }
 
 /// HID events only land while a displayservice media stream is up (dtuhidd's
@@ -736,7 +788,8 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
     client.start_media_stream(params).await.map_err(|e| format!("video stream: {e:?}"))?;
     // backboardd re-matches the HID surfaces against the authenticated stream.
     tokio::time::sleep(Duration::from_millis(cfg_u64("settle_ms"))).await;
-    Ok(Stream { client, _audio: audio, _video: video })
+    LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    Ok(Stream { client, drains: vec![drain(audio), drain(video)] })
 }
 
 enum Gesture {
@@ -909,15 +962,29 @@ enum Keys {
     Key(u64, bool),     // usage, with Cmd (paste: cmd+v)
 }
 
-async fn press(k: &mut IndigoHidClient<Box<dyn ReadWrite>>, usage: u64, modifier: Option<u64>) -> Result<(), String> {
-    let e = |e: idevice::IdeviceError| format!("key: {e:?}");
-    if let Some(m) = modifier {
-        k.send_keyboard(m, ButtonState::Down).await.map_err(e)?;
+/// One key on the virtual keyboard, with an optional modifier held around it.
+/// The phone takes typing from a keyboard registered on universalhidservice
+/// (as macOS Universal Control does); Indigo keyboard events are dropped on
+/// iOS 27.2. The 12 ms hold matches a person's key press.
+async fn press(
+    h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>,
+    kb: &mut hid::MainKeyboardService,
+    usage: u64,
+    modifier: Option<u64>,
+) -> Result<(), String> {
+    let u = |v: u64| hid::KeyboardUsage::new(v as u16).map_err(|e| format!("key {v:#x}: {e:?}"));
+    let e = |e: hid::MainKeyboardError| format!("key: {e:?}");
+    let key = u(usage)?;
+    let m = match modifier { Some(m) => Some(u(m)?), None => None };
+    let pressed: Vec<hid::KeyboardUsage> = m.into_iter().chain(std::iter::once(key)).collect();
+    if let Some(m) = m {
+        h.set_main_keyboard_usages(kb, [m]).await.map_err(e)?;
     }
-    k.send_keyboard(usage, ButtonState::Down).await.map_err(e)?;
-    k.send_keyboard(usage, ButtonState::Up).await.map_err(e)?;
-    if let Some(m) = modifier {
-        k.send_keyboard(m, ButtonState::Up).await.map_err(e)?;
+    h.set_main_keyboard_usages(kb, pressed).await.map_err(e)?;
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    h.set_main_keyboard_usages(kb, m).await.map_err(e)?;
+    if m.is_some() {
+        h.set_main_keyboard_usages(kb, []).await.map_err(e)?;
     }
     tokio::time::sleep(Duration::from_millis(12)).await;
     Ok(())
@@ -928,27 +995,44 @@ async fn keys(what: Keys) -> Result<Value, String> {
     let c = guard.as_mut().unwrap();
     let gate = gate_open(c).await?;
     let result = async {
-        let mut k = IndigoHidClient::connect_rsd(&mut c.adapter, &mut c.handshake)
-            .await
-            .map_err(|e| format!("hid.indigo: {e:?}"))?;
         let mut skipped = 0usize;
         match what {
             Keys::Button(page, code, hold) => {
+                let mut k = IndigoHidClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                    .await
+                    .map_err(|e| format!("hid.indigo: {e:?}"))?;
                 k.send_button(page, code, ButtonState::Down).await.map_err(|e| format!("button: {e:?}"))?;
                 tokio::time::sleep(Duration::from_millis(hold)).await;
                 k.send_button(page, code, ButtonState::Up).await.map_err(|e| format!("button: {e:?}"))?;
             }
-            Keys::Text(text) => {
-                for ch in text.chars() {
-                    match ascii_to_usage(ch) {
-                        Some((usage, shift)) => press(&mut k, usage, shift.then_some(KEY_LEFT_SHIFT)).await?,
-                        None => skipped += 1,
+            other => {
+                let mut h = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                    .await
+                    .map_err(|e| format!("hid service: {e:?}"))?;
+                let mut kb = h.create_main_keyboard().await.map_err(|e| format!("register keyboard: {e:?}"))?;
+                // backboardd needs a moment before the new keyboard's first report.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let typed = async {
+                    match other {
+                        Keys::Text(text) => {
+                            for ch in text.chars() {
+                                match ascii_to_usage(ch) {
+                                    Some((usage, shift)) => press(&mut h, &mut kb, usage, shift.then_some(KEY_LEFT_SHIFT)).await?,
+                                    None => skipped += 1,
+                                }
+                            }
+                        }
+                        Keys::Key(usage, cmd) => press(&mut h, &mut kb, usage, cmd.then_some(KEY_LEFT_GUI)).await?,
+                        Keys::Button(..) => {}
                     }
+                    Ok::<(), String>(())
                 }
+                .await;
+                let _ = h.remove_main_keyboard(&mut kb).await;
+                typed?;
             }
-            Keys::Key(usage, cmd) => press(&mut k, usage, cmd.then_some(KEY_LEFT_GUI)).await?,
         }
-        Ok::<Value, String>(json!({"skipped": skipped}))
+        Ok::<Value, String>(json!({"skipped": skipped, "keyboard": "universal"}))
     }
     .await;
     gate_close(gate, result.is_err()).await;
