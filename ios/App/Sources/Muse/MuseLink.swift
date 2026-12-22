@@ -63,6 +63,14 @@ final class MuseLink: ObservableObject {
         return nil
     }
 
+    /// A pairing made here over Bluetooth (MuseBLEPeripheral).
+    func importRecord(_ parsed: MusePairingRecord) -> String? {
+        guard let data = try? JSONEncoder().encode(parsed), let text = String(data: data, encoding: .utf8) else {
+            return "保存失败"
+        }
+        return importPairing(text)
+    }
+
     func forget() {
         disconnect()
         try? FileManager.default.removeItem(at: Self.pairingFile)

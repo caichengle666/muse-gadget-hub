@@ -8,7 +8,8 @@ VPN that reflects 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route
 10.7.0.1/32", Loon 3.5.3+ IP Rewrite plugin...).
 
 This build: pair with the phone, connect, mount the Developer Disk Image, then import a
-pairing.json (exported by the PC or Android hub) and go online: Muse gets
+pairing.json (exported by the PC or Android hub), or pair a new device over Bluetooth
+(advertises MG-ios; add it in the Muse app on another phone), and go online: Muse gets
 screen.capture, input.touch, input.keyboard, clipboard.* and device.health.
 
 Build: CI (.github/workflows/ios.yml) makes MuseGadget-unsigned.ipa; sign it

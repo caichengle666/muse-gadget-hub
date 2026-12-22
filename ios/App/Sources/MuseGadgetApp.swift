@@ -203,6 +203,41 @@ final class Online: ObservableObject {
     }
 }
 
+/// Pair this iPhone/iPad as a new Muse device over Bluetooth: it advertises
+/// "MG-ios"; on another phone, the Muse app adds it (Settings > Devices).
+struct BluetoothPairing: View {
+    @ObservedObject var online: Online
+    @StateObject private var peripheral = MuseBLEPeripheral()
+    @State private var token = ""
+
+    var body: some View {
+        Section("蓝牙配对（新设备）") {
+            SecureField("SDK 令牌（mgst_ 开头）", text: $token)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            if peripheral.isRunning {
+                Button("停止蓝牙配对", role: .destructive) { peripheral.stop() }
+            } else {
+                Button("开始蓝牙配对") {
+                    peripheral.onPaired = { record in MainActor.assumeIsolated { online.link.importRecord(record) } }
+                    peripheral.start(sdkToken: token)
+                }
+            }
+            Text(phaseText).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var phaseText: String {
+        switch peripheral.phase {
+        case .idle: return "在另一台手机的 Muse App 里：设置 › 设备 › 开发者模式打开社区设备，添加「MG-ios」。配对时保持这个页面打开。"
+        case .starting: return "正在打开蓝牙…"
+        case .advertising: return "正在广播 MG-ios，去另一台手机的 Muse App 添加它"
+        case .connected: return "Muse App 已连上，按提示确认"
+        case .paired(let node): return "配对成功（\(node)），已保存。打开上面的「上线」"
+        case .failed(let why): return "失败：\(why)"
+        }
+    }
+}
+
 struct MuseSection: View {
     @ObservedObject var online: Online
     @ObservedObject var link: MuseLink
@@ -242,6 +277,7 @@ struct ContentView: View {
         NavigationStack {
             List {
                 MuseSection(online: online, link: online.link)
+                BluetoothPairing(online: online)
                 Section("1 本机配对（开发者服务，只需一次）") {
                     Button("配对") { lab.pair() }.disabled(lab.busy)
                     if lab.needPin {

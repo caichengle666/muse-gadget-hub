@@ -13,6 +13,7 @@ Apple's and is not bundled.
 App/Sources/Muse/MuseNoise.swift and MusePairing.swift are copied from MuseDive
 for iPhone (https://github.com/notef-neighbor/musedive-iphone), Copyright 2026
 notef, licensed under the Apache License, Version 2.0 (LICENSE-MuseDive.txt);
+App/Sources/Muse/MuseBLEPeripheral.swift is copied from it too (user agent renamed);
 App/Sources/Muse/MuseLink.swift is adapted from its MuseBridge.swift. Those
 files include software translated from the Muse Gadget SDK
 (https://github.com/facebookincubator/muse-gadget-sdk), Copyright (c) Meta
