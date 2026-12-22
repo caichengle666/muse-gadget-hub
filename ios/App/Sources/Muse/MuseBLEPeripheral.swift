@@ -210,7 +210,7 @@ final class MuseBLEPeripheral: NSObject, ObservableObject {
         sendStatus("wifi_connecting")
         sendStatus("wifi_connected")
 
-        let root = MuseServerHosts.apiRoot(record.api_url_v2)
+        let root = MuseServerHosts.apiConnectRoot(MuseServerHosts.apiRoot(record.api_url_v2))
         guard let url = URL(string: root + "/fetch_vms") else {
             sendStatus("error_invalid_host")
             return

@@ -286,6 +286,8 @@ final class Online: ObservableObject {
     let link = MuseLink()
     @Published var on = false
     @Published var importNote = ""
+    @Published var relayText = UserDefaults.standard.string(forKey: MuseServerHosts.relayKey) ?? ""
+    @Published var relayNote = ""
 
     init() {
         link.onInvoke = { [weak self] command, params in
@@ -308,6 +310,21 @@ final class Online: ObservableObject {
         on = value && link.paired
         UserDefaults.standard.set(on, forKey: "muse_online")
         if on { start() } else { link.disconnect(); KeepAlive.shared.stop() }
+    }
+
+    /// Save the relay (中转) and reconnect so it takes effect now.
+    func saveRelay() {
+        do {
+            let value = try MuseServerHosts.normalizeRelay(relayText)
+            UserDefaults.standard.set(value, forKey: MuseServerHosts.relayKey)
+            relayText = value
+            relayNote = value.isEmpty ? "已清空：直连官方服务器" : "已保存：API 和 Noise 经 \(value) 转发（端到端加密不变）"
+            if on { link.disconnect(); start() }
+        } catch let e as MuseServerHosts.RelayError {
+            relayNote = e.message
+        } catch {
+            relayNote = "\(error)"
+        }
     }
 
     func importText(_ text: String) {
@@ -387,6 +404,18 @@ struct MuseSection: View {
             }
             if !online.importNote.isEmpty {
                 Text(online.importNote).font(.footnote).foregroundStyle(.secondary)
+            }
+            DisclosureGroup("中转（可选，自备）") {
+                TextField("中转域名，如 muse.example.com", text: $online.relayText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                Text("只写域名（可带 :端口），留空直连官方。中转转发 API 和 Noise（Noise 端到端加密）；配对仍按官方地址校验。部署方法和电脑版「编辑网络代理与中转」里的说明一样。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("保存中转") { online.saveRelay() }
+                if !online.relayNote.isEmpty {
+                    Text(online.relayNote).font(.footnote).foregroundStyle(.secondary)
+                }
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.json, .plainText, .data]) { result in

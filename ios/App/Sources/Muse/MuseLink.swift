@@ -195,7 +195,7 @@ final class MuseLink: ObservableObject {
     // MARK: Muse REST API
 
     func fetchVMs(for rec: MusePairingRecord) async -> ([MuseVM], Int?) {
-        let root = MuseServerHosts.apiRoot(rec.api_url_v2)
+        let root = MuseServerHosts.apiConnectRoot(MuseServerHosts.apiRoot(rec.api_url_v2))
         guard let url = URL(string: root + "/fetch_vms") else { return ([], nil) }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -224,7 +224,7 @@ final class MuseLink: ObservableObject {
     }
 
     private func refreshToken(for rec: MusePairingRecord) async -> (accessToken: String, refreshToken: String)? {
-        let root = MuseServerHosts.apiRoot(rec.api_url_v2)
+        let root = MuseServerHosts.apiConnectRoot(MuseServerHosts.apiRoot(rec.api_url_v2))
         guard let url = URL(string: root + "/device_token/refresh") else { return nil }
         let rawRefresh = rec.refresh_token.split(separator: ":").last.map(String.init) ?? rec.refresh_token
         var body: [String: Any] = ["device_id": rec.node_id]
@@ -315,7 +315,9 @@ final class LinkSession {
         defer { close() }
         var comps = URLComponents()
         comps.scheme = "wss"
-        comps.host = noiseHost
+        let target = MuseServerHosts.noiseConnect(noiseHost)
+        comps.host = target.host
+        comps.port = target.port
         comps.path = "/v1/noise"
         comps.queryItems = [URLQueryItem(name: "vm_id", value: vmId)]
         guard let url = comps.url else { return .closed("bad url") }

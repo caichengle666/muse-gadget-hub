@@ -93,6 +93,83 @@ enum MuseServerHosts {
         }
         return saved
     }
+
+    // MARK: the owner's relay (same as the PC/Android hub's 中转: relay.txt / MUSEGADGET_RELAY)
+    //   https://api.muse.ai/<path>          -> https://<relay>/api/<path>
+    //   https://hatch-api.meta.ai/<path>    -> https://<relay>/hatch-api/<path>
+    //   wss://hatch.metaaivm.com/v1/noise   -> wss://<relay>/v1/noise
+    // Pairing is still checked against the official hosts; Noise stays end to end.
+
+    static let relayKey = "relay"
+
+    /// The relay in use, `host` or `host:port`, or "" for the official servers.
+    static var relay: String {
+        (try? normalizeRelay(UserDefaults.standard.string(forKey: relayKey) ?? "")) ?? ""
+    }
+
+    struct RelayError: Error { let message: String }
+
+    /// `host` or `host:port` (lowercase); "" for none. Throws when unusable.
+    static func normalizeRelay(_ text: String) throws -> String {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.isEmpty { return "" }
+        let shown = String(value.prefix(80))
+        if !value.allSatisfy({ $0.isASCII }) || value.contains(where: { "/\\?#@[] \t\r\n%".contains($0) }) {
+            throw RelayError(message: "中转「\(shown)」只写域名（不要 https://、路径或用户名）")
+        }
+        var host = value
+        var port = ""
+        if let colon = value.firstIndex(of: ":") {
+            host = String(value[..<colon])
+            let p = String(value[value.index(after: colon)...])
+            guard p.count <= 5, let n = Int(p), (1...65535).contains(n), p.allSatisfy({ $0.isNumber }) else {
+                throw RelayError(message: "中转「\(shown)」端口要在 1-65535")
+            }
+            port = String(n)
+        }
+        if host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, host.count <= 253 else { throw RelayError(message: "中转「\(shown)」没有域名") }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        let numeric = labels.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isNumber } }
+        if numeric {
+            guard labels.count == 4, labels.allSatisfy({ (Int($0) ?? 999) <= 255 }) else {
+                throw RelayError(message: "中转「\(shown)」不是域名或 IPv4 地址")
+            }
+        } else {
+            let ok = labels.count >= 2 && labels.allSatisfy { l in
+                !l.isEmpty && l.count <= 63 && !l.hasPrefix("-") && !l.hasSuffix("-")
+                    && l.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+            }
+            guard ok, !(labels.last ?? "").allSatisfy({ $0.isNumber }) else {
+                throw RelayError(message: "中转「\(shown)」不是域名（字母、数字、- 和点）")
+            }
+        }
+        let official: Set<String> = ["api.muse.ai", "hatch-api.meta.ai", "hatch.metaaivm.com", "muse.ai", "meta.ai", "metaaivm.com"]
+        if official.contains(host) {
+            throw RelayError(message: "「\(shown)」是 Muse 官方服务器，不是中转；留空即可")
+        }
+        return port.isEmpty || port == "443" ? host : "\(host):\(port)"
+    }
+
+    /// Where API requests for `root` go: the relay's /api (or /hatch-api) when set.
+    static func apiConnectRoot(_ root: String) -> String {
+        let r = relay
+        guard !r.isEmpty else { return root }
+        let base = root.hasSuffix("/") ? String(root.dropLast()) : root
+        if base == "https://api.muse.ai" { return "https://\(r)/api" }
+        if base == "https://hatch-api.meta.ai" { return "https://\(r)/hatch-api" }
+        return root
+    }
+
+    /// (host, port) the Noise link dials for `host`: the relay when set.
+    static func noiseConnect(_ host: String) -> (host: String, port: Int?) {
+        let r = relay
+        guard !r.isEmpty, host == MuseBLEConstants.defaultNoiseHost else { return (host, nil) }
+        if let colon = r.firstIndex(of: ":") {
+            return (String(r[..<colon]), Int(r[r.index(after: colon)...]))
+        }
+        return (r, nil)
+    }
 }
 
 // MARK: - Pairing credentials & VM selection

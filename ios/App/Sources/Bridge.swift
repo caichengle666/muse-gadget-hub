@@ -39,5 +39,21 @@ enum Bridge {
     static func type(_ text: String) -> [String: Any] { call { mg_type(text) } }
     static func key(_ name: String) -> [String: Any] { call { mg_key(name) } }
 
+    static func apps(all: Bool) -> [String: Any] { call { mg_apps(all ? 1 : 0) } }
+    static func processes() -> [String: Any] { call { mg_processes() } }
+    static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { call { mg_app_launch(bundle, restart ? 1 : 0) } }
+    static func appKill(_ bundle: String) -> [String: Any] { call { mg_app_kill(bundle) } }
+    static func appState(_ bundle: String) -> [String: Any] { call { mg_app_state(bundle) } }
+    static func appUninstall(_ bundle: String) -> [String: Any] { call { mg_app_uninstall(bundle) } }
+    static func install(_ path: String) -> [String: Any] { call { mg_install(path) } }
+    static func locationSet(_ lat: Double, _ lon: Double) -> [String: Any] { call { mg_location_set(lat, lon) } }
+    static func locationClear() -> [String: Any] { call { mg_location_clear() } }
+    static func syslog(seconds: Int, filter: String, max: Int) -> [String: Any] {
+        call { mg_syslog(UInt32(seconds), filter, UInt32(max)) }
+    }
+    static func wdaStart(_ bundle: String, port: UInt16) -> [String: Any] { call { mg_wda_start(bundle, port) } }
+    static func wdaState() -> [String: Any] { call { mg_wda_state() } }
+    static func wdaStop() -> [String: Any] { call { mg_wda_stop() } }
+
     static func unit(_ v: Double) -> UInt16 { UInt16(max(0, min(1, v)) * 65535) }
 }

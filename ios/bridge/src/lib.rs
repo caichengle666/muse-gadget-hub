@@ -37,6 +37,8 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, Mutex};
 
+mod more;
+
 const HOST_NAME: &str = "MuseGadget";
 const DEVICE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
 const PAIRING_PORT: u16 = 49152;
