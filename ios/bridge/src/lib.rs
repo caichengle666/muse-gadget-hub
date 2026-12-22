@@ -27,7 +27,7 @@ use idevice::lockdown::LockdownClient;
 use idevice::mobile_image_mounter::ImageMounter;
 use idevice::remote_pairing::{
     connect_tls_psk_tunnel_native, PairableHost, PairableHostInfo, RemotePairingClient, RpPairingFile,
-    RpPairingSocket,
+    RpPairingSocket, RpPairingSocketProvider,
 };
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
@@ -63,6 +63,9 @@ static CONN: Lazy<Mutex<Option<Conn>>> = Lazy::new(|| Mutex::new(None));
 /// Pairing in progress: its state for mg_pair_state, and where a PIN goes.
 static PAIR_STATE: StdMutex<Value> = StdMutex::new(Value::Null);
 static PIN_TX: StdMutex<Option<oneshot::Sender<String>>> = StdMutex::new(None);
+/// What happened on the wire during on-device pairing, oldest first (mg_pair_state "steps").
+static STEPS: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+const HOST_IRK_FILE: &str = "host_alt_irk";
 /// The phone's `_remotepairing._tcp` port (dynamic; the app finds it over Bonjour).
 static RP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 const RP_PORT_FILE: &str = "rp_port";
@@ -228,14 +231,23 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
         },
         (None, None) => return out(err("cannot listen on a port")),
     };
-    let mut file = RpPairingFile::generate(&name);
-    let info = PairableHostInfo::generate(name.clone(), "Mac17,7");
+    let file = RpPairingFile::generate(&name);
+    let mut info = PairableHostInfo::generate(name.clone(), "Mac17,7");
+    // Keep the same mDNS identity key across attempts (the phone matches it to the authTag).
+    let irk_path = directory.join(HOST_IRK_FILE);
+    match std::fs::read(&irk_path) {
+        Ok(b) if b.len() == 16 => info.alt_irk.copy_from_slice(&b),
+        _ => {
+            let _ = std::fs::write(&irk_path, info.alt_irk);
+        }
+    }
     let identifier = file.identifier.clone();
     let txt: serde_json::Map<String, Value> = info
         .mdns_txt_records(&identifier)
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
+    STEPS.lock().unwrap().clear();
     set_pair_state(json!({"state": "waiting"}));
     RT.spawn(async move {
         let result = async {
@@ -245,26 +257,68 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
                     None => std::future::pending().await,
                 }
             }
-            let accepted = tokio::time::timeout(Duration::from_secs(600), async {
-                tokio::select! {
-                    r = one(&v6) => r,
-                    r = one(&v4) => r,
-                }
-            })
-            .await
-                .map_err(|_| "nobody connected within 10 minutes".to_string())?
-                .map_err(|e| format!("accept: {e}"))?;
-            set_pair_state(json!({"state": "connected"}));
-            let mut host = PairableHost::new(RpPairingSocket::new_device(accepted.0), info);
-            host.accept(&mut file, |pin| async move {
-                set_pair_state(json!({"state": "show_pin", "pin": pin}));
-            })
-            .await
-            .map_err(|e| format!("pairing failed: {e:?}"))?;
-            file.write_to_file(directory.join(PAIRING_FILE))
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+            let mut last_error = String::from("nobody connected within 10 minutes");
+            // The phone may connect more than once (a probe, a retry after a wrong code):
+            // keep accepting until one connection pairs, or 10 minutes pass.
+            loop {
+                let accepted = match tokio::time::timeout_at(deadline, async {
+                    tokio::select! {
+                        r = one(&v6) => r,
+                        r = one(&v4) => r,
+                    }
+                })
                 .await
-                .map_err(|e| format!("cannot save the pairing: {e:?}"))?;
-            Ok::<(), String>(())
+                {
+                    Err(_) => return Err(last_error),
+                    Ok(Err(e)) => {
+                        step(format!("accept: {e}"));
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    Ok(Ok(a)) => a,
+                };
+                step(format!("connection from {}", accepted.1));
+                set_pair_state(json!({"state": "connected"}));
+                let mut file = file.clone();
+                let mut stream = accepted.0;
+                let mut host = PairableHost::new(LogSock(RpPairingSocket::new_device(&mut stream)), info.clone());
+                let paired = host
+                    .accept(&mut file, |pin| async move {
+                        step("code shown".to_string());
+                        set_pair_state(json!({"state": "show_pin", "pin": pin}));
+                    })
+                    .await;
+                drop(host);
+                match paired {
+                    Ok(peer) => {
+                        step(format!("paired with {} ({})", peer.name, peer.model));
+                        file.write_to_file(directory.join(PAIRING_FILE))
+                            .await
+                            .map_err(|e| format!("cannot save the pairing: {e:?}"))?;
+                        // Do not hang up right after M6: a close with unread data resets the
+                        // connection and the phone may lose M6. Read until the phone closes.
+                        let _ = tokio::time::timeout(Duration::from_secs(20), async {
+                            use tokio::io::AsyncReadExt;
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => step(format!("← {n} more bytes after M6")),
+                                }
+                            }
+                        })
+                        .await;
+                        step("connection closed".to_string());
+                        return Ok::<(), String>(());
+                    }
+                    Err(e) => {
+                        last_error = format!("pairing failed: {e:?}");
+                        step(last_error.clone());
+                        set_pair_state(json!({"state": "waiting", "error": last_error}));
+                    }
+                }
+            }
         }
         .await;
         set_pair_state(match result {
@@ -294,6 +348,7 @@ pub extern "C" fn mg_pair_state() -> *mut c_char {
     if v.is_null() {
         v = json!({"state": "idle"});
     }
+    v["steps"] = json!(*STEPS.lock().unwrap());
     v["ok"] = Value::Bool(true);
     out(v)
 }
@@ -673,5 +728,120 @@ pub extern "C" fn mg_key(name: *const c_char) -> *mut c_char {
     match k {
         Some((usage, cmd)) => guarded(keys(Keys::Key(usage, cmd))),
         None => out(err(format!("unknown key {name}"))),
+    }
+}
+
+// ---- pairing wire log -------------------------------------------------------
+
+fn step(s: String) {
+    let mut steps = STEPS.lock().unwrap();
+    if steps.len() < 100 {
+        steps.push(s);
+    }
+}
+
+/// Wraps the pairing socket and writes a short line per message into STEPS,
+/// so the app log shows how far the phone got.
+#[derive(Debug)]
+struct LogSock<S>(S);
+
+fn tlv_summary(bytes: &[u8]) -> String {
+    let (mut state, mut error, mut i) = (None, None, 0);
+    while i + 2 <= bytes.len() {
+        let (t, n) = (bytes[i], bytes[i + 1] as usize);
+        let d = bytes.get(i + 2..i + 2 + n).unwrap_or(&[]);
+        match t {
+            6 => state = d.first().copied(),
+            7 => error = d.first().copied(),
+            _ => {}
+        }
+        i += 2 + n;
+    }
+    let mut s = match state {
+        Some(n) => format!("M{n}"),
+        None => "pairing data".to_string(),
+    };
+    if let Some(e) = error {
+        s += &format!(" error {e}");
+    }
+    s
+}
+
+fn describe<S: RpPairingSocketProvider>(v: &plist::Value) -> String {
+    let d = |v: &plist::Value, k: &str| v.as_dictionary().and_then(|x| x.get(k)).cloned();
+    let path = |keys: &[&str]| keys.iter().try_fold(v.clone(), |acc, k| d(&acc, k));
+    if let Some(h) = path(&["request", "_0", "handshake", "_0"]) {
+        let verify = path(&["request", "_0", "handshake", "_0", "hostOptions", "attemptPairVerify"])
+            .and_then(|x| x.as_boolean())
+            .unwrap_or(false);
+        let _ = h;
+        return format!("handshake{}", if verify { " (pair-verify)" } else { "" });
+    }
+    if path(&["response", "_1", "handshake"]).is_some() {
+        return "handshake reply".to_string();
+    }
+    if let Some(data) = path(&["event", "_0", "pairingData", "_0", "data"]) {
+        return match S::deserialize_bytes(data) {
+            Some(b) => tlv_summary(&b),
+            None => "pairing data (unreadable)".to_string(),
+        };
+    }
+    let keys = |x: &plist::Value| {
+        x.as_dictionary()
+            .map(|m| m.keys().cloned().collect::<Vec<_>>().join(","))
+            .unwrap_or_default()
+    };
+    let mut s = keys(v);
+    for k in ["event", "request", "response", "message"] {
+        if let Some(inner) = d(v, k) {
+            s += &format!(" {k}:{}", keys(&inner));
+            if let Some(z) = d(&inner, "_0") {
+                s += &format!(" _0:{}", keys(&z));
+            }
+        }
+    }
+    s
+}
+
+impl<S: RpPairingSocketProvider + Send> RpPairingSocketProvider for LogSock<S> {
+    fn send_plain(
+        &mut self,
+        value: impl serde::Serialize,
+        seq: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), idevice::IdeviceError>> + Send + '_>> {
+        if let Ok(v) = plist::to_value(&value) {
+            step(format!("→ {}", describe::<S>(&v)));
+        }
+        self.0.send_plain(value, seq)
+    }
+
+    fn send_encrypted(
+        &mut self,
+        ciphertext: Vec<u8>,
+        seq: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), idevice::IdeviceError>> + Send + '_>> {
+        step("→ encrypted".to_string());
+        self.0.send_encrypted(ciphertext, seq)
+    }
+
+    fn recv_plain<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<plist::Value, idevice::IdeviceError>> + Send + 'a>> {
+        Box::pin(async move {
+            let r = self.0.recv_plain().await;
+            match &r {
+                Ok(v) => step(format!("← {}", describe::<S>(v))),
+                Err(e) => step(format!("← closed / error: {e:?}")),
+            }
+            r
+        })
+    }
+
+    fn serialize_bytes(b: &[u8]) -> plist::Value {
+        S::serialize_bytes(b)
+    }
+
+    fn deserialize_bytes(v: plist::Value) -> Option<Vec<u8>> {
+        S::deserialize_bytes(v)
     }
 }

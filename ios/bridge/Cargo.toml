@@ -15,6 +15,7 @@ idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a8
     "mobile_image_mounter", "tss", "xpc",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+serde = "1"
 serde_json = "1"
 plist = "1"
 uuid = { version = "1", features = ["v4"] }

@@ -103,13 +103,21 @@ final class Lab: ObservableObject {
         say("配对：去「设置 › 隐私与安全性 › 开发者模式」，往下拉点「与 Muse Gadget 配对」，再回来看配对码")
         Task {
             var last = ""
+            var seen = 0
             while true {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 let s = await Task.detached { Bridge.pairState() }.value
+                let steps = s["steps"] as? [String] ?? []
+                if steps.count > seen {
+                    for line in steps[seen...] { say("配对过程：\(line)") }
+                    seen = steps.count
+                }
                 let state = s["state"] as? String ?? ""
                 if state == last { continue }
                 last = state
                 switch state {
+                case "waiting":
+                    if let e = s["error"] as? String { say("配对这次没成：\(e)。还在等，可以在设置里再点一次配对") }
                 case "connected": say("配对：iPhone 已连上，等待配对码…")
                 case "show_pin":
                     showPin = s["pin"] as? String ?? ""
