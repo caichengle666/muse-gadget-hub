@@ -1,0 +1,19 @@
+// C interface of ios/bridge (Rust). Every call blocks and returns a JSON string
+// that must be released with mg_free. Call from a background queue.
+#pragma once
+#include <stdint.h>
+
+void mg_free(char *p);
+char *mg_init(const char *directory);
+char *mg_pair_begin(void);
+char *mg_pair_pin(const char *pin);
+char *mg_pair_state(void);
+char *mg_connect(void);
+char *mg_disconnect(void);
+char *mg_mount_ddi(const char *image, const char *trust_cache, const char *manifest);
+char *mg_screenshot(const char *path);
+char *mg_tap(uint16_t x, uint16_t y);
+char *mg_drag(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, uint32_t ms);
+char *mg_button(const char *name);
+char *mg_type(const char *text);
+char *mg_key(const char *name);

@@ -1,0 +1,73 @@
+name: iOS
+
+# Unsigned IPA of the iOS gadget (ios/). Sign it yourself (Sideloadly, AltStore,
+# SideStore...). A push to feat/ios that touches ios/ builds it as an artifact;
+# a tag ios-vX.Y.Z publishes it as a prerelease asset MuseGadget-unsigned.ipa.
+
+on:
+  push:
+    branches: ["feat/ios"]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+    tags: ["ios-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust for iOS
+        run: |
+          rustup target add aarch64-apple-ios
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ios/bridge/target
+          key: ios-bridge-${{ hashFiles('ios/bridge/Cargo.toml', 'ios/bridge/src/**') }}
+          restore-keys: ios-bridge-
+      - name: Build the bridge (static library)
+        working-directory: ios/bridge
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        run: cargo build --release --target aarch64-apple-ios
+      - name: Generate the Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build the app (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild -version
+          xcodebuild -project MuseGadget.xcodeproj -scheme MuseGadget -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/DD \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tail -n 40
+          mkdir -p build/Payload
+          ditto build/DD/Build/Products/Release-iphoneos/MuseGadget.app build/Payload/MuseGadget.app
+          cp NOTICE build/Payload/MuseGadget.app/
+          (cd build && zip -qry MuseGadget-unsigned.ipa Payload && shasum -a 256 MuseGadget-unsigned.ipa)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MuseGadget-unsigned
+          path: ios/build/MuseGadget-unsigned.ipa
+          retention-days: 14
+      - name: Publish (tag only)
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" ios/build/MuseGadget-unsigned.ipa --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" ios/build/MuseGadget-unsigned.ipa --prerelease --title "iOS $TAG" \
+              --notes "未签名 IPA：用 Sideloadly 等工具签名后安装。需要 iOS 17.4+（建议 27），开发者模式，回环 VPN（LocalDevVPN / 小火箭包含路由 10.7.0.1/32 / Loon 插件）。" \
+              --repo "$GITHUB_REPOSITORY"
+          fi

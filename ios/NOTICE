@@ -1,0 +1,11 @@
+Muse Gadget for iOS
+Part of muse-gadget-hub.
+
+This app links idevice (https://github.com/jkcoxson/idevice),
+Copyright (c) Jackson Coxson, licensed under the MIT License.
+Parts of ios/bridge (the displayservice media-stream setup and the HID key
+table) follow idevice's command-line tools, also MIT.
+
+It downloads Apple's Developer Disk Image from
+https://github.com/doronz88/DeveloperDiskImage at run time; the image itself is
+Apple's and is not bundled.

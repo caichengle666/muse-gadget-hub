@@ -1,0 +1,572 @@
+//! musebridge: the iPhone controlling itself through its own developer services.
+//!
+//! With a loopback VPN (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32",
+//! Loon IP Rewrite reflect...) connections from this app to 10.7.0.1 reach the
+//! phone's RemotePairing service. From there:
+//!   pair once (the phone shows a code under Settings > Developer Mode)
+//!   -> TLS-PSK CoreDevice tunnel -> userspace TCP -> RSD
+//!   -> DVT screenshot, displayservice media stream + HID touch/keys.
+//!
+//! Every call is blocking and returns a JSON string the caller frees with
+//! `mg_free`: {"ok":true,...} or {"ok":false,"error":"..."}. Call from a
+//! background queue. Built on idevice (MIT, Jackson Coxson); the media-stream
+//! helper and the key table follow idevice's tools (MIT).
+
+use std::ffi::{c_char, CStr, CString};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Mutex as StdMutex;
+use std::time::Duration;
+
+use idevice::core_device::hid::{ButtonState, IndigoHidClient, UniversalHidServiceClient};
+use idevice::core_device::{
+    build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
+    build_start_video_parameters, CallInfoBlob, DisplayServiceClient,
+};
+use idevice::lockdown::LockdownClient;
+use idevice::mobile_image_mounter::ImageMounter;
+use idevice::remote_pairing::{
+    connect_tls_psk_tunnel_native, RemotePairingClient, RpPairingFile, RpPairingSocket,
+};
+use idevice::rsd::RsdHandshake;
+use idevice::tcp::handle::AdapterHandle;
+use idevice::{ReadWrite, RsdService};
+use once_cell::sync::Lazy;
+use serde_json::{json, Value};
+use tokio::runtime::Runtime;
+use tokio::sync::{oneshot, Mutex};
+
+const HOST_NAME: &str = "MuseGadget";
+const DEVICE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
+const PAIRING_PORT: u16 = 49152;
+const PAIRING_FILE: &str = "rp_pairing.plist";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// What we (the controller) support for screen sharing (Device Hub sends 140).
+const CLIENT_SUPPORTED_FEATURES: u64 = 140;
+
+static RT: Lazy<Runtime> = Lazy::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+});
+
+struct Conn {
+    adapter: AdapterHandle,
+    handshake: RsdHandshake,
+}
+
+static DIR: StdMutex<Option<PathBuf>> = StdMutex::new(None);
+static CONN: Lazy<Mutex<Option<Conn>>> = Lazy::new(|| Mutex::new(None));
+/// Pairing in progress: its state for mg_pair_state, and where a PIN goes.
+static PAIR_STATE: StdMutex<Value> = StdMutex::new(Value::Null);
+static PIN_TX: StdMutex<Option<oneshot::Sender<String>>> = StdMutex::new(None);
+
+fn out(v: Value) -> *mut c_char {
+    CString::new(v.to_string()).unwrap_or_default().into_raw()
+}
+
+fn err(e: impl std::fmt::Display) -> Value {
+    json!({"ok": false, "error": e.to_string()})
+}
+
+fn arg(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+/// Run `f` on the runtime, turning a panic into an error instead of a crash.
+fn guarded<F>(f: F) -> *mut c_char
+where
+    F: std::future::Future<Output = Result<Value, String>>,
+{
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| RT.block_on(f)));
+    out(match r {
+        Ok(Ok(mut v)) => {
+            if let Some(m) = v.as_object_mut() {
+                m.entry("ok").or_insert(Value::Bool(true));
+            }
+            v
+        }
+        Ok(Err(e)) => err(e),
+        Err(_) => err("internal error (panic)"),
+    })
+}
+
+fn dir() -> Result<PathBuf, String> {
+    DIR.lock().unwrap().clone().ok_or_else(|| "mg_init was not called".to_string())
+}
+
+async fn tcp(port: u16) -> Result<tokio::net::TcpStream, String> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(SocketAddr::new(DEVICE, port))).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(format!(
+            "cannot reach 10.7.0.1:{port} ({e}); is the loopback VPN (LocalDevVPN / Shadowrocket / Loon) on?"
+        )),
+        Err(_) => Err(format!("10.7.0.1:{port} timed out; is the loopback VPN on and Wi-Fi connected?")),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mg_free(p: *mut c_char) {
+    if !p.is_null() {
+        unsafe { drop(CString::from_raw(p)) };
+    }
+}
+
+/// Where the pairing file lives (the app's Application Support folder).
+#[no_mangle]
+pub extern "C" fn mg_init(directory: *const c_char) -> *mut c_char {
+    let d = PathBuf::from(arg(directory));
+    let _ = std::fs::create_dir_all(&d);
+    let paired = d.join(PAIRING_FILE).exists();
+    *DIR.lock().unwrap() = Some(d);
+    out(json!({"ok": true, "paired": paired}))
+}
+
+// ---- pairing ---------------------------------------------------------------
+
+fn set_pair_state(v: Value) {
+    *PAIR_STATE.lock().unwrap() = v;
+}
+
+/// Start pairing in the background; poll mg_pair_state. When it says
+/// "need_pin", the phone shows a code (Settings > Privacy & Security >
+/// Developer Mode): pass it to mg_pair_pin.
+#[no_mangle]
+pub extern "C" fn mg_pair_begin() -> *mut c_char {
+    let directory = match dir() {
+        Ok(d) => d,
+        Err(e) => return out(err(e)),
+    };
+    set_pair_state(json!({"state": "connecting"}));
+    RT.spawn(async move {
+        let result = async {
+            let stream = tcp(PAIRING_PORT).await?;
+            let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
+            let mut file = RpPairingFile::generate(HOST_NAME);
+            rpc.connect(&mut file, || async {
+                let (tx, rx) = oneshot::channel();
+                *PIN_TX.lock().unwrap() = Some(tx);
+                set_pair_state(json!({"state": "need_pin"}));
+                rx.await.unwrap_or_default()
+            })
+            .await
+            .map_err(|e| format!("pairing failed: {e:?}"))?;
+            file.write_to_file(directory.join(PAIRING_FILE))
+                .await
+                .map_err(|e| format!("cannot save the pairing: {e:?}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+        set_pair_state(match result {
+            Ok(()) => json!({"state": "paired"}),
+            Err(e) => json!({"state": "failed", "error": e}),
+        });
+    });
+    out(json!({"ok": true, "state": "connecting"}))
+}
+
+#[no_mangle]
+pub extern "C" fn mg_pair_pin(pin: *const c_char) -> *mut c_char {
+    let pin = arg(pin).trim().to_string();
+    match PIN_TX.lock().unwrap().take() {
+        Some(tx) => {
+            let _ = tx.send(pin);
+            set_pair_state(json!({"state": "verifying"}));
+            out(json!({"ok": true}))
+        }
+        None => out(err("no pairing is waiting for a code")),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mg_pair_state() -> *mut c_char {
+    let mut v = PAIR_STATE.lock().unwrap().clone();
+    if v.is_null() {
+        v = json!({"state": "idle"});
+    }
+    v["ok"] = Value::Bool(true);
+    out(v)
+}
+
+// ---- tunnel ----------------------------------------------------------------
+
+async fn open_tunnel() -> Result<Conn, String> {
+    let path = dir()?.join(PAIRING_FILE);
+    let mut file = RpPairingFile::read_from_file(&path)
+        .await
+        .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
+    let stream = tcp(PAIRING_PORT).await?;
+    let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
+    rpc.connect(&mut file, || async { String::new() })
+        .await
+        .map_err(|e| format!("pair-verify failed (pair again?): {e:?}"))?;
+    let port = rpc
+        .create_tcp_listener()
+        .await
+        .map_err(|e| format!("tunnel listener: {e:?}"))?;
+    let raw = tcp(port).await?;
+    let tunnel = connect_tls_psk_tunnel_native(raw, rpc.encryption_key())
+        .await
+        .map_err(|e| format!("TLS-PSK tunnel: {e:?}"))?;
+    let client_ip: IpAddr = tunnel.info.client_address.parse().map_err(|e| format!("client ip: {e}"))?;
+    let server_ip: IpAddr = tunnel.info.server_address.parse().map_err(|e| format!("server ip: {e}"))?;
+    let rsd_port = tunnel.info.server_rsd_port;
+    let adapter = idevice::tcp::adapter::Adapter::new(Box::new(tunnel.into_inner()), client_ip, server_ip);
+    let mut adapter = adapter.to_async_handle();
+    let rsd = adapter.connect(rsd_port).await.map_err(|e| format!("RSD connect: {e:?}"))?;
+    let handshake = RsdHandshake::new(rsd).await.map_err(|e| format!("RSD handshake: {e:?}"))?;
+    Ok(Conn { adapter, handshake })
+}
+
+/// The open tunnel, opening it when there is none.
+async fn conn() -> Result<tokio::sync::MutexGuard<'static, Option<Conn>>, String> {
+    let mut guard = CONN.lock().await;
+    if guard.is_none() {
+        *guard = Some(open_tunnel().await?);
+    }
+    Ok(guard)
+}
+
+async fn drop_conn() {
+    *CONN.lock().await = None;
+}
+
+/// Open (or reopen) the tunnel; the developer services the phone offers now.
+/// Without the Developer Disk Image there is no DVT, displayservice or HID.
+#[no_mangle]
+pub extern "C" fn mg_connect() -> *mut c_char {
+    guarded(async {
+        drop_conn().await;
+        let guard = conn().await?;
+        let c = guard.as_ref().unwrap();
+        let mut names: Vec<String> = c.handshake.services.keys().cloned().collect();
+        names.sort();
+        let has = |part: &str| names.iter().any(|n| n.contains(part));
+        Ok(json!({
+            "services": names.len(),
+            "screenshot": has("instruments"),
+            "display": has("displayservice"),
+            "hid": has("hid"),
+            "ddi_mounted": has("instruments") || has("dtuhid"),
+            "names": names,
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mg_disconnect() -> *mut c_char {
+    guarded(async {
+        drop_conn().await;
+        Ok(json!({}))
+    })
+}
+
+// ---- Developer Disk Image --------------------------------------------------
+
+/// Mount the personalized Developer Disk Image (Image.dmg, its trust cache and
+/// BuildManifest.plist from Xcode's iOS DDI). Needs internet for Apple's TSS.
+#[no_mangle]
+pub extern "C" fn mg_mount_ddi(image: *const c_char, trust_cache: *const c_char, manifest: *const c_char) -> *mut c_char {
+    let (image, trust_cache, manifest) = (arg(image), arg(trust_cache), arg(manifest));
+    guarded(async move {
+        let image = tokio::fs::read(&image).await.map_err(|e| format!("Image.dmg: {e}"))?;
+        let trust_cache = tokio::fs::read(&trust_cache).await.map_err(|e| format!("trust cache: {e}"))?;
+        let manifest = tokio::fs::read(&manifest).await.map_err(|e| format!("BuildManifest: {e}"))?;
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let mut lockdown = LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("lockdown: {e:?}"))?;
+        let chip = lockdown
+            .get_value(Some("UniqueChipID"), None)
+            .await
+            .map_err(|e| format!("UniqueChipID: {e:?}"))?
+            .as_unsigned_integer()
+            .ok_or("UniqueChipID is not a number")?;
+        let mut mounter = ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("image mounter: {e:?}"))?;
+        if let Ok(sig) = mounter.lookup_image("Personalized").await {
+            if !sig.is_empty() {
+                return Ok(json!({"already": true}));
+            }
+        }
+        let (adapter, handshake) = (&mut c.adapter, &mut c.handshake);
+        mounter
+            .mount_personalized_rsd(adapter, handshake, image, trust_cache, &manifest, None, chip)
+            .await
+            .map_err(|e| format!("mount failed: {e:?}"))?;
+        Ok(json!({"mounted": true}))
+    })
+}
+
+// ---- screenshot -------------------------------------------------------------
+
+/// A PNG of the screen, written to `path`; its size in bytes.
+#[no_mangle]
+pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
+    let path = arg(path);
+    guarded(async move {
+        let png = {
+            let mut guard = conn().await?;
+            let c = guard.as_mut().unwrap();
+            let mut server = idevice::dvt::remote_server::RemoteServerClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                .await
+                .map_err(|e| format!("DVT (is the Developer Disk Image mounted?): {e:?}"))?;
+            server.read_message(0).await.map_err(|e| format!("DVT: {e:?}"))?;
+            let mut shot = idevice::dvt::screenshot::ScreenshotClient::new(&mut server)
+                .await
+                .map_err(|e| format!("screenshot channel: {e:?}"))?;
+            shot.take_screenshot().await.map_err(|e| format!("screenshot: {e:?}"))?
+        };
+        tokio::fs::write(&path, &png).await.map_err(|e| format!("write: {e}"))?;
+        Ok(json!({"bytes": png.len()}))
+    })
+}
+
+// ---- touch and keys ---------------------------------------------------------
+
+struct Stream {
+    client: DisplayServiceClient<Box<dyn ReadWrite>>,
+    _audio: idevice::tcp::handle::UdpSocketHandle,
+    _video: idevice::tcp::handle::UdpSocketHandle,
+}
+
+/// HID events only land while a displayservice media stream is up (dtuhidd's
+/// auth gate). Start one (audio then video, one session); its RTP is ignored.
+async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
+    let adapter = &mut c.adapter;
+    let mut client = DisplayServiceClient::connect_rsd(adapter, &mut c.handshake)
+        .await
+        .map_err(|e| format!("displayservice (Developer Disk Image mounted?): {e:?}"))?;
+    let audio = adapter.bind_udp(0).await.map_err(|e| format!("udp: {e:?}"))?;
+    let video = adapter.bind_udp(0).await.map_err(|e| format!("udp: {e:?}"))?;
+    let receiver_ip = adapter.host_ip().to_string();
+    let sender_ip = adapter.peer_ip().to_string();
+    let info = CallInfoBlob {
+        call_id: 0,
+        client_version: 1,
+        device_type: "Mac17,7".into(),
+        framework_version: "2205.3.1".into(),
+        os_version: "25F71".into(),
+        device_name: None,
+        audio_device_uid: None,
+    };
+    let session = uuid::Uuid::new_v4();
+    let audio_call = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let offer = build_screen_audio_offer(&audio_call, &info).map_err(|e| format!("audio offer: {e:?}"))?;
+    let params = build_start_audio_parameters(&receiver_ip, audio.local_port(), &sender_ip, 50000, offer,
+                                              CLIENT_SUPPORTED_FEATURES, session);
+    client.start_media_stream(params).await.map_err(|e| format!("audio stream: {e:?}"))?;
+    let video_call = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
+    let offer = build_screen_video_offer(&video_call, &info, ssrc).map_err(|e| format!("video offer: {e:?}"))?;
+    let params = build_start_video_parameters(&receiver_ip, video.local_port(), &sender_ip, 50001, offer,
+                                              CLIENT_SUPPORTED_FEATURES, 1, session);
+    client.start_media_stream(params).await.map_err(|e| format!("video stream: {e:?}"))?;
+    // backboardd re-matches the HID surfaces against the authenticated stream.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    Ok(Stream { client, _audio: audio, _video: video })
+}
+
+enum Gesture {
+    Tap(u16, u16),
+    Drag(u16, u16, u16, u16, u32),
+}
+
+async fn touch(g: Gesture) -> Result<Value, String> {
+    let mut guard = conn().await?;
+    let c = guard.as_mut().unwrap();
+    let mut stream = start_stream(c).await?;
+    let result = async {
+        let mut hid = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("hid service: {e:?}"))?;
+        match g {
+            Gesture::Tap(x, y) => hid.tap(x, y).await,
+            Gesture::Drag(x1, y1, x2, y2, ms) => {
+                let steps = (ms / 20).clamp(5, 100);
+                hid.drag(x1, y1, x2, y2, steps, 20).await
+            }
+        }
+        .map_err(|e| format!("touch: {e:?}"))
+    }
+    .await;
+    let _ = stream.client.stop_media_stream().await;
+    result.map(|_| json!({}))
+}
+
+/// Tap at (x, y) in 0-65535 screen units (0 top/left, 65535 bottom/right).
+#[no_mangle]
+pub extern "C" fn mg_tap(x: u16, y: u16) -> *mut c_char {
+    guarded(touch(Gesture::Tap(x, y)))
+}
+
+/// Drag from (x1, y1) to (x2, y2) over about `ms` milliseconds.
+#[no_mangle]
+pub extern "C" fn mg_drag(x1: u16, y1: u16, x2: u16, y2: u16, ms: u32) -> *mut c_char {
+    guarded(touch(Gesture::Drag(x1, y1, x2, y2, ms)))
+}
+
+const BUTTONS: &[(&str, u64, u64, u64)] = &[
+    ("home", 0x0C, 0x40, 80),
+    ("power", 0x0C, 0x30, 200),
+    ("lock", 0x0C, 0x30, 200),
+    ("volume-up", 0x0C, 0xE9, 80),
+    ("volume-down", 0x0C, 0xEA, 80),
+    ("mute", 0x0C, 0xE2, 80),
+    ("siri", 0x0C, 0xCF, 1200),
+];
+const KEY_LEFT_SHIFT: u64 = 0xE1;
+const KEY_LEFT_GUI: u64 = 0xE3;
+
+fn ascii_to_usage(c: char) -> Option<(u64, bool)> {
+    Some(match c {
+        'a'..='z' => (0x04 + (c as u64 - 'a' as u64), false),
+        'A'..='Z' => (0x04 + (c as u64 - 'A' as u64), true),
+        '1'..='9' => (0x1E + (c as u64 - '1' as u64), false),
+        '0' => (0x27, false),
+        '\n' => (0x28, false),
+        '\t' => (0x2B, false),
+        ' ' => (0x2C, false),
+        '!' => (0x1E, true),
+        '@' => (0x1F, true),
+        '#' => (0x20, true),
+        '$' => (0x21, true),
+        '%' => (0x22, true),
+        '^' => (0x23, true),
+        '&' => (0x24, true),
+        '*' => (0x25, true),
+        '(' => (0x26, true),
+        ')' => (0x27, true),
+        '-' => (0x2D, false),
+        '_' => (0x2D, true),
+        '=' => (0x2E, false),
+        '+' => (0x2E, true),
+        '[' => (0x2F, false),
+        '{' => (0x2F, true),
+        ']' => (0x30, false),
+        '}' => (0x30, true),
+        '\\' => (0x31, false),
+        '|' => (0x31, true),
+        ';' => (0x33, false),
+        ':' => (0x33, true),
+        '\'' => (0x34, false),
+        '"' => (0x34, true),
+        '`' => (0x35, false),
+        '~' => (0x35, true),
+        ',' => (0x36, false),
+        '<' => (0x36, true),
+        '.' => (0x37, false),
+        '>' => (0x37, true),
+        '/' => (0x38, false),
+        '?' => (0x38, true),
+        _ => return None,
+    })
+}
+
+fn named_key(name: &str) -> Option<u64> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "return" | "enter" => 0x28,
+        "esc" | "escape" => 0x29,
+        "backspace" => 0x2A,
+        "delete" => 0x4C,
+        "tab" => 0x2B,
+        "space" => 0x2C,
+        "right" => 0x4F,
+        "left" => 0x50,
+        "down" => 0x51,
+        "up" => 0x52,
+        _ => return None,
+    })
+}
+
+enum Keys {
+    Button(u64, u64, u64),
+    Text(String),
+    Key(u64, bool),     // usage, with Cmd (paste: cmd+v)
+}
+
+async fn press(k: &mut IndigoHidClient<Box<dyn ReadWrite>>, usage: u64, modifier: Option<u64>) -> Result<(), String> {
+    let e = |e: idevice::IdeviceError| format!("key: {e:?}");
+    if let Some(m) = modifier {
+        k.send_keyboard(m, ButtonState::Down).await.map_err(e)?;
+    }
+    k.send_keyboard(usage, ButtonState::Down).await.map_err(e)?;
+    k.send_keyboard(usage, ButtonState::Up).await.map_err(e)?;
+    if let Some(m) = modifier {
+        k.send_keyboard(m, ButtonState::Up).await.map_err(e)?;
+    }
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    Ok(())
+}
+
+async fn keys(what: Keys) -> Result<Value, String> {
+    let mut guard = conn().await?;
+    let c = guard.as_mut().unwrap();
+    let mut stream = start_stream(c).await?;
+    let result = async {
+        let mut k = IndigoHidClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("hid.indigo: {e:?}"))?;
+        let mut skipped = 0usize;
+        match what {
+            Keys::Button(page, code, hold) => {
+                k.send_button(page, code, ButtonState::Down).await.map_err(|e| format!("button: {e:?}"))?;
+                tokio::time::sleep(Duration::from_millis(hold)).await;
+                k.send_button(page, code, ButtonState::Up).await.map_err(|e| format!("button: {e:?}"))?;
+            }
+            Keys::Text(text) => {
+                for ch in text.chars() {
+                    match ascii_to_usage(ch) {
+                        Some((usage, shift)) => press(&mut k, usage, shift.then_some(KEY_LEFT_SHIFT)).await?,
+                        None => skipped += 1,
+                    }
+                }
+            }
+            Keys::Key(usage, cmd) => press(&mut k, usage, cmd.then_some(KEY_LEFT_GUI)).await?,
+        }
+        Ok::<Value, String>(json!({"skipped": skipped}))
+    }
+    .await;
+    let _ = stream.client.stop_media_stream().await;
+    result
+}
+
+/// home, power, lock, volume-up, volume-down, mute, siri.
+#[no_mangle]
+pub extern "C" fn mg_button(name: *const c_char) -> *mut c_char {
+    let name = arg(name);
+    match BUTTONS.iter().find(|b| b.0 == name) {
+        Some(&(_, page, code, hold)) => guarded(keys(Keys::Button(page, code, hold))),
+        None => out(err(format!("unknown button {name}"))),
+    }
+}
+
+/// Type ASCII text on the hardware keyboard path; other characters are
+/// skipped (count in "skipped"): put those on the pasteboard and mg_key("paste").
+#[no_mangle]
+pub extern "C" fn mg_type(text: *const c_char) -> *mut c_char {
+    guarded(keys(Keys::Text(arg(text))))
+}
+
+/// A named key (return, esc, backspace, delete, tab, space, up/down/left/right)
+/// or "paste" (Cmd+V), "select_all" (Cmd+A).
+#[no_mangle]
+pub extern "C" fn mg_key(name: *const c_char) -> *mut c_char {
+    let name = arg(name);
+    let k = match name.as_str() {
+        "paste" => Some((0x19, true)),
+        "select_all" => Some((0x04, true)),
+        other => named_key(other).map(|u| (u, false)),
+    };
+    match k {
+        Some((usage, cmd)) => guarded(keys(Keys::Key(usage, cmd))),
+        None => out(err(format!("unknown key {name}"))),
+    }
+}
