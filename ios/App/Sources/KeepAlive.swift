@@ -1,35 +1,116 @@
 import AVFoundation
 import Foundation
+import UIKit
 
-/// Keeps the app running in the background while Muse may send commands: a
-/// silent, looping sound mixed with other audio (UIBackgroundModes audio), the
-/// way iPadn keeps installs going. Stops when the Muse link is turned off.
+/// Keeps the app running in the background: a silent, looping sound mixed with
+/// other audio (UIBackgroundModes audio). iOS pauses it for a phone call, Siri,
+/// an alarm or an app that takes the audio session; we resume it when the
+/// interruption ends, when the media services restart, when the app comes back
+/// to the front, and on a 20-second check.
+///
+/// "后台常驻" (resident, on by default) keeps it running even while Muse is
+/// offline. With it off, it runs only while pairing or while Muse is online.
+/// It cannot survive the user swiping the app away, a reboot, or iOS killing
+/// the app under memory pressure.
 @MainActor
-final class KeepAlive {
+final class KeepAlive: ObservableObject {
     static let shared = KeepAlive()
     private var player: AVAudioPlayer?
+    private var wanted = false
+    private var timer: Timer?
+    @Published private(set) var running = false
+    @Published private(set) var note = ""
 
-    var running: Bool { player?.isPlaying == true }
-
-    func start() {
-        guard player == nil else { player?.play(); return }
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
-            try AVAudioSession.sharedInstance().setActive(true)
-            let p = try AVAudioPlayer(data: Self.silentWav(seconds: 2))
-            p.numberOfLoops = -1
-            p.volume = 0
-            p.play()
-            player = p
-        } catch {
-            player = nil
+    static let residentKey = "keep_resident"
+    var resident: Bool {
+        get { UserDefaults.standard.object(forKey: Self.residentKey) as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.residentKey)
+            objectWillChange.send()
+            if newValue { start() } else if !UserDefaults.standard.bool(forKey: "muse_online") { stop() }
         }
     }
 
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { n in
+            let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let ended = raw == AVAudioSession.InterruptionType.ended.rawValue
+            Task { @MainActor in KeepAlive.shared.interrupted(ended: ended) }
+        }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in KeepAlive.shared.rebuild("媒体服务重启，已恢复") }
+        }
+        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in KeepAlive.shared.revive() }
+        }
+    }
+
+    /// Call once at launch: starts it when resident is on.
+    func boot() { if resident { start() } }
+
+    func start() {
+        wanted = true
+        play()
+        if timer == nil {
+            timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { _ in
+                Task { @MainActor in KeepAlive.shared.revive() }
+            }
+        }
+    }
+
+    /// Stops unless resident is on.
     func stop() {
+        if resident { return }
+        wanted = false
+        timer?.invalidate(); timer = nil
         player?.stop()
         player = nil
+        running = false
+        note = ""
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    private func play() {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
+            if player == nil {
+                let p = try AVAudioPlayer(data: Self.silentWav(seconds: 2))
+                p.numberOfLoops = -1
+                p.volume = 0
+                player = p
+            }
+            if player?.isPlaying != true { player?.play() }
+            running = player?.isPlaying == true
+            if running { note = "" }
+        } catch {
+            running = false
+            note = "保活启动失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func interrupted(ended: Bool) {
+        guard wanted else { return }
+        if ended {
+            play()
+            note = running ? "" : "保活被打断，回到 App 会恢复"
+        } else {
+            running = false
+            note = "保活被打断（来电、Siri 或别的 App 占用声音），结束后自动恢复"
+        }
+    }
+
+    private func rebuild(_ why: String) {
+        guard wanted else { return }
+        player = nil
+        play()
+        if running { note = why }
+    }
+
+    private func revive() {
+        guard wanted, player?.isPlaying != true else { return }
+        play()
     }
 
     /// A mono 8 kHz 16-bit PCM WAV of silence.

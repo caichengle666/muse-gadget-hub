@@ -293,6 +293,7 @@ final class Online: ObservableObject {
             return await Commands.run(command, params, link: self.link)
         }
         on = UserDefaults.standard.bool(forKey: "muse_online") && link.paired
+        KeepAlive.shared.boot()
         if on { start() }
     }
 
@@ -442,6 +443,7 @@ struct MuseStepRow: View {
 struct ContentView: View {
     @StateObject private var lab = Lab()
     @StateObject private var online = Online()
+    @ObservedObject private var keep = KeepAlive.shared
     @State private var showTools = false
     @State private var showLog = false
 
@@ -452,6 +454,17 @@ struct ContentView: View {
                 if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
                 MuseSection(online: online, link: online.link)
                 BluetoothPairing(online: online)
+                Section("后台") {
+                    Toggle("后台常驻（静音保活）", isOn: Binding(get: { keep.resident }, set: { keep.resident = $0 }))
+                    HStack {
+                        Circle().fill(keep.running ? Color.green : Color.orange).frame(width: 9, height: 9)
+                        Text(keep.running ? "常驻中：切到别的 App 也会继续等 Muse 命令" : "没在常驻").font(.subheadline)
+                    }
+                    if !keep.note.isEmpty {
+                        Text(keep.note).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Text("上划关掉 App、重启手机后要重新打开一次").font(.footnote).foregroundStyle(.secondary)
+                }
                 Section {
                     DisclosureGroup("手动测试", isExpanded: $showTools) {
                         Button("截图") { lab.screenshot() }.disabled(lab.busy)

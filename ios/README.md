@@ -12,6 +12,8 @@ pairing.json (exported by the PC or Android hub), or pair a new device over Blue
 (advertises MG-ios; add it in the Muse app on another phone), and go online: Muse gets
 screen.capture, input.touch, input.keyboard, clipboard.* and device.health.
 
+Background: "后台常驻" (on by default) keeps the app alive with a silent mixed audio loop, resuming it after calls, Siri or other audio apps. It does not survive a swipe-kill or a reboot; open the app once after either.
+
 Build: CI (.github/workflows/ios.yml) makes MuseGadget-unsigned.ipa; sign it
 with Sideloadly. ios/bridge is the Rust side (idevice), ios/App the SwiftUI app,
 ios/project.yml the XcodeGen project.
