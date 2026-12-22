@@ -331,6 +331,12 @@ extension Commands {
         guard let bundle = await wdaRunner() else {
             return "WebDriverAgent is not installed: sign and install WebDriverAgentRunner (its bundle id ends in .xctrunner) with the same Apple ID as this app, then try again"
         }
+        // It said running but does not answer (tunnel dropped under it): stop the
+        // stale runner first, or wdaStart would only report "already".
+        if (await off { Bridge.wdaState() }["state"] as? String) == "running" {
+            _ = await off { Bridge.wdaStop() }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
         let r = await off { Bridge.wdaStart(bundle, port: UInt16(wdaPort)) }
         if (r["ok"] as? Bool) != true { return "WebDriverAgent did not start: \(r["error"] ?? "unknown")" }
         let deadline = Date().addingTimeInterval(45)

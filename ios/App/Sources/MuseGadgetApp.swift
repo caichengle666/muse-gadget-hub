@@ -5,7 +5,17 @@ import UniformTypeIdentifiers
 @main
 struct MuseGadgetApp: App {
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup { ThemedRoot() }
+    }
+}
+
+/// Applies the owner's accent and dark / light choice to the whole app.
+struct ThemedRoot: View {
+    @ObservedObject private var look = Look.shared
+    var body: some View {
+        ContentView()
+            .tint(look.accent.a)
+            .preferredColorScheme(Palette.scheme(look.mode))
     }
 }
 
@@ -28,6 +38,8 @@ final class Lab: ObservableObject {
     /// Developer-services tunnel is open / the Developer Disk Image is mounted.
     @Published var connected = false
     @Published var ddiMounted = false
+    /// Services the phone did not offer at the last check (empty = all there).
+    @Published var missing: [String] = []
 
     private static let ddiBase = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/"
 
@@ -58,6 +70,7 @@ final class Lab: ObservableObject {
                 }
                 self.connected = ok
                 self.ddiMounted = mounted
+                self.missing = missing
             }
         }
     }
@@ -253,11 +266,15 @@ final class Lab: ObservableObject {
         run("连接", { Bridge.connect() }) { r in
             self.connected = (r["ok"] as? Bool) == true
             self.ddiMounted = self.connected && (r["ddi_mounted"] as? Bool) == true
+            self.missing = (r["missing"] as? [String]) ?? []
             if (r["ok"] as? Bool) == true, (r["ddi_mounted"] as? Bool) != true {
                 self.say("开发者磁盘镜像还没挂载：点「挂载 DDI」（需要联网，约 20 MB）")
             }
         }
     }
+
+    /// The disk image itself is missing (not just a service that has not come up yet).
+    var needsMount: Bool { connected && !ddiMounted && (missing.isEmpty || missing.contains { $0.contains("instruments") }) }
 
     func mount() {
         run("挂载 DDI", {
@@ -474,7 +491,7 @@ struct MuseSection: View {
     var body: some View {
         Section("Muse") {
             HStack {
-                Circle().fill(link.connected ? Color.green : (online.on ? Color.orange : Color.gray)).frame(width: 9, height: 9)
+                Circle().fill(link.connected ? Palette.ok : (online.on ? Palette.warn : Color.gray)).frame(width: 9, height: 9)
                 Text(link.status).font(.subheadline)
             }
             if !link.lastCommand.isEmpty {
@@ -511,6 +528,7 @@ struct MuseSection: View {
 
 /// One step of the setup checklist: a status dot, what it is, and its button.
 struct StepRow: View {
+    @ObservedObject var look = Look.shared
     let number: Int
     let title: String
     let detail: String
@@ -522,7 +540,9 @@ struct StepRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             ZStack {
-                Circle().fill(done ? Color.green : Color.secondary.opacity(0.18)).frame(width: 28, height: 28)
+                Circle().fill(done ? AnyShapeStyle(LinearGradient(colors: [look.accent.a, look.accent.b], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                   : AnyShapeStyle(Color.secondary.opacity(0.18)))
+                    .frame(width: 28, height: 28)
                 if done {
                     Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
                 } else {
@@ -558,12 +578,19 @@ struct ContentView: View {
     @StateObject private var lab = Lab()
     @StateObject private var online = Online()
     @ObservedObject private var keep = KeepAlive.shared
+    @ObservedObject private var look = Look.shared
+    @Environment(\.colorScheme) private var scheme
     @State private var showTools = false
     @State private var showLog = false
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    HeaderCard(online: online, link: online.link, lab: lab)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
                 setupSection
                 if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
                 MuseSection(online: online, link: online.link)
@@ -571,7 +598,7 @@ struct ContentView: View {
                 Section("后台") {
                     Toggle("后台常驻（静音保活）", isOn: Binding(get: { keep.resident }, set: { keep.resident = $0 }))
                     HStack {
-                        Circle().fill(keep.running ? Color.green : Color.orange).frame(width: 9, height: 9)
+                        Circle().fill(keep.running ? Palette.ok : Palette.warn).frame(width: 9, height: 9)
                         Text(keep.running ? "常驻中：切到别的 App 也会继续等 Muse 命令" : "没在常驻").font(.subheadline)
                     }
                     if !keep.note.isEmpty {
@@ -589,6 +616,9 @@ struct ContentView: View {
                             }
                         }
                     }
+                }
+                Section("外观") {
+                    LookPicker()
                 }
                 Section {
                     DisclosureGroup("手动测试", isExpanded: $showTools) {
@@ -643,7 +673,10 @@ struct ContentView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Palette.background(scheme).ignoresSafeArea())
             .navigationTitle("Muse Gadget")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 
@@ -660,10 +693,12 @@ struct ContentView: View {
                     button: lab.paired ? (lab.connected ? "重连" : "连接") : nil,
                     disabled: lab.busy) { lab.connect() }
             StepRow(number: 3, title: "挂载 DDI",
-                    detail: lab.ddiMounted ? "已挂载，重启手机后要再挂" : "开启截图和点按，需联网",
+                    detail: lab.ddiMounted ? "已挂载，重启手机后要再挂"
+                        : (lab.connected && !lab.needsMount ? "已挂载，但缺服务：\(lab.missing.joined(separator: "、"))，点「重连」"
+                            : "开启截图和点按，需联网"),
                     done: lab.ddiMounted,
-                    button: lab.connected && !lab.ddiMounted ? "挂载" : nil,
-                    disabled: lab.busy) { lab.mount() }
+                    button: lab.needsMount ? "挂载" : (lab.connected && !lab.ddiMounted ? "重连" : nil),
+                    disabled: lab.busy) { lab.needsMount ? lab.mount() : lab.connect() }
             MuseStepRow(link: online.link)
         } header: {
             Text("设置进度")
