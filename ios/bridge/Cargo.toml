@@ -14,7 +14,7 @@ crate-type = ["staticlib"]
 idevice = { path = "vendor/idevice", default-features = false, features = [
     "ring", "remote_pairing", "rsd", "tunnel_tcp_stack", "dvt", "core_device", "display_stream",
     "mobile_image_mounter", "tss", "xpc",
-    "installation_proxy", "afc", "xctest", "location_simulation", "syslog_relay",
+    "installation_proxy", "afc", "xctest", "location_simulation", "syslog_relay", "springboardservices",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 serde = "1"

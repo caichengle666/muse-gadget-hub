@@ -128,7 +128,7 @@ extension Commands {
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 10000,
         ] as [String: Any]
         d["app.list"] = [
-            "description": "Installed apps: bundle_id (package), name, version.",
+            "description": "Installed apps: package (bundle id), label (the name the Home Screen shows, e.g. 设置), name (the bundle's own, often English), version. query matches any of them.",
             "required": [String: Any](),
             "optional": [
                 "query": ["type": "string", "description": "Name or bundle id substring."],
@@ -950,29 +950,78 @@ extension Commands {
 
     // MARK: - apps
 
+    /// Chinese names of Apple's own apps, for apps the Home Screen layout does not list.
+    static let appleZh: [String: String] = [
+        "com.apple.Preferences": "设置", "com.apple.mobilenotes": "备忘录", "com.apple.mobilesafari": "Safari 浏览器",
+        "com.apple.mobileslideshow": "照片", "com.apple.camera": "相机", "com.apple.mobilecal": "日历",
+        "com.apple.mobiletimer": "时钟", "com.apple.MobileSMS": "信息", "com.apple.mobilephone": "电话",
+        "com.apple.mobilemail": "邮件", "com.apple.Maps": "地图", "com.apple.weather": "天气",
+        "com.apple.reminders": "提醒事项", "com.apple.AppStore": "App Store", "com.apple.Music": "音乐",
+        "com.apple.calculator": "计算器", "com.apple.DocumentsApp": "文件", "com.apple.Health": "健康",
+        "com.apple.Passbook": "钱包", "com.apple.facetime": "FaceTime 通话", "com.apple.MobileAddressBook": "通讯录",
+        "com.apple.VoiceMemos": "语音备忘录", "com.apple.findmy": "查找", "com.apple.shortcuts": "快捷指令",
+        "com.apple.tv": "TV", "com.apple.podcasts": "播客", "com.apple.iBooks": "图书", "com.apple.stocks": "股市",
+        "com.apple.Home": "家庭", "com.apple.measure": "测距仪", "com.apple.Translate": "翻译",
+        "com.apple.compass": "指南针", "com.apple.Magnifier": "放大器", "com.apple.freeform": "无边记",
+        "com.apple.journal": "手记", "com.apple.Bridge": "Watch", "com.apple.Fitness": "健身",
+        "com.apple.tips": "提示", "com.apple.news": "News", "com.apple.mobileme.fmip1": "查找",
+        "com.apple.Passwords": "密码", "com.apple.gamecenter": "Game Center", "com.apple.store.Jolly": "Apple Store",
+    ]
+
+    static var localNames: [String: String] = [:]
+    static var localNamesAt = Date.distantPast
+
+    /// Localized names by bundle id: the Home Screen's, then Apple's own apps in Chinese.
+    static func localizedNames() async -> [String: String] {
+        if Date().timeIntervalSince(localNamesAt) < 300, !localNames.isEmpty { return localNames }
+        var names = appleZh
+        let r = await off { Bridge.appNames() }
+        for (k, v) in r["names"] as? [String: Any] ?? [:] { if let v = v as? String, !v.isEmpty { names[k] = v } }
+        localNames = names
+        localNamesAt = Date()
+        return names
+    }
+
+    /// Apps with "label" (the localized name when known) and "name" (the bundle's own).
+    static func appsWithLabels(all: Bool) async -> ([[String: Any]], [String: Any]?) {
+        let r = await off { Bridge.apps(all: all) }
+        if let e = bridgeError(r) { return ([], e) }
+        let names = await localizedNames()
+        let apps: [[String: Any]] = (r["apps"] as? [[String: Any]] ?? []).map { a in
+            var a = a
+            let b = a["bundle_id"] as? String ?? ""
+            a["label"] = names[b] ?? (a["name"] as? String) ?? b
+            return a
+        }
+        return (apps, nil)
+    }
+
+    static func nameMatches(_ a: [String: Any], _ q: String) -> Bool {
+        contains(a["label"] as? String ?? "", q) || contains(a["name"] as? String ?? "", q) || contains(a["bundle_id"] as? String ?? "", q)
+    }
+
     static func findApp(_ params: [String: Any]) async -> (String?, [String: Any]?) {
         if let p = (params["package"] ?? params["bundle_id"]) as? String, !p.isEmpty { return (p, nil) }
         guard let name = params["name"] as? String, !name.isEmpty else { return (nil, fail("give package (bundle id) or name")) }
-        let r = await off { Bridge.apps(all: true) }
-        if let e = bridgeError(r) { return (nil, e) }
-        let apps = r["apps"] as? [[String: Any]] ?? []
-        let hits = apps.filter { contains($0["name"] as? String ?? "", name) }
-        let exact = hits.filter { ($0["name"] as? String ?? "").caseInsensitiveCompare(name) == .orderedSame }
+        let (apps, err) = await appsWithLabels(all: true)
+        if let err { return (nil, err) }
+        let hits = apps.filter { nameMatches($0, name) }
+        let exact = hits.filter { ($0["label"] as? String ?? "").caseInsensitiveCompare(name) == .orderedSame || ($0["name"] as? String ?? "").caseInsensitiveCompare(name) == .orderedSame }
         let pick = exact.count == 1 ? exact : hits
         if pick.count == 1, let b = pick[0]["bundle_id"] as? String { return (b, nil) }
         if pick.isEmpty { return (nil, fail("no app named \(name); see app.list")) }
         var e = fail("\(pick.count) apps match \(name); give package")
-        e["candidates"] = pick.prefix(8).map { ["package": $0["bundle_id"] ?? "", "name": $0["name"] ?? ""] }
+        e["candidates"] = pick.prefix(8).map { ["package": $0["bundle_id"] ?? "", "label": $0["label"] ?? "", "name": $0["name"] ?? ""] }
         return (nil, e)
     }
 
     static func appList(_ params: [String: Any]) async -> [String: Any] {
         let system = (params["system"] as? Bool) ?? true
-        let r = await off { Bridge.apps(all: system) }
-        if let e = bridgeError(r) { return e }
-        var apps = r["apps"] as? [[String: Any]] ?? []
+        let (all, err) = await appsWithLabels(all: system)
+        var apps = all
+        if let err { return err }
         if let q = params["query"] as? String, !q.isEmpty {
-            apps = apps.filter { contains($0["name"] as? String ?? "", q) || contains($0["bundle_id"] as? String ?? "", q) }
+            apps = apps.filter { nameMatches($0, q) }
         }
         var running: Set<String> = []
         if (params["running"] as? Bool) == true {
@@ -986,7 +1035,8 @@ extension Commands {
             }
         }
         let list: [[String: Any]] = apps.map { a in
-            var d: [String: Any] = ["package": a["bundle_id"] ?? "", "label": a["name"] ?? "", "version": a["version"] ?? ""]
+            var d: [String: Any] = ["package": a["bundle_id"] ?? "", "label": a["label"] ?? "", "version": a["version"] ?? ""]
+            if let n = a["name"] as? String, n != (a["label"] as? String) { d["name"] = n }
             if (a["system"] as? Bool) == true { d["system"] = true }
             if (params["running"] as? Bool) == true { d["running"] = running.contains(a["bundle_id"] as? String ?? "") }
             return d

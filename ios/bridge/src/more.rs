@@ -443,3 +443,40 @@ pub extern "C" fn mg_wda_stop() -> *mut c_char {
     }
     out(json!({"ok": true}))
 }
+
+// ---- home screen names ------------------------------------------------------
+
+fn collect_names(v: &plist::Value, out: &mut serde_json::Map<String, Value>) {
+    match v {
+        plist::Value::Array(a) => a.iter().for_each(|x| collect_names(x, out)),
+        plist::Value::Dictionary(d) => {
+            if let (Some(b), Some(n)) = (
+                d.get("bundleIdentifier").and_then(|x| x.as_string()),
+                d.get("displayName").and_then(|x| x.as_string()),
+            ) {
+                out.insert(b.to_string(), Value::String(n.to_string()));
+            }
+            d.values().for_each(|x| collect_names(x, out));
+        }
+        _ => {}
+    }
+}
+
+/// The names the Home Screen shows (localized, e.g. 设置), by bundle id. Apps
+/// only in the App Library are not in the layout.
+#[no_mangle]
+pub extern "C" fn mg_app_names() -> *mut c_char {
+    guarded(async {
+        let mut sb = {
+            let mut guard = conn().await?;
+            let c = guard.as_mut().unwrap();
+            idevice::springboardservices::SpringBoardServicesClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                .await
+                .map_err(|e| format!("springboard services: {e:?}"))?
+        };
+        let state = sb.get_icon_state(Some("2")).await.map_err(|e| format!("icon state: {e:?}"))?;
+        let mut names = serde_json::Map::new();
+        collect_names(&state, &mut names);
+        Ok(json!({"names": names}))
+    })
+}

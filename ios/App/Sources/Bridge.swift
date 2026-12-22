@@ -40,6 +40,7 @@ enum Bridge {
     static func key(_ name: String) -> [String: Any] { call { mg_key(name) } }
 
     static func apps(all: Bool) -> [String: Any] { call { mg_apps(all ? 1 : 0) } }
+    static func appNames() -> [String: Any] { call { mg_app_names() } }
     static func processes() -> [String: Any] { call { mg_processes() } }
     static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { call { mg_app_launch(bundle, restart ? 1 : 0) } }
     static func appKill(_ bundle: String) -> [String: Any] { call { mg_app_kill(bundle) } }

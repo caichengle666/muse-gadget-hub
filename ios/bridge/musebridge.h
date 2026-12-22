@@ -32,3 +32,4 @@ char *mg_syslog(uint32_t seconds, const char *filter, uint32_t max);
 char *mg_wda_start(const char *bundle_id, uint16_t port);
 char *mg_wda_state(void);
 char *mg_wda_stop(void);
+char *mg_app_names(void);
