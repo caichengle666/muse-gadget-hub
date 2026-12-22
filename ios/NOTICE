@@ -9,3 +9,11 @@ table) follow idevice's command-line tools, also MIT.
 It downloads Apple's Developer Disk Image from
 https://github.com/doronz88/DeveloperDiskImage at run time; the image itself is
 Apple's and is not bundled.
+
+App/Sources/Muse/MuseNoise.swift and MusePairing.swift are copied from MuseDive
+for iPhone (https://github.com/notef-neighbor/musedive-iphone), Copyright 2026
+notef, licensed under the Apache License, Version 2.0 (LICENSE-MuseDive.txt);
+App/Sources/Muse/MuseLink.swift is adapted from its MuseBridge.swift. Those
+files include software translated from the Muse Gadget SDK
+(https://github.com/facebookincubator/muse-gadget-sdk), Copyright (c) Meta
+Platforms, Inc. and affiliates, Apache License 2.0.

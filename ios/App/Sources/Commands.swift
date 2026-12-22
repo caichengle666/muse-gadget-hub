@@ -1,0 +1,260 @@
+import Foundation
+import UIKit
+
+/// The commands Muse sees on this iPhone, named like the hub's Android gadget
+/// (screen.capture, input.touch, input.keyboard, clipboard.*), run through the
+/// Rust bridge: DVT screenshot and HID touch/keys over the phone's own
+/// developer services.
+@MainActor
+enum Commands {
+    static let specs: [String: Any] = [
+        "screen.capture": [
+            "description": "Screenshot of the whole iPhone screen as a JPEG. Returns width/height in image pixels; input.touch takes the same pixels. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
+            "required": [String: Any](),
+            "optional": [
+                "max_width": ["type": "integer", "description": "Max image width in pixels. Default 720."],
+                "quality": ["type": "integer", "description": "JPEG quality 10-95. Default 60."],
+                "inline": ["type": "boolean", "description": "Include image_base64 in the reply (default true)."],
+            ],
+            "timeout_ms": 30000,
+        ],
+        "input.touch": [
+            "description": "Touch the screen: tap (default), double, long, swipe. x/y (and end_x/end_y) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
+            "required": [String: Any](),
+            "optional": [
+                "action": ["type": "string", "description": "tap / double / long / swipe."],
+                "x": ["type": "number", "description": "X."],
+                "y": ["type": "number", "description": "Y."],
+                "end_x": ["type": "number", "description": "swipe end X."],
+                "end_y": ["type": "number", "description": "swipe end Y."],
+                "direction": ["type": "string", "description": "swipe without coordinates: up / down / left / right (scrolls the content that way)."],
+                "duration_ms": ["type": "integer", "description": "swipe or long length. Defaults: swipe 400, long 800."],
+                "unit": ["type": "string", "description": "pixels (default) or fraction."],
+            ],
+            "timeout_ms": 30000,
+        ],
+        "input.keyboard": [
+            "description": "Type text into the focused field (any language: ASCII is typed, anything else is pasted) or press keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
+            "required": [String: Any](),
+            "optional": [
+                "text": ["type": "string", "description": "Text to type."],
+                "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\")."],
+            ],
+            "timeout_ms": 60000,
+        ],
+        "clipboard.set": [
+            "description": "Put text on the iPhone clipboard.",
+            "required": ["text": ["type": "string", "description": "Text."]],
+            "optional": [String: Any](),
+            "timeout_ms": 10000,
+        ],
+        "clipboard.get": [
+            "description": "Read the iPhone clipboard text (iOS may ask the user to allow pasting).",
+            "required": [String: Any](),
+            "optional": [String: Any](),
+            "timeout_ms": 10000,
+        ],
+        "device.health": [
+            "description": "Status: developer services connected, Developer Disk Image, screen size, last error.",
+            "required": [String: Any](),
+            "optional": [String: Any](),
+            "timeout_ms": 15000,
+        ],
+        "device.guide": [
+            "description": "How to operate this iPhone.",
+            "required": [String: Any](),
+            "optional": [String: Any](),
+            "timeout_ms": 5000,
+        ],
+    ]
+
+    static let guide = """
+    # Muse Gadget iPhone
+
+    This is the user's own iPhone, controlled through its developer services (no board, no computer).
+
+    1. Look: `screen.capture` (JPEG; width/height in image pixels).
+    2. Act: `input.touch` with x/y in those pixels (tap, double, long, swipe), or `direction` to scroll.
+       Go home with `input.keyboard keys=home`. Open an app: home, swipe down on the Home Screen
+       (`input.touch action=swipe direction=down` from the middle) to open search, type its name, then tap it.
+    3. Type: `input.keyboard text=...` into the focused field (tap the field first). Chinese and emoji are pasted.
+    4. Check: `screen.capture` again after each step; screens change.
+
+    Notes: each touch or key takes about a second (the phone opens a short screen session for input).
+    The app must stay running in the background and the loopback VPN on.
+    """
+
+    /// The last screenshot's size in image pixels (what x/y refer to).
+    static var imageSize = CGSize(width: 0, height: 0)
+    static var lastError = ""
+
+    static func fail(_ text: String) -> [String: Any] {
+        lastError = text
+        return ["ok": false, "error": text]
+    }
+
+    static func ok(_ payload: [String: Any] = [:]) -> [String: Any] { ["ok": true, "payload": payload] }
+
+    static func number(_ v: Any?) -> Double? {
+        if let d = v as? Double { return d }
+        if let i = v as? Int { return Double(i) }
+        if let s = v as? String { return Double(s) }
+        if let n = v as? NSNumber { return n.doubleValue }
+        return nil
+    }
+
+    static func run(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        switch command {
+        case "screen.capture": return await capture(params, link: link)
+        case "input.touch": return await touch(params)
+        case "input.keyboard": return await keyboard(params)
+        case "clipboard.set":
+            guard let text = params["text"] as? String else { return fail("text is required") }
+            UIPasteboard.general.string = text
+            return ok(["set": true])
+        case "clipboard.get":
+            return ok(["text": UIPasteboard.general.string ?? ""])
+        case "device.health":
+            let r = await off { Bridge.connect() }
+            var p: [String: Any] = ["connected": (r["ok"] as? Bool) == true,
+                                    "ddi_mounted": (r["ddi_mounted"] as? Bool) == true,
+                                    "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
+                                    "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background"]
+            if let e = r["error"] as? String { p["error"] = e }
+            if !lastError.isEmpty { p["last_error"] = lastError }
+            return ok(p)
+        default:
+            return fail("unknown command \(command)")
+        }
+    }
+
+    /// Run a blocking bridge call off the main actor.
+    static func off(_ work: @escaping @Sendable () -> [String: Any]) async -> [String: Any] {
+        await Task.detached(priority: .userInitiated) { work() }.value
+    }
+
+    static func bridgeError(_ r: [String: Any]) -> [String: Any]? {
+        (r["ok"] as? Bool) == true ? nil : fail((r["error"] as? String) ?? "failed")
+    }
+
+    // MARK: screen
+
+    static func capture(_ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        let url = Bridge.supportDir.appendingPathComponent("muse-screen.png")
+        let r = await off { Bridge.screenshot(to: url) }
+        if let e = bridgeError(r) { return e }
+        guard let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage else {
+            return fail("screenshot could not be read")
+        }
+        let maxWidth = max(160, min(Int(number(params["max_width"]) ?? 720), 2000))
+        let quality = max(10, min(Int(number(params["quality"]) ?? 60), 95))
+        let srcW = CGFloat(cg.width), srcH = CGFloat(cg.height)
+        let scale = min(1, CGFloat(maxWidth) / srcW)
+        let size = CGSize(width: (srcW * scale).rounded(), height: (srcH * scale).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let jpeg = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: CGFloat(quality) / 100) { _ in
+            UIImage(cgImage: cg).draw(in: CGRect(origin: .zero, size: size))
+        }
+        imageSize = size
+        var payload: [String: Any] = ["width": Int(size.width), "height": Int(size.height), "format": "jpeg",
+                                      "screen_width": Int(srcW), "screen_height": Int(srcH), "bytes": jpeg.count]
+        let path = "gadget-data/iphone-screen.jpg"
+        if await link.uploadFile(path: path, data: jpeg, filename: "iphone-screen.jpg", mimeType: "image/jpeg") {
+            payload["path"] = path
+        }
+        if (params["inline"] as? Bool) ?? true, jpeg.count <= 170_000 {
+            payload["image_base64"] = jpeg.base64EncodedString()
+        }
+        return ok(payload)
+    }
+
+    // MARK: touch
+
+    /// A point in 0...1 of the screen, from image pixels (or fractions).
+    static func unit(_ x: Double, _ y: Double, fraction: Bool) -> (Double, Double)? {
+        if fraction { return (x, y) }
+        guard imageSize.width > 0, imageSize.height > 0 else { return nil }
+        return (x / Double(imageSize.width), y / Double(imageSize.height))
+    }
+
+    static func touch(_ params: [String: Any]) async -> [String: Any] {
+        let action = (params["action"] as? String ?? "tap").lowercased()
+        let fraction = (params["unit"] as? String)?.lowercased() == "fraction"
+        if action == "swipe", params["x"] == nil, let dir = (params["direction"] as? String)?.lowercased() {
+            // Content moves the way it says: "up" drags the finger up (shows what is below).
+            let (x1, y1, x2, y2): (Double, Double, Double, Double)
+            switch dir {
+            case "up": (x1, y1, x2, y2) = (0.5, 0.75, 0.5, 0.3)
+            case "down": (x1, y1, x2, y2) = (0.5, 0.3, 0.5, 0.75)
+            case "left": (x1, y1, x2, y2) = (0.85, 0.5, 0.15, 0.5)
+            case "right": (x1, y1, x2, y2) = (0.15, 0.5, 0.85, 0.5)
+            default: return fail("direction must be up, down, left or right")
+            }
+            let ms = UInt32(number(params["duration_ms"]) ?? 400)
+            let r = await off { Bridge.drag(x1, y1, x2, y2, ms: ms) }
+            return bridgeError(r) ?? ok(["swiped": dir])
+        }
+        guard let x = number(params["x"]), let y = number(params["y"]) else { return fail("x and y are required") }
+        guard let (ux, uy) = unit(x, y, fraction: fraction) else {
+            return fail("call screen.capture first (x/y are its image pixels), or pass unit=fraction")
+        }
+        switch action {
+        case "tap":
+            let r = await off { Bridge.tap(ux, uy) }
+            return bridgeError(r) ?? ok(["tapped": [x, y]])
+        case "double":
+            let r1 = await off { Bridge.tap(ux, uy) }
+            if let e = bridgeError(r1) { return e }
+            let r2 = await off { Bridge.tap(ux, uy) }
+            return bridgeError(r2) ?? ok(["double_tapped": [x, y]])
+        case "long":
+            let ms = UInt32(number(params["duration_ms"]) ?? 800)
+            let r = await off { Bridge.drag(ux, uy, ux, uy, ms: ms) }
+            return bridgeError(r) ?? ok(["long_pressed": [x, y]])
+        case "swipe", "drag":
+            guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
+                  let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
+            let ms = UInt32(number(params["duration_ms"]) ?? (action == "drag" ? 1200 : 400))
+            let r = await off { Bridge.drag(ux, uy, uex, uey, ms: ms) }
+            return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey]])
+        default:
+            return fail("action must be tap, double, long or swipe")
+        }
+    }
+
+    // MARK: keyboard
+
+    static let buttons: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute", "siri"]
+
+    static func keyboard(_ params: [String: Any]) async -> [String: Any] {
+        var done: [String] = []
+        if let text = params["text"] as? String, !text.isEmpty {
+            if text.allSatisfy({ $0.isASCII }) {
+                let r = await off { Bridge.type(text) }
+                if let e = bridgeError(r) { return e }
+                done.append("typed")
+            } else {
+                UIPasteboard.general.string = text
+                let r = await off { Bridge.key("paste") }
+                if let e = bridgeError(r) { return e }
+                done.append("pasted")
+            }
+        }
+        var keys: [String] = []
+        if let k = params["keys"] as? String {
+            keys = k.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
+        } else if let list = params["keys"] as? [String] {
+            keys = list.map { $0.lowercased() }
+        }
+        for key in keys {
+            let name = key == "back" ? "esc" : key
+            let isButton = buttons.contains(name)
+            let r = await off { isButton ? Bridge.button(name) : Bridge.key(name) }
+            if let e = bridgeError(r) { return e }
+            done.append(name)
+        }
+        if done.isEmpty { return fail("give text or keys") }
+        return ok(["done": done])
+    }
+}

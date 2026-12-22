@@ -1,0 +1,540 @@
+// Portions translated from the Muse Gadget SDK (linux/src/musegadget/muse_api.py and link_client.py, commit 6a1630e),
+// Copyright (c) Meta Platforms, Inc. and affiliates. Licensed under the Apache License, Version 2.0.
+// Adapted from MuseDive for iPhone's MuseBridge.swift (Copyright 2026 notef, Apache-2.0) for
+// muse-gadget-hub: pairing kept in a file (imported from the hub's 导出配对), no voice or board.
+// See ios/NOTICE.
+
+import Foundation
+
+/// The iPhone as a Muse gadget: VM lookup, token refresh, Noise XX WebSocket,
+/// link.register, link.invoke -> link.result, and /fs/upload for screenshots.
+@MainActor
+final class MuseLink: ObservableObject {
+    @Published private(set) var paired = false
+    @Published private(set) var connected = false
+    @Published private(set) var status = "未导入配对"
+    @Published private(set) var lastCommand = ""
+
+    /// Runs a command Muse invoked; returns the link.result body ("ok", "payload" / "error").
+    var onInvoke: (@MainActor (_ command: String, _ params: [String: Any]) async -> [String: Any])?
+
+    private(set) var record: MusePairingRecord?
+    private var runTask: Task<Void, Never>?
+    private(set) var activeSession: LinkSession?
+    static let userAgent = "musegadget-ios/0.1.0"
+    nonisolated static let displayName = "Muse Gadget iPhone"
+
+    private lazy var http: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    private static var pairingFile: URL { Bridge.supportDir.appendingPathComponent("pairing.json") }
+
+    init() {
+        if let data = try? Data(contentsOf: Self.pairingFile),
+           let parsed = try? JSONDecoder().decode(MusePairingRecord.self, from: data) {
+            record = parsed
+            paired = true
+            status = "已配对（未连接）"
+        }
+    }
+
+    // MARK: pairing (pairing.json exported by the PC or Android hub)
+
+    /// nil when imported, else why not.
+    func importPairing(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
+        guard let data = trimmed.data(using: .utf8),
+              let parsed = try? JSONDecoder().decode(MusePairingRecord.self, from: data),
+              !parsed.node_id.isEmpty, !parsed.access_token.isEmpty, !parsed.refresh_token.isEmpty else {
+            return "不是配对文件（要电脑或安卓「导出配对」得到的 pairing.json）"
+        }
+        guard save(parsed) else { return "保存失败" }
+        disconnect()
+        record = parsed
+        paired = true
+        status = "已配对（未连接）"
+        return nil
+    }
+
+    func forget() {
+        disconnect()
+        try? FileManager.default.removeItem(at: Self.pairingFile)
+        record = nil
+        paired = false
+        status = "未导入配对"
+    }
+
+    @discardableResult
+    private func save(_ value: MusePairingRecord) -> Bool {
+        guard let data = try? JSONEncoder().encode(value) else { return false }
+        do {
+            try data.write(to: Self.pairingFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: connection
+
+    func connect() {
+        guard paired, runTask == nil else { return }
+        runTask = Task { [weak self] in await self?.connectionLoop() }
+    }
+
+    func disconnect() {
+        runTask?.cancel()
+        runTask = nil
+        activeSession?.close()
+        activeSession = nil
+        connected = false
+        if paired { status = "已配对（未连接）" }
+    }
+
+    func uploadFile(path: String, data: Data, filename: String, mimeType: String) async -> Bool {
+        guard let session = activeSession else { return false }
+        return await session.uploadFile(path: path, data: data, filename: filename, mimeType: mimeType)
+    }
+
+    private func connectionLoop() async {
+        var backoff: Double = 2
+        while !Task.isCancelled {
+            guard var current = record else {
+                status = "未导入配对"
+                connected = false
+                runTask = nil
+                return
+            }
+            status = "查找 Muse VM…"
+            let (vms, httpStatus) = await fetchVMs(for: current)
+            if Task.isCancelled { break }
+            if httpStatus == 401 {
+                status = "刷新令牌…"
+                if let refreshed = await refreshToken(for: current) {
+                    current.access_token = refreshed.accessToken
+                    current.refresh_token = refreshed.refreshToken
+                    record = current
+                    save(current)
+                    continue
+                }
+                status = "令牌失效，请重新导入配对"
+                connected = false
+                break
+            }
+            guard let selected = MuseVMSelector.select(from: vms, preferred: current.preferred_vm_id) else {
+                status = "连不上 Muse VM（\(httpStatus.map { "HTTP \($0)" } ?? "网络")），稍后重试"
+                connected = false
+                try? await Task.sleep(nanoseconds: UInt64(backoff * 1e9))
+                backoff = min(backoff * 2, 30)
+                continue
+            }
+            status = "连接 Muse…"
+            let session = LinkSession(
+                noiseHost: MuseServerHosts.noiseHost(current.noise_host),
+                vmId: selected.sessionId,
+                vmAuthToken: selected.vm.vmAuthToken,
+                nodeId: current.node_id,
+                commands: Commands.specs,
+                guide: Commands.guide,
+                onRegistered: { [weak self] in
+                    self?.connected = true
+                    self?.status = "已连接 Muse，等待指令"
+                },
+                onInvoke: { [weak self] command, params in
+                    guard let self else { return ["ok": false, "error": "session closed"] }
+                    self.lastCommand = command
+                    if let handler = self.onInvoke { return await handler(command, params) }
+                    return ["ok": false, "error": "no command handler"]
+                }
+            )
+            activeSession = session
+            let outcome = await session.run()
+            activeSession = nil
+            connected = false
+            if Task.isCancelled { break }
+            switch outcome {
+            case .registered:
+                backoff = 2
+                status = "连接断开，重连中…"
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            case .unpaired:
+                forget()
+                status = "Muse 已移除这台设备"
+                return
+            case .authRejected:
+                backoff = 2
+                status = "重新登录…"
+            case .forbidden:
+                status = "Muse 拒绝连接，稍后重试"
+                try? await Task.sleep(nanoseconds: UInt64(backoff * 1e9))
+                backoff = min(backoff * 2, 30)
+            case .closed(let reason):
+                status = "断开（\(reason)），重连中…"
+                try? await Task.sleep(nanoseconds: UInt64(backoff * 1e9))
+                backoff = min(backoff * 2, 30)
+            }
+        }
+        runTask = nil
+    }
+
+    // MARK: Muse REST API
+
+    func fetchVMs(for rec: MusePairingRecord) async -> ([MuseVM], Int?) {
+        let root = MuseServerHosts.apiRoot(rec.api_url_v2)
+        guard let url = URL(string: root + "/fetch_vms") else { return ([], nil) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(rec.access_token)", forHTTPHeaderField: "Authorization")
+        req.setValue("1.0.0", forHTTPHeaderField: "X-API-Version")
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await http.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode
+            guard code == 200,
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let list = json["vm_list"] as? [[String: Any]] else {
+                return ([], code)
+            }
+            let vms: [MuseVM] = list.compactMap { entry in
+                let vmURL = (entry["vm_ws_url"] as? String) ?? (entry["vm_url"] as? String) ?? ""
+                let token = (entry["vm_auth_token"] as? String) ?? ""
+                guard !vmURL.isEmpty, !token.isEmpty else { return nil }
+                return MuseVM(vmId: (entry["vm_id"] as? String) ?? "", vmName: (entry["vm_name"] as? String) ?? "",
+                              vmURL: vmURL, vmAuthToken: token, isDefault: (entry["default"] as? Bool) ?? false)
+            }
+            return (vms, code)
+        } catch {
+            return ([], nil)
+        }
+    }
+
+    private func refreshToken(for rec: MusePairingRecord) async -> (accessToken: String, refreshToken: String)? {
+        let root = MuseServerHosts.apiRoot(rec.api_url_v2)
+        guard let url = URL(string: root + "/device_token/refresh") else { return nil }
+        let rawRefresh = rec.refresh_token.split(separator: ":").last.map(String.init) ?? rec.refresh_token
+        var body: [String: Any] = ["device_id": rec.node_id]
+        if let token = rec.sdk_token, !token.isEmpty { body["sdk_token"] = token }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.setValue("Bearer hatch_refresh:\(rawRefresh)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await http.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+            if let payload = obj["payload"] as? [String: Any] { obj = payload }
+            guard let access = obj["access_token"] as? String, !access.isEmpty,
+                  let refresh = obj["refresh_token"] as? String, !refresh.isEmpty else { return nil }
+            return (access, refresh)
+        } catch {
+            return nil
+        }
+    }
+}
+
+// MARK: - One Noise WebSocket session
+
+@MainActor
+final class LinkSession {
+    enum Outcome {
+        case registered      // was online, then the socket closed
+        case closed(String)
+        case authRejected
+        case forbidden
+        case unpaired
+    }
+
+    private let noiseHost: String
+    private let vmId: String
+    private let vmAuthToken: String
+    private let nodeId: String
+    private let commands: [String: Any]
+    private let guide: String
+    private let onRegistered: @MainActor () -> Void
+    private let onInvoke: @MainActor (String, [String: Any]) async -> [String: Any]
+
+    private var ws: URLSessionWebSocketTask?
+    private var transport: MuseNoiseTransport?
+    private var controlStreamId: Int64 = 0
+    private var registerId = ""
+    private var registered = false
+    private var controlDecoder = MuseControlDecoder()
+    private var pingTask: Task<Void, Never>?
+    private var lastSend = Date()
+
+    private final class Response {
+        let waiter: CheckedContinuation<(Int32, Data), Never>
+        var status: Int32 = 0
+        var data = Data()
+        var timer: Task<Void, Never>?
+        init(_ waiter: CheckedContinuation<(Int32, Data), Never>) { self.waiter = waiter }
+    }
+    private var responses = [Int64: Response]()
+
+    init(noiseHost: String, vmId: String, vmAuthToken: String, nodeId: String,
+         commands: [String: Any], guide: String,
+         onRegistered: @escaping @MainActor () -> Void,
+         onInvoke: @escaping @MainActor (String, [String: Any]) async -> [String: Any]) {
+        self.noiseHost = noiseHost
+        self.vmId = vmId
+        self.vmAuthToken = vmAuthToken
+        self.nodeId = nodeId
+        self.commands = commands
+        self.guide = guide
+        self.onRegistered = onRegistered
+        self.onInvoke = onInvoke
+    }
+
+    func close() {
+        pingTask?.cancel()
+        pingTask = nil
+        ws?.cancel(with: .normalClosure, reason: nil)
+        ws = nil
+        for id in Array(responses.keys) { finish(id, failed: true) }
+    }
+
+    func run() async -> Outcome {
+        defer { close() }
+        var comps = URLComponents()
+        comps.scheme = "wss"
+        comps.host = noiseHost
+        comps.path = "/v1/noise"
+        comps.queryItems = [URLQueryItem(name: "vm_id", value: vmId)]
+        guard let url = comps.url else { return .closed("bad url") }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(vmAuthToken)", forHTTPHeaderField: "Authorization")
+        req.setValue(MuseLink.userAgent, forHTTPHeaderField: "User-Agent")
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        let task = URLSession(configuration: cfg).webSocketTask(with: req)
+        task.maximumMessageSize = 4 * 1024 * 1024
+        ws = task
+        task.resume()
+
+        let initiator = MuseNoiseXXInitiator()
+        do {
+            try initiator.initialize()
+            try await task.send(.data(try initiator.writeMessage1()))
+            _ = try initiator.readMessage2(try await receiveBinary(task))
+            try await task.send(.data(try initiator.writeMessage3()))
+            let (sendState, recvState) = try initiator.split()
+            transport = MuseNoiseTransport(send: sendState, recv: recvState)
+        } catch {
+            let status = (task.response as? HTTPURLResponse)?.statusCode
+            if status == 401 { return .authRejected }
+            if status == 403 { return .forbidden }
+            return .closed("handshake: \(status.map { "HTTP \($0) " } ?? "")\(error.localizedDescription)")
+        }
+
+        do {
+            guard let transport else { return .closed("no transport") }
+            let opened = try transport.startStreamRequest(method: "POST", path: "/api/gadget/control", service: .gadget)
+            controlStreamId = opened.streamId
+            for frame in opened.frames { try await task.send(.data(frame)) }
+            registerId = UUID().uuidString.lowercased()
+            try await sendControl([
+                "type": "req",
+                "id": registerId,
+                "method": "link.register",
+                "params": [
+                    "node_id": nodeId,
+                    "display_name": MuseLink.displayName,
+                    "platform": "linux",
+                    "version": "0.2.0",
+                    "device_family": "gadget",
+                    "model_id": "musegadget-iphone",
+                    "metadata": ["model_name": "Muse Gadget iPhone"],
+                    "is_wakeup_supported": false,
+                    "commands_v2": commands,
+                ] as [String: Any],
+            ])
+        } catch {
+            return .closed("register: \(error.localizedDescription)")
+        }
+
+        // WebSocket pings every 20 s (direct connection, as MuseDive does).
+        pingTask = Task { [weak task] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, let task else { return }
+                task.sendPing { _ in }
+            }
+        }
+
+        while !Task.isCancelled {
+            let raw: Data
+            do { raw = try await receiveBinary(task) } catch { return registered ? .registered : .closed(error.localizedDescription) }
+            guard let transport else { return .closed("no transport") }
+            let frame: MuseServiceFrame?
+            do { frame = try transport.decryptFrame(raw) } catch { return .closed("decrypt: \(error.localizedDescription)") }
+            guard let frame else { continue }
+            if frame.streamId != controlStreamId {
+                auxiliary(frame)
+                continue
+            }
+            switch frame.payload {
+            case .reset(let r):
+                return .closed("stream reset: \(r.reason)")
+            case .response(let resp):
+                if !(200..<300).contains(resp.status) {
+                    return resp.status == 403 ? .forbidden : .closed("control HTTP \(resp.status)")
+                }
+                if let outcome = try? processControl(resp.body) { return outcome }
+                if resp.endBody { return .closed("control ended") }
+            case .bodyChunk(let chunk):
+                if let outcome = try? processControl(chunk.data) { return outcome }
+                if chunk.endBody { return .closed("control ended") }
+            case .request, nil:
+                break
+            }
+        }
+        return .closed("cancelled")
+    }
+
+    func uploadFile(path: String, data: Data, filename: String, mimeType: String) async -> Bool {
+        guard let ws, let transport else { return false }
+        let boundary = "musegadget-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        var body = Data(capacity: data.count + 1024)
+        func field(_ name: String, _ value: String) {
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
+        }
+        field("path", path)
+        field("overwrite", "true")
+        field("create_parent", "true")
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\nContent-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let headers = [MuseHeader(key: "content-type", value: "multipart/form-data; boundary=\(boundary)")]
+        do {
+            let sent = try transport.encryptHttpRequest(method: "POST", path: "/fs/upload", body: body, service: .daemon, headers: headers)
+            let result = await exchange(sent, over: ws, timeout: 15)
+            return (200..<300).contains(result.0)
+        } catch {
+            return false
+        }
+    }
+
+    private func exchange(_ request: (streamId: Int64, frames: [Data]), over socket: URLSessionWebSocketTask,
+                          timeout: Double) async -> (Int32, Data) {
+        let id = request.streamId
+        return await withCheckedContinuation { waiter in
+            let response = Response(waiter)
+            responses[id] = response
+            Task { @MainActor [weak self] in
+                do {
+                    for frame in request.frames { try await socket.send(.data(frame)) }
+                    self?.lastSend = Date()
+                } catch {
+                    self?.finish(id, failed: true)
+                    return
+                }
+                guard self?.responses[id] === response else { return }
+                response.timer = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1e9))
+                    self?.finish(id, failed: true)
+                }
+            }
+        }
+    }
+
+    private func finish(_ id: Int64, failed: Bool = false) {
+        guard let response = responses.removeValue(forKey: id) else { return }
+        response.timer?.cancel()
+        response.waiter.resume(returning: failed ? (0, Data()) : (response.status, response.data))
+    }
+
+    private func auxiliary(_ frame: MuseServiceFrame) {
+        let sid = frame.streamId
+        guard let response = responses[sid] else { return }
+        switch frame.payload {
+        case .response(let resp):
+            response.status = resp.status
+            response.data.append(resp.body)
+            if resp.endBody { finish(sid) }
+        case .bodyChunk(let chunk):
+            response.data.append(chunk.data)
+            if chunk.endBody { finish(sid) }
+        case .reset:
+            finish(sid, failed: true)
+        case .request, nil:
+            break
+        }
+    }
+
+    private func processControl(_ data: Data) throws -> Outcome? {
+        for msg in try controlDecoder.feed(data) {
+            if let id = msg["id"] as? String, id == registerId, msg["method"] == nil {
+                if msg["error"] != nil || (msg["ok"] as? Bool) == false { return .forbidden }
+                registered = true
+                onRegistered()
+                continue
+            }
+            if let event = msg["event"] as? String, event == "link.unpaired" || event == "node.unpaired" {
+                return .unpaired
+            }
+            if (msg["method"] as? String) == "link.invoke" { invoke(msg) }
+        }
+        return nil
+    }
+
+    private func invoke(_ message: [String: Any]) {
+        guard let invokeId = message["id"] as? String, !invokeId.isEmpty else { return }
+        guard let command = message["command"] as? String else {
+            Task { try? await sendControl(["method": "link.result", "id": invokeId, "ok": false, "error": "command must be a string"]) }
+            return
+        }
+        let params = (message["params"] as? [String: Any]) ?? [:]
+        if command == "device.guide" {
+            Task { try? await sendControl(["method": "link.result", "id": invokeId, "ok": true,
+                                           "payload": ["format": "markdown", "guide": guide]]) }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            var result = await self.onInvoke(command, params)
+            result["method"] = "link.result"
+            result["id"] = invokeId
+            if let encoded = try? MuseControlFraming.encode(result), encoded.count <= MuseControlFraming.maxControlMessageBytes {
+                try? await self.sendControl(result)
+            } else {
+                if var payload = result["payload"] as? [String: Any] {
+                    payload.removeValue(forKey: "data_base64")
+                    payload.removeValue(forKey: "image_base64")
+                    payload["image_omitted"] = "too large for the reply; use the uploaded path"
+                    result["payload"] = payload
+                }
+                try? await self.sendControl(result)
+            }
+        }
+    }
+
+    private func sendControl(_ object: [String: Any]) async throws {
+        guard let ws, let transport else { throw MuseNoiseError.protocolError("not connected") }
+        let framed = try MuseControlFraming.encode(object)
+        guard framed.count <= MuseControlFraming.maxControlMessageBytes else { throw MuseNoiseError.payloadTooLarge(framed.count) }
+        for frame in try transport.encryptBodyChunk(streamId: controlStreamId, data: framed, service: .gadget, endBody: false) {
+            try await ws.send(.data(frame))
+        }
+        lastSend = Date()
+    }
+
+    private func receiveBinary(_ task: URLSessionWebSocketTask) async throws -> Data {
+        while true {
+            switch try await task.receive() {
+            case .data(let d): return d
+            case .string: continue
+            @unknown default: continue
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 @main
 struct MuseGadgetApp: App {
@@ -154,13 +155,94 @@ final class Lab: ObservableObject {
     }
 }
 
+/// The Muse side: import the pairing, go online, run what Muse sends.
+@MainActor
+final class Online: ObservableObject {
+    let link = MuseLink()
+    @Published var on = false
+    @Published var importNote = ""
+
+    init() {
+        link.onInvoke = { [weak self] command, params in
+            guard let self else { return ["ok": false, "error": "gone"] }
+            return await Commands.run(command, params, link: self.link)
+        }
+        on = UserDefaults.standard.bool(forKey: "muse_online") && link.paired
+        if on { start() }
+    }
+
+    func start() {
+        KeepAlive.shared.start()
+        // Open the developer-services tunnel early so the first command is quick.
+        Task.detached { _ = Bridge.connect() }
+        link.connect()
+    }
+
+    func set(_ value: Bool) {
+        on = value && link.paired
+        UserDefaults.standard.set(on, forKey: "muse_online")
+        if on { start() } else { link.disconnect(); KeepAlive.shared.stop() }
+    }
+
+    func importText(_ text: String) {
+        if let problem = link.importPairing(text) {
+            importNote = problem
+        } else {
+            importNote = "已导入。打开「上线」让 Muse 连上这台 iPhone"
+        }
+    }
+
+    func importFile(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else {
+            importNote = "读不了这个文件"
+            return
+        }
+        importText(text)
+    }
+}
+
+struct MuseSection: View {
+    @ObservedObject var online: Online
+    @ObservedObject var link: MuseLink
+    @State private var picking = false
+
+    var body: some View {
+        Section("Muse") {
+            HStack {
+                Circle().fill(link.connected ? Color.green : (online.on ? Color.orange : Color.gray)).frame(width: 9, height: 9)
+                Text(link.status).font(.subheadline)
+            }
+            if !link.lastCommand.isEmpty {
+                Text("最近命令：\(link.lastCommand)").font(.footnote).foregroundStyle(.secondary)
+            }
+            Toggle("上线（Muse 可以控制这台 iPhone）", isOn: Binding(get: { online.on }, set: { online.set($0) }))
+                .disabled(!link.paired)
+            Button(link.paired ? "重新导入配对文件" : "导入配对文件") { picking = true }
+            Button("从剪贴板导入配对") { online.importText(UIPasteboard.general.string ?? "") }
+            if link.paired {
+                Button("忘记配对", role: .destructive) { online.set(false); link.forget() }
+            }
+            if !online.importNote.isEmpty {
+                Text(online.importNote).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.json, .plainText, .data]) { result in
+            if case .success(let url) = result { online.importFile(url) }
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var lab = Lab()
+    @StateObject private var online = Online()
 
     var body: some View {
         NavigationStack {
             List {
-                Section("1 配对（只需一次）") {
+                MuseSection(online: online, link: online.link)
+                Section("1 本机配对（开发者服务，只需一次）") {
                     Button("配对") { lab.pair() }.disabled(lab.busy)
                     if lab.needPin {
                         HStack {
@@ -169,11 +251,11 @@ struct ContentView: View {
                         }
                     }
                 }
-                Section("2 连接与镜像") {
+                Section("2 连接开发者服务") {
                     Button("连接") { lab.connect() }.disabled(lab.busy)
                     Button("挂载 DDI") { lab.mount() }.disabled(lab.busy)
                 }
-                Section("3 试一下") {
+                Section("3 手动试一下") {
                     Button("截图") { lab.screenshot() }.disabled(lab.busy)
                     Button("点屏幕正中") { lab.delayed("点屏幕正中") { Bridge.tap(0.5, 0.5) } }.disabled(lab.busy)
                     Button("向上滑") { lab.delayed("向上滑") { Bridge.drag(0.5, 0.75, 0.5, 0.3) } }.disabled(lab.busy)

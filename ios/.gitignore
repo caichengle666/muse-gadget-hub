@@ -1,3 +1,4 @@
 bridge/target/
 build/
 MuseGadget.xcodeproj/
+App/Info.plist

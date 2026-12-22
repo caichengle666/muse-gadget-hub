@@ -51,7 +51,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tail -n 40
           mkdir -p build/Payload
           ditto build/DD/Build/Products/Release-iphoneos/MuseGadget.app build/Payload/MuseGadget.app
-          cp NOTICE build/Payload/MuseGadget.app/
+          cp NOTICE LICENSE-MuseDive.txt build/Payload/MuseGadget.app/
           (cd build && zip -qry MuseGadget-unsigned.ipa Payload && shasum -a 256 MuseGadget-unsigned.ipa)
       - uses: actions/upload-artifact@v4
         with:

@@ -8,6 +8,16 @@ targets:
     type: application
     platform: iOS
     sources: [App/Sources]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Muse Gadget
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        NSLocalNetworkUsageDescription: 连接本机开发者服务（10.7.0.1）来截图和点按
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.musegadget.ios
@@ -18,11 +28,6 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: App/Sources/MuseGadget-Bridging-Header.h
         LIBRARY_SEARCH_PATHS: $(PROJECT_DIR)/bridge/target/aarch64-apple-ios/release
         OTHER_LDFLAGS: -lmusebridge
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: Muse Gadget
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: 连接本机开发者服务（10.7.0.1）来截图和点按
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
         ENABLE_BITCODE: NO
