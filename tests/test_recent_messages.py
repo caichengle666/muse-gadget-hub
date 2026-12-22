@@ -1,4 +1,6 @@
-"""Recent messages between accounts (msglog): memory only, never the text."""
+"""AI 对话 (msglog): messages between accounts with their text, in ai-chat.json once
+the daemon names its state dir; capped, clearable; the text never reaches the
+account cards, device.health or an error."""
 
 import asyncio
 import json
@@ -37,7 +39,12 @@ def accounts(monkeypatch, tmp_path):
 
 
 def no_body_anywhere():
-    blob = json.dumps(msglog.recent(), ensure_ascii=False) + json.dumps(control.status(), ensure_ascii=False)
+    """The text is only the log's own ``text`` field: never in the account cards,
+    device.health or an error."""
+    entries = msglog.recent()
+    blob = (json.dumps(control.status(), ensure_ascii=False)
+            + json.dumps(msglog.recent(text=False), ensure_ascii=False)
+            + json.dumps([e.get("error", "") for e in entries], ensure_ascii=False))
     assert SECRET not in blob and "secret-body" not in blob
 
 
@@ -61,7 +68,7 @@ def test_ring_keeps_only_the_newest_cap_entries():
 def test_entry_fields_and_local_time_with_offset():
     entry = msglog.record("main", "dev1", False, "boom", from_label="龙王", to_label="小马哥")
     assert set(entry) == {"from_account", "from_label", "to_account", "to_label", "time",
-                          "ok", "via", "error"}
+                          "ok", "via", "error", "text"}
     assert ISO.match(entry["time"]) and entry["ok"] is False and entry["error"] == "boom"
     ok = msglog.record("main", "dev1", True, "ignored")
     assert "error" not in ok
@@ -106,15 +113,49 @@ def test_reset_clears_and_a_new_process_starts_empty():
     assert out.stdout.strip() == "0"
 
 
-def test_nothing_is_written_to_disk(monkeypatch, tmp_path):
+def test_without_a_dir_nothing_is_written_to_disk(monkeypatch, tmp_path):
     monkeypatch.setattr(triggers.notify, "send_wait", lambda text, chat, account: "")
     send()
     assert not any(tmp_path.rglob("*"))        # the state dir stays empty
 
 
+def test_kept_in_the_state_dir_across_restarts_capped_and_cleared(monkeypatch, tmp_path):
+    monkeypatch.setattr(triggers.notify, "send_wait", lambda text, chat, account: "")
+    msglog.use_dir(tmp_path)
+    try:
+        send()
+        saved = json.loads((tmp_path / msglog.FILE).read_text(encoding="utf-8"))
+        assert saved["messages"][0]["text"] == SECRET
+        msglog.use_dir(tmp_path)                # a new daemon run reads it back
+        assert msglog.recent()[0]["text"] == SECRET
+        for i in range(msglog.CAP + 5):
+            msglog.record("main", "dev1", True, body=f"m{i}")
+        entries = msglog.recent()
+        assert len(entries) == msglog.CAP and entries[0]["text"] == f"m{msglog.CAP + 4}"
+        assert len(json.loads((tmp_path / msglog.FILE).read_text(encoding="utf-8"))["messages"]) == msglog.CAP
+        assert msglog.clear() == {"cleared": msglog.CAP}
+        assert not (tmp_path / msglog.FILE).exists() and msglog.recent() == []
+        msglog.record("main", "dev1", True, body="again")
+        (tmp_path / msglog.FILE).unlink()       # the Windows control center's 清空
+        assert msglog.recent() == [] and control.status()["accounts"][0]["recent_message"] is None
+        msglog.record("main", "dev1", True, body="new")
+        assert [e["text"] for e in msglog.recent()] == ["new"]
+        (tmp_path / msglog.FILE).write_text("not json", encoding="utf-8")
+        assert msglog.recent() == []            # a broken file reads as empty...
+        msglog.record("main", "dev1", True, body="fresh")
+        assert [e["text"] for e in msglog.recent()] == ["fresh"]   # ...and is replaced
+    finally:
+        msglog.forget()
+
+
+def test_long_text_is_cut():
+    entry = msglog.record("main", "dev1", True, body="x" * (msglog.TEXT_CHARS + 50))
+    assert len(entry["text"]) == msglog.TEXT_CHARS and entry["text"].endswith("…")
+
+
 # --- message.send --------------------------------------------------------------
 
-def test_message_send_success_is_recorded_without_the_text(monkeypatch):
+def test_message_send_success_is_recorded_with_the_text(monkeypatch):
     seen = []
     monkeypatch.setattr(triggers.notify, "send_wait",
                         lambda text, chat, account: seen.append(text) or "")
@@ -123,7 +164,7 @@ def test_message_send_success_is_recorded_without_the_text(monkeypatch):
     entry = msglog.recent()[0]                  # ...and only who/whom/when/ok kept
     assert entry["from_account"] == "main" and entry["from_label"] == "龙王"
     assert entry["to_account"] == "dev1" and entry["to_label"] == "小马哥"
-    assert entry["ok"] is True and entry["via"] == "message.send"
+    assert entry["ok"] is True and entry["via"] == "message.send" and entry["text"] == SECRET
     no_body_anywhere()
 
 
@@ -250,6 +291,21 @@ def test_device_health_has_recent_messages():
         msglog.record("main", "dev1", i % 2 == 0, "e")
     health = executor.device_health(windows=False)
     assert len(health["recent_messages"]) == msglog.HEALTH_COUNT
-    assert all("time" in e and "ok" in e for e in health["recent_messages"])
+    assert all("time" in e and "ok" in e and "text" not in e for e in health["recent_messages"])
     msglog.clear()
     assert executor.device_health(windows=False)["recent_messages"] == []
+
+
+def test_android_ai_chat_reads_and_clears_the_state_dir_file(tmp_path):
+    from musegadget import droidapp
+    msglog.forget()
+    try:
+        assert droidapp.ai_chat() == {"messages": [], "cap": msglog.CAP}    # uses MUSEGADGET_STATE_DIR
+        msglog.record("main", "dev1", True, from_label="龙王", to_label="小马哥", body="你好")
+        assert (tmp_path / msglog.FILE).exists()
+        out = droidapp.ai_chat(3)["messages"]
+        assert out[0]["text"] == "你好" and out[0]["from_label"] == "龙王"
+        assert droidapp.clear_ai_chat() == {"cleared": 1}
+        assert droidapp.ai_chat()["messages"] == [] and not (tmp_path / msglog.FILE).exists()
+    finally:
+        msglog.forget()

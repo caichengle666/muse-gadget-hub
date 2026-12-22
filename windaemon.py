@@ -103,7 +103,7 @@ if __name__ == "__main__" and recover_interrupted_update(early_state_dir(sys.arg
 
 
 from musegadget import (__version__, autoupdate, capabilities, commands, config, control,  # noqa: E402
-                        host, kept, guard, identity, network, server_hosts, session, triggers,
+                        host, kept, guard, identity, msglog, network, server_hosts, session, triggers,
                         updater)
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
@@ -165,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     daemon_started_at = time.time()
     setup_logging(state, args.verbose)
     log_uncaught()      # under pythonw there is no stderr: crashes go to the log file
+    msglog.use_dir(state)       # AI 对话 (ai-chat.json), kept across restarts
     _publish_local_status(state, daemon_started_at)
     # One DPI mode for the whole process, before any UIA, capture or input
     # call: otherwise ui.* coordinates are scaled until the first screen.capture.

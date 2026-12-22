@@ -106,6 +106,7 @@ enum Action {
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
     ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE,
+    ACT_CLEAR_AI_CHAT, ACT_TOGGLE_AI_CHAT,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -292,6 +293,11 @@ struct Account {
             + (!lastOk && !lastError.empty() ? L"  ·  " + lastError : L"");
     }
 };
+// One AI 对话 entry (ai-chat.json in the state dir, written by the daemon; newest first, at most 200).
+struct ChatMsg {
+    std::wstring from, to, time, text, error;
+    bool ok = false;
+};
 struct BtAdapter {
     unsigned vid = 0, pid = 0;
     std::wstring name, instanceId, service, infPath;
@@ -306,6 +312,7 @@ struct AppState {
     double snapshotUpdatedAt = 0, daemonStartedAt = 0;
     std::wstring version, hostname, proxy, controller, relay;
     std::vector<Account> accounts;
+    std::vector<ChatMsg> chat;   // AI 对话, newest first (read even while the daemon is stopped)
     std::vector<BtAdapter> adapters;
     bool adaptersScanned = false;
     int OnlineCount() const { int n = 0; if (snapshotFresh) for (const auto& a : accounts) if (a.connected) ++n; return n; }
@@ -606,6 +613,22 @@ AppState ReadState(TaskCache& cache) {
                 a.msgTime = when.size() >= 16 ? when.substr(5, 5) + L" " + when.substr(11, 5) : (when.empty() ? L"—" : when);
             }
             state.accounts.push_back(std::move(a));
+        }
+    }
+    Json chat;
+    if (ParseJsonFile(g_stateDir + L"\\ai-chat.json", chat) && chat.kind == Json::Object) {
+        const Json* messages = chat.get(L"messages");
+        if (messages && messages->kind == Json::Array) for (const auto& item : messages->array) {
+            if (item.kind != Json::Object) continue;
+            ChatMsg m;
+            m.from = JsonString(item.get(L"from_label"), JsonString(item.get(L"from_account")));
+            m.to = JsonString(item.get(L"to_label"), JsonString(item.get(L"to_account")));
+            const std::wstring when = JsonString(item.get(L"time"));   // 2026-12-22T14:30:00+08:00 (local)
+            m.time = when.size() >= 16 ? when.substr(5, 5) + L" " + when.substr(11, 5) : when;
+            m.text = JsonString(item.get(L"text")); m.error = JsonString(item.get(L"error")); m.ok = JsonBool(item.get(L"ok"));
+            for (auto& ch : m.text) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+            state.chat.push_back(std::move(m));
+            if (state.chat.size() >= 200) break;
         }
     }
     Json diagnostics;
@@ -1117,6 +1140,48 @@ int FlowButtons(HDC dc, int x, int y, int maxW, const std::vector<FlowItem>& ite
     return items.empty() ? 0 : cy - y + h;
 }
 
+bool g_chatExpanded = false;
+// AI 对话: what the accounts on this PC sent each other (ai-chat.json), newest first.
+int BuildAiChat(HDC dc, int x, int y, int w) {
+    const auto& chat = g_state.chat;
+    const size_t shown = chat.empty() ? 0 : std::min<size_t>(chat.size(), g_chatExpanded ? 50 : 5);
+    const int itemH = 50;
+    const int cardH = 80 + (shown ? static_cast<int>(shown) * itemH : 30) + (chat.size() > shown ? 26 : 0) + 8;
+    Card(dc, Rc(x, y, w, cardH));
+    TextL(dc, L"home.chatTitle", L"AI 对话：账号之间互发的消息", L"AI 对话", Rc(x + 20, y + 18, w - 260, 24), C_TEXT, 16, true);
+    Text(dc, L"账号之间互发的消息，保存在本机，最多 200 条，旧的自动删除", Rc(x + 20, y + 44, w - 260, 20), C_SUB, 12);
+    int bx = x + w - 20 - 76;
+    Place(dc, ACT_CLEAR_AI_CHAT, Rc(bx, y + 22, 76, 34), L"清空", STYLE_NORMAL, C_CARD, !chat.empty(), false, L"清空 AI 对话");
+    if (chat.size() > 5) {
+        bx -= 86;
+        Place(dc, ACT_TOGGLE_AI_CHAT, Rc(bx, y + 22, 76, 34), g_chatExpanded ? L"收起" : L"展开", STYLE_NORMAL, C_CARD, true, false,
+              g_chatExpanded ? L"收起 AI 对话" : L"展开 AI 对话");
+    }
+    int ry = y + 76;
+    if (!shown) {
+        TextL(dc, L"home.chatEmpty", L"", L"暂无。账号之间用 message.send 或 notify_account 发消息后显示在这里。", Rc(x + 20, ry, w - 40, 22), C_SUB, 13);
+        return y + cardH;
+    }
+    for (size_t i = 0; i < shown; ++i) {
+        const ChatMsg& m = chat[i];
+        if (i > 0 && dc) FillRect(dc, Rc(x + 20, ry - 6, w - 40, 1), C_LINE);
+        const COLORREF c = m.ok ? C_GREEN : C_RED;
+        if (dc) Circle(dc, D(x + 26), D(ry + 10) - g_scrollPx, D(8), c);
+        const std::wstring meta = m.time + L"  ·  " + (m.ok ? L"成功" : L"失败");
+        Text(dc, m.from + L" → " + m.to, Rc(x + 40, ry, w - 220, 20), C_TEXT, 13, true);
+        Text(dc, meta, Rc(x + w - 180, ry, 160, 20), m.ok ? C_SUB : C_RED, 12, false, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        std::wstring body = m.text.empty() ? L"（无正文）" : m.text;
+        if (!m.ok && !m.error.empty()) body += L"  ·  原因：" + m.error;
+        Text(dc, body, Rc(x + 40, ry + 21, w - 60, 20), m.text.empty() ? C_HINT : C_SUB, 12);
+        PlaceLabel(dc, L"home.chat" + std::to_wstring(i), Rc(x + 20, ry, w - 40, itemH - 8),
+                   m.from + L" 发给 " + m.to + L"，" + m.time + L"，" + (m.ok ? L"成功" : L"失败") + L"，" + body);
+        ry += itemH;
+    }
+    if (chat.size() > shown)
+        TextL(dc, L"home.chatMore", L"", L"共 " + std::to_wstring(chat.size()) + L" 条，点展开看更多（最多显示 50 条）", Rc(x + 20, ry - 4, w - 40, 22), C_HINT, 12);
+    return y + cardH;
+}
+
 int BuildHome(HDC dc, int width) {
     int y = BuildHeading(dc, width, L"设备总览", L"守护进程、Muse 连接与最近命令");
     const int w = width - kPad * 2, x = kPad;
@@ -1225,7 +1290,8 @@ int BuildHome(HDC dc, int width) {
         cy += rowH; if (cy > y + cardH - 40) break;
     }
     if (!anyCommand) TextL(dc, L"home.cmdEmpty", L"", L"暂无命令记录", Rc(x + leftW + gap + 20, rowY, rightW - 40, 22), C_SUB, 13);
-    return y + cardH + 28;
+    y += cardH + 16;
+    return BuildAiChat(dc, x, y, w) + 12;
 }
 
 int BuildAccounts(HDC dc, int width) {
@@ -1903,6 +1969,16 @@ void ClearLog(const std::wstring& path, const std::vector<std::wstring>& rotated
     for (const auto& extra : rotated) if (Exists(extra) && !DeleteFileW(extra.c_str())) ok = false;
     SetNotice(ok ? std::wstring(name) + L"已清除。" : std::wstring(name) + L"没有完全清除：文件可能被其他程序占用。", ok ? NOTICE_SUCCESS : NOTICE_WARNING);
     LayoutContent();
+}
+// AI 对话: delete ai-chat.json; the daemon starts a new one with the next message.
+void ClearAiChat() {
+    const std::wstring path = g_stateDir + L"\\ai-chat.json";
+    const std::wstring question = L"清空 AI 对话？\n\n本机保存的 " + std::to_wstring(g_state.chat.size()) + L" 条账号间消息会被删除，不影响账号和配对。";
+    if (MessageBoxW(g_hwnd, question.c_str(), L"清空 AI 对话", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+    const bool ok = DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (ok) g_state.chat.clear();
+    SetNotice(ok ? L"AI 对话已清空。" : L"没有清空：文件可能被占用，稍后再试。", ok ? NOTICE_SUCCESS : NOTICE_WARNING);
+    LayoutContent(); RequestRefresh();
 }
 void OpenFolder(const std::wstring& path) {
     CreateDirectoryW(path.c_str(), nullptr);
@@ -3518,6 +3594,8 @@ void Dispatch(Action action) {
         case ACT_ACTION_LOG: OpenTextFile(g_actionLogFile, L"尚无操作记录。控制中心在后台执行的操作会记录到此文件。\r\n", L"操作日志"); break;
         case ACT_CLEAR_LOGS: ClearLog(g_logFile, {g_logFile + L".1", g_logFile + L".2", g_stateDir + L"\\winpair.log"}, L"运行日志"); break;
         case ACT_CLEAR_ACTION_LOG: ClearLog(g_actionLogFile, {g_actionLogFile + L".old"}, L"操作日志"); break;
+        case ACT_CLEAR_AI_CHAT: ClearAiChat(); break;
+        case ACT_TOGGLE_AI_CHAT: g_chatExpanded = !g_chatExpanded; LayoutContent(); break;
         case ACT_STATE_DIR: OpenFolder(g_stateDir); break;
         case ACT_COMMANDS: OpenFolder(g_commandsDir); break;
         case ACT_RDP:

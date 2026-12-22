@@ -72,7 +72,7 @@ def reset() -> None:
     with _lock:
         _connected.clear()
         _recent.clear()
-        msglog.clear()
+        msglog.forget()
         _notes.clear()
         _muse.clear()
         _shown_cache.clear()

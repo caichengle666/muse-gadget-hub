@@ -770,7 +770,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox
     from musegadget import msglog
     # message.send / notify_account between accounts here: who, whom, when, ok (never the text)
-    health["recent_messages"] = msglog.recent(msglog.HEALTH_COUNT)
+    health["recent_messages"] = msglog.recent(msglog.HEALTH_COUNT, text=False)
     return health
 
 

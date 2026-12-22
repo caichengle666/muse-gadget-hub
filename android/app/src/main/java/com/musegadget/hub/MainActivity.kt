@@ -97,6 +97,9 @@ class MainActivity : Activity() {
     /** Accounts online at the last refresh (delete / forget warn that they drop at once). */
     private var onlineNames = setOf<String>()
     private var logOpen = false
+    private var chatOpen = false
+    private lateinit var chatView: LinearLayout
+    private lateinit var chatToggle: TextView
     private var accountAutoFilled = false   // the 账号名 field was filled once with the only account
     private var lastRecoveryAttemptMs = 0L
     private var recoveryStartFailed = false
@@ -134,6 +137,7 @@ class MainActivity : Activity() {
         col.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = ui.dp(12) })
         quickActions(col)
+        aiChat(col)
 
         val perm = ui.card(col, "1", "权限", "点右边按钮去系统设置开启，开好后回到这里自动刷新。")
         sections["权限"] = perm
@@ -734,7 +738,76 @@ class MainActivity : Activity() {
     }
 
     /** What the screen shows, read off the main thread. */
-    private class Snapshot(val status: JSONObject, val perms: JSONObject, val pair: JSONObject?, val log: String)
+    private class Snapshot(val status: JSONObject, val perms: JSONObject, val pair: JSONObject?, val log: String,
+                           val chat: JSONObject = JSONObject())
+
+    /** AI 对话: messages the accounts on this phone sent each other (ai-chat.json, at most 200). */
+    private fun aiChat(col: LinearLayout) {
+        val chat = ui.card(col, null, "AI 对话", "账号之间互发的消息，保存在本机，最多保留 200 条，旧的自动删除。")
+        sections["AI 对话"] = chat
+        chatView = ui.column()
+        chatToggle = ui.flat("展开", Palette.SUB) {
+            chatOpen = !chatOpen
+            chatToggle.text = if (chatOpen) "收起" else "展开"
+            refresh()
+        }
+        val buttons = ui.row()
+        buttons.addView(chatToggle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        buttons.addView(ui.flat("清空", Palette.SUB) {
+            AlertDialog.Builder(this).setTitle("清空 AI 对话？").setMessage("删除本机保存的全部账号间消息记录，不影响账号和配对。")
+                .setPositiveButton("清空") { _, _ ->
+                    background.post {
+                        val r = try { Py.call("clear_ai_chat") } catch (e: Exception) { JSONObject().put("error", e.message ?: "出错了") }
+                        main.post {
+                            if (isFinishing || isDestroyed) return@post
+                            toast(if (r.has("error")) "没清空：${r.optString("error")}" else "已清空 ${r.optInt("cleared")} 条")
+                            refresh()
+                        }
+                    }
+                }.setNegativeButton("取消", null).show()
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        ui.add(chat, buttons, 8)
+        ui.add(chat, chatView, 6)
+    }
+
+    private fun renderChat(chat: JSONObject) {
+        chatView.removeAllViews()
+        val messages = chat.optJSONArray("messages")
+        val total = messages?.length() ?: 0
+        if (total == 0) {
+            chatView.addView(ui.text("暂无。账号之间用 message.send 或 notify_account 发消息后显示在这里。", 12f, Palette.SUB))
+            chatToggle.visibility = View.GONE
+            return
+        }
+        chatToggle.visibility = if (total > 3) View.VISIBLE else View.GONE
+        val shown = if (chatOpen) total else minOf(total, 3)
+        for (i in 0 until shown) {
+            val m = messages!!.optJSONObject(i) ?: continue
+            val from = m.optString("from_label").ifEmpty { m.optString("from_account") }
+            val to = m.optString("to_label").ifEmpty { m.optString("to_account") }
+            val time = m.optString("time")   // 2026-12-22T14:30:00+08:00, local
+            val shownTime = if (time.length >= 16) time.substring(5, 10) + " " + time.substring(11, 16) else time
+            val ok = m.optBoolean("ok")
+            val head = ui.row().apply { setPadding(0, ui.dp(if (i == 0) 0 else 8), 0, ui.dp(2)) }
+            head.addView(ui.dot(if (ok) Palette.OK else Palette.BAD),
+                LinearLayout.LayoutParams(ui.dp(7), ui.dp(7)).apply { marginEnd = ui.dp(8) })
+            head.addView(ui.text("$from → $to", 13f, Palette.TEXT, true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            head.addView(ui.text("$shownTime · ${if (ok) "成功" else "失败"}", 11f, Palette.SUB))
+            chatView.addView(head)
+            val body = m.optString("text")
+            val error = m.optString("error")
+            if (body.isNotEmpty()) chatView.addView(ui.text(body, 13f, Palette.TEXT).apply {
+                setPadding(ui.dp(15), 0, 0, 0); setTextIsSelectable(true)
+                if (!chatOpen) { maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END }
+            })
+            if (!ok && error.isNotEmpty()) chatView.addView(ui.text("原因：$error", 11f, Palette.BAD).apply {
+                setPadding(ui.dp(15), 0, 0, 0)
+            })
+        }
+        if (!chatOpen && total > shown) chatView.addView(ui.text("共 $total 条，点展开看全部", 11f, Palette.SUB).apply {
+            setPadding(0, ui.dp(6), 0, 0)
+        })
+    }
 
     /** Reads status off the main thread, then draws it; overlapping calls fold into one more pass. */
     private fun refresh() {
@@ -743,13 +816,15 @@ class MainActivity : Activity() {
         refreshing = true
         val wantPair = pairing
         val logLines = if (logOpen) 60 else 8
+        val wantChat = chatOpen
         val app = applicationContext
         background.post {
             val snap = try {
                 val s = try { Py.call("status") } catch (e: Exception) { JSONObject().put("error", e.message) }
                 val p = try { Phone.permissions(app) } catch (e: Exception) { JSONObject() }
                 val ps = if (wantPair) try { Py.call("pair_status") } catch (e: Exception) { JSONObject() } else null
-                Snapshot(s, p, ps, tail(File(App.stateDir(app), "muse-gadget.log"), logLines))
+                val chat = try { Py.call("ai_chat", if (wantChat) 200 else 3) } catch (e: Exception) { JSONObject() }
+                Snapshot(s, p, ps, tail(File(App.stateDir(app), "muse-gadget.log"), logLines), chat)
             } catch (e: Exception) { null }
             main.post {
                 refreshing = false
@@ -956,6 +1031,7 @@ class MainActivity : Activity() {
             if (phase == "paired") main.postDelayed({ stopPairing("配对成功，点上面的启动上线") }, 1500)
         }
         logView.text = snap.log.ifEmpty { "还没有日志" }
+        renderChat(snap.chat)
     }
 
     private fun ensureDaemonRunning(reportFailure: Boolean = false, force: Boolean = false) {

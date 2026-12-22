@@ -186,8 +186,8 @@ def refund_pair(source: str | None, target: str, slot: float | None = None) -> N
 
 def log_message(source: str | None, target: str | None, ok: bool, error: str = "",
                 via: str = "message.send", body: str | None = None) -> None:
-    """Note one cross-account delivery (never its text) in the recent-messages
-    ring (msglog) and show it on the account cards at once."""
+    """Note one cross-account delivery with its text in the AI 对话 log (msglog)
+    and show it on the account cards at once."""
     try:
         msglog.record(source, target, ok, error, from_label=control.label(source),
                       to_label=control.label(target) if target else "", via=via, body=body)

@@ -1064,7 +1064,8 @@ class Trigger:
             if slot is None:
                 self.notify_held += 1
                 self.error = f"notify: hourly cap to account {target} reached"
-                notify.log_message(self.account, target, False, self.error, via="notify_account")
+                notify.log_message(self.account, target, False, self.error, via="notify_account",
+                                   body=self.notify_text)
                 return False
         if self.notify_held:
             detail["fires_not_sent"] = self.notify_held
@@ -1073,11 +1074,12 @@ class Trigger:
         if target:
             def on_error(text, slot=slot):
                 notify.refund_pair(self.account, target, slot)
-                notify.log_message(self.account, target, False, text, via="notify_account")
+                notify.log_message(self.account, target, False, text, via="notify_account",
+                                   body=self.notify_text)
                 self._notify_failed(text)
 
             extra["on_ok"] = lambda: notify.log_message(self.account, target, True,
-                                                        via="notify_account")
+                                                        via="notify_account", body=self.notify_text)
         chat = self.notify_chat or (notify.inbox(target) if target else None)
         sent = notify.send(notify.compose(self.notify_text, detail), on_error,
                            chat, target or self.account, **extra)
@@ -1102,7 +1104,8 @@ class Trigger:
         """Another account could not be reached: note it and tell the creator once."""
         self.notify_held += 1
         self.error = error
-        notify.log_message(getattr(self, "account", None), getattr(self, "notify_account", None), False, error, via="notify_account")
+        notify.log_message(getattr(self, "account", None), getattr(self, "notify_account", None), False, error, via="notify_account",
+                           body=getattr(self, "notify_text", None))
         if not self.target_down:
             self.target_down = True
             notify.send(notify.compose(self.notify_text, {
@@ -1114,7 +1117,8 @@ class Trigger:
     def _target_gone(self, target: str) -> bool:
         """The account it notifies was deleted: end now (a kept one is forgotten) and say so."""
         error = f"notify: account {target} was deleted from this device; trigger ended"
-        notify.log_message(getattr(self, "account", None), target, False, error, via="notify_account")
+        notify.log_message(getattr(self, "account", None), target, False, error, via="notify_account",
+                           body=getattr(self, "notify_text", None))
         self._end("failed", "account_gone", error)
         if self.kept:
             kept.forget(self.id)
@@ -1549,7 +1553,7 @@ def send_message(params: dict) -> dict:
     if error:
         notify.unsent(source, target)
         raise refused(f"account {target} ({control.label(target)}): {error}", target)
-    notify.log_message(source, target, True)
+    notify.log_message(source, target, True, body=text)
     return {"sent": True, "to_account": target, "to": control.label(target),
             "chat": chat or "main", "chat_from": chat_from}
 

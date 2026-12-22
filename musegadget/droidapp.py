@@ -26,8 +26,8 @@ import threading
 import time
 from pathlib import Path
 
-from musegadget import (__version__, capabilities, config, control, droid, identity, network,
-                        provision, server_hosts, transfer)
+from musegadget import (__version__, capabilities, config, control, droid, identity, msglog,
+                        network, provision, server_hosts, transfer)
 from musegadget.ble_setup import SetupController
 from musegadget.pairing import POLICY_BUTTON, PairingSession
 
@@ -105,6 +105,23 @@ def setup(state_dir: str, proxy: str = "", relay: str | None = None) -> dict:
     if used:
         result["relay"] = used
     return result
+
+
+def ai_chat(count: int = 50) -> dict:
+    """AI 对话 for the home card: the newest messages between accounts, with text.
+    Read from the file, so it shows while the daemon is stopped too."""
+    if msglog.path() is None:
+        msglog.use_dir(config.state_dir())
+    return {"messages": msglog.recent(count), "cap": msglog.CAP}
+
+
+def clear_ai_chat() -> dict:
+    """Empty AI 对话 (the file too)."""
+    if msglog.path() is None:
+        msglog.use_dir(config.state_dir())
+    out = msglog.clear()
+    control.publish()
+    return out
 
 
 def clear_log() -> dict:
@@ -577,6 +594,7 @@ def run(display_name: str) -> dict:
     with _lock:
         stops_at_start = _stops
     state = config.state_dir()
+    msglog.use_dir(state)       # AI 对话 (ai-chat.json), kept across restarts
     paired = [(name, d) for name, d in config.accounts(state)
               if config.pairing_problem(config.load_json(config.PAIRING_FILE, d)) is None]
     if not paired:
