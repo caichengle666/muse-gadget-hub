@@ -376,7 +376,7 @@ static ADVERT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16:
 /// host, so it stays listed under Settings › Developer Mode › 配对设备 (the phone
 /// lists advertising hosts and matches their authTag to the saved pairing).
 /// Same service name (the pairing identifier) and IRK as at pairing time; a
-/// listener on the port takes any connection and holds it until the phone closes.
+/// listener on the port closes any connection at once.
 #[no_mangle]
 pub extern "C" fn mg_host_advert(name: *const c_char) -> *mut c_char {
     let directory = match dir() {
@@ -419,14 +419,10 @@ pub extern "C" fn mg_host_advert(name: *const c_char) -> *mut c_char {
         ADVERT_PORT.store(port, Ordering::SeqCst);
         RT.spawn(async move {
             loop {
-                if let Ok((mut s, _)) = l.accept().await {
-                    tokio::spawn(async move {
-                        use tokio::io::AsyncReadExt;
-                        let mut buf = [0u8; 1024];
-                        while let Ok(n) = s.read(&mut buf).await {
-                            if n == 0 { break; }
-                        }
-                    });
+                // The phone may try pair-verify here; we only list ourselves, so
+                // close at once (as an offline Mac would) instead of leaving it waiting.
+                if let Ok((s, _)) = l.accept().await {
+                    drop(s);
                 }
             }
         });

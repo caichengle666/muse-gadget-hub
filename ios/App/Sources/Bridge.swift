@@ -2,24 +2,59 @@ import Foundation
 
 /// Swift side of the Rust bridge: each call blocks, so run them off the main thread.
 enum Bridge {
-    /// Errors that mean the developer tunnel went stale (VPN switched, phone
-    /// slept, services re-registered): drop it, wait a moment, try once more.
-    private static let staleMarks = ["ServiceNotFound", "cannot reach 10.7.0.1", "RSD", "TLS-PSK", "tunnel",
-                                     "Broken pipe", "Connection reset", "connection reset", "BrokenPipe",
-                                     "ConnectionReset", "UnexpectedEof", "Socket", "timed out"]
-    static func isStale(_ r: [String: Any]) -> Bool {
-        guard (r["ok"] as? Bool) != true, let e = r["error"] as? String else { return false }
-        return staleMarks.contains { e.contains($0) }
+    /// Errors raised before anything reached the phone: the developer tunnel
+    /// is stale (VPN switched, phone slept, services re-registered). Safe to
+    /// drop the tunnel and try again for every call.
+    private static let beforeMarks = ["ServiceNotFound", "cannot reach 10.7.0.1", "pair-verify failed",
+                                      "RSD connect", "RSD handshake", "TLS-PSK", "tunnel listener"]
+    /// Errors that can come after the request went out. Retried only for calls
+    /// that are harmless to repeat (reads, set-location), never for a tap or a launch.
+    private static let duringMarks = ["Broken pipe", "BrokenPipe", "Connection reset", "ConnectionReset",
+                                      "UnexpectedEof", "timed out"]
+
+    static func staleKind(_ r: [String: Any]) -> (before: Bool, during: Bool) {
+        guard (r["ok"] as? Bool) != true, let e = r["error"] as? String else { return (false, false) }
+        return (beforeMarks.contains { e.contains($0) }, duringMarks.contains { e.contains($0) })
     }
 
-    static func call(_ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
+    /// Plain call: no tunnel involved, or a call that must never run twice by itself.
+    static func call(_ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] { once(body) }
+
+    /// A call that goes through the developer tunnel: on a stale-tunnel error,
+    /// drop the tunnel, look up the phone's RemotePairing port again when it
+    /// was unreachable, wait a moment, and try once more.
+    static func tunnel(repeatable: Bool, _ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
         let r = once(body)
-        guard isStale(r) else { return r }
+        let kind = staleKind(r)
+        guard kind.before || (repeatable && kind.during) else { return r }
         _ = once { mg_disconnect() }
+        if let e = r["error"] as? String, e.contains("cannot reach 10.7.0.1") { refreshPort() }
         Thread.sleep(forTimeInterval: 1.5)
         var again = once(body)
         if (again["ok"] as? Bool) == true { again["reconnected"] = true }
         return again
+    }
+
+    /// The phone's RemotePairing port can change (Bonjour, dynamic): find it again.
+    /// Blocks up to ~5 s; never called on the main thread.
+    static func refreshPort() {
+        guard !Thread.isMainThread else { return }
+        let done = DispatchSemaphore(value: 0)
+        var finder: PortFinder?
+        DispatchQueue.main.async {
+            let f = PortFinder()
+            finder = f
+            f.find(seconds: 3) { list in
+                let mine = list.filter { $0.own }
+                if let pick = mine.first(where: { $0.type.hasPrefix("_remotepairing._tcp") }) ?? mine.first {
+                    _ = once { mg_set_rp_port(UInt16(pick.port)) }
+                }
+                finder = nil
+                done.signal()
+            }
+        }
+        _ = done.wait(timeout: .now() + 5)
+        _ = finder
     }
 
     static func once(_ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
@@ -46,39 +81,39 @@ enum Bridge {
     static func setRpPort(_ port: UInt16) -> [String: Any] { call { mg_set_rp_port(port) } }
     static func hostPairBegin(_ name: String) -> [String: Any] { call { mg_host_pair_begin(name) } }
     static func hostAdvert(_ name: String) -> [String: Any] { call { mg_host_advert(name) } }
-    static func connect() -> [String: Any] { call { mg_connect() } }
-    static func status() -> [String: Any] { call { mg_status() } }
+    static func connect() -> [String: Any] { tunnel(repeatable: true) { mg_connect() } }
+    static func status() -> [String: Any] { tunnel(repeatable: true) { mg_status() } }
     static func mountDDI(image: URL, trustCache: URL, manifest: URL) -> [String: Any] {
-        call { mg_mount_ddi(image.path, trustCache.path, manifest.path) }
+        tunnel(repeatable: false) { mg_mount_ddi(image.path, trustCache.path, manifest.path) }
     }
-    static func screenshot(to url: URL) -> [String: Any] { call { mg_screenshot(url.path) } }
+    static func screenshot(to url: URL) -> [String: Any] { tunnel(repeatable: true) { mg_screenshot(url.path) } }
     /// x, y as fractions of the screen (0...1).
-    static func tap(_ x: Double, _ y: Double) -> [String: Any] { call { mg_tap(unit(x), unit(y)) } }
+    static func tap(_ x: Double, _ y: Double) -> [String: Any] { tunnel(repeatable: false) { mg_tap(unit(x), unit(y)) } }
     static func drag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, ms: UInt32 = 400) -> [String: Any] {
-        call { mg_drag(unit(x1), unit(y1), unit(x2), unit(y2), ms) }
+        tunnel(repeatable: false) { mg_drag(unit(x1), unit(y1), unit(x2), unit(y2), ms) }
     }
     static func hidConfig(_ json: String) -> [String: Any] { call { mg_hid_config(json) } }
-    static func hidSurfaces() -> [String: Any] { call { mg_hid_surfaces() } }
-    static func button(_ name: String) -> [String: Any] { call { mg_button(name) } }
-    static func type(_ text: String) -> [String: Any] { call { mg_type(text) } }
-    static func key(_ name: String) -> [String: Any] { call { mg_key(name) } }
+    static func hidSurfaces() -> [String: Any] { tunnel(repeatable: true) { mg_hid_surfaces() } }
+    static func button(_ name: String) -> [String: Any] { tunnel(repeatable: false) { mg_button(name) } }
+    static func type(_ text: String) -> [String: Any] { tunnel(repeatable: false) { mg_type(text) } }
+    static func key(_ name: String) -> [String: Any] { tunnel(repeatable: false) { mg_key(name) } }
 
-    static func apps(all: Bool) -> [String: Any] { call { mg_apps(all ? 1 : 0) } }
-    static func appNames() -> [String: Any] { call { mg_app_names() } }
-    static func xctAuthorize(_ pid: UInt64) -> [String: Any] { call { mg_xct_authorize(pid) } }
+    static func apps(all: Bool) -> [String: Any] { tunnel(repeatable: true) { mg_apps(all ? 1 : 0) } }
+    static func appNames() -> [String: Any] { tunnel(repeatable: true) { mg_app_names() } }
+    static func xctAuthorize(_ pid: UInt64) -> [String: Any] { tunnel(repeatable: false) { mg_xct_authorize(pid) } }
     static func xctRelease() -> [String: Any] { call { mg_xct_release() } }
-    static func processes() -> [String: Any] { call { mg_processes() } }
-    static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { call { mg_app_launch(bundle, restart ? 1 : 0) } }
-    static func appKill(_ bundle: String) -> [String: Any] { call { mg_app_kill(bundle) } }
-    static func appState(_ bundle: String) -> [String: Any] { call { mg_app_state(bundle) } }
-    static func appUninstall(_ bundle: String) -> [String: Any] { call { mg_app_uninstall(bundle) } }
-    static func install(_ path: String) -> [String: Any] { call { mg_install(path) } }
-    static func locationSet(_ lat: Double, _ lon: Double) -> [String: Any] { call { mg_location_set(lat, lon) } }
-    static func locationClear() -> [String: Any] { call { mg_location_clear() } }
+    static func processes() -> [String: Any] { tunnel(repeatable: true) { mg_processes() } }
+    static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { tunnel(repeatable: false) { mg_app_launch(bundle, restart ? 1 : 0) } }
+    static func appKill(_ bundle: String) -> [String: Any] { tunnel(repeatable: false) { mg_app_kill(bundle) } }
+    static func appState(_ bundle: String) -> [String: Any] { tunnel(repeatable: true) { mg_app_state(bundle) } }
+    static func appUninstall(_ bundle: String) -> [String: Any] { tunnel(repeatable: false) { mg_app_uninstall(bundle) } }
+    static func install(_ path: String) -> [String: Any] { tunnel(repeatable: false) { mg_install(path) } }
+    static func locationSet(_ lat: Double, _ lon: Double) -> [String: Any] { tunnel(repeatable: true) { mg_location_set(lat, lon) } }
+    static func locationClear() -> [String: Any] { tunnel(repeatable: true) { mg_location_clear() } }
     static func syslog(seconds: Int, filter: String, max: Int) -> [String: Any] {
-        call { mg_syslog(UInt32(seconds), filter, UInt32(max)) }
+        tunnel(repeatable: true) { mg_syslog(UInt32(seconds), filter, UInt32(max)) }
     }
-    static func wdaStart(_ bundle: String, port: UInt16) -> [String: Any] { call { mg_wda_start(bundle, port) } }
+    static func wdaStart(_ bundle: String, port: UInt16) -> [String: Any] { tunnel(repeatable: false) { mg_wda_start(bundle, port) } }
     static func wdaState() -> [String: Any] { call { mg_wda_state() } }
     static func wdaStop() -> [String: Any] { call { mg_wda_stop() } }
 
