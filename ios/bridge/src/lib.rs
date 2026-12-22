@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use idevice::core_device::hid::{ButtonState, IndigoHidClient, UniversalHidServiceClient};
+use idevice::core_device::hid::{self, ButtonState, IndigoHidClient, UniversalHidServiceClient};
 use idevice::core_device::{
     build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
     build_start_video_parameters, CallInfoBlob, DisplayServiceClient,
@@ -532,7 +532,7 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
                                               CLIENT_SUPPORTED_FEATURES, 1, session);
     client.start_media_stream(params).await.map_err(|e| format!("video stream: {e:?}"))?;
     // backboardd re-matches the HID surfaces against the authenticated stream.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     Ok(Stream { client, _audio: audio, _video: video })
 }
 
@@ -541,26 +541,80 @@ enum Gesture {
     Drag(u16, u16, u16, u16, u32),
 }
 
+/// The touchscreen surface to post to. iOS 26 registers CoreDevice's touchscreen
+/// as service 257; later releases can number it differently, so look it up
+/// (product "...touchscreen...", not the gesture surface; or usage page 0x0D,
+/// usage 0x04) and fall back to 257.
+fn pick_touchscreen(list: &[hid::HidSurface]) -> u64 {
+    let by_name = list.iter().find(|s| {
+        let p = s.product.as_deref().unwrap_or("").to_lowercase();
+        p.contains("touchscreen") && !p.contains("gesture")
+    });
+    let by_usage = list.iter().find(|s| s.primary_usage_page == Some(0x0D) && s.primary_usage == Some(0x04));
+    by_name.or(by_usage).map(|s| s.service_id).unwrap_or(hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN)
+}
+
+fn surfaces_json(list: &[hid::HidSurface]) -> Value {
+    Value::Array(list.iter().map(|s| json!({
+        "id": s.service_id, "product": s.product, "usage_page": s.primary_usage_page, "usage": s.primary_usage,
+    })).collect())
+}
+
+async fn touch_report(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id: u64, state: u8, x: u16, y: u16) -> Result<(), String> {
+    h.send_report(id, hid::build_touchscreen_report(state, x, y, None)).await.map_err(|e| format!("touch: {e:?}"))
+}
+
 async fn touch(g: Gesture) -> Result<Value, String> {
     let mut guard = conn().await?;
     let c = guard.as_mut().unwrap();
     let mut stream = start_stream(c).await?;
     let result = async {
-        let mut hid = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+        let mut h = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
             .await
             .map_err(|e| format!("hid service: {e:?}"))?;
+        let list = h.list_connected_services().await.unwrap_or_default();
+        let id = pick_touchscreen(&list);
+        use hid::{TOUCHSCREEN_STATE_CONTACT as DOWN, TOUCHSCREEN_STATE_RELEASE as UP};
         match g {
-            Gesture::Tap(x, y) => hid.tap(x, y).await,
+            Gesture::Tap(x, y) => {
+                touch_report(&mut h, id, DOWN, x, y).await?;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                touch_report(&mut h, id, UP, x, y).await?;
+            }
             Gesture::Drag(x1, y1, x2, y2, ms) => {
                 let steps = (ms / 20).clamp(5, 100);
-                hid.drag(x1, y1, x2, y2, steps, 20).await
+                for i in 0..steps {
+                    let t = i as f64 / steps as f64;
+                    let x = (x1 as f64 + (x2 as f64 - x1 as f64) * t).round() as u16;
+                    let y = (y1 as f64 + (y2 as f64 - y1 as f64) * t).round() as u16;
+                    touch_report(&mut h, id, DOWN, x, y).await?;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                touch_report(&mut h, id, DOWN, x2, y2).await?;
+                touch_report(&mut h, id, UP, x2, y2).await?;
             }
         }
-        .map_err(|e| format!("touch: {e:?}"))
+        // Let backboardd take the last report before the stream (the auth gate) goes.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces_json(&list)}))
     }
     .await;
     let _ = stream.client.stop_media_stream().await;
-    result.map(|_| json!({}))
+    result
+}
+
+/// The HID surfaces the phone has registered (diagnostics for touch).
+#[no_mangle]
+pub extern "C" fn mg_hid_surfaces() -> *mut c_char {
+    guarded(async {
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let mut h = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("hid service: {e:?}"))?;
+        let list = h.list_connected_services().await.map_err(|e| format!("hid list: {e:?}"))?;
+        Ok(json!({"touchscreen": pick_touchscreen(&list), "surfaces": surfaces_json(&list)}))
+    })
 }
 
 /// Tap at (x, y) in 0-65535 screen units (0 top/left, 65535 bottom/right).

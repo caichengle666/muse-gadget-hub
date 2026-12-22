@@ -132,6 +132,8 @@ enum Commands {
             if let e = r["error"] as? String { p["error"] = e }
             if !lastError.isEmpty { p["last_error"] = lastError }
             p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")
+            let hs = await off { Bridge.hidSurfaces() }
+            p["hid"] = (hs["ok"] as? Bool) == true ? ["touchscreen": hs["touchscreen"] ?? NSNull(), "surfaces": hs["surfaces"] ?? []] as [String: Any] : ["error": hs["error"] ?? "unknown"]
             p["relay"] = MuseServerHosts.relay
             p["keep_alive"] = KeepAlive.shared.running
             p["location_keepalive"] = KeepAlive.shared.locationKeep
@@ -216,7 +218,7 @@ enum Commands {
         switch action {
         case "tap":
             let r = await off { Bridge.tap(ux, uy) }
-            return bridgeError(r) ?? ok(["tapped": [x, y]])
+            return bridgeError(r) ?? ok(["tapped": [x, y], "surface": r["surface"] ?? NSNull()])
         case "double":
             let r1 = await off { Bridge.tap(ux, uy) }
             if let e = bridgeError(r1) { return e }
@@ -231,7 +233,7 @@ enum Commands {
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
             let ms = UInt32(number(params["duration_ms"]) ?? (action == "drag" ? 1200 : 400))
             let r = await off { Bridge.drag(ux, uy, uex, uey, ms: ms) }
-            return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey]])
+            return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull()])
         default:
             return fail("action must be tap, double, long or swipe")
         }

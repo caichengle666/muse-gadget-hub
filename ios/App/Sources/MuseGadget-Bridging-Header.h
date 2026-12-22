@@ -16,6 +16,7 @@ char *mg_disconnect(void);
 char *mg_mount_ddi(const char *image, const char *trust_cache, const char *manifest);
 char *mg_screenshot(const char *path);
 char *mg_tap(uint16_t x, uint16_t y);
+char *mg_hid_surfaces(void);
 char *mg_drag(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, uint32_t ms);
 char *mg_button(const char *name);
 char *mg_type(const char *text);
