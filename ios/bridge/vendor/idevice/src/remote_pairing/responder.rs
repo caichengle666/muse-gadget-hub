@@ -52,6 +52,10 @@ pub struct PairableHostInfo {
     pub model: String,
     /// UDID reported in `peerDeviceInfo`. May be left empty.
     pub udid: String,
+    /// Serial number and MAC sent in M5; give each host its own so two hosts
+    /// built on this library are not taken for the same computer.
+    pub serial: String,
+    pub mac: [u8; 6],
     /// Identifier reported in `peerDeviceInfo`. May be left empty.
     pub identifier: String,
     /// Wire protocol version reported during the handshake. Recent iOS uses 26.
@@ -114,6 +118,8 @@ impl Default for PairableHostInfo {
             name: "idevice-rs".to_string(),
             model: "Mac17,7".to_string(),
             udid: String::new(),
+            serial: "AAAAAAAAAAAA".to_string(),
+            mac: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
             identifier: String::new(),
             wire_protocol_version: 26,
             alt_irk: [0u8; 16],
@@ -435,11 +441,13 @@ impl<R: super::RpPairingSocketProvider> PairableHost<R> {
         signbuf.extend_from_slice(&ltpk);
         let signature = pairing_file.e_private_key.sign(&signbuf);
 
+        let m = self.host_info.mac;
+        let bt_addr = format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", m[0], m[1], m[2], m[3], m[4], m[5]);
         let info = opack::plist_to_opack(&plist!({
             "altIRK": self.host_info.alt_irk.to_vec(),
-            "btAddr": "11:22:33:44:55:66",
-            "mac": vec![0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66],
-            "remotepairing_serial_number": "AAAAAAAAAAAA",
+            "btAddr": bt_addr.as_str(),
+            "mac": self.host_info.mac.to_vec(),
+            "remotepairing_serial_number": self.host_info.serial.as_str(),
             "accountID": pairing_file.identifier.as_str(),
             "remotepairing_udid": self.host_info.udid.as_str(),
             "model": self.host_info.model.as_str(),

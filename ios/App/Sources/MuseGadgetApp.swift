@@ -339,7 +339,27 @@ final class Online: ObservableObject {
         if on { start() }
     }
 
+    /// Keep showing as a paired computer (Settings › Developer › 配对的电脑) while online.
+    private var advert: NetService?
+    private func advertise(_ on: Bool) {
+        advert?.stop(); advert = nil
+        guard on else { return }
+        Task.detached {
+            let r = Bridge.hostAdvert("Muse Gadget")
+            guard (r["ok"] as? Bool) == true, let port = r["port"] as? Int, let service = r["service"] as? String else { return }
+            let txt = (r["txt"] as? [String: String]) ?? [:]
+            await MainActor.run {
+                guard self.on, self.advert == nil else { return }
+                let svc = NetService(domain: "local.", type: "_remotepairing-pairable-host._tcp.", name: service, port: Int32(port))
+                svc.setTXTRecord(NetService.data(fromTXTRecord: txt.mapValues { Data($0.utf8) }))
+                svc.publish()
+                self.advert = svc
+            }
+        }
+    }
+
     func start() {
+        advertise(true)
         KeepAlive.shared.start()
         // Open the developer-services tunnel early so the first command is quick.
         Task.detached { _ = Bridge.connect() }
@@ -349,7 +369,7 @@ final class Online: ObservableObject {
     func set(_ value: Bool) {
         on = value && link.paired
         UserDefaults.standard.set(on, forKey: "muse_online")
-        if on { start() } else { link.disconnect(); KeepAlive.shared.stop() }
+        if on { start() } else { advertise(false); link.disconnect(); KeepAlive.shared.stop() }
     }
 
     /// Save the relay (中转) and reconnect so it takes effect now.

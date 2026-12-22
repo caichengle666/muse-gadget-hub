@@ -160,6 +160,42 @@ pub extern "C" fn mg_init(directory: *const c_char) -> *mut c_char {
     out(json!({"ok": true, "paired": paired}))
 }
 
+
+/// This app's own host identity (UDID, serial, MAC), made once and kept, so the
+/// phone never confuses it with another tool that pairs the same way.
+const HOST_ID_FILE: &str = "host_identity.json";
+fn host_identity(directory: &std::path::Path, info: &mut PairableHostInfo) {
+    let path = directory.join(HOST_ID_FILE);
+    let saved: Option<Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let v = match saved {
+        Some(v) if v["udid"].is_string() && v["serial"].is_string() && v["mac"].is_string() => v,
+        _ => {
+            // 32 random bytes from two fresh host keys (the library's own RNG).
+            let mut r = [0u8; 32];
+            r[..16].copy_from_slice(&PairableHostInfo::generate("", "").alt_irk);
+            r[16..].copy_from_slice(&PairableHostInfo::generate("", "").alt_irk);
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+            let u = hex(&r[0..16]);
+            let udid = format!("{}-{}-{}-{}-{}", &u[0..8], &u[8..12], &u[12..16], &u[16..20], &u[20..32]);
+            let serial: String = r[16..22].iter().map(|x| b"ABCDEFGHJKLMNPQRSTUVWXYZ0123456789"[(*x as usize) % 34] as char).collect::<String>() + "MG";
+            let mut mac = [0u8; 6];
+            mac.copy_from_slice(&r[16..22]);
+            mac[0] = (mac[0] | 0x02) & 0xFE; // locally administered, unicast
+            let v = json!({"udid": udid, "serial": serial, "mac": hex(&mac)});
+            let _ = std::fs::write(&path, v.to_string());
+            v
+        }
+    };
+    info.udid = v["udid"].as_str().unwrap_or_default().to_string();
+    info.serial = v["serial"].as_str().unwrap_or_default().to_string();
+    let m = v["mac"].as_str().unwrap_or_default();
+    for i in 0..6 {
+        if let Some(h) = m.get(i * 2..i * 2 + 2) {
+            info.mac[i] = u8::from_str_radix(h, 16).unwrap_or(0);
+        }
+    }
+}
+
 // ---- pairing ---------------------------------------------------------------
 
 fn set_pair_state(v: Value) {
@@ -235,6 +271,8 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
     };
     let file = RpPairingFile::generate(&name);
     let mut info = PairableHostInfo::generate(name.clone(), "Mac17,7");
+    host_identity(&directory, &mut info);
+    info.identifier = file.identifier.clone();
     // Keep the same mDNS identity key across attempts (the phone matches it to the authTag).
     let irk_path = directory.join(HOST_IRK_FILE);
     match std::fs::read(&irk_path) {
@@ -328,6 +366,71 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
             Err(e) => json!({"state": "failed", "error": e}),
         });
     });
+    out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
+}
+
+/// Listener behind the post-pairing advert (kept for the life of the app).
+static ADVERT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// After pairing: what the app needs to keep advertising itself as the paired
+/// host, so it stays listed under Settings › Developer Mode › 配对设备 (the phone
+/// lists advertising hosts and matches their authTag to the saved pairing).
+/// Same service name (the pairing identifier) and IRK as at pairing time; a
+/// listener on the port takes any connection and holds it until the phone closes.
+#[no_mangle]
+pub extern "C" fn mg_host_advert(name: *const c_char) -> *mut c_char {
+    let directory = match dir() {
+        Ok(d) => d,
+        Err(e) => return out(err(e)),
+    };
+    let name = {
+        let n = arg(name);
+        if n.trim().is_empty() { HOST_NAME.to_string() } else { n }
+    };
+    let file = match RT.block_on(RpPairingFile::read_from_file(directory.join(PAIRING_FILE))) {
+        Ok(f) => f,
+        Err(_) => return out(err("not paired yet")),
+    };
+    let irk = match std::fs::read(directory.join(HOST_IRK_FILE)) {
+        Ok(b) if b.len() == 16 => b,
+        _ => return out(err("no host identity key (paired the old way?): pair again with 本机配对")),
+    };
+    let mut info = PairableHostInfo::generate(name, "Mac17,7");
+    host_identity(&directory, &mut info);
+    info.identifier = file.identifier.clone();
+    info.alt_irk.copy_from_slice(&irk);
+    let identifier = file.identifier.clone();
+    let txt: serde_json::Map<String, Value> = info
+        .mdns_txt_records(&identifier)
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    use std::sync::atomic::Ordering;
+    let mut port = ADVERT_PORT.load(Ordering::SeqCst);
+    if port == 0 {
+        let l = match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0))) {
+            Ok(l) => l,
+            Err(_) => match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))) {
+                Ok(l) => l,
+                Err(e) => return out(err(format!("cannot listen: {e}"))),
+            },
+        };
+        port = l.local_addr().map(|a| a.port()).unwrap_or(0);
+        ADVERT_PORT.store(port, Ordering::SeqCst);
+        RT.spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = l.accept().await {
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncReadExt;
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 { break; }
+                        }
+                    });
+                }
+            }
+        });
+    }
     out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
 }
 
