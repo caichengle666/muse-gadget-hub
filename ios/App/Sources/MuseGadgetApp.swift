@@ -17,6 +17,10 @@ final class Lab: ObservableObject {
     @Published var log: [String] = []
     @Published var busy = false
     @Published var needPin = false
+    /// iOS 27 on-device pairing: the code to type in Settings.
+    @Published var showPin = ""
+    @Published var hostPairing = false
+    private var advert: NetService?
     @Published var pin = ""
     @Published var shot: UIImage?
     @Published var paired = false
@@ -70,6 +74,57 @@ final class Lab: ObservableObject {
     // MARK: pairing
 
     private var finder: PortFinder?
+
+    func clearLog() { log.removeAll() }
+
+    /// iOS 27+: we advertise ourselves as a computer; the user taps
+    /// "Pair with Muse Gadget" in Settings › Privacy & Security › Developer Mode
+    /// and types the code we show.
+    func pairOnDevice() {
+        guard !busy else { return }
+        let r = Bridge.hostPairBegin("Muse Gadget")
+        guard (r["ok"] as? Bool) == true, let port = r["port"] as? Int, let service = r["service"] as? String else {
+            say("配对：启动失败 \(r["error"] ?? "")")
+            return
+        }
+        let txt = (r["txt"] as? [String: String]) ?? [:]
+        let svc = NetService(domain: "local.", type: "_remotepairing-pairable-host._tcp.", name: service, port: Int32(port))
+        svc.setTXTRecord(NetService.data(fromTXTRecord: txt.mapValues { Data($0.utf8) }))
+        svc.publish()
+        advert = svc
+        busy = true
+        hostPairing = true
+        KeepAlive.shared.start()   // stay alive while the user is in Settings
+        say("配对：去「设置 › 隐私与安全性 › 开发者模式」，往下拉点「与 Muse Gadget 配对」，再回来看配对码")
+        Task {
+            var last = ""
+            while true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                let s = await Task.detached { Bridge.pairState() }.value
+                let state = s["state"] as? String ?? ""
+                if state == last { continue }
+                last = state
+                switch state {
+                case "connected": say("配对：iPhone 已连上，等待配对码…")
+                case "show_pin":
+                    showPin = s["pin"] as? String ?? ""
+                    say("配对码：\(showPin)（在设置里输入）")
+                case "paired", "failed":
+                    advert?.stop(); advert = nil
+                    busy = false; hostPairing = false; showPin = ""
+                    if !UserDefaults.standard.bool(forKey: "muse_online") { KeepAlive.shared.stop() }
+                    if state == "paired" {
+                        paired = true
+                        say("配对成功，已保存。点「连接」")
+                    } else {
+                        say("配对失败：\(s["error"] ?? "")")
+                    }
+                    return
+                default: break
+                }
+            }
+        }
+    }
 
     /// Find this phone's RemotePairing port over Bonjour, then pair on it.
     func pair() {
@@ -320,7 +375,14 @@ struct ContentView: View {
                 MuseSection(online: online, link: online.link)
                 BluetoothPairing(online: online)
                 Section("1 本机配对（开发者服务，只需一次）") {
-                    Button("配对") { lab.pair() }.disabled(lab.busy)
+                    Button("配对（iOS 27：在设置里选 Muse Gadget）") { lab.pairOnDevice() }.disabled(lab.busy)
+                    if !lab.showPin.isEmpty {
+                        Text(lab.showPin).font(.system(size: 40, weight: .bold, design: .monospaced))
+                            .frame(maxWidth: .infinity).textSelection(.enabled)
+                    } else if lab.hostPairing {
+                        Text("去「设置 › 隐私与安全性 › 开发者模式」，点「与 Muse Gadget 配对」").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button("旧方式配对（iOS 17–26 / 已配对过的验证）") { lab.pair() }.disabled(lab.busy)
                     if lab.needPin {
                         HStack {
                             TextField("配对码", text: $lab.pin).keyboardType(.numberPad)
@@ -344,9 +406,15 @@ struct ContentView: View {
                         Image(uiImage: shot).resizable().scaledToFit().frame(maxHeight: 360)
                     }
                 }
-                Section("记录") {
+                Section {
                     ForEach(Array(lab.log.enumerated()), id: \.offset) { _, line in
                         Text(line).font(.footnote.monospaced()).textSelection(.enabled)
+                    }
+                } header: {
+                    HStack {
+                        Text("记录")
+                        Spacer()
+                        if !lab.log.isEmpty { Button("清空") { lab.clearLog() }.font(.footnote) }
                     }
                 }
             }

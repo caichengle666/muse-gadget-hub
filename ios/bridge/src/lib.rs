@@ -26,7 +26,8 @@ use idevice::core_device::{
 use idevice::lockdown::LockdownClient;
 use idevice::mobile_image_mounter::ImageMounter;
 use idevice::remote_pairing::{
-    connect_tls_psk_tunnel_native, RemotePairingClient, RpPairingFile, RpPairingSocket,
+    connect_tls_psk_tunnel_native, PairableHost, PairableHostInfo, RemotePairingClient, RpPairingFile,
+    RpPairingSocket,
 };
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
@@ -195,6 +196,74 @@ pub extern "C" fn mg_pair_begin() -> *mut c_char {
         });
     });
     out(json!({"ok": true, "state": "connecting"}))
+}
+
+/// iOS 27+: on-device pairing. We play the computer: listen on a port and
+/// return it with the Bonjour TXT records; the app advertises
+/// `_remotepairing-pairable-host._tcp`, the user taps "Pair with Muse Gadget"
+/// in Settings › Privacy & Security › Developer Mode, and types the code we
+/// show (state `show_pin`). The phone connects to us and runs pair-setup.
+#[no_mangle]
+pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
+    let directory = match dir() {
+        Ok(d) => d,
+        Err(e) => return out(err(e)),
+    };
+    let name = {
+        let n = arg(name);
+        if n.trim().is_empty() { HOST_NAME.to_string() } else { n }
+    };
+    let listener = match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        0,
+    ))) {
+        Ok(l) => l,
+        Err(_) => match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+        ))) {
+            Ok(l) => l,
+            Err(e) => return out(err(format!("cannot listen: {e}"))),
+        },
+    };
+    let port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => return out(err(format!("cannot listen: {e}"))),
+    };
+    let mut file = RpPairingFile::generate(&name);
+    let info = PairableHostInfo::generate(name.clone(), "Mac17,7");
+    let identifier = file.identifier.clone();
+    let txt: serde_json::Map<String, Value> = info
+        .mdns_txt_records(&identifier)
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    set_pair_state(json!({"state": "waiting"}));
+    RT.spawn(async move {
+        let result = async {
+            let accepted = tokio::time::timeout(Duration::from_secs(600), listener.accept())
+                .await
+                .map_err(|_| "nobody connected within 10 minutes".to_string())?
+                .map_err(|e| format!("accept: {e}"))?;
+            set_pair_state(json!({"state": "connected"}));
+            let mut host = PairableHost::new(RpPairingSocket::new_device(accepted.0), info);
+            host.accept(&mut file, |pin| async move {
+                set_pair_state(json!({"state": "show_pin", "pin": pin}));
+            })
+            .await
+            .map_err(|e| format!("pairing failed: {e:?}"))?;
+            file.write_to_file(directory.join(PAIRING_FILE))
+                .await
+                .map_err(|e| format!("cannot save the pairing: {e:?}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+        set_pair_state(match result {
+            Ok(()) => json!({"state": "paired"}),
+            Err(e) => json!({"state": "failed", "error": e}),
+        });
+    });
+    out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
 }
 
 #[no_mangle]
