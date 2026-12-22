@@ -23,6 +23,7 @@ enum Bridge {
     static func pairBegin() -> [String: Any] { call { mg_pair_begin() } }
     static func pairPin(_ pin: String) -> [String: Any] { call { mg_pair_pin(pin) } }
     static func pairState() -> [String: Any] { call { mg_pair_state() } }
+    static func setRpPort(_ port: UInt16) -> [String: Any] { call { mg_set_rp_port(port) } }
     static func connect() -> [String: Any] { call { mg_connect() } }
     static func mountDDI(image: URL, trustCache: URL, manifest: URL) -> [String: Any] {
         call { mg_mount_ddi(image.path, trustCache.path, manifest.path) }

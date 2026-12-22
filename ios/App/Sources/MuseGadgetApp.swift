@@ -69,7 +69,33 @@ final class Lab: ObservableObject {
 
     // MARK: pairing
 
+    private var finder: PortFinder?
+
+    /// Find this phone's RemotePairing port over Bonjour, then pair on it.
     func pair() {
+        guard !busy else { return }
+        busy = true
+        say("配对：查找本机配对端口…")
+        let f = PortFinder()
+        finder = f
+        f.find { [weak self] list in
+            guard let self else { return }
+            self.finder = nil
+            let mine = list.filter { $0.own }
+            let pick = mine.first { $0.type.hasPrefix("_remotepairing._tcp") } ?? mine.first
+            if let pick {
+                _ = Bridge.setRpPort(UInt16(pick.port))
+                self.say("配对：本机端口 \(pick.port)（\(pick.type)）")
+            } else {
+                let seen = list.map { "\($0.name):\($0.port)" }.joined(separator: ", ")
+                self.say("配对：没找到本机的配对服务\(seen.isEmpty ? "" : "（看到 \(seen)）")，先试默认端口。没有就先打开「设置 › 隐私与安全性 › 开发者模式」的配对页面再点配对")
+            }
+            self.busy = false
+            self.startPair()
+        }
+    }
+
+    private func startPair() {
         guard !busy else { return }
         _ = Bridge.pairBegin()
         say("配对：连接 10.7.0.1…")
@@ -113,6 +139,21 @@ final class Lab: ObservableObject {
     // MARK: developer services
 
     func connect() {
+        // The port can change after a restart: look it up again first.
+        let f = PortFinder()
+        finder = f
+        f.find(seconds: 3) { [weak self] list in
+            guard let self else { return }
+            self.finder = nil
+            let mine = list.filter { $0.own }
+            if let pick = mine.first(where: { $0.type.hasPrefix("_remotepairing._tcp") }) ?? mine.first {
+                _ = Bridge.setRpPort(UInt16(pick.port))
+            }
+            self.connectNow()
+        }
+    }
+
+    private func connectNow() {
         run("连接", { Bridge.connect() }) { r in
             if (r["ok"] as? Bool) == true, (r["ddi_mounted"] as? Bool) != true {
                 self.say("开发者磁盘镜像还没挂载：点「挂载 DDI」（需要联网，约 20 MB）")

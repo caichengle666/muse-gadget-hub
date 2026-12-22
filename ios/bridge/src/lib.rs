@@ -62,6 +62,33 @@ static CONN: Lazy<Mutex<Option<Conn>>> = Lazy::new(|| Mutex::new(None));
 /// Pairing in progress: its state for mg_pair_state, and where a PIN goes.
 static PAIR_STATE: StdMutex<Value> = StdMutex::new(Value::Null);
 static PIN_TX: StdMutex<Option<oneshot::Sender<String>>> = StdMutex::new(None);
+/// The phone's `_remotepairing._tcp` port (dynamic; the app finds it over Bonjour).
+static RP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+const RP_PORT_FILE: &str = "rp_port";
+
+fn rp_port() -> u16 {
+    let p = RP_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    if p != 0 {
+        return p;
+    }
+    dir()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join(RP_PORT_FILE)).ok())
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(PAIRING_PORT)
+}
+
+/// Use this port for RemotePairing (0 = back to the saved one / 49152). Saved for next launch.
+#[no_mangle]
+pub extern "C" fn mg_set_rp_port(port: u16) -> *mut c_char {
+    RP_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+    if port != 0 {
+        if let Ok(d) = dir() {
+            let _ = std::fs::write(d.join(RP_PORT_FILE), port.to_string());
+        }
+    }
+    out(json!({"ok": true, "port": rp_port()}))
+}
 
 fn out(v: Value) -> *mut c_char {
     CString::new(v.to_string()).unwrap_or_default().into_raw()
@@ -145,7 +172,7 @@ pub extern "C" fn mg_pair_begin() -> *mut c_char {
     set_pair_state(json!({"state": "connecting"}));
     RT.spawn(async move {
         let result = async {
-            let stream = tcp(PAIRING_PORT).await?;
+            let stream = tcp(rp_port()).await?;
             let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
             let mut file = RpPairingFile::generate(HOST_NAME);
             rpc.connect(&mut file, || async {
@@ -155,7 +182,7 @@ pub extern "C" fn mg_pair_begin() -> *mut c_char {
                 rx.await.unwrap_or_default()
             })
             .await
-            .map_err(|e| format!("pairing failed: {e:?}"))?;
+            .map_err(|e| format!("pairing failed (port {}): {e:?}", rp_port()))?;
             file.write_to_file(directory.join(PAIRING_FILE))
                 .await
                 .map_err(|e| format!("cannot save the pairing: {e:?}"))?;
@@ -200,7 +227,7 @@ async fn open_tunnel() -> Result<Conn, String> {
     let mut file = RpPairingFile::read_from_file(&path)
         .await
         .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
-    let stream = tcp(PAIRING_PORT).await?;
+    let stream = tcp(rp_port()).await?;
     let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
     rpc.connect(&mut file, || async { String::new() })
         .await
