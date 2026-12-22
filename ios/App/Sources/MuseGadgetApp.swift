@@ -25,6 +25,9 @@ final class Lab: ObservableObject {
     @Published var pin = ""
     @Published var shot: UIImage?
     @Published var paired = false
+    /// Developer-services tunnel is open / the Developer Disk Image is mounted.
+    @Published var connected = false
+    @Published var ddiMounted = false
 
     private static let ddiBase = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/"
 
@@ -223,6 +226,8 @@ final class Lab: ObservableObject {
 
     private func connectNow() {
         run("连接", { Bridge.connect() }) { r in
+            self.connected = (r["ok"] as? Bool) == true
+            self.ddiMounted = self.connected && (r["ddi_mounted"] as? Bool) == true
             if (r["ok"] as? Bool) == true, (r["ddi_mounted"] as? Bool) != true {
                 self.say("开发者磁盘镜像还没挂载：点「挂载 DDI」（需要联网，约 20 MB）")
             }
@@ -245,7 +250,18 @@ final class Lab: ObservableObject {
             return Bridge.mountDDI(image: dir.appendingPathComponent("Image.dmg"),
                                    trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
                                    manifest: dir.appendingPathComponent("BuildManifest.plist"))
-        })
+        }) { r in
+            if (r["ok"] as? Bool) == true { self.ddiMounted = true; self.connected = true }
+        }
+    }
+
+    /// Delete the screenshots this app saved and hide the preview.
+    func clearShots() {
+        for name in ["screen.png", "muse-screen.png"] {
+            try? FileManager.default.removeItem(at: Bridge.supportDir.appendingPathComponent(name))
+        }
+        shot = nil
+        say("截图已清空")
     }
 
     func screenshot() {
@@ -378,60 +394,148 @@ struct MuseSection: View {
     }
 }
 
+/// One step of the setup checklist: a status dot, what it is, and its button.
+struct StepRow: View {
+    let number: Int
+    let title: String
+    let detail: String
+    let done: Bool
+    var button: String? = nil
+    var disabled = false
+    var action: () -> Void = {}
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                Circle().fill(done ? Color.green : Color.secondary.opacity(0.18)).frame(width: 28, height: 28)
+                if done {
+                    Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
+                } else {
+                    Text("\(number)").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.body.weight(.medium))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if let button {
+                Button(button, action: action)
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .disabled(disabled)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+/// Step 4 watches the Muse link itself so it updates when Muse connects.
+struct MuseStepRow: View {
+    @ObservedObject var link: MuseLink
+    var body: some View {
+        StepRow(number: 4, title: "Muse 上线",
+                detail: link.connected ? "Muse 可以控制这台 iPhone" : (link.paired ? "在下面打开「上线」" : "先导入 Muse 配对"),
+                done: link.connected)
+    }
+}
+
 struct ContentView: View {
     @StateObject private var lab = Lab()
     @StateObject private var online = Online()
+    @State private var showTools = false
+    @State private var showLog = false
 
     var body: some View {
         NavigationStack {
             List {
+                setupSection
+                if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
                 MuseSection(online: online, link: online.link)
                 BluetoothPairing(online: online)
-                Section("1 本机配对（开发者服务，只需一次）") {
-                    Button("配对（iOS 27：在设置里选 Muse Gadget）") { lab.pairOnDevice() }.disabled(lab.busy)
-                    if !lab.showPin.isEmpty {
-                        Text(lab.showPin).font(.system(size: 40, weight: .bold, design: .monospaced))
-                            .frame(maxWidth: .infinity).textSelection(.enabled)
-                    } else if lab.hostPairing {
-                        Text("去「设置 › 隐私与安全性 › 开发者模式」，点「与 Muse Gadget 配对」").font(.footnote).foregroundStyle(.secondary)
+                Section {
+                    DisclosureGroup("手动测试", isExpanded: $showTools) {
+                        Button("截图") { lab.screenshot() }.disabled(lab.busy)
+                        Button("点屏幕正中") { lab.delayed("点屏幕正中") { Bridge.tap(0.5, 0.5) } }.disabled(lab.busy)
+                        Button("向上滑") { lab.delayed("向上滑") { Bridge.drag(0.5, 0.75, 0.5, 0.3) } }.disabled(lab.busy)
+                        Button("按 Home") { lab.delayed("按 Home") { Bridge.button("home") } }.disabled(lab.busy)
+                        Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
+                        Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
                     }
-                    Button("旧方式配对（iOS 17–26 / 已配对过的验证）") { lab.pair() }.disabled(lab.busy)
-                    if lab.needPin {
+                }
+                if let shot = lab.shot {
+                    Section {
+                        Image(uiImage: shot).resizable().scaledToFit().frame(maxHeight: 360)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    } header: {
                         HStack {
-                            TextField("配对码", text: $lab.pin).keyboardType(.numberPad)
-                            Button("提交") { lab.submitPin() }
+                            Text("截图")
+                            Spacer()
+                            Button("清空") { lab.clearShots() }.font(.footnote)
                         }
                     }
                 }
-                Section("2 连接开发者服务") {
-                    Button("连接") { lab.connect() }.disabled(lab.busy)
-                    Button("挂载 DDI") { lab.mount() }.disabled(lab.busy)
-                }
-                Section("3 手动试一下") {
-                    Button("截图") { lab.screenshot() }.disabled(lab.busy)
-                    Button("点屏幕正中") { lab.delayed("点屏幕正中") { Bridge.tap(0.5, 0.5) } }.disabled(lab.busy)
-                    Button("向上滑") { lab.delayed("向上滑") { Bridge.drag(0.5, 0.75, 0.5, 0.3) } }.disabled(lab.busy)
-                    Button("按 Home") { lab.delayed("按 Home") { Bridge.button("home") } }.disabled(lab.busy)
-                    Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
-                }
-                if let shot = lab.shot {
-                    Section("截图") {
-                        Image(uiImage: shot).resizable().scaledToFit().frame(maxHeight: 360)
-                    }
-                }
                 Section {
-                    ForEach(Array(lab.log.enumerated()), id: \.offset) { _, line in
-                        Text(line).font(.footnote.monospaced()).textSelection(.enabled)
+                    DisclosureGroup(isExpanded: $showLog) {
+                        ForEach(Array(lab.log.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    } label: {
+                        HStack {
+                            Text("详细记录")
+                            if let first = lab.log.first, !showLog {
+                                Text(first).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
                     }
-                } header: {
-                    HStack {
-                        Text("记录")
-                        Spacer()
-                        if !lab.log.isEmpty { Button("清空") { lab.clearLog() }.font(.footnote) }
+                    if !lab.log.isEmpty {
+                        Button("清空记录", role: .destructive) { lab.clearLog() }.font(.footnote)
                     }
                 }
             }
             .navigationTitle("Muse Gadget")
+        }
+    }
+
+    private var setupSection: some View {
+        Section {
+            StepRow(number: 1, title: "本机配对",
+                    detail: lab.paired ? "已配对，只需一次" : "在设置的开发者模式里选 Muse Gadget",
+                    done: lab.paired,
+                    button: lab.paired ? nil : (lab.hostPairing ? "等待中" : "配对"),
+                    disabled: lab.busy) { lab.pairOnDevice() }
+            StepRow(number: 2, title: "连接开发者服务",
+                    detail: lab.connected ? "已连接" : "需要回环 VPN 和 Wi-Fi",
+                    done: lab.connected,
+                    button: lab.paired ? (lab.connected ? "重连" : "连接") : nil,
+                    disabled: lab.busy) { lab.connect() }
+            StepRow(number: 3, title: "挂载 DDI",
+                    detail: lab.ddiMounted ? "已挂载，重启手机后要再挂" : "开启截图和点按，需联网",
+                    done: lab.ddiMounted,
+                    button: lab.connected && !lab.ddiMounted ? "挂载" : nil,
+                    disabled: lab.busy) { lab.mount() }
+            MuseStepRow(link: online.link)
+        } header: {
+            Text("设置进度")
+        }
+    }
+
+    private var pairingSection: some View {
+        Section("配对码") {
+            if !lab.showPin.isEmpty {
+                Text(lab.showPin).font(.system(size: 44, weight: .bold, design: .monospaced))
+                    .tracking(6).frame(maxWidth: .infinity).textSelection(.enabled)
+                Text("回到设置，输入这 6 位数字").font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+            } else if lab.hostPairing {
+                Text("去「设置 › 隐私与安全性 › 开发者模式」，往下拉点「与 Muse Gadget 配对」，再回来看码")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if lab.needPin {
+                HStack {
+                    TextField("配对码", text: $lab.pin).keyboardType(.numberPad)
+                    Button("提交") { lab.submitPin() }
+                }
+            }
         }
     }
 }
