@@ -47,9 +47,13 @@ final class Lab: ObservableObject {
     private static let ddiBase = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/"
 
     init() {
+        // A reinstall loses the app's folder but not the Keychain: put the pairing back first.
+        let restored = PairingVault.restore(into: Bridge.supportDir)
         let r = Bridge.initialize()
         paired = (r["paired"] as? Bool) ?? false
-        say(paired ? "已配对过，可以直接点「连接」" : "还没配对：先开好回环 VPN 和 Wi-Fi，再点「配对」")
+        if paired { PairingVault.save(from: Bridge.supportDir) }
+        say(paired ? (restored.contains("rp_pairing.plist") ? "已从钥匙串恢复配对，可以直接点「连接」" : "已配对过，可以直接点「连接」")
+                   : "还没配对：先开好回环 VPN 和 Wi-Fi，再点「配对」")
         // The status rows must show what is true now, not what the last 连接 saw:
         // re-check each time the app comes to the front (VPN may have switched).
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -198,7 +202,8 @@ final class Lab: ObservableObject {
                     if !UserDefaults.standard.bool(forKey: "muse_online") { KeepAlive.shared.stop() }
                     if state == "paired" {
                         paired = true
-                        say("配对成功，已保存。点「连接」")
+                        PairingVault.save(from: Bridge.supportDir)
+                        say("配对成功，已存进钥匙串（删 App 重装也在）。点「连接」")
                     } else {
                         say("配对失败：\(s["error"] ?? "")")
                     }
@@ -253,7 +258,8 @@ final class Lab: ObservableObject {
                     case "verifying": say("配对：校验中…")
                     case "paired":
                         needPin = false; busy = false; paired = true
-                        say("配对成功，已保存。点「连接」")
+                        PairingVault.save(from: Bridge.supportDir)
+                        say("配对成功，已存进钥匙串（删 App 重装也在）。点「连接」")
                         return
                     case "failed":
                         needPin = false; busy = false
