@@ -636,9 +636,21 @@ pub extern "C" fn mg_mount_ddi(image: *const c_char, trust_cache: *const c_char,
         let mut mounter = ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake)
             .await
             .map_err(|e| format!("image mounter: {e:?}"))?;
+        let missing = service_summary(c)["missing"].as_array().map(|m| !m.is_empty()).unwrap_or(false);
+        let mut remounted = false;
         if let Ok(sig) = mounter.lookup_image("Personalized").await {
             if !sig.is_empty() {
-                return Ok(json!({"already": true}));
+                if !missing {
+                    return Ok(json!({"already": true}));
+                }
+                // Mounted, but the phone runs none of the image's CoreDevice
+                // services (HID, appservice): unmount and mount again, which
+                // makes it start them.
+                mounter
+                    .unmount_image("/System/Developer")
+                    .await
+                    .map_err(|e| format!("unmount (to mount again): {e:?}"))?;
+                remounted = true;
             }
         }
         let (adapter, handshake) = (&mut c.adapter, &mut c.handshake);
@@ -646,7 +658,10 @@ pub extern "C" fn mg_mount_ddi(image: *const c_char, trust_cache: *const c_char,
             .mount_personalized_rsd(adapter, handshake, image, trust_cache, &manifest, None, chip)
             .await
             .map_err(|e| format!("mount failed: {e:?}"))?;
-        Ok(json!({"mounted": true}))
+        // The service list is read when the tunnel opens: open a fresh one.
+        drop(guard);
+        drop_conn().await;
+        Ok(json!({"mounted": true, "remounted": remounted}))
     })
 }
 

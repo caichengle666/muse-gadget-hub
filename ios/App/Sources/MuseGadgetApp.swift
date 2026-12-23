@@ -309,7 +309,10 @@ final class Lab: ObservableObject {
     }
 
     /// The disk image itself is missing (not just a service that has not come up yet).
-    var needsMount: Bool { connected && !ddiMounted && (missing.isEmpty || missing.contains { $0.contains("instruments") }) }
+    /// Any developer service missing: mounting again is the remedy (a tunnel
+    /// re-open was tried first by recheck). Missing HID/appservice after a
+    /// fresh tunnel means the phone did not start the image's services.
+    var needsMount: Bool { connected && !ddiMounted }
 
     func mount() {
         run("挂载 DDI", {
@@ -328,7 +331,7 @@ final class Lab: ObservableObject {
                                    trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
                                    manifest: dir.appendingPathComponent("BuildManifest.plist"))
         }) { r in
-            if (r["ok"] as? Bool) == true { self.ddiMounted = true; self.connected = true }
+            if (r["ok"] as? Bool) == true { self.recheck() }
         }
     }
 
@@ -729,7 +732,7 @@ struct ContentView: View {
                     disabled: lab.busy) { lab.connect() }
             StepRow(number: 3, title: "挂载 DDI",
                     detail: lab.ddiMounted ? "已挂载，重启手机后要再挂"
-                        : (lab.connected && !lab.needsMount ? "已挂载，但缺服务：\(lab.missing.joined(separator: "、"))，点「重连」"
+                        : (lab.connected && !lab.missing.isEmpty ? "缺服务：\(lab.missing.joined(separator: "、"))。点「挂载」重新挂载，仍缺就重启 iPhone 后再挂载"
                             : "开启截图和点按，需联网"),
                     done: lab.ddiMounted,
                     button: lab.needsMount ? "挂载" : (lab.connected && !lab.ddiMounted ? "重连" : nil),
