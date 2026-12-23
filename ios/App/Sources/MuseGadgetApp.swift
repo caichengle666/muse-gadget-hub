@@ -706,6 +706,17 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var toolSections: some View {
+        if lab.paired {
+            Section {
+                Button(lab.hostPairing ? "等待配对中…" : "重新配对（本机）") { lab.pairOnDevice() }
+                    .disabled(lab.busy)
+            } header: {
+                Text("配对")
+            } footer: {
+                Text("配对丢了再用：点了 App 会重新广播，去「设置 › 隐私与安全性 › 开发者模式」点「与 Muse Gadget 配对」，配对码会显示在这里。")
+            }
+        }
+        if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
         Section("开发者镜像") {
             Button("挂载 DDI") { lab.mount() }.disabled(lab.busy || !lab.connected)
             Button("卸载 DDI", role: .destructive) { lab.unmount() }.disabled(lab.busy || !lab.connected)
