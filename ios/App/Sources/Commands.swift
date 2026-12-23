@@ -42,8 +42,8 @@ enum Commands {
             "optional": [
                 "settle_ms": ["type": "integer", "description": "Default 600."],
                 "keep_stream": ["type": "boolean", "description": "Default true."],
-                "idle_close_ms": ["type": "integer", "description": "Default 5000. While the stream is up the phone treats it as screen sharing, which can take the microphone and camera from other apps."],
-                "max_age_s": ["type": "integer", "description": "Default 30. An older kept stream is replaced, since taps and keys on a stale one are dropped silently."],
+                "idle_close_ms": ["type": "integer", "description": "Default 15000. While the stream is up the phone treats it as screen sharing (power, and it can take the microphone and camera from other apps)."],
+                "max_age_s": ["type": "integer", "description": "Default 0 (never). A kept stream older than this is replaced; RTCP receiver reports keep it honoured, so this is a backstop."],
                 "device_type": ["type": "string", "description": "Default Mac17,7."],
                 "framework_version": ["type": "string", "description": "Default 2205.3.1."],
                 "os_version": ["type": "string", "description": "Default 25F71."],

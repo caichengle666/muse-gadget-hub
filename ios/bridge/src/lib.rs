@@ -21,7 +21,8 @@ use std::time::Duration;
 use idevice::core_device::hid::{self, ButtonState, IndigoHidClient, UniversalHidServiceClient};
 use idevice::core_device::{
     build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
-    build_start_video_parameters, CallInfoBlob, DisplayServiceClient,
+    build_start_video_parameters, build_liveness, is_rtcp, CallInfoBlob, DisplayServiceClient, ReportBlock,
+    SenderReport,
 };
 use idevice::lockdown::LockdownClient;
 use idevice::mobile_image_mounter::ImageMounter;
@@ -714,14 +715,13 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
 /// without a rebuild.
 static HID_CFG: Lazy<StdMutex<Value>> = Lazy::new(|| StdMutex::new(json!({
     "settle_ms": 600, "keep_stream": true, "audio": true,
-    // A kept stream is closed this long after the last gesture, so the phone's
-    // screen session (which holds the audio route and blocks the camera and
-    // microphone for other apps, like iPhone Mirroring) is up only around input.
-    "idle_close_ms": 5000,
-    // And never reused past this age: an old session can stay "alive" (RTCP keeps
-    // coming) while dtuhidd has stopped honouring it, which drops taps and keys
-    // silently.
-    "max_age_s": 30,
+    // A kept stream (with its HID connection and keyboard) is closed this long
+    // after the last gesture, as Pinky does: the phone's screen session costs
+    // power and can hold the camera and microphone from other apps while up.
+    "idle_close_ms": 15000,
+    // Replace a kept stream older than this (0 = never). Our RTCP receiver
+    // reports keep a session honoured, so this is only a backstop.
+    "max_age_s": 0,
     "device_type": "Mac17,7", "framework_version": "2205.3.1", "os_version": "25F71",
 })));
 /// The stream kept up between gestures when keep_stream is on.
@@ -746,7 +746,7 @@ pub extern "C" fn mg_hid_config(json_in: *const c_char) -> *mut c_char {
     let keep = cfg_bool("keep_stream");
     guarded(async move {
         if !keep {
-            if let Some(mut s) = KEPT.lock().await.take() { let _ = s.client.stop_media_stream().await; }
+            if let Some(s) = KEPT.lock().await.take() { close_stream(s).await; }
         }
         Ok(json!({"config": HID_CFG.lock().unwrap().clone(), "stream_kept": KEPT.lock().await.is_some()}))
     })
@@ -767,7 +767,7 @@ fn schedule_idle_close() {
         // Same lock order as the gestures (CONN, then KEPT): never mid-gesture.
         let _conn = CONN.lock().await;
         if LAST_USE.load(std::sync::atomic::Ordering::Relaxed) != stamp { return; }
-        if let Some(mut s) = KEPT.lock().await.take() { let _ = s.client.stop_media_stream().await; }
+        if let Some(s) = KEPT.lock().await.take() { close_stream(s).await; }
     });
 }
 
@@ -775,9 +775,10 @@ fn schedule_idle_close() {
 async fn gate_open(c: &mut Conn) -> Result<Option<Stream>, String> {
     if cfg_bool("keep_stream") {
         let mut kept = KEPT.lock().await;
-        let max_age = Duration::from_secs(cfg_u64("max_age_s").max(1));
-        if kept.as_ref().is_some_and(|k| !stream_alive() || k.started.elapsed() > max_age) {
-            if let Some(mut old) = kept.take() { let _ = old.client.stop_media_stream().await; }
+        let max_age = cfg_u64("max_age_s");
+        let too_old = |k: &Stream| max_age > 0 && k.started.elapsed() > Duration::from_secs(max_age);
+        if kept.as_ref().is_some_and(|k| !stream_alive() || too_old(k)) {
+            if let Some(old) = kept.take() { close_stream(old).await; }
         }
         if kept.is_none() { *kept = Some(start_stream(c).await?); }
         return Ok(None);
@@ -788,12 +789,12 @@ async fn gate_open(c: &mut Conn) -> Result<Option<Stream>, String> {
 /// Close what gate_open opened; a failure also drops the kept stream so the next call starts fresh.
 async fn gate_close(s: Option<Stream>, failed: bool) {
     match s {
-        Some(mut s) => {
+        Some(s) => {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let _ = s.client.stop_media_stream().await;
+            close_stream(s).await;
         }
         None if failed => {
-            if let Some(mut k) = KEPT.lock().await.take() { let _ = k.client.stop_media_stream().await; }
+            if let Some(k) = KEPT.lock().await.take() { close_stream(k).await; }
         }
         None => schedule_idle_close(),
     }
@@ -806,7 +807,50 @@ struct Stream {
     /// the app. They also stamp LAST_PACKET, which tells a live stream.
     drains: Vec<tokio::task::JoinHandle<()>>,
     started: std::time::Instant,
+    /// One HID connection, touchscreen and keyboard for the whole stream (as
+    /// Pinky does), instead of a new connection and keyboard for every gesture.
+    hid: Option<UniversalHidServiceClient<Box<dyn ReadWrite>>>,
+    surface: Option<(u64, Value)>,
+    kb: Option<hid::MainKeyboardService>,
 }
+
+/// Take the keyboard off the phone, then stop the stream.
+async fn close_stream(mut s: Stream) {
+    if let (Some(h), Some(kb)) = (s.hid.as_mut(), s.kb.as_mut()) {
+        let _ = h.remove_main_keyboard(kb).await;
+    }
+    let _ = s.client.stop_media_stream().await;
+}
+
+impl Stream {
+    async fn hid(&mut self, c: &mut Conn) -> Result<&mut UniversalHidServiceClient<Box<dyn ReadWrite>>, String> {
+        if self.hid.is_none() {
+            let h = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                .await
+                .map_err(|e| format!("hid service: {e:?}"))?;
+            self.hid = Some(h);
+        }
+        Ok(self.hid.as_mut().unwrap())
+    }
+
+    async fn touchscreen(&mut self, c: &mut Conn) -> Result<(u64, Value), String> {
+        if self.surface.is_none() {
+            let list = self.hid(c).await?.list_connected_services().await.unwrap_or_default();
+            self.surface = Some((pick_touchscreen(&list), surfaces_json(&list)));
+        }
+        Ok(self.surface.clone().unwrap())
+    }
+
+    /// The keyboard registered on this stream's HID connection.
+    async fn keyboard(&mut self, c: &mut Conn) -> Result<(), String> {
+        if self.kb.is_none() {
+            let kb = self.hid(c).await?.create_main_keyboard().await.map_err(|e| format!("register keyboard: {e:?}"))?;
+            self.kb = Some(kb);
+            // backboardd needs a moment before the new keyboard's first report.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    }
 
 impl Drop for Stream {
     fn drop(&mut self) {
@@ -819,12 +863,59 @@ static LAST_PACKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static RT_START: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
 fn now_ms() -> u64 { RT_START.elapsed().as_millis() as u64 }
 
-fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> tokio::task::JoinHandle<()> {
-    RT.spawn(async move {
-        while sock.recv().await.is_ok() {
+/// What the phone last sent on one media port, for our RTCP replies.
+#[derive(Default, Clone, Copy)]
+struct Seen {
+    rtp_port: u16,
+    rtcp_port: u16,
+    highest_seq: u32,
+    sr: Option<(SenderReport, std::time::Instant)>,
+}
+
+/// Read and drop what the phone sends on one media port, and send it an RTCP
+/// receiver report every second, as a real receiver does (Pinky,
+/// pymobiledevice3): without one the phone can stop honouring the session
+/// while still sending, which drops taps and keys silently.
+fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> Vec<tokio::task::JoinHandle<()>> {
+    let sock = std::sync::Arc::new(sock);
+    let seen = std::sync::Arc::new(StdMutex::new(Seen::default()));
+    let (rs, rseen) = (sock.clone(), seen.clone());
+    let reader = RT.spawn(async move {
+        while let Ok(dg) = rs.recv().await {
             LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+            let mut st = rseen.lock().unwrap();
+            if is_rtcp(&dg.data) {
+                st.rtcp_port = dg.source_port;
+                if let Some(sr) = SenderReport::parse_first(&dg.data) {
+                    st.sr = Some((sr, std::time::Instant::now()));
+                }
+            } else if dg.data.len() >= 4 {
+                st.rtp_port = dg.source_port;
+                st.highest_seq = u16::from_be_bytes([dg.data[2], dg.data[3]]) as u32;
+            }
         }
-    })
+    });
+    let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
+    let reporter = RT.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let st = *seen.lock().unwrap();
+            let port = if st.rtcp_port != 0 { st.rtcp_port } else { st.rtp_port };
+            if port == 0 { continue; }
+            let blocks: Vec<ReportBlock> = match st.sr {
+                Some((sr, at)) => vec![ReportBlock {
+                    source_ssrc: sr.ssrc,
+                    highest_seq: st.highest_seq,
+                    lsr: sr.ntp_middle,
+                    dlsr: (at.elapsed().as_secs_f64() * 65536.0) as u32,
+                    ..Default::default()
+                }],
+                None => vec![],
+            };
+            if sock.send_to(port, build_liveness(our_ssrc, "musegadget", &blocks)).await.is_err() { break; }
+        }
+    });
+    vec![reader, reporter]
 }
 
 /// The kept stream is alive when the phone sent something in the last 10 s
@@ -868,7 +959,9 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
     // backboardd re-matches the HID surfaces against the authenticated stream.
     tokio::time::sleep(Duration::from_millis(cfg_u64("settle_ms"))).await;
     LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-    Ok(Stream { client, drains: vec![drain(audio), drain(video)], started: std::time::Instant::now() })
+    let mut drains = drain(audio);
+    drains.extend(drain(video));
+    Ok(Stream { client, drains, started: std::time::Instant::now(), hid: None, surface: None, kb: None })
 }
 
 enum Gesture {
@@ -902,19 +995,22 @@ async fn touch_report(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id:
 async fn touch(g: Gesture) -> Result<Value, String> {
     let mut guard = conn().await?;
     let c = guard.as_mut().unwrap();
-    let gate = gate_open(c).await?;
+    let mut own = gate_open(c).await?;
+    // Same lock order as everywhere else: CONN, then KEPT.
+    let mut kept = KEPT.lock().await;
     let result = async {
-        let mut h = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
-            .await
-            .map_err(|e| format!("hid service: {e:?}"))?;
-        let list = h.list_connected_services().await.unwrap_or_default();
-        let id = pick_touchscreen(&list);
+        let s: &mut Stream = match own.as_mut() {
+            Some(s) => s,
+            None => kept.as_mut().ok_or_else(|| "screen stream closed; try again".to_string())?,
+        };
+        let (id, surfaces) = s.touchscreen(c).await?;
+        let h = s.hid(c).await?;
         use hid::{TOUCHSCREEN_STATE_CONTACT as DOWN, TOUCHSCREEN_STATE_RELEASE as UP};
         match g {
             Gesture::Tap(x, y) => {
-                touch_report(&mut h, id, DOWN, x, y).await?;
+                touch_report(h, id, DOWN, x, y).await?;
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                touch_report(&mut h, id, UP, x, y).await?;
+                touch_report(h, id, UP, x, y).await?;
             }
             Gesture::Drag(x1, y1, x2, y2, ms) => {
                 let steps = (ms / 20).clamp(5, 100);
@@ -922,17 +1018,18 @@ async fn touch(g: Gesture) -> Result<Value, String> {
                     let t = i as f64 / steps as f64;
                     let x = (x1 as f64 + (x2 as f64 - x1 as f64) * t).round() as u16;
                     let y = (y1 as f64 + (y2 as f64 - y1 as f64) * t).round() as u16;
-                    touch_report(&mut h, id, DOWN, x, y).await?;
+                    touch_report(h, id, DOWN, x, y).await?;
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                touch_report(&mut h, id, DOWN, x2, y2).await?;
-                touch_report(&mut h, id, UP, x2, y2).await?;
+                touch_report(h, id, DOWN, x2, y2).await?;
+                touch_report(h, id, UP, x2, y2).await?;
             }
         }
-        Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces_json(&list), "kept_stream": gate_kept()}))
+        Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces, "kept_stream": gate_kept()}))
     }
     .await;
-    gate_close(gate, result.is_err()).await;
+    drop(kept);
+    gate_close(own, result.is_err()).await;
     result
 }
 
@@ -1072,7 +1169,8 @@ async fn press(
 async fn keys(what: Keys) -> Result<Value, String> {
     let mut guard = conn().await?;
     let c = guard.as_mut().unwrap();
-    let gate = gate_open(c).await?;
+    let mut own = gate_open(c).await?;
+    let mut kept = KEPT.lock().await;
     let result = async {
         let mut skipped = 0usize;
         match what {
@@ -1085,36 +1183,31 @@ async fn keys(what: Keys) -> Result<Value, String> {
                 k.send_button(page, code, ButtonState::Up).await.map_err(|e| format!("button: {e:?}"))?;
             }
             other => {
-                let mut h = UniversalHidServiceClient::connect_rsd(&mut c.adapter, &mut c.handshake)
-                    .await
-                    .map_err(|e| format!("hid service: {e:?}"))?;
-                let mut kb = h.create_main_keyboard().await.map_err(|e| format!("register keyboard: {e:?}"))?;
-                // backboardd needs a moment before the new keyboard's first report.
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let typed = async {
-                    match other {
-                        Keys::Text(text) => {
-                            for ch in text.chars() {
-                                match ascii_to_usage(ch) {
-                                    Some((usage, shift)) => press(&mut h, &mut kb, usage, shift.then_some(KEY_LEFT_SHIFT)).await?,
-                                    None => skipped += 1,
-                                }
+                let s: &mut Stream = match own.as_mut() {
+                    Some(s) => s,
+                    None => kept.as_mut().ok_or_else(|| "screen stream closed; try again".to_string())?,
+                };
+                s.keyboard(c).await?;
+                let (h, kb) = (s.hid.as_mut().unwrap(), s.kb.as_mut().unwrap());
+                match other {
+                    Keys::Text(text) => {
+                        for ch in text.chars() {
+                            match ascii_to_usage(ch) {
+                                Some((usage, shift)) => press(h, kb, usage, shift.then_some(KEY_LEFT_SHIFT)).await?,
+                                None => skipped += 1,
                             }
                         }
-                        Keys::Key(usage, cmd) => press(&mut h, &mut kb, usage, cmd.then_some(KEY_LEFT_GUI)).await?,
-                        Keys::Button(..) => {}
                     }
-                    Ok::<(), String>(())
+                    Keys::Key(usage, cmd) => press(h, kb, usage, cmd.then_some(KEY_LEFT_GUI)).await?,
+                    Keys::Button(..) => {}
                 }
-                .await;
-                let _ = h.remove_main_keyboard(&mut kb).await;
-                typed?;
             }
         }
         Ok::<Value, String>(json!({"skipped": skipped, "keyboard": "universal"}))
     }
     .await;
-    gate_close(gate, result.is_err()).await;
+    drop(kept);
+    gate_close(own, result.is_err()).await;
     result
 }
 
