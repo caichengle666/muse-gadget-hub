@@ -53,7 +53,7 @@ enum Commands {
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
-                "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste)."],
+                "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste). iOS lets the app use the clipboard only while it is in front, so when another app is in front ASCII text goes key by key on its own and other text needs WebDriverAgent."],
                 "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\")."],
             ],
             "timeout_ms": 60000,
@@ -133,10 +133,12 @@ enum Commands {
         case "input.keyboard": return await keyboard(params)
         case "clipboard.set":
             guard let text = params["text"] as? String else { return fail("text is required") }
-            UIPasteboard.general.string = text
+            if !(await inFront()) { return fail(backgroundPasteboard) }
+            guard await writePasteboard(text) else { return fail("the clipboard did not take the text") }
             return ok(["set": true])
         case "clipboard.get":
-            return ok(["text": UIPasteboard.general.string ?? ""])
+            if !(await inFront()) { return fail(backgroundPasteboard) }
+            return ok(["text": await MainActor.run { UIPasteboard.general.string } ?? ""])
         case "input.hid_config":
             var patch = params; patch.removeValue(forKey: "device")
             let data = (try? JSONSerialization.data(withJSONObject: patch)) ?? Data("{}".utf8)
@@ -285,8 +287,37 @@ enum Commands {
 
     static let buttons: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute", "siri"]
 
+    static let backgroundPasteboard = "Muse Gadget 在后台时 iOS 不让它读写剪贴板（系统限制）"
+
+    /// Whether this app is the one in front (only then may it use the clipboard).
+    static func inFront() async -> Bool {
+        await MainActor.run { UIApplication.shared.applicationState == .active }
+    }
+
+    private static var savedPasteboard: String?
+
+    /// Write the clipboard and check it took (its change count moves); keepOld
+    /// remembers what it held for restorePasteboard.
+    static func writePasteboard(_ text: String, keepOld: Bool = false) async -> Bool {
+        await MainActor.run {
+            let pb = UIPasteboard.general
+            if keepOld { savedPasteboard = pb.string }
+            let before = pb.changeCount
+            pb.string = text
+            return pb.changeCount != before && pb.string == text
+        }
+    }
+
+    static func restorePasteboard() async {
+        await MainActor.run {
+            if let s = savedPasteboard { UIPasteboard.general.string = s }
+            savedPasteboard = nil
+        }
+    }
+
     static func keyboard(_ params: [String: Any]) async -> [String: Any] {
         var done: [String] = []
+        var note = ""
         if let text = params["text"] as? String, !text.isEmpty {
             if params["via"] as? String != "hid", let r = await wdaType(text) {
                 if (r["ok"] as? Bool) != true { return r }
@@ -297,16 +328,24 @@ enum Commands {
                 let r = await off { Bridge.type(text) }
                 if let e = bridgeError(r) { return e }
                 done.append("typed")
-            } else {
+            } else if await inFront(), await writePasteboard(text, keepOld: true) {
                 // Paste (any language, not touched by the input method), then put
                 // back what the pasteboard held, as Pinky does.
-                let saved = UIPasteboard.general.string
-                UIPasteboard.general.string = text
                 let r = await off { Bridge.key("paste") }
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                if let saved { UIPasteboard.general.string = saved }
+                await restorePasteboard()
                 if let e = bridgeError(r) { return e }
                 done.append("pasted")
+            } else if text.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                // iOS does not let a background app write the clipboard (and the
+                // app is in the background whenever another app is being typed
+                // into), so a paste would put nothing in. ASCII goes key by key.
+                let r = await off { Bridge.type(text) }
+                if let e = bridgeError(r) { return e }
+                done.append("typed_keys")
+                note = "Muse Gadget 在后台，iOS 不让它写剪贴板，已改成逐键输入；中文输入法下字母会变成拼音候选，要先切到英文键盘"
+            } else {
+                return fail(backgroundPasteboard + "。中文和 emoji 只能粘贴：装好 WebDriverAgent 后会自动用它打字（任何语言）；或把要输入的文字先放进剪贴板")
             }
         }
         var keys: [String] = []
@@ -323,6 +362,6 @@ enum Commands {
             done.append(name)
         }
         if done.isEmpty { return fail("give text or keys") }
-        return ok(["done": done])
+        return ok(note.isEmpty ? ["done": done] : ["done": done, "note": note])
     }
 }

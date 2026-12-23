@@ -39,7 +39,7 @@ final class KeepAlive: ObservableObject {
     private let location = CLLocationManager()
     private var locationDelegate: LocationDelegate?
     var locationKeep: Bool {
-        get { UserDefaults.standard.bool(forKey: Self.locationKey) }
+        get { UserDefaults.standard.object(forKey: Self.locationKey) as? Bool ?? true }   // on unless turned off
         set {
             UserDefaults.standard.set(newValue, forKey: Self.locationKey)
             objectWillChange.send()

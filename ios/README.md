@@ -31,8 +31,8 @@ ios/project.yml the XcodeGen project.
 - **要解锁状态**：手机锁屏时进不了桌面，点按、读控件树都只能在锁屏界面上；要操作 App 得先解锁。
 - **密码要本人输**：锁屏密码、Apple ID 密码这类系统密码框，Muse 不代输，需要你自己输入。
 - **没装 WebDriverAgent 时**：点按走 HID（touchscreen surface），控件树走 App 内置读取（XCTest from DDI），已能读到前台 App（例如「设置」）。
-- **键盘打字**：新版（universalhidservice 虚拟键盘，默认粘贴）还没复测。
-- **定位保活默认关**：只有静音音频保活时，切后台太久可能掉线。在「设置」页打开「定位保活（锁屏更稳）」，定位权限选「始终允许」会更稳。
+- **键盘打字 / 剪贴板**：iOS 只让在前台的 App 读写剪贴板，Muse 操作别的 App 时 Muse Gadget 在后台，粘贴打字会落空。所以在后台时英文/数字自动改成逐键输入（中文输入法下会变拼音候选，先切英文键盘），中文和 emoji 要装 WebDriverAgent（会自动用它打字）；`clipboard.set/get` 在后台会直接报这个原因，不再假装成功。
+- **定位保活默认开**：首次启动会请求定位权限，选「始终允许」锁屏后更稳；不想要可在「设置」页关掉。
 - **配对入口**：配对后 App 不再广播，所以设置 › 开发者模式里不会再出现「与 Muse Gadget 配对」，手机「配对设备」里也可能不列 Muse Gadget，这是正常的，连接和控制不受影响。配对丢了在「工具 › 配对 › 重新配对（本机）」重新配。
 - **安装（Sideloadly）**：Fake2 / Anisette 报错崩溃时，用 Recover 重新下载 Anisette 数据，并先彻底关掉 Muse Gadget App 再安装。
 
