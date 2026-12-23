@@ -10,6 +10,12 @@ on:
     paths: ["ios/**", ".github/workflows/ios.yml"]
     tags: ["ios-v*"]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner (macos-26-intel: x64 pool, usually free; macos-26: arm64, often not acquired)"
+        default: macos-26-intel
+        type: choice
+        options: [macos-26-intel, macos-26]
 
 permissions:
   contents: write
@@ -22,7 +28,9 @@ concurrency:
 
 jobs:
   ipa:
-    runs-on: macos-26
+    # The macOS arm64 pool kept failing with "job was not acquired" (2026-12-23);
+    # the x64 pool runs the same macOS 26 image (Xcode 26, iOS 27 SDK).
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
