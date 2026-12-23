@@ -440,7 +440,12 @@ final class Online: ObservableObject {
     private var advert: NetService?
     private func advertise(_ on: Bool) {
         advert?.stop(); advert = nil
-        guard on else { return }
+        // Off unless turned on (UserDefaults "host_advert"): the advert carries the
+        // pairable-host TXT (flags=1), so the phone keeps listing it under 其他设备 as
+        // "Pair with Muse Gadget" instead of as a paired computer, and when the user
+        // pairs again the phone can reach this listener (which hangs up at once)
+        // instead of the pairing one, so no code ever shows.
+        guard on, UserDefaults.standard.bool(forKey: "host_advert") else { return }
         Task.detached {
             let r = Bridge.hostAdvert("Muse Gadget")
             guard (r["ok"] as? Bool) == true, let port = r["port"] as? Int, let service = r["service"] as? String else { return }
