@@ -37,11 +37,13 @@ enum Commands {
             "timeout_ms": 30000,
         ],
         "input.hid_config": [
-            "description": "Read or change how the CoreDevice HID path opens its auth gate (for probing a new iOS): settle_ms (wait after starting the screen stream), keep_stream (keep the stream up between gestures), device_type / framework_version / os_version (the host the stream claims to be). No params just reads them.",
+            "description": "Read or change how the CoreDevice HID path opens its auth gate (for probing a new iOS): settle_ms (wait after starting the screen stream), keep_stream (keep the stream up between gestures), idle_close_ms (close a kept stream this long after the last gesture; 0 = never), max_age_s (start a fresh stream when the kept one is older), device_type / framework_version / os_version (the host the stream claims to be). No params just reads them.",
             "required": [String: Any](),
             "optional": [
                 "settle_ms": ["type": "integer", "description": "Default 600."],
-                "keep_stream": ["type": "boolean", "description": "Default false."],
+                "keep_stream": ["type": "boolean", "description": "Default true."],
+                "idle_close_ms": ["type": "integer", "description": "Default 5000. While the stream is up the phone treats it as screen sharing, which can take the microphone and camera from other apps."],
+                "max_age_s": ["type": "integer", "description": "Default 30. An older kept stream is replaced, since taps and keys on a stale one are dropped silently."],
                 "device_type": ["type": "string", "description": "Default Mac17,7."],
                 "framework_version": ["type": "string", "description": "Default 2205.3.1."],
                 "os_version": ["type": "string", "description": "Default 25F71."],

@@ -714,6 +714,14 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
 /// without a rebuild.
 static HID_CFG: Lazy<StdMutex<Value>> = Lazy::new(|| StdMutex::new(json!({
     "settle_ms": 600, "keep_stream": true, "audio": true,
+    // A kept stream is closed this long after the last gesture, so the phone's
+    // screen session (which holds the audio route and blocks the camera and
+    // microphone for other apps, like iPhone Mirroring) is up only around input.
+    "idle_close_ms": 5000,
+    // And never reused past this age: an old session can stay "alive" (RTCP keeps
+    // coming) while dtuhidd has stopped honouring it, which drops taps and keys
+    // silently.
+    "max_age_s": 30,
     "device_type": "Mac17,7", "framework_version": "2205.3.1", "os_version": "25F71",
 })));
 /// The stream kept up between gestures when keep_stream is on.
@@ -744,11 +752,31 @@ pub extern "C" fn mg_hid_config(json_in: *const c_char) -> *mut c_char {
     })
 }
 
+/// When the last gesture finished (ms since RT start), for the idle close.
+static LAST_USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Close the kept stream once no gesture has used it for idle_close_ms.
+fn schedule_idle_close() {
+    let idle = cfg_u64("idle_close_ms");
+    if idle == 0 { return; }
+    let stamp = now_ms();
+    LAST_USE.store(stamp, std::sync::atomic::Ordering::Relaxed);
+    RT.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(idle)).await;
+        if LAST_USE.load(std::sync::atomic::Ordering::Relaxed) != stamp { return; }
+        // Same lock order as the gestures (CONN, then KEPT): never mid-gesture.
+        let _conn = CONN.lock().await;
+        if LAST_USE.load(std::sync::atomic::Ordering::Relaxed) != stamp { return; }
+        if let Some(mut s) = KEPT.lock().await.take() { let _ = s.client.stop_media_stream().await; }
+    });
+}
+
 /// Open the auth gate: None when the kept stream is (now) up, else a stream just for this call.
 async fn gate_open(c: &mut Conn) -> Result<Option<Stream>, String> {
     if cfg_bool("keep_stream") {
         let mut kept = KEPT.lock().await;
-        if kept.is_some() && !stream_alive() {
+        let max_age = Duration::from_secs(cfg_u64("max_age_s").max(1));
+        if kept.as_ref().is_some_and(|k| !stream_alive() || k.started.elapsed() > max_age) {
             if let Some(mut old) = kept.take() { let _ = old.client.stop_media_stream().await; }
         }
         if kept.is_none() { *kept = Some(start_stream(c).await?); }
@@ -767,7 +795,7 @@ async fn gate_close(s: Option<Stream>, failed: bool) {
         None if failed => {
             if let Some(mut k) = KEPT.lock().await.take() { let _ = k.client.stop_media_stream().await; }
         }
-        None => {}
+        None => schedule_idle_close(),
     }
 }
 
@@ -777,6 +805,7 @@ struct Stream {
     /// queues are unbounded, so an unread stream grows memory until iOS kills
     /// the app. They also stamp LAST_PACKET, which tells a live stream.
     drains: Vec<tokio::task::JoinHandle<()>>,
+    started: std::time::Instant,
 }
 
 impl Drop for Stream {
@@ -839,7 +868,7 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
     // backboardd re-matches the HID surfaces against the authenticated stream.
     tokio::time::sleep(Duration::from_millis(cfg_u64("settle_ms"))).await;
     LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-    Ok(Stream { client, drains: vec![drain(audio), drain(video)] })
+    Ok(Stream { client, drains: vec![drain(audio), drain(video)], started: std::time::Instant::now() })
 }
 
 enum Gesture {
