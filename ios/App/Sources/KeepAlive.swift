@@ -26,6 +26,7 @@ final class KeepAlive: ObservableObject {
     @Published private(set) var events: [String] = UserDefaults.standard.stringArray(forKey: "keep_events") ?? []
 
     func event(_ text: String) {
+        EventLog.add("后台：\(text)")
         let t = DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium)
         events.append("\(t) \(text)")
         if events.count > 40 { events.removeFirst(events.count - 40) }

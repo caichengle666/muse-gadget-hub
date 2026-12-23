@@ -83,6 +83,7 @@ enum Bridge {
     static func hostAdvert(_ name: String) -> [String: Any] { call { mg_host_advert(name) } }
     static func connect() -> [String: Any] { tunnel(repeatable: true) { mg_connect() } }
     static func status() -> [String: Any] { tunnel(repeatable: true) { mg_status() } }
+    static func unmountDDI() -> [String: Any] { call { mg_unmount_ddi() } }
     static func mountDDI(image: URL, trustCache: URL, manifest: URL) -> [String: Any] {
         tunnel(repeatable: false) { mg_mount_ddi(image.path, trustCache.path, manifest.path) }
     }

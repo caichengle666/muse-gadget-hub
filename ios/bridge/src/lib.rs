@@ -665,6 +665,25 @@ pub extern "C" fn mg_mount_ddi(image: *const c_char, trust_cache: *const c_char,
     })
 }
 
+/// Unmount the Developer Disk Image (screenshots and input stop until 挂载).
+#[no_mangle]
+pub extern "C" fn mg_unmount_ddi() -> *mut c_char {
+    guarded(async {
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let mut mounter = ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("image mounter: {e:?}"))?;
+        mounter
+            .unmount_image("/System/Developer")
+            .await
+            .map_err(|e| format!("unmount: {e:?}"))?;
+        drop(guard);
+        drop_conn().await;
+        Ok(json!({"unmounted": true}))
+    })
+}
+
 // ---- screenshot -------------------------------------------------------------
 
 /// A PNG of the screen, written to `path`; its size in bytes.

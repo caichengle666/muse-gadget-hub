@@ -12,7 +12,9 @@ import Foundation
 final class MuseLink: ObservableObject {
     @Published private(set) var paired = false
     @Published private(set) var connected = false
-    @Published private(set) var status = "未导入配对"
+    @Published private(set) var status = "未导入配对" {
+        didSet { if status != oldValue { EventLog.add("Muse：\(status)") } }
+    }
     @Published private(set) var lastCommand = ""
 
     /// Runs a command Muse invoked; returns the link.result body ("ok", "payload" / "error").
@@ -158,7 +160,14 @@ final class MuseLink: ObservableObject {
                 onInvoke: { [weak self] command, params in
                     guard let self else { return ["ok": false, "error": "session closed"] }
                     self.lastCommand = command
-                    if let handler = self.onInvoke { return await handler(command, params) }
+                    EventLog.add("Muse 指令：\(command)")
+                    if let handler = self.onInvoke {
+                        let r = await handler(command, params)
+                        if (r["ok"] as? Bool) != true {
+                            EventLog.add("  \(command) 失败：\(String(describing: r["error"] ?? r["reason"] ?? "?").prefix(160))")
+                        }
+                        return r
+                    }
                     return ["ok": false, "error": "no command handler"]
                 }
             )

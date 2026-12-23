@@ -49,6 +49,7 @@ final class Lab: ObservableObject {
     init() {
         // A reinstall loses the app's folder but not the Keychain: put the pairing back first.
         let restored = PairingVault.restore(into: Bridge.supportDir)
+        log = EventLog.recent(300)
         let r = Bridge.initialize()
         paired = (r["paired"] as? Bool) ?? false
         if paired { PairingVault.save(from: Bridge.supportDir) }
@@ -64,6 +65,12 @@ final class Lab: ObservableObject {
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.watchVPN(false) }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            EventLog.add("App 进入后台")
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            EventLog.add("App 回到前台")
         }
         watchVPN(true)
     }
@@ -89,6 +96,7 @@ final class Lab: ObservableObject {
 
     /// Quietly re-open the tunnel and refresh 连接 / 挂载 (no log line unless something changed).
     func recheck() {
+        log = EventLog.recent(300)   // pick up what happened in the background
         guard paired, !busy else { return }
         Task.detached {
             let r = Bridge.status()
@@ -109,9 +117,8 @@ final class Lab: ObservableObject {
     }
 
     func say(_ line: String) {
-        let t = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-        log.insert("\(t)  \(line)", at: 0)
-        if log.count > 200 { log.removeLast() }
+        log.insert(EventLog.add(line), at: 0)
+        if log.count > 300 { log.removeLast() }
     }
 
     private func describe(_ r: [String: Any]) -> String {
@@ -150,7 +157,13 @@ final class Lab: ObservableObject {
 
     private var finder: PortFinder?
 
-    func clearLog() { log.removeAll() }
+    func clearLog() { log.removeAll(); EventLog.clear() }
+
+    func unmount() {
+        run("卸载 DDI", { Bridge.unmountDDI() }) { r in
+            if (r["ok"] as? Bool) == true { self.ddiMounted = false; self.recheck() }
+        }
+    }
 
     /// iOS 27+: we advertise ourselves as a computer; the user taps
     /// "Pair with Muse Gadget" in Settings › Privacy & Security › Developer Mode
@@ -618,12 +631,12 @@ struct ContentView: View {
     @ObservedObject private var keep = KeepAlive.shared
     @ObservedObject private var look = Look.shared
     @Environment(\.colorScheme) private var scheme
-    @State private var showTools = false
-    @State private var showLog = false
+
+    @State private var tab = 0
 
     var body: some View {
-        NavigationStack {
-            List {
+        TabView(selection: $tab) {
+            page("Muse Gadget") {
                 Section {
                     HeaderCard(online: online, link: online.link, lab: lab)
                         .listRowInsets(EdgeInsets())
@@ -631,90 +644,117 @@ struct ContentView: View {
                 }
                 setupSection
                 if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
+            }
+            .tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
+
+            page("Muse") {
                 MuseSection(online: online, link: online.link)
                 BluetoothPairing(online: online)
-                Section("后台") {
-                    Toggle("后台常驻（静音保活）", isOn: Binding(get: { keep.resident }, set: { keep.resident = $0 }))
-                    HStack {
-                        Circle().fill(keep.running ? Palette.ok : Palette.warn).frame(width: 9, height: 9)
-                        Text(keep.running ? "常驻中：切到别的 App 也会继续等 Muse 命令" : "没在常驻").font(.subheadline)
-                    }
-                    if !keep.note.isEmpty {
-                        Text(keep.note).font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Text("上划关掉 App、重启手机后要重新打开一次").font(.footnote).foregroundStyle(.secondary)
-                    Toggle("定位保活（锁屏更稳）", isOn: Binding(get: { keep.locationKeep }, set: { keep.locationKeep = $0 }))
-                    if keep.locationKeep {
-                        Text("定位权限：\(keep.locationStatus)").font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if !keep.events.isEmpty {
-                        DisclosureGroup("后台记录") {
-                            ForEach(Array(keep.events.suffix(20).reversed().enumerated()), id: \.offset) { _, line in
-                                Text(line).font(.caption.monospaced())
-                            }
-                        }
-                    }
-                }
-                Section("外观") {
-                    LookPicker()
-                }
-                Section {
-                    DisclosureGroup("手动测试", isExpanded: $showTools) {
-                        Button("截图") { lab.screenshot() }.disabled(lab.busy)
-                        Button("点屏幕正中") { lab.delayed("点屏幕正中") { Bridge.tap(0.5, 0.5) } }.disabled(lab.busy)
-                        Button("向上滑") { lab.delayed("向上滑") { Bridge.drag(0.5, 0.75, 0.5, 0.3) } }.disabled(lab.busy)
-                        Button("按 Home") { lab.delayed("按 Home") { Bridge.button("home") } }.disabled(lab.busy)
-                        Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
-                        Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
-                    }
-                    DisclosureGroup("控件树（实验：不装 WDA）") {
-                        Text("先挂好 DDI。App 直接加载开发者镜像里的 XCTest 并给自己授权，读前台 App 的控件树。成功后 ui.* 就不需要 WebDriverAgent。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Button("试一次内置读取") { lab.tryInProcess() }.disabled(lab.busy)
-                    }
-                    DisclosureGroup("控件树（WebDriverAgent）") {
-                        TextField("Runner 包名（留空自动找 .xctrunner）", text: $lab.wdaBundle)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Text("读控件树（ui.tree / ui.find / ui.act）要先用同一个 Apple ID 签名安装 WebDriverAgentRunner，并在 设置 › 通用 › VPN 与设备管理 里信任。Muse 第一次调用时会自动启动。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Button("启动 WDA 并读一次控件树") { lab.startWDA() }.disabled(lab.busy)
-                        Button("停止 WDA") { lab.run("停止 WDA", { Bridge.wdaStop() }) }.disabled(lab.busy)
-                    }
-                }
-                if let shot = lab.shot {
-                    Section {
-                        Image(uiImage: shot).resizable().scaledToFit().frame(maxHeight: 360)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                    } header: {
-                        HStack {
-                            Text("截图")
-                            Spacer()
-                            Button("清空") { lab.clearShots() }.font(.footnote)
-                        }
-                    }
-                }
-                Section {
-                    DisclosureGroup(isExpanded: $showLog) {
-                        ForEach(Array(lab.log.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.caption.monospaced()).textSelection(.enabled)
-                        }
-                    } label: {
-                        HStack {
-                            Text("详细记录")
-                            if let first = lab.log.first, !showLog {
-                                Text(first).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                    }
-                    if !lab.log.isEmpty {
-                        Button("清空记录", role: .destructive) { lab.clearLog() }.font(.footnote)
-                    }
+            }
+            .tabItem { Label("Muse", systemImage: "antenna.radiowaves.left.and.right") }.tag(1)
+
+            page("工具") { toolSections }
+            .tabItem { Label("工具", systemImage: "wrench.and.screwdriver.fill") }.tag(2)
+
+            page("运行记录") { logSection }
+            .tabItem { Label("记录", systemImage: "list.bullet.rectangle.fill") }.tag(3)
+
+            page("设置") {
+                backgroundSection
+                Section("外观") { LookPicker() }
+            }
+            .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)
+        }
+    }
+
+    /// One tab: a titled, themed list.
+    private func page<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        NavigationStack {
+            List { content() }
+                .scrollContentBackground(.hidden)
+                .background(Palette.background(scheme).ignoresSafeArea())
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var backgroundSection: some View {
+        Section("后台") {
+            Toggle("后台常驻（静音保活）", isOn: Binding(get: { keep.resident }, set: { keep.resident = $0 }))
+            HStack {
+                Circle().fill(keep.running ? Palette.ok : Palette.warn).frame(width: 9, height: 9)
+                Text(keep.running ? "常驻中：切到别的 App 也会继续等 Muse 命令" : "没在常驻").font(.subheadline)
+            }
+            if !keep.note.isEmpty {
+                Text(keep.note).font(.footnote).foregroundStyle(.secondary)
+            }
+            Text("上划关掉 App、重启手机后要重新打开一次").font(.footnote).foregroundStyle(.secondary)
+            Toggle("定位保活（锁屏更稳）", isOn: Binding(get: { keep.locationKeep }, set: { keep.locationKeep = $0 }))
+            if keep.locationKeep {
+                Text("定位权限：\(keep.locationStatus)").font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var toolSections: some View {
+        Section("开发者镜像") {
+            Button("挂载 DDI") { lab.mount() }.disabled(lab.busy || !lab.connected)
+            Button("卸载 DDI", role: .destructive) { lab.unmount() }.disabled(lab.busy || !lab.connected)
+            Text("卸载后截图、点按、打字都会停，要用时再挂载。").font(.footnote).foregroundStyle(.secondary)
+        }
+        Section("手动测试") {
+            Button("截图") { lab.screenshot() }.disabled(lab.busy)
+            Button("点屏幕正中") { lab.delayed("点屏幕正中") { Bridge.tap(0.5, 0.5) } }.disabled(lab.busy)
+            Button("向上滑") { lab.delayed("向上滑") { Bridge.drag(0.5, 0.75, 0.5, 0.3) } }.disabled(lab.busy)
+            Button("按 Home") { lab.delayed("按 Home") { Bridge.button("home") } }.disabled(lab.busy)
+            Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
+            Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
+        }
+        if let shot = lab.shot {
+            Section {
+                Image(uiImage: shot).resizable().scaledToFit().frame(maxHeight: 360)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } header: {
+                HStack {
+                    Text("截图")
+                    Spacer()
+                    Button("清空") { lab.clearShots() }.font(.footnote)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(Palette.background(scheme).ignoresSafeArea())
-            .navigationTitle("Muse Gadget")
-            .navigationBarTitleDisplayMode(.inline)
+        }
+        Section {
+            DisclosureGroup("控件树（实验：不装 WDA）") {
+                Text("先挂好 DDI。App 直接加载开发者镜像里的 XCTest 并给自己授权，读前台 App 的控件树。成功后 ui.* 就不需要 WebDriverAgent。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("试一次内置读取") { lab.tryInProcess() }.disabled(lab.busy)
+            }
+            DisclosureGroup("控件树（WebDriverAgent）") {
+                TextField("Runner 包名（留空自动找 .xctrunner）", text: $lab.wdaBundle)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("读控件树（ui.tree / ui.find / ui.act）要先用同一个 Apple ID 签名安装 WebDriverAgentRunner，并在 设置 › 通用 › VPN 与设备管理 里信任。Muse 第一次调用时会自动启动。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("启动 WDA 并读一次控件树") { lab.startWDA() }.disabled(lab.busy)
+                Button("停止 WDA") { lab.run("停止 WDA", { Bridge.wdaStop() }) }.disabled(lab.busy)
+            }
+        }
+    }
+
+    private var logSection: some View {
+        Section {
+            HStack {
+                Button("复制全部") { UIPasteboard.general.string = EventLog.all() }
+                Spacer()
+                Button("清空记录", role: .destructive) { lab.clearLog() }
+            }
+            .font(.footnote).buttonStyle(.borderless)
+            if lab.log.isEmpty {
+                Text("还没有记录").font(.footnote).foregroundStyle(.secondary)
+            }
+            ForEach(Array(lab.log.enumerated()), id: \.offset) { _, line in
+                Text(line).font(.caption.monospaced()).textSelection(.enabled)
+            }
+        } footer: {
+            Text("前台和后台发生的事都会存下来（连接、断开、Muse 指令、出错），App 被系统关掉后也还在，最多保留 3000 行。")
         }
     }
 
