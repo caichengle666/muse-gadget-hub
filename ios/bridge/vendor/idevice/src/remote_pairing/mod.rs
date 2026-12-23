@@ -57,9 +57,29 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
     server_cipher: ChaCha20Poly1305,
 
     paired_peer_device: Option<PeerDevice>,
+
+    /// What pair-setup M5 tells the phone about this computer. Without it the
+    /// library sends one fixed identity (altIRK, btAddr 11:22:33:44:55:66,
+    /// serial AAAAAAAAAAAA, model "computer-model") that every host built on it
+    /// shares, so the phone cannot tell them apart or match our mDNS advert.
+    host_identity: Option<HostIdentity>,
+}
+
+/// This computer's identity for pair-setup (see `set_host_identity`).
+#[derive(Debug, Clone)]
+pub struct HostIdentity {
+    pub alt_irk: [u8; 16],
+    pub mac: [u8; 6],
+    pub serial: String,
+    pub model: String,
 }
 
 impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+    /// Send this identity in pair-setup instead of the library's fixed one.
+    pub fn set_host_identity(&mut self, id: HostIdentity) {
+        self.host_identity = Some(id);
+    }
+
     pub fn new(inner: R, sending_host: &str) -> Self {
         // Initial ciphers are placeholders; they will be re-derived from
         // the actual encryption_key once pair-verify or pairing completes.
@@ -75,6 +95,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             client_cipher,
             server_cipher,
             paired_peer_device: None,
+            host_identity: None,
         }
     }
 
@@ -630,7 +651,19 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
 
         let signature = pairing_file.e_private_key.sign(&signbuf);
 
-        let device_info = crate::plist!({
+        let device_info = if let Some(id) = &self.host_identity {
+            let m = id.mac;
+            let bt = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
+            crate::plist!({
+                "altIRK": id.alt_irk.to_vec(),
+                "btAddr": bt,
+                "mac": id.mac.to_vec(),
+                "remotepairing_serial_number": id.serial.as_str(),
+                "accountID": pairing_file.identifier.as_str(),
+                "model": id.model.as_str(),
+                "name": self.sending_host.as_str()
+            })
+        } else { crate::plist!({
             "altIRK": b"\xe9\xe8-\xc0jIykVoT\x00\x19\xb1\xc7{".to_vec(),
             "btAddr": "11:22:33:44:55:66",
             "mac": b"\x11\x22\x33\x44\x55\x66".to_vec(),
@@ -638,7 +671,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             "accountID": pairing_file.identifier.as_str(),
             "model": "computer-model",
             "name": self.sending_host.as_str()
-        });
+        }) };
         let device_info = opack::plist_to_opack(&device_info);
 
         let tlv = tlv::serialize_tlv8(&[

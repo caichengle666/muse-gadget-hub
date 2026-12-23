@@ -39,7 +39,10 @@ use tokio::sync::{oneshot, Mutex};
 
 mod more;
 
-const HOST_NAME: &str = "MuseGadget";
+const HOST_NAME: &str = "Muse Gadget";
+/// A real Mac model, so the phone shows a computer icon (an unknown model such
+/// as idevice's default "computer-model" may be left out of the list).
+const HOST_MODEL: &str = "Mac17,7";
 const DEVICE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
 const PAIRING_PORT: u16 = 49152;
 const PAIRING_FILE: &str = "rp_pairing.plist";
@@ -217,6 +220,19 @@ pub extern "C" fn mg_pair_begin() -> *mut c_char {
             let stream = tcp(rp_port()).await?;
             let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
             let mut file = RpPairingFile::generate(HOST_NAME);
+            // Our own identity in M5 (the same key and MAC the advert uses), so
+            // the phone lists this app as its own computer and recognises it
+            // when it advertises.
+            let mut info = PairableHostInfo::generate(HOST_NAME, HOST_MODEL);
+            host_identity(&directory, &mut info);
+            let irk_path = directory.join(HOST_IRK_FILE);
+            match std::fs::read(&irk_path) {
+                Ok(b) if b.len() == 16 => info.alt_irk.copy_from_slice(&b),
+                _ => { let _ = std::fs::write(&irk_path, info.alt_irk); }
+            }
+            rpc.set_host_identity(idevice::remote_pairing::HostIdentity {
+                alt_irk: info.alt_irk, mac: info.mac, serial: info.serial.clone(), model: HOST_MODEL.to_string(),
+            });
             rpc.connect(&mut file, || async {
                 let (tx, rx) = oneshot::channel();
                 *PIN_TX.lock().unwrap() = Some(tx);
@@ -270,7 +286,7 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
         (None, None) => return out(err("cannot listen on a port")),
     };
     let file = RpPairingFile::generate(&name);
-    let mut info = PairableHostInfo::generate(name.clone(), "Mac17,7");
+    let mut info = PairableHostInfo::generate(name.clone(), HOST_MODEL);
     host_identity(&directory, &mut info);
     info.identifier = file.identifier.clone();
     // Keep the same mDNS identity key across attempts (the phone matches it to the authTag).
@@ -395,7 +411,7 @@ pub extern "C" fn mg_host_advert(name: *const c_char) -> *mut c_char {
         Ok(b) if b.len() == 16 => b,
         _ => return out(err("no host identity key (paired the old way?): pair again with 本机配对")),
     };
-    let mut info = PairableHostInfo::generate(name, "Mac17,7");
+    let mut info = PairableHostInfo::generate(name, HOST_MODEL);
     host_identity(&directory, &mut info);
     info.identifier = file.identifier.clone();
     info.alt_irk.copy_from_slice(&irk);
