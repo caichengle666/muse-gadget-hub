@@ -851,6 +851,7 @@ impl Stream {
         }
         Ok(())
     }
+}
 
 impl Drop for Stream {
     fn drop(&mut self) {
