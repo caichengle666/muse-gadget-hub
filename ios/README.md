@@ -26,6 +26,16 @@ Build: CI (.github/workflows/ios.yml) makes MuseGadget-unsigned.ipa; sign it
 with Sideloadly. ios/bridge is the Rust side (idevice, vendored in ios/bridge/vendor/idevice with XCUITestService::run_on_rsd added), ios/App the SwiftUI app,
 ios/project.yml the XcodeGen project.
 
+## 已知限制 / Known limits（2026-12-23 实测）
+
+- **要解锁状态**：手机锁屏时进不了桌面，点按、读控件树都只能在锁屏界面上；要操作 App 得先解锁。
+- **密码要本人输**：锁屏密码、Apple ID 密码这类系统密码框，Muse 不代输，需要你自己输入。
+- **没装 WebDriverAgent 时**：点按走 HID（touchscreen surface），控件树走 App 内置读取（XCTest from DDI），已能读到前台 App（例如「设置」）。
+- **键盘打字**：新版（universalhidservice 虚拟键盘，默认粘贴）还没复测。
+- **定位保活默认关**：只有静音音频保活时，切后台太久可能掉线。在「设置」页打开「定位保活（锁屏更稳）」，定位权限选「始终允许」会更稳。
+- **配对入口**：配对后 App 不再广播，所以设置 › 开发者模式里不会再出现「与 Muse Gadget 配对」，手机「配对设备」里也可能不列 Muse Gadget，这是正常的，连接和控制不受影响。配对丢了在「工具 › 配对 › 重新配对（本机）」重新配。
+- **安装（Sideloadly）**：Fake2 / Anisette 报错崩溃时，用 Recover 重新下载 Anisette 数据，并先彻底关掉 Muse Gadget App 再安装。
+
 ## Credits / 参考
 
 Input timing (HID timestamps in 24 MHz mach ticks), typing through a registered
