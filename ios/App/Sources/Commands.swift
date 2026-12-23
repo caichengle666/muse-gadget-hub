@@ -55,7 +55,7 @@ enum Commands {
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
-                "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste). iOS lets the app use the clipboard only while it is in front, so when another app is in front ASCII text goes key by key on its own and other text needs WebDriverAgent."],
+                "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste). iOS lets the app use the clipboard only while it is in front, so when another app is in front ASCII text goes key by key on its own and other text is typed by WebDriverAgent, started on demand when installed."],
                 "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\")."],
             ],
             "timeout_ms": 60000,
@@ -347,8 +347,17 @@ enum Commands {
                 if let e = bridgeError(r) { return e }
                 done.append("typed_keys")
                 note = "Muse Gadget 在后台，iOS 不让它写剪贴板，已改成逐键输入；中文输入法下字母会变成拼音候选，要先切到英文键盘"
+            } else if params["via"] as? String != "hid" {
+                // Chinese / emoji while another app is in front: the clipboard is
+                // closed to us, so start WebDriverAgent (if installed) and type with it.
+                if let e = await ensureWDA() {
+                    return fail(backgroundPasteboard + "。中文和 emoji 要用 WebDriverAgent 打字，但它没起来：\(e)")
+                }
+                guard let r = await wdaType(text) else { return fail("WebDriverAgent started but did not answer; try again") }
+                if (r["ok"] as? Bool) != true { return r }
+                done.append("typed_wda")
             } else {
-                return fail(backgroundPasteboard + "。中文和 emoji 只能粘贴：装好 WebDriverAgent 后会自动用它打字（任何语言）；或把要输入的文字先放进剪贴板")
+                return fail(backgroundPasteboard + "。via=hid 只能逐键打 ASCII；中文和 emoji 要用 WebDriverAgent")
             }
         }
         var keys: [String] = []
