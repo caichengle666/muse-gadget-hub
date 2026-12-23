@@ -143,7 +143,7 @@ struct HeaderCard: View {
                     .background(Capsule().fill(pillColor.opacity(0.85)))
             }
             HStack(spacing: 14) {
-                dot("VPN", lab.vpn == .on || (lab.vpn == .otherVPN && lab.connected))
+                dot("VPN", lab.vpn == .on || lab.connected)
                 dot("配对", lab.paired)
                 dot("服务", lab.connected)
                 dot("DDI", lab.ddiMounted)
