@@ -13,12 +13,25 @@ import UIKit
 /// offline. With it off, it runs only while pairing or while Muse is online.
 /// It cannot survive the user swiping the app away, a reboot, or iOS killing
 /// the app under memory pressure.
+///
+/// The sound never fights another app for the audio session: while location
+/// keepalive has "Always" permission the sound is not used at all, and while a
+/// call or another app holds the session (WeChat voice/video, a phone call,
+/// recording) it stays off and is not re-activated until that app lets go.
 @MainActor
 final class KeepAlive: ObservableObject {
     static let shared = KeepAlive()
     private var player: AVAudioPlayer?
     private var wanted = false
     private var timer: Timer?
+    /// Another app interrupted us (a call, WeChat voice/video, recording); wait for it to let go.
+    private var yielded = false
+    /// A call or another app's non-mixable audio is on (WeChat voice/video, phone, recording).
+    private var otherAppHoldsAudio: Bool { AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint }
+    /// Location updates with "Always" keep the app alive on their own, so the sound is not needed.
+    var locationCovers: Bool { locationKeep && location.authorizationStatus == .authorizedAlways }
+    /// Kept alive by either way.
+    var alive: Bool { running || locationCovers }
     @Published private(set) var running = false
     @Published private(set) var note = ""
     /// What happened to the app in the background, newest last, kept across launches
@@ -43,7 +56,7 @@ final class KeepAlive: ObservableObject {
         set {
             UserDefaults.standard.set(newValue, forKey: Self.locationKey)
             objectWillChange.send()
-            if newValue { startLocation() } else { location.stopUpdatingLocation(); event("定位保活关闭") }
+            if newValue { startLocation() } else { location.stopUpdatingLocation(); event("定位保活关闭"); revive() }
         }
     }
     var locationStatus: String {
@@ -71,6 +84,23 @@ final class KeepAlive: ObservableObject {
         }
         location.startUpdatingLocation()
         event("定位保活开启（\(locationStatus)）")
+        if locationCovers { silence("定位保活中，不占用声音") }
+    }
+
+    /// Location permission changed: use the sound only when location can't keep us alive.
+    func authorizationChanged() {
+        objectWillChange.send()
+        if locationCovers { silence("定位保活中，不占用声音") } else { revive() }
+    }
+
+    /// Stops the sound and gives the audio session back, without changing what is wanted.
+    private func silence(_ why: String) {
+        let had = player != nil
+        player?.stop()
+        player = nil
+        if had { try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation]) }
+        running = false
+        note = why
     }
 
     static let residentKey = "keep_resident"
@@ -88,7 +118,14 @@ final class KeepAlive: ObservableObject {
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { n in
             let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let ended = raw == AVAudioSession.InterruptionType.ended.rawValue
-            Task { @MainActor in KeepAlive.shared.interrupted(ended: ended) }
+            let opts = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let resume = AVAudioSession.InterruptionOptions(rawValue: opts).contains(.shouldResume)
+            Task { @MainActor in KeepAlive.shared.interrupted(ended: ended, shouldResume: resume) }
+        }
+        nc.addObserver(forName: AVAudioSession.silenceSecondaryAudioHintNotification, object: nil, queue: .main) { n in
+            let raw = n.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt
+            let begin = raw == AVAudioSession.SilenceSecondaryAudioHintType.begin.rawValue
+            Task { @MainActor in KeepAlive.shared.otherAudio(begin: begin) }
         }
         nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in KeepAlive.shared.rebuild("媒体服务重启，已恢复") }
@@ -141,6 +178,15 @@ final class KeepAlive: ObservableObject {
     }
 
     private func play() {
+        if locationCovers { silence("定位保活中，不占用声音"); return }
+        // Never take the session back while a call or another app's audio holds it.
+        if otherAppHoldsAudio {
+            if !yielded { event("别的 App 在用声音/麦克风，保活让开") }
+            yielded = true
+            silence("别的 App 在通话或录音，保活暂停，结束后恢复")
+            return
+        }
+        yielded = false
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
             try AVAudioSession.sharedInstance().setActive(true)
@@ -160,16 +206,28 @@ final class KeepAlive: ObservableObject {
         }
     }
 
-    private func interrupted(ended: Bool) {
+    private func interrupted(ended: Bool, shouldResume: Bool) {
         guard wanted else { return }
         if ended {
-            play()
-            note = running ? "" : "保活被打断，回到 App 会恢复"
+            yielded = false
+            // Resume only when iOS says the other app is done; else the 20-second check retries.
+            if shouldResume || !otherAppHoldsAudio { play() }
+            if !running && note.isEmpty { note = "保活被打断，回到 App 会恢复" }
         } else {
+            yielded = true
+            player?.pause()
             running = false
-            note = "保活被打断（来电、Siri 或别的 App 占用声音），结束后自动恢复"
+            // Give the session back right away so the call or recording gets the microphone cleanly.
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+            note = "保活被打断（来电、微信语音/视频、Siri 或别的 App 占用声音），结束后自动恢复"
             event("声音保活被打断")
         }
+    }
+
+    private func otherAudio(begin: Bool) {
+        guard wanted else { return }
+        if begin { silence("别的 App 在通话或录音，保活暂停，结束后恢复"); yielded = true }
+        else { yielded = false; play() }
     }
 
     private func rebuild(_ why: String) {
@@ -179,7 +237,7 @@ final class KeepAlive: ObservableObject {
         if running { note = why }
     }
 
-    private func revive() {
+    func revive() {
         guard wanted, player?.isPlaying != true else { return }
         play()
     }
@@ -203,6 +261,6 @@ final class KeepAlive: ObservableObject {
 /// Location updates only keep the app alive; nothing is stored or sent.
 final class LocationDelegate: NSObject, CLLocationManagerDelegate {
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        Task { @MainActor in KeepAlive.shared.objectWillChange.send() }
+        Task { @MainActor in KeepAlive.shared.authorizationChanged() }
     }
 }

@@ -691,8 +691,8 @@ struct ContentView: View {
         Section("后台") {
             Toggle("后台常驻（静音保活）", isOn: Binding(get: { keep.resident }, set: { keep.resident = $0 }))
             HStack {
-                Circle().fill(keep.running ? Palette.ok : Palette.warn).frame(width: 9, height: 9)
-                Text(keep.running ? "常驻中：切到别的 App 也会继续等 Muse 命令" : "没在常驻").font(.subheadline)
+                Circle().fill(keep.alive ? Palette.ok : Palette.warn).frame(width: 9, height: 9)
+                Text(keep.alive ? (keep.running ? "常驻中（静音）：切到别的 App 也会继续等 Muse 命令" : "常驻中（定位）：不占用声音和麦克风") : "没在常驻").font(.subheadline)
             }
             if !keep.note.isEmpty {
                 Text(keep.note).font(.footnote).foregroundStyle(.secondary)

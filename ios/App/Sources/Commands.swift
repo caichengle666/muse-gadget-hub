@@ -165,7 +165,8 @@ enum Commands {
             let hs = await off { Bridge.hidSurfaces() }
             p["hid"] = (hs["ok"] as? Bool) == true ? ["touchscreen": hs["touchscreen"] ?? NSNull(), "surfaces": hs["surfaces"] ?? []] as [String: Any] : ["error": hs["error"] ?? "unknown"]
             p["relay"] = MuseServerHosts.relay
-            p["keep_alive"] = KeepAlive.shared.running
+            p["keep_alive"] = KeepAlive.shared.alive
+            p["keep_alive_sound"] = KeepAlive.shared.running
             p["location_keepalive"] = KeepAlive.shared.locationKeep
             p["background_events"] = Array(KeepAlive.shared.events.suffix(12))
             return ok(p)
