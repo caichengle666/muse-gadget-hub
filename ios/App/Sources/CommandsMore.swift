@@ -419,18 +419,40 @@ extension Commands {
 
     /// The app in front: a running app whose XCUIApplication state is 4 (foreground).
     static func frontmostBundle() async -> String {
+        // Process paths and app paths come in different forms ("file://",
+        // "/private/var/..." vs "/var/...", a trailing "/"): compare them normalized,
+        // and fall back to the .app folder name when the full path still differs.
+        func norm(_ p: String) -> String {
+            var s = p.replacingOccurrences(of: "file://", with: "")
+            s = s.removingPercentEncoding ?? s
+            if s.hasPrefix("/private/") { s.removeFirst("/private".count) }
+            while s.hasSuffix("/") { s.removeLast() }
+            return s
+        }
+        func appDir(_ p: String) -> String? {
+            guard let r = p.range(of: ".app", options: .backwards) else { return nil }
+            return (String(p[..<r.upperBound]) as NSString).lastPathComponent
+        }
         let pr = await off { Bridge.processes() }
-        let paths = (pr["processes"] as? [[String: Any]] ?? []).compactMap { ($0["path"] as? String)?.replacingOccurrences(of: "file://", with: "") }
+        let paths = (pr["processes"] as? [[String: Any]] ?? []).compactMap { ($0["path"] as? String).map(norm) }
+        let dirs = Set(paths.compactMap(appDir))
         let ar = await off { Bridge.apps(all: true) }
         let apps = ar["apps"] as? [[String: Any]] ?? []
         let mine = Bundle.main.bundleIdentifier ?? ""
+        var running: [String] = []
         for a in apps {
             guard let b = a["bundle_id"] as? String, b != mine else { continue }
-            let base = (a["path"] as? String ?? "").replacingOccurrences(of: "file://", with: "")
-            guard !base.isEmpty, paths.contains(where: { $0.hasPrefix(base) }) else { continue }
+            let base = norm(a["path"] as? String ?? "")
+            guard !base.isEmpty else { continue }
+            if paths.contains(where: { $0.hasPrefix(base + "/") || $0 == base }) || appDir(base).map({ dirs.contains($0) }) == true {
+                running.append(b)
+            }
+        }
+        for b in running {
             var err: NSString?
             if MGXCT.state(of: b, error: &err) == 4 { return b }
         }
+        xctNote("front app not found: \(running.count) running apps matched, none in front")
         return "com.apple.springboard"
     }
 

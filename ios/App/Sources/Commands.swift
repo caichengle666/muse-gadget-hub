@@ -150,7 +150,11 @@ enum Commands {
                                     "tunnel_reopened": r["reopened"] ?? false,
                                     "locked": r["locked"] ?? NSNull(),
                                     "hid_stream": r["hid_stream"] ?? false,
-                                    "vpn": LoopbackVPN.describe(LoopbackVPN.state()),
+                                    // The services answering is proof the loopback route works, whatever the
+                                    // interface list says (LocalDevVPN may not show as 10.7.0.2); the raw read
+                                    // stays in vpn_interface.
+                                    "vpn": (r["ok"] as? Bool) == true ? "on" : LoopbackVPN.describe(LoopbackVPN.state()),
+                                    "vpn_interface": LoopbackVPN.describe(LoopbackVPN.state()),
                                     "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
                                     "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background"]
             if let e = r["error"] as? String { p["error"] = e }
