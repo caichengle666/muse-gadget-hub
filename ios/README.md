@@ -26,6 +26,18 @@ Build: CI (.github/workflows/ios.yml) makes MuseGadget-unsigned.ipa; sign it
 with Sideloadly. ios/bridge is the Rust side (idevice, vendored in ios/bridge/vendor/idevice with XCUITestService::run_on_rsd added), ios/App the SwiftUI app,
 ios/project.yml the XcodeGen project.
 
+## 稳定性 / Robustness
+
+- 断线重连：已上线的连接断开后约 1 秒重连；连不上的按 2、4、8…最多 30 秒退避。
+- 同一条指令不会执行两次：Muse 因为结果丢失而用同一个编号重发时，App 记得最近 64 条（10 分钟内）的结果，直接回上次的结果；第一次还在执行时等它做完再回。点按、打字、启动 App 都不会重复。
+- 刷新令牌：先在 `rotation.json` 记下（只有令牌哈希），没收到回答（断网、App 被杀）时 5 分钟内不再用同一个令牌刷新，因为服务器只认落后一次的旧令牌；网络连不上就退避重试；被拒（401）连续 3 次且超过 10 分钟才提示重新导入配对。以前任何一次刷新失败都会停止连接。
+- 桥接库的 webpki-roots 在 CI 里检查，不能含被泄露的 `emSign ECC Root CA - G3`（CVE-2026-144304）；1.0.12 不含。
+
+- Reconnects about 1 s after an online link drops; a link that never came up backs off 2, 4, 8… up to 30 s.
+- A command never runs twice: when Muse resends an invoke id because its result got lost, the last 64 results (10 minutes) answer it; a repeat while the first still runs waits for it.
+- Token refresh is journalled in `rotation.json` (token hash only). One that got no answer (network drop, app killed) is not sent again with the same token for 5 minutes, as the server accepts a token one refresh behind but not two; a network failure backs off and retries; only 3 refusals (401) in a row over 10 minutes ask to import the pairing again. Before, any failed refresh stopped the connection.
+- CI checks that the bridge's webpki-roots holds no compromised root (`emSign ECC Root CA - G3`, CVE-2026-144304); 1.0.12 does not.
+
 ## 已知限制 / Known limits（2026-12-23 实测）
 
 - **要解锁状态**：手机锁屏时进不了桌面，点按、读控件树都只能在锁屏界面上；要操作 App 得先解锁。

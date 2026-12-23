@@ -4,6 +4,7 @@
 // muse-gadget-hub: pairing kept in a file (imported from the hub's 导出配对), no voice or board.
 // See ios/NOTICE.
 
+import CryptoKit
 import Foundation
 
 /// The iPhone as a Muse gadget: VM lookup, token refresh, Noise XX WebSocket,
@@ -22,6 +23,12 @@ final class MuseLink: ObservableObject {
 
     private(set) var record: MusePairingRecord?
     private var runTask: Task<Void, Never>?
+    /// Recent link.invoke ids and their results, kept across sessions: Muse sends an
+    /// invoke again with the same id when its result got lost, and that must not run twice.
+    private let invokeCache = InvokeCache()
+    /// Token refreshes Muse refused (401) in a row, and when the first of them was.
+    private var refusedRefreshes = 0
+    private var firstRefusal = Date.distantPast
     private(set) var activeSession: LinkSession?
     static let userAgent = "musegadget-ios/0.1.0"
     nonisolated static let displayName = "Muse Gadget iPhone"
@@ -37,6 +44,12 @@ final class MuseLink: ObservableObject {
     }()
 
     private static var pairingFile: URL { Bridge.supportDir.appendingPathComponent("pairing.json") }
+    /// Journal of a token refresh under way (hash of its refresh token and when it went),
+    /// so one cut short (network drop, app killed) is not sent again at once.
+    private static var rotationFile: URL { Bridge.supportDir.appendingPathComponent("rotation.json") }
+    /// The server takes a refresh token one rotation behind, never two: after a refresh
+    /// that got no answer, wait this long before the same token goes again.
+    static let tokenRetry: TimeInterval = 300
 
     init() {
         if let data = try? Data(contentsOf: Self.pairingFile),
@@ -76,6 +89,7 @@ final class MuseLink: ObservableObject {
     func forget() {
         disconnect()
         try? FileManager.default.removeItem(at: Self.pairingFile)
+        try? FileManager.default.removeItem(at: Self.rotationFile)
         record = nil
         paired = false
         status = "未导入配对"
@@ -126,16 +140,47 @@ final class MuseLink: ObservableObject {
             let (vms, httpStatus) = await fetchVMs(for: current)
             if Task.isCancelled { break }
             if httpStatus == 401 {
-                status = "刷新令牌…"
-                if let refreshed = await refreshToken(for: current) {
-                    current.access_token = refreshed.accessToken
-                    current.refresh_token = refreshed.refreshToken
-                    record = current
-                    save(current)
+                if let wait = rotationHold(for: current) {
+                    status = "上次刷新令牌没收到回答，\(Int(wait / 60) + 1) 分钟后再试"
+                    connected = false
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1e9))
                     continue
                 }
-                status = "令牌失效，请重新导入配对"
-                connected = false
+                status = "刷新令牌…"
+                switch await refreshToken(for: current) {
+                case .rotated(let newAccess, let newRefresh):
+                    current.access_token = newAccess
+                    current.refresh_token = newRefresh
+                    record = current
+                    refusedRefreshes = 0
+                    if !save(current) { EventLog.add("新令牌没保存成功，先用内存里的") }
+                    endRotation()
+                    continue
+                case .refused:
+                    // One refusal can be a server hiccup: give up only after 3 in a row over 10 min.
+                    if refusedRefreshes == 0 { firstRefusal = Date() }
+                    refusedRefreshes += 1
+                    if refusedRefreshes >= 3 && Date().timeIntervalSince(firstRefusal) >= 600 {
+                        status = "令牌失效，请重新导入配对"
+                        connected = false
+                        break
+                    }
+                    status = "令牌被拒（第 \(refusedRefreshes) 次），稍后重试"
+                    connected = false
+                    try? await Task.sleep(nanoseconds: UInt64(Self.tokenRetry * 1e9))
+                    continue
+                case .unanswered:
+                    status = "刷新令牌没收到回答，5 分钟后再试"
+                    connected = false
+                    try? await Task.sleep(nanoseconds: UInt64(Self.tokenRetry * 1e9))
+                    continue
+                case .notUsed:
+                    status = "刷新令牌失败（网络），稍后重试"
+                    connected = false
+                    try? await Task.sleep(nanoseconds: UInt64(backoff * 1e9))
+                    backoff = min(backoff * 2, 30)
+                    continue
+                }
                 break
             }
             guard let selected = MuseVMSelector.select(from: vms, preferred: current.preferred_vm_id) else {
@@ -153,6 +198,7 @@ final class MuseLink: ObservableObject {
                 nodeId: current.node_id,
                 commands: Commands.specs,
                 guide: Commands.guide,
+                invokeCache: invokeCache,
                 onRegistered: { [weak self] in
                     self?.connected = true
                     self?.status = "已连接 Muse，等待指令"
@@ -232,30 +278,85 @@ final class MuseLink: ObservableObject {
         }
     }
 
-    private func refreshToken(for rec: MusePairingRecord) async -> (accessToken: String, refreshToken: String)? {
+    enum Refresh {
+        case rotated(accessToken: String, refreshToken: String)
+        case refused        // 401: Muse refused this refresh token
+        case unanswered     // it may have rotated the pair with no answer kept: wait before sending it again
+        case notUsed        // never reached Muse whole, or Muse says it did not use it
+    }
+
+    /// Failures before the request could reach Muse: the refresh token was not used.
+    private static let neverSent: [URLError.Code] = [
+        .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet,
+        .secureConnectionFailed, .serverCertificateUntrusted, .appTransportSecurityRequiresSecureConnection,
+    ]
+
+    private func refreshToken(for rec: MusePairingRecord) async -> Refresh {
         let root = MuseServerHosts.apiConnectRoot(MuseServerHosts.apiRoot(rec.api_url_v2))
-        guard let url = URL(string: root + "/device_token/refresh") else { return nil }
+        guard let url = URL(string: root + "/device_token/refresh") else { return .notUsed }
         let rawRefresh = rec.refresh_token.split(separator: ":").last.map(String.init) ?? rec.refresh_token
         var body: [String: Any] = ["device_id": rec.node_id]
         if let token = rec.sdk_token, !token.isEmpty { body["sdk_token"] = token }
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return .notUsed }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.httpBody = bodyData
         req.setValue("Bearer hatch_refresh:\(rawRefresh)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        beginRotation(for: rec)
+        let data: Data
+        let code: Int
         do {
-            let (data, resp) = try await http.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-            if let payload = obj["payload"] as? [String: Any] { obj = payload }
-            guard let access = obj["access_token"] as? String, !access.isEmpty,
-                  let refresh = obj["refresh_token"] as? String, !refresh.isEmpty else { return nil }
-            return (access, refresh)
+            let (d, resp) = try await http.data(for: req)
+            data = d
+            code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         } catch {
-            return nil
+            if let urlError = error as? URLError, Self.neverSent.contains(urlError.code) {
+                endRotation()   // it never reached Muse: the token can go again
+                return .notUsed
+            }
+            return .unanswered
         }
+        if code == 401 { endRotation(); return .refused }
+        if code != 200 {
+            if (300..<500).contains(code) || code == 503 { endRotation(); return .notUsed }
+            return .unanswered
+        }
+        guard var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .unanswered }
+        if let payload = obj["payload"] as? [String: Any] { obj = payload }
+        guard let access = obj["access_token"] as? String, !access.isEmpty,
+              let refresh = obj["refresh_token"] as? String, !refresh.isEmpty else { return .unanswered }
+        return .rotated(accessToken: access, refreshToken: refresh)
+    }
+
+    // MARK: token rotation journal
+
+    private static func tokenHash(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func beginRotation(for rec: MusePairingRecord) {
+        let journal: [String: Any] = ["refresh_token_hash": Self.tokenHash(rec.refresh_token),
+                                      "started_at": Date().timeIntervalSince1970]
+        if let data = try? JSONSerialization.data(withJSONObject: journal) {
+            try? data.write(to: Self.rotationFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    private func endRotation() {
+        try? FileManager.default.removeItem(at: Self.rotationFile)
+    }
+
+    /// How long to wait before this pairing's refresh token may go again: a refresh of it
+    /// that got no answer (or was cut short by the app being killed) less than tokenRetry ago.
+    private func rotationHold(for rec: MusePairingRecord) -> TimeInterval? {
+        guard let data = try? Data(contentsOf: Self.rotationFile),
+              let journal = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (journal["refresh_token_hash"] as? String) == Self.tokenHash(rec.refresh_token),
+              let started = journal["started_at"] as? Double else { return nil }
+        let left = Self.tokenRetry - (Date().timeIntervalSince1970 - started)
+        return left > 0 ? left : nil
     }
 }
 
@@ -279,6 +380,7 @@ final class LinkSession {
     private let guide: String
     private let onRegistered: @MainActor () -> Void
     private let onInvoke: @MainActor (String, [String: Any]) async -> [String: Any]
+    private let invokeCache: InvokeCache
 
     private var ws: URLSessionWebSocketTask?
     private var transport: MuseNoiseTransport?
@@ -299,9 +401,10 @@ final class LinkSession {
     private var responses = [Int64: Response]()
 
     init(noiseHost: String, vmId: String, vmAuthToken: String, nodeId: String,
-         commands: [String: Any], guide: String,
+         commands: [String: Any], guide: String, invokeCache: InvokeCache,
          onRegistered: @escaping @MainActor () -> Void,
          onInvoke: @escaping @MainActor (String, [String: Any]) async -> [String: Any]) {
+        self.invokeCache = invokeCache
         self.noiseHost = noiseHost
         self.vmId = vmId
         self.vmAuthToken = vmAuthToken
@@ -518,22 +621,38 @@ final class LinkSession {
                                            "payload": ["format": "markdown", "guide": guide]]) }
             return
         }
-        Task { [weak self] in
-            guard let self else { return }
-            var result = await self.onInvoke(command, params)
+        // The same id again (its result got lost): answer with the earlier result, or wait
+        // for the run still under way, instead of running the command a second time.
+        switch invokeCache.begin(invokeId, command: command, waiter: { [weak self] result in
+            Task { try? await self?.sendControl(result) }
+        }) {
+        case .done(let earlier):
+            EventLog.add("Muse 重发了指令 \(command)，回上次的结果，不再执行")
+            Task { try? await sendControl(earlier) }
+            return
+        case .running:
+            EventLog.add("Muse 重发了指令 \(command)，等正在执行的那次")
+            return
+        case .new:
+            break
+        }
+        let cache = invokeCache
+        let onInvoke = self.onInvoke
+        // Not tied to this session: when it ends mid-command, the result still lands in the
+        // cache for the repeat Muse sends on the next session.
+        Task { @MainActor [weak self] in
+            var result = await onInvoke(command, params)
             result["method"] = "link.result"
             result["id"] = invokeId
-            if let encoded = try? MuseControlFraming.encode(result), encoded.count <= MuseControlFraming.maxControlMessageBytes {
-                try? await self.sendControl(result)
-            } else {
-                if var payload = result["payload"] as? [String: Any] {
-                    payload.removeValue(forKey: "data_base64")
-                    payload.removeValue(forKey: "image_base64")
-                    payload["image_omitted"] = "too large for the reply; use the uploaded path"
-                    result["payload"] = payload
-                }
-                try? await self.sendControl(result)
+            let fits = (try? MuseControlFraming.encode(result)).map { $0.count <= MuseControlFraming.maxControlMessageBytes } ?? false
+            if !fits, var payload = result["payload"] as? [String: Any] {
+                payload.removeValue(forKey: "data_base64")
+                payload.removeValue(forKey: "image_base64")
+                payload["image_omitted"] = "too large for the reply; use the uploaded path"
+                result["payload"] = payload
             }
+            cache.finish(invokeId, command: command, result: result)
+            try? await self?.sendControl(result)
         }
     }
 
@@ -554,6 +673,68 @@ final class LinkSession {
             case .string: continue
             @unknown default: continue
             }
+        }
+    }
+}
+
+// MARK: - Recent invokes
+
+/// Results of the last 64 link.invoke ids (10 minutes), so a repeat after a lost result is
+/// answered instead of run again (a tap, a key, an app launch must not happen twice).
+@MainActor
+final class InvokeCache {
+    enum Lookup {
+        case new
+        case running
+        case done([String: Any])
+    }
+
+    private enum Entry {
+        case running(command: String, waiters: [@MainActor ([String: Any]) -> Void])
+        case done(command: String, result: [String: Any], at: Date)
+    }
+
+    private var entries = [String: Entry]()
+    private var order = [String]()
+    private let limit = 64
+    private let ttl: TimeInterval = 600
+
+    /// A new invoke is marked running; a repeat gets the earlier result, or (while the first
+    /// still runs) has ``waiter`` called with its result once it lands.
+    func begin(_ id: String, command: String, waiter: @escaping @MainActor ([String: Any]) -> Void) -> Lookup {
+        prune()
+        switch entries[id] {
+        case .done(let cmd, let result, _) where cmd == command:
+            return .done(result)
+        case .running(let cmd, let waiters) where cmd == command:
+            entries[id] = .running(command: cmd, waiters: waiters + [waiter])
+            return .running
+        default:
+            entries[id] = .running(command: command, waiters: [])
+            order.removeAll { $0 == id }
+            order.append(id)
+            prune()
+            return .new
+        }
+    }
+
+    func finish(_ id: String, command: String, result: [String: Any]) {
+        var waiters = [@MainActor ([String: Any]) -> Void]()
+        if case .running(_, let w) = entries[id] { waiters = w }
+        entries[id] = .done(command: command, result: result, at: Date())
+        for waiter in waiters { waiter(result) }
+    }
+
+    private func prune() {
+        let now = Date()
+        for id in order {
+            if case .done(_, _, let at) = entries[id], now.timeIntervalSince(at) > ttl {
+                entries.removeValue(forKey: id)
+            }
+        }
+        order.removeAll { entries[$0] == nil }
+        while order.count > limit {
+            entries.removeValue(forKey: order.removeFirst())
         }
     }
 }
