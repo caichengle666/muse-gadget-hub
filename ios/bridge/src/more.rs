@@ -484,6 +484,8 @@ pub extern "C" fn mg_app_names() -> *mut c_char {
 // ---- UI automation inside this app (no WebDriverAgent) ---------------------
 
 static XCT_HOLD: StdMutex<Option<tokio::task::JoinHandle<()>>> = StdMutex::new(None);
+/// The tunnel the held sessions were opened on (crate::TUNNEL_EPOCH).
+static XCT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Be the IDE for this app's own XCTest: open testmanagerd's control session
 /// (authorizing `pid`, this app) and a test session under a fresh identifier,
@@ -507,9 +509,9 @@ pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
             .ok()
             .and_then(|v| v.as_string().and_then(|s| s.split('.').next()).and_then(|s| s.parse().ok()))
             .unwrap_or(17);
-        Ok::<_, String>((major, c.adapter.clone(), c.handshake.clone()))
+        Ok::<_, String>((major, c.adapter.clone(), c.handshake.clone(), crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst)))
     });
-    let (major, adapter, handshake) = match prep {
+    let (major, adapter, handshake, epoch) = match prep {
         Ok(v) => v,
         Err(e) => return out(json!({"ok": false, "error": e})),
     };
@@ -530,11 +532,22 @@ pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
                 }
             });
             *XCT_HOLD.lock().unwrap() = Some(task);
+            XCT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
             out(json!({"ok": true, "pid": pid, "ios": major, "session": session.to_string().to_uppercase()}))
         }
         Ok(Err(e)) => out(json!({"ok": false, "error": format!("authorize: {e:?}")})),
         Err(_) => out(json!({"ok": false, "error": "authorize timed out (30 s)"})),
     }
+}
+
+/// Whether the sessions mg_xct_authorize opened are still held on the tunnel
+/// in use (a reopened tunnel means testmanagerd ended them).
+#[no_mangle]
+pub extern "C" fn mg_xct_state() -> *mut c_char {
+    let held = XCT_HOLD.lock().unwrap().as_ref().map(|t| !t.is_finished()).unwrap_or(false);
+    let now = crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let same = XCT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == now;
+    out(json!({"ok": true, "held": held, "current": held && same}))
 }
 
 #[no_mangle]

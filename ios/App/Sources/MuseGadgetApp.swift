@@ -44,7 +44,6 @@ final class Lab: ObservableObject {
     /// Services the phone did not offer at the last check (empty = all there).
     @Published var missing: [String] = []
 
-    private static let ddiBase = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/"
 
     init() {
         // A reinstall loses the app's folder but not the Keychain: put the pairing back first.
@@ -332,23 +331,18 @@ final class Lab: ObservableObject {
     var needsMount: Bool { connected && !ddiMounted }
 
     func mount() {
-        run("挂载 DDI", {
-            let dir = Bridge.supportDir.appendingPathComponent("DDI", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            for name in ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"] {
-                let target = dir.appendingPathComponent(name)
-                if FileManager.default.fileExists(atPath: target.path) { continue }
-                guard let url = URL(string: Lab.ddiBase + name),
-                      let data = try? Data(contentsOf: url) else {
-                    return ["ok": false, "error": "下载 \(name) 失败"]
-                }
-                do { try data.write(to: target) } catch { return ["ok": false, "error": "保存 \(name) 失败"] }
-            }
-            return Bridge.mountDDI(image: dir.appendingPathComponent("Image.dmg"),
-                                   trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
-                                   manifest: dir.appendingPathComponent("BuildManifest.plist"))
-        }) { r in
+        run("挂载 DDI", { DDI.mount() }) { r in
             if (r["ok"] as? Bool) == true { self.recheck() }
+        }
+    }
+
+    /// Turn on this app's own XCTest automation now (首页 step 5), so the
+    /// passcode prompt and the banner come while the person is looking.
+    func startTyping() {
+        Task {
+            if await XCTSession.shared.ready(.write, force: true) == nil { say("中文打字已开启") }
+            else { say("中文打字没开成：\(AutomationStatus.shared.hint)") }
+            recheck()
         }
     }
 
@@ -376,7 +370,7 @@ final class Lab: ObservableObject {
         say("内置读取：5 秒后开始，先切到要读的 App（比如设置）")
         Task {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
-            Commands.xctError = ""
+            _ = await Commands.ensureInProcess(force: true)
             let (nodes, error) = await Commands.readTreeInProcess()
             for line in Commands.xctLog { say("内置读取：\(line)") }
             Commands.xctLog.removeAll()
@@ -634,6 +628,31 @@ struct MuseStepRow: View {
     }
 }
 
+/// Step 5: Chinese typing through this app's own XCTest, with what to switch on.
+struct TypingStepRow: View {
+    @ObservedObject var status: AutomationStatus
+    let busy: Bool
+    let start: () -> Void
+
+    private var detail: String {
+        switch status.phase {
+        case .ready: return status.detail
+        case .starting: return status.detail + "。如果弹出密码框，输入锁屏密码"
+        case .failed: return "\(status.detail)：\(status.hint)"
+        case .off, .reading:
+            let setting = ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
+                ? "先打开「设置 › 开发者 › 启用 UI 自动化」，再点「开启」。" : "点「开启」。"
+            return "Muse 在微信等 App 里打中文、表情要用。\(setting)第一次会要你输入锁屏密码；开启后屏幕会显示「自动化正在运行」，属正常，同时按住两个音量键可以停止"
+        }
+    }
+
+    var body: some View {
+        StepRow(number: 5, title: "中文打字（可选）", detail: detail, done: status.phase == .ready,
+                button: status.phase == .ready ? nil : (status.phase == .starting ? "开启中" : "开启"),
+                disabled: busy || status.phase == .starting, action: start)
+    }
+}
+
 struct ContentView: View {
     @StateObject private var lab = Lab()
     @StateObject private var online = Online()
@@ -743,12 +762,12 @@ struct ContentView: View {
             }
         }
         Section {
-            DisclosureGroup("控件树（实验：不装 WDA）") {
-                Text("先挂好 DDI。App 直接加载开发者镜像里的 XCTest 并给自己授权，读前台 App 的控件树。成功后 ui.* 就不需要 WebDriverAgent。")
+            DisclosureGroup("控件树和中文打字（内置 XCTest）") {
+                Text("App 自己加载开发者镜像里的 XCTest：读控件树不用开自动化；打中文要开自动化（首页第 5 步）。都不需要 WebDriverAgent。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button("试一次内置读取") { lab.tryInProcess() }.disabled(lab.busy)
             }
-            DisclosureGroup("控件树（WebDriverAgent）") {
+            DisclosureGroup("备用：WebDriverAgent（一般不用装）") {
                 TextField("Runner 包名（留空自动找 .xctrunner）", text: $lab.wdaBundle)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 Text("读控件树（ui.tree / ui.find / ui.act）要先用同一个 Apple ID 签名安装 WebDriverAgentRunner，并在 设置 › 通用 › VPN 与设备管理 里信任。Muse 第一次调用时会自动启动。")
@@ -798,6 +817,7 @@ struct ContentView: View {
                     button: lab.needsMount ? "挂载" : (lab.connected && !lab.ddiMounted ? "重连" : nil),
                     disabled: lab.busy) { lab.needsMount ? lab.mount() : lab.connect() }
             MuseStepRow(link: online.link)
+            TypingStepRow(status: AutomationStatus.shared, busy: lab.busy || !lab.connected) { lab.startTyping() }
         } header: {
             Text("设置进度")
         }

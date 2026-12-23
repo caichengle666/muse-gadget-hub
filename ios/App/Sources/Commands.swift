@@ -58,6 +58,15 @@ enum Commands {
                 "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste). iOS lets the app use the clipboard only while it is in front, so when another app is in front ASCII text goes key by key on its own and other text is typed by WebDriverAgent, started on demand when installed."],
                 "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\")."],
             ],
+        "input.xctest": [
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). idle_close_s closes it after that many idle seconds (0 = never, the default). Answers state, detail and hint (what the owner should do).",
+            "required": [String: Any](),
+            "optional": [
+                "action": ["type": "string", "description": "status / start / stop."],
+                "idle_close_s": ["type": "integer", "description": "Close after this many idle seconds; 0 = never."],
+            ],
+            "timeout_ms": 150000,
+        ],
             "timeout_ms": 150000,
         ],
         "clipboard.set": [
@@ -133,6 +142,17 @@ enum Commands {
         case "screen.capture": return await capture(params, link: link)
         case "input.touch": return await touch(params)
         case "input.keyboard": return await keyboard(params)
+        case "input.xctest":
+            if let n = number(params["idle_close_s"]) { UserDefaults.standard.set(max(0, Int(n)), forKey: XCTSession.idleKey) }
+            switch params["action"] as? String ?? "status" {
+            case "start":
+                if let e = await XCTSession.shared.ready(.write, force: true) { var r = fail(e); r["payload"] = await XCTSession.shared.report(); return r }
+            case "stop":
+                await XCTSession.shared.close("Muse 要求")
+            default:
+                break
+            }
+            return ok(await XCTSession.shared.report())
         case "clipboard.set":
             guard let text = params["text"] as? String else { return fail("text is required") }
             if !(await inFront()) { return fail(backgroundPasteboard) }
@@ -164,6 +184,7 @@ enum Commands {
             if let e = r["error"] as? String { p["error"] = e }
             if !lastError.isEmpty { p["last_error"] = lastError }
             p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")
+            p["xctest"] = await XCTSession.shared.report()
             let hs = await off { Bridge.hidSurfaces() }
             p["hid"] = (hs["ok"] as? Bool) == true ? ["touchscreen": hs["touchscreen"] ?? NSNull(), "surfaces": hs["surfaces"] ?? []] as [String: Any] : ["error": hs["error"] ?? "unknown"]
             p["relay"] = MuseServerHosts.relay
@@ -321,6 +342,7 @@ enum Commands {
     static func keyboard(_ params: [String: Any]) async -> [String: Any] {
         var done: [String] = []
         var note = ""
+        var extra: [String: Any] = [:]
         if let text = params["text"] as? String, !text.isEmpty {
             if params["via"] as? String != "hid", let r = await wdaType(text) {
                 if (r["ok"] as? Bool) != true { return r }
@@ -339,27 +361,48 @@ enum Commands {
                 await restorePasteboard()
                 if let e = bridgeError(r) { return e }
                 done.append("pasted")
-            } else if params["via"] as? String != "hid", await typeInProcess(text) == nil {
-                // Another app is in front, so the clipboard is closed to us: type
-                // through this app's own XCTest, any language, no input method.
-                done.append("typed_xctest")
-            } else if text.unicodeScalars.allSatisfy({ $0.isASCII }) {
-                // No XCTest automation: ASCII goes key by key over HID.
-                let r = await off { Bridge.type(text) }
-                if let e = bridgeError(r) { return e }
-                done.append("typed_keys")
-                note = "Muse Gadget 在后台，iOS 不让它写剪贴板，已改成逐键输入；中文输入法下字母会变成拼音候选，要先切到英文键盘"
-            } else if params["via"] as? String != "hid" {
-                // Last resort for Chinese / emoji: WebDriverAgent, if installed.
-                let why = xctAutomationError ?? xctError
-                if let e = await ensureWDA() {
-                    return fail(backgroundPasteboard + "。中文和 emoji 要用 XCTest 打字：\(why.isEmpty ? "未就绪" : why)；WebDriverAgent 也不可用：\(e)")
-                }
-                guard let r = await wdaType(text) else { return fail("WebDriverAgent started but did not answer; try again") }
-                if (r["ok"] as? Bool) != true { return r }
-                done.append("typed_wda")
             } else {
-                return fail(backgroundPasteboard + "。via=hid 只能逐键打 ASCII；中文和 emoji 要用 XCTest 或 WebDriverAgent")
+                // Another app is in front, so the clipboard is closed to us.
+                var why = ""
+                var handled = false
+                let ascii = text.unicodeScalars.allSatisfy({ $0.isASCII })
+                // This app's own XCTest: any language, the input method bypassed. Plain
+                // ASCII uses it only when automation is already on; otherwise HID keys
+                // type it without turning automation (and its banner) on.
+                if params["via"] as? String != "hid", !ascii || (await XCTSession.shared.writing) {
+                    switch await XCTSession.shared.type(text) {
+                    case .typed(let verified):
+                        done.append("typed_xctest")
+                        handled = true
+                        if verified == false { note = "已发送，但读回输入框没看到这段文字：请截图确认输入框是否选中" }
+                        if let verified { extra["verified"] = verified }
+                    case .unknown(let e):
+                        // Sent and unanswered: it may be in already, so nothing else types it again.
+                        return ok(["done": done + ["typed_xctest_unconfirmed"], "verified": NSNull(),
+                                   "note": "已发出但手机没及时回应，可能已经打进去了；为免重复没有再发，请截图确认（\(e)）"])
+                    case .failed(let e):
+                        why = e
+                    }
+                }
+                if !handled {
+                    if ascii {
+                        // ASCII goes key by key over HID.
+                        let r = await off { Bridge.type(text) }
+                        if let e = bridgeError(r) { return e }
+                        done.append("typed_keys")
+                        do {
+                            note = "按键逐个输入\(why.isEmpty ? "" : "（XCTest 不可用：\(why)）")；中文输入法下字母会变成拼音候选，要先切到英文键盘"
+                        }
+                    } else if params["via"] as? String != "hid", await wdaRunner() != nil {
+                        // Last resort for Chinese / emoji: an installed WebDriverAgent.
+                        if let e = await ensureWDA() { return fail("中文打字失败。XCTest：\(why)；WebDriverAgent：\(e)") }
+                        guard let r = await wdaType(text) else { return fail("WebDriverAgent started but did not answer; try again") }
+                        if (r["ok"] as? Bool) != true { return r }
+                        done.append("typed_wda")
+                    } else {
+                        return fail(why.isEmpty ? "via=hid 只能逐键打 ASCII，中文和 emoji 要用 XCTest" : "中文打字没开成：\(why)")
+                    }
+                }
             }
         }
         var keys: [String] = []
@@ -376,6 +419,8 @@ enum Commands {
             done.append(name)
         }
         if done.isEmpty { return fail("give text or keys") }
-        return ok(note.isEmpty ? ["done": done] : ["done": done, "note": note])
+        extra["done"] = done
+        if !note.isEmpty { extra["note"] = note }
+        return ok(extra)
     }
 }

@@ -18,11 +18,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// thread. nil = OK.
 + (nullable NSString *)startAutomation:(NSTimeInterval)timeout;
 /// Type text into the focused field as XCTest does: any script, the input
-/// method is bypassed. Blocks until done. nil = OK.
+/// method is bypassed. Blocks until done. nil = typed; "unknown: ..." = sent
+/// with no answer in time (it may have been typed: never send it again);
+/// anything else = not typed.
 + (nullable NSString *)typeText:(NSString *)text;
 /// The accessibility tree of an app: {type, label, identifier, value, title,
 /// placeholder, frame {x,y,width,height}, enabled, selected, focused, children}.
 + (nullable NSDictionary *)treeOf:(NSString *)bundleId error:(NSString *_Nullable *_Nullable)error;
+/// The same with a deadline, run on its own thread. An app that has not
+/// answered an earlier read is not asked again until it does
+/// ("app_unresponsive: ..."). At most 3000 nodes.
++ (nullable NSDictionary *)treeOf:(NSString *)bundleId timeout:(NSTimeInterval)timeout error:(NSString *_Nullable *_Nullable)error;
 /// XCUIApplicationState of an app (4 = running in front), -1 on error.
 + (NSInteger)stateOf:(NSString *)bundleId error:(NSString *_Nullable *_Nullable)error;
 @end

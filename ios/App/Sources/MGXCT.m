@@ -47,8 +47,10 @@ static NSString *str(id v) {
     return [v description];
 }
 
-/// dictionaryRepresentation (keys are XCUIElementAttributeName strings) -> our shape.
-static NSDictionary *convert(NSDictionary *d, int depth) {
+/// dictionaryRepresentation (keys are XCUIElementAttributeName strings) -> our
+/// shape, at most `*left` nodes and 60 levels (a huge screen stays cheap).
+static NSDictionary *convert(NSDictionary *d, int depth, NSInteger *left) {
+    (*left)--;
     NSMutableDictionary *o = [NSMutableDictionary dictionary];
     o[@"type"] = d[@"elementType"] ?: @0;
     o[@"label"] = str(d[@"label"]);
@@ -61,9 +63,10 @@ static NSDictionary *convert(NSDictionary *d, int depth) {
     o[@"selected"] = d[@"selected"] ?: @NO;
     o[@"focused"] = d[@"hasFocus"] ?: @NO;
     NSMutableArray *kids = [NSMutableArray array];
-    if (depth < 80) {
+    if (depth < 60) {
         for (id c in d[@"children"] ?: @[]) {
-            if ([c isKindOfClass:[NSDictionary class]]) [kids addObject:convert(c, depth + 1)];
+            if (*left <= 0) { o[@"truncated"] = @YES; break; }
+            if ([c isKindOfClass:[NSDictionary class]]) [kids addObject:convert(c, depth + 1, left)];
         }
     }
     o[@"children"] = kids;
@@ -94,7 +97,7 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
     __block NSString *result = nil;
     start(^(NSString *e) { result = e; dispatch_semaphore_signal(sem); });
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
-        return [NSString stringWithFormat:@"no answer within %.0f s", timeout];
+        return [NSString stringWithFormat:@"unknown: no answer within %.0f s", timeout];
     }
     return result;
 }
@@ -164,7 +167,8 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
         if (!snap) { if (error) *error = err.localizedDescription ?: @"no snapshot"; return nil; }
         id dict = call0(snap, @"dictionaryRepresentation");
         if (![dict isKindOfClass:[NSDictionary class]]) { if (error) *error = @"snapshot has no dictionaryRepresentation"; return nil; }
-        return convert(dict, 0);
+        NSInteger left = 3000;
+        return convert(dict, 0, &left);
     } @catch (NSException *e) {
         if (error) *error = describeException(e);
         return nil;
@@ -258,6 +262,42 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
         return [self synthesize:record timeout:10 + text.length / 10.0];
     } @catch (NSException *e) {
         return describeException(e);
+    }
+}
+
+static NSMutableSet<NSString *> *busyApps;
+
++ (NSDictionary *)treeOf:(NSString *)bundleId timeout:(NSTimeInterval)timeout error:(NSString **)error {
+    @synchronized ([MGXCT class]) {
+        if (!busyApps) busyApps = [NSMutableSet set];
+        if ([busyApps containsObject:bundleId]) {
+            if (error) *error = [NSString stringWithFormat:@"app_unresponsive: %@ has not answered an earlier read yet; a screenshot and taps still work", bundleId];
+            return nil;
+        }
+        [busyApps addObject:bundleId];
+    }
+    // The read runs on its own thread: an app whose main thread is stuck never
+    // answers, and that must not hold up every later call.
+    NSMutableDictionary *box = [NSMutableDictionary dictionary];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        guardAssertions();
+        NSString *e = nil;
+        NSDictionary *t = [MGXCT treeOf:bundleId error:&e];
+        @synchronized (box) {
+            if (t) box[@"tree"] = t;
+            if (e) box[@"error"] = e;
+        }
+        @synchronized ([MGXCT class]) { [busyApps removeObject:bundleId]; }
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        if (error) *error = [NSString stringWithFormat:@"app_unresponsive: %@ did not answer within %.0f s; a screenshot and taps still work", bundleId, timeout];
+        return nil;
+    }
+    @synchronized (box) {
+        if (error) *error = box[@"error"];
+        return box[@"tree"];
     }
 }
 

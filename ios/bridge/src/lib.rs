@@ -66,6 +66,9 @@ struct Conn {
 
 static DIR: StdMutex<Option<PathBuf>> = StdMutex::new(None);
 static CONN: Lazy<Mutex<Option<Conn>>> = Lazy::new(|| Mutex::new(None));
+/// Counts the tunnels opened: anything holding a connection made on an older
+/// one (the XCTest sessions) knows it is gone.
+pub(crate) static TUNNEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Pairing in progress: its state for mg_pair_state, and where a PIN goes.
 static PAIR_STATE: StdMutex<Value> = StdMutex::new(Value::Null);
 static PIN_TX: StdMutex<Option<oneshot::Sender<String>>> = StdMutex::new(None);
@@ -506,6 +509,7 @@ async fn conn() -> Result<tokio::sync::MutexGuard<'static, Option<Conn>>, String
     let mut guard = CONN.lock().await;
     if guard.is_none() {
         *guard = Some(open_tunnel().await?);
+        TUNNEL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(guard)
 }

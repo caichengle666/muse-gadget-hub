@@ -1,0 +1,253 @@
+import Foundation
+import UIKit
+
+// This app's own XCTest automation, with no WebDriverAgent: the bridge is the
+// IDE side (testmanagerd's control and test sessions for our pid, held on the
+// developer tunnel) and the app is the runner (XCTest from the Developer Disk
+// Image). Reading the screen's controls needs only the sessions; typing needs
+// automation mode on top, which makes iOS show "Automation Running" and may
+// ask for the passcode the first time after a restart.
+
+/// Where the automation stands, for the 首页 step and device.health.
+@MainActor final class AutomationStatus: ObservableObject {
+    static let shared = AutomationStatus()
+    enum Phase: String { case off, starting, reading, ready, failed }
+    @Published var phase: Phase = .off
+    /// What happened, in the person's words.
+    @Published var detail = ""
+    /// What the person should do about it ("" when nothing).
+    @Published var hint = ""
+}
+
+/// The Developer Disk Image, mounted on demand so nobody has to remember the button.
+enum DDI {
+    static let base = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/"
+
+    /// Download (once, kept in the app's folder) and mount. Blocking.
+    static func mount() -> [String: Any] {
+        let dir = Bridge.supportDir.appendingPathComponent("DDI", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for name in ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"] {
+            let target = dir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: target.path) { continue }
+            guard let url = URL(string: base + name), let data = try? Data(contentsOf: url) else {
+                return ["ok": false, "error": "下载 \(name) 失败（需要联网）"]
+            }
+            do { try data.write(to: target, options: .atomic) } catch { return ["ok": false, "error": "保存 \(name) 失败"] }
+        }
+        return Bridge.mountDDI(image: dir.appendingPathComponent("Image.dmg"),
+                               trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
+                               manifest: dir.appendingPathComponent("BuildManifest.plist"))
+    }
+
+    /// nil = mounted (now or already), else why not. Blocking.
+    static func ensureMounted() -> String? {
+        let s = Bridge.status()
+        guard (s["ok"] as? Bool) == true else { return "tunnel: \(s["error"] as? String ?? "developer services not connected")" }
+        if (s["ddi_mounted"] as? Bool) == true { return nil }
+        let r = mount()
+        if (r["ok"] as? Bool) != true { return "DDI: \(r["error"] as? String ?? "mount failed")" }
+        let again = Bridge.status()
+        return (again["ddi_mounted"] as? Bool) == true ? nil : "DDI: mounted, but the services are still missing (restart the iPhone, then try again)"
+    }
+}
+
+actor XCTSession {
+    static let shared = XCTSession()
+
+    enum Level: Int { case read = 0, write = 1 }
+    enum Typed { case typed(verified: Bool?), unknown(String), failed(String) }
+
+    private var loaded = false
+    private var configured = false
+    /// testmanagerd's sessions are held on the tunnel in use.
+    private var authorized = false
+    private var automation = false
+    private var failure: (level: Level, at: Date, error: String)?
+    private var lastUse = Date.distantPast
+    private var idleWatch: Task<Void, Never>?
+
+    /// Close automation (and its banner) after this many idle seconds; 0 = never.
+    static let idleKey = "xct_idle_close_s"
+    static var idleClose: Int { UserDefaults.standard.object(forKey: idleKey) as? Int ?? 0 }
+
+    // MARK: getting ready
+
+    /// nil = ready for `level`, else why not. A failure is retried after 15 s,
+    /// or at once with `force` (the 开启 button, a retry after a dead session).
+    func ready(_ level: Level, force: Bool = false) async -> String? {
+        if authorized, (await Commands.off { Bridge.xctState() })["current"] as? Bool != true {
+            // The tunnel was reopened (lock, network change): testmanagerd ended them.
+            note("会话已失效（隧道重连过），重新打开")
+            authorized = false
+            automation = false
+        }
+        if authorized, level == .read || automation {
+            lastUse = Date()
+            return nil
+        }
+        if !force, let f = failure, f.level.rawValue >= level.rawValue, Date().timeIntervalSince(f.at) < 15 {
+            return f.error
+        }
+        await show(.starting, level == .write ? "正在开启自动化…（第一次最多 1 分钟）" : "正在连接 XCTest…", "")
+
+        if let e = await Commands.offText({ DDI.ensureMounted() }) { return await fail(level, e) }
+        if !authorized {
+            let r = await Commands.off { Bridge.xctAuthorize(UInt64(getpid())) }
+            guard (r["ok"] as? Bool) == true, let session = r["session"] as? String else {
+                return await fail(level, "authorize: \(r["error"] as? String ?? "?")")
+            }
+            // Named before XCTest starts its daemon session, which reads it.
+            MGXCT.useSession(session)
+            authorized = true
+            note("已授权，会话 \(session.prefix(8))")
+        }
+        if !loaded {
+            if let e = MGXCT.loadFrameworks() { return await fail(level, "load: \(e)") }
+            loaded = true
+            note("XCTest 已加载")
+        }
+        if !configured {
+            if let e = MGXCT.prepare() { return await fail(level, "prepare: \(e)") }
+            configured = true
+        }
+        if level == .write, !automation {
+            if let e = await Commands.offText({ MGXCT.startAutomation(90) }) { return await fail(level, "automation: \(e)") }
+            automation = true
+            note("自动化已开启")
+        }
+        failure = nil
+        lastUse = Date()
+        watchIdle()
+        if automation {
+            await show(.ready, "已开启：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
+        } else {
+            await show(.reading, "能读控件；打中文时会自动开启自动化", "")
+        }
+        return nil
+    }
+
+    /// End the sessions (and with them automation mode and its banner).
+    func close(_ why: String) async {
+        idleWatch?.cancel(); idleWatch = nil
+        guard authorized else { return }
+        _ = await Commands.off { Bridge.xctRelease() }
+        authorized = false
+        automation = false
+        note("已关闭自动化：\(why)")
+        await show(.off, "已关闭（\(why)），下次打中文会自动重开", "")
+    }
+
+    private func watchIdle() {
+        idleWatch?.cancel(); idleWatch = nil
+        let limit = Self.idleClose
+        guard limit > 0, automation else { return }
+        idleWatch = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if await self.idleFor() >= Double(limit) { await self.close("闲置 \(limit) 秒"); return }
+            }
+        }
+    }
+
+    private func idleFor() -> Double { Date().timeIntervalSince(lastUse) }
+
+    // MARK: typing
+
+    /// Automation is on now (typing through XCTest costs nothing more).
+    var writing: Bool { authorized && automation }
+
+    /// Type into the focused field. A sent event that got no answer is never
+    /// sent again (it may have been typed); one that was refused is retried
+    /// once on a fresh session.
+    func type(_ text: String) async -> Typed {
+        for attempt in 0..<2 {
+            if let e = await ready(.write, force: attempt > 0) { return .failed(e) }
+            let r = await Commands.offText { MGXCT.typeText(text) }
+            lastUse = Date()
+            guard let r else { return .typed(verified: await verify(text)) }
+            if r.hasPrefix("unknown:") { return .unknown(r) }
+            note("打字失败：\(r)")
+            authorized = false
+            automation = false
+            if attempt == 0 { note("重开会话后再试一次") } else { return .failed(r) }
+        }
+        return .failed("typing failed")
+    }
+
+    /// Read the focused field back: true = the text is in it, false = it is not,
+    /// nil = cannot tell (no focused field found, a secure field, a slow app).
+    private func verify(_ text: String) async -> Bool? {
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let bundle = await Commands.frontmostBundle()
+        var err: NSString?
+        guard let root = MGXCT.tree(of: bundle, timeout: 4, error: &err) as? [String: Any] else { return nil }
+        var value: String?
+        func walk(_ d: [String: Any]) {
+            if value != nil { return }
+            if (d["focused"] as? Bool) == true, let v = d["value"] as? String { value = v; return }
+            for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
+        }
+        walk(root)
+        guard let v = value, !v.isEmpty, !v.allSatisfy({ $0 == "•" || $0 == "●" }) else { return nil }
+        let probe = String(text.suffix(20))
+        return v.contains(probe)
+    }
+
+    // MARK: report
+
+    func report() async -> [String: Any] {
+        let s = await MainActor.run { (AutomationStatus.shared.phase.rawValue, AutomationStatus.shared.detail, AutomationStatus.shared.hint) }
+        var r: [String: Any] = ["state": s.0, "automation": automation, "idle_close_s": Self.idleClose]
+        if !s.1.isEmpty { r["detail"] = s.1 }
+        if !s.2.isEmpty { r["hint"] = s.2 }
+        if let f = failure { r["last_error"] = f.error }
+        return r
+    }
+
+    // MARK: helpers
+
+    private func note(_ line: String) {
+        Commands.xctNote(line)
+        _ = EventLog.add("XCTest：\(line)")
+    }
+
+    private func fail(_ level: Level, _ error: String) async -> String {
+        failure = (level, Date(), error)
+        let (detail, hint) = Self.explain(error)
+        note("失败：\(error)")
+        await show(.failed, detail, hint)
+        return "\(error) — \(hint)"
+    }
+
+    private func show(_ phase: AutomationStatus.Phase, _ detail: String, _ hint: String) async {
+        await MainActor.run {
+            let s = AutomationStatus.shared
+            s.phase = phase
+            s.detail = detail
+            s.hint = hint
+        }
+    }
+
+    static var iosMajor: Int { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
+
+    /// What went wrong and what to do, for someone who has never heard of XCTest.
+    static func explain(_ e: String) -> (String, String) {
+        let l = e.lowercased()
+        if l.hasPrefix("tunnel") || l.contains("lockdown") || l.contains("authorize timed out") {
+            return ("开发者服务没连上", "首页第 2 步点「连接」；先确认回环 VPN 和 Wi-Fi 都开着")
+        }
+        if l.hasPrefix("ddi") || l.contains("developer disk image") || l.contains("no xctest under") {
+            return ("开发者镜像（DDI）没挂上", "首页第 3 步点「挂载」（要联网）；还不行就重启 iPhone 再挂载")
+        }
+        if l.contains("unknown:") || l.contains("no answer within") {
+            return ("手机没回应开启自动化", "解锁手机看一眼：重启后第一次开启时 iOS 会要你输入锁屏密码，输入后再点「开启」")
+        }
+        if l.contains("automation") || l.contains("not authorized") || l.contains("ui testing") || l.contains("disabled") {
+            let setting = "打开「设置 › 开发者 › 启用 UI 自动化」（找不到「开发者」就先在「设置 › 隐私与安全性」里打开开发者模式）"
+            return ("iOS 没允许自动化", iosMajor < 27 ? "\(setting)，再回来点「开启」"
+                                                    : "\(setting)；没有这个开关就把 Muse Gadget 从后台划掉重新打开，再点「开启」")
+        }
+        return ("开启失败", "把 Muse Gadget 从后台划掉重新打开，再点「开启」；还不行把「记录」页截图发给开发者")
+    }
+}

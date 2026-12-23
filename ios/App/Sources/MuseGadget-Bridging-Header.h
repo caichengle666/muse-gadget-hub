@@ -40,5 +40,6 @@ char *mg_wda_state(void);
 char *mg_wda_stop(void);
 char *mg_app_names(void);
 char *mg_xct_authorize(uint64_t pid);
+char *mg_xct_state(void);
 char *mg_xct_release(void);
 #import "MGXCT.h"

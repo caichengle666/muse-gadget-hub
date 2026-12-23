@@ -102,6 +102,7 @@ enum Bridge {
     static func apps(all: Bool) -> [String: Any] { tunnel(repeatable: true) { mg_apps(all ? 1 : 0) } }
     static func appNames() -> [String: Any] { tunnel(repeatable: true) { mg_app_names() } }
     static func xctAuthorize(_ pid: UInt64) -> [String: Any] { tunnel(repeatable: false) { mg_xct_authorize(pid) } }
+    static func xctState() -> [String: Any] { call { mg_xct_state() } }
     static func xctRelease() -> [String: Any] { call { mg_xct_release() } }
     static func processes() -> [String: Any] { tunnel(repeatable: true) { mg_processes() } }
     static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { tunnel(repeatable: false) { mg_app_launch(bundle, restart ? 1 : 0) } }
