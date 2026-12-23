@@ -43,7 +43,7 @@ Route priority: commands (`system.run`, `file.*`) > accessibility
 - `app.start` opens a program or file and returns the window in front: check its title before typing.
 - `screen.capture` dots are labelled with screen x,y: click those numbers as is; ticks are 1/4 step. E.g. grid_step=100, grid_cols=8, grid="lines"/"off", grid_label_format="{x}:{y}".
 - Start `browser.*` with `browser.start`. `attach=true` controls your Chrome/Edge via remote debugging (Chrome 144+); click Allow after each reconnect.
-- `device.health` reports current capabilities. `device.update` installs the latest release, restarts and rolls back if startup fails.
+- `device.health` reports current capabilities; `device.diagnose` says what to fix. `device.update` installs the latest release, restarts and rolls back if startup fails.
 - Owner commands also exist; results include `duration_ms`.
 
 Limits: the owner's guard may refuse commands; interactive prompts need a person. Run long work in the background with output in a file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
@@ -138,6 +138,7 @@ MediaProjection session.
   writes and lists files the app can reach; `code.run` runs Python in
   the app that can `call` any command, with loops and waits.
 - `device.health`: version, Android, battery, screen, permissions.
+- `device.diagnose`: what is fine and what to fix (connection, proxy, permissions, battery).
 - Commands outside these families are the owner's own.
 - Results carry `duration_ms`.
 

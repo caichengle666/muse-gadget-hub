@@ -18,7 +18,7 @@ import threading
 import time
 
 QUIET_S = 300.0         # no command for this long counts as idle
-PASSIVE = frozenset({"device.health", "device.guide", "device.auto_update"})
+PASSIVE = frozenset({"device.health", "device.diagnose", "device.guide", "device.auto_update"})
 
 _lock = threading.Lock()
 _in_flight: dict[int, tuple[str, float]] = {}    # token -> (command, started)

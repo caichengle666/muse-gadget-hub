@@ -1,0 +1,54 @@
+name: 设备报告 / Device report
+description: 在你的电脑、手机或平板上用得怎么样（好用和不好用都欢迎）。How it went on your PC, phone or tablet.
+title: "[Device] "
+labels: [device-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        好用和不好用的结果都有用。只写你实际看到的。请不要贴令牌、设备 ID、账号、IP 地址或日志原文。
+        Successful and unsuccessful tests are both useful. Report only what you observed. Leave out tokens, device IDs, accounts, IP addresses and raw logs.
+
+        Android 应用里「健康自检 → 报告此设备」，或电脑上 `python windaemon.py --report`，会填好下面的「自动生成的报告」。
+        The app's "健康自检 → 报告此设备" or `python windaemon.py --report` on a computer fills in the generated report below.
+  - type: input
+    id: device
+    attributes:
+      label: 设备型号和系统 / Device model and OS
+      placeholder: Xiaomi 13, Android 14 / Windows 11 23H2 / Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Muse Gadget 版本 / version
+      placeholder: 0.2.13
+    validations:
+      required: true
+  - type: dropdown
+    id: overall
+    attributes:
+      label: 总体结果 / Overall result
+      options:
+        - 都正常 / Everything I tried worked
+        - 部分不行 / Some things didn't work
+        - 用不了 / It didn't work
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: 试了什么，结果如何 / What you tried and what happened
+      placeholder: |
+        配对：正常 / Pairing: worked
+        截图：黑屏 / screen.capture: black image
+    validations:
+      required: true
+  - type: textarea
+    id: app_report
+    attributes:
+      label: 自动生成的报告 / Generated report
+      description: 不含令牌、设备 ID、IP 或账号 / holds no token, device ID, IP address or account
+      render: text
+    validations:
+      required: false

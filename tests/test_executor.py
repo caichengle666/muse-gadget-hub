@@ -209,7 +209,7 @@ def test_every_listed_command_is_answered(flags):
     """device.guide was listed but 'unsupported' through code.run (2026-12-18)."""
     windows, desktop, android = flags
     e = Executor(windows=windows, desktop=desktop, android=android)
-    special = {"system.run", "device.health", "code.run", "device.guide"} | executor._FILE_OPS
+    special = {"system.run", "device.health", "device.diagnose", "code.run", "device.guide"} | executor._FILE_OPS
     assert [n for n in e.builtins if n not in e._handlers and n not in special] == []
 
 

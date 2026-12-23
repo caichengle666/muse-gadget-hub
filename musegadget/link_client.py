@@ -33,6 +33,7 @@ daemon like every request other than the control stream.
 from __future__ import annotations
 
 import asyncio
+import collections
 import base64
 import concurrent.futures
 import enum
@@ -75,6 +76,59 @@ MAX_CONCURRENT_INVOKES = 4
 # a reconnect. Service gives each account its own pool; a session without one
 # (a call, a test) shares this one.
 _shared_command_pool: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+# A link.invoke whose result got lost is sent again by Muse with the same id.
+# Its result is kept this long for that, for at most this many invokes, so a
+# repeat never runs a command (input.*, app.start, system.run) twice.
+INVOKE_CACHE_SIZE = 64
+INVOKE_CACHE_TTL_S = 600.0
+
+
+class InvokeCache:
+    """Results of recent link.invoke ids (bounded LRU with an age limit).
+
+    An id still running maps to its future: the repeat waits for the same run.
+    One per Service (per account), so it outlives reconnects, which is when Muse
+    resends. Only used on the event loop's thread."""
+
+    def __init__(self, size: int = INVOKE_CACHE_SIZE, ttl: float = INVOKE_CACHE_TTL_S,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._size, self._ttl, self._clock = size, ttl, clock
+        self._entries: collections.OrderedDict = collections.OrderedDict()
+
+    def _prune(self) -> None:
+        now = self._clock()
+        for key in [k for k, (at, _cmd, value) in self._entries.items()
+                    if now - at > self._ttl and not isinstance(value, asyncio.Future)]:
+            del self._entries[key]
+        while len(self._entries) > self._size:
+            self._entries.popitem(last=False)
+
+    def get(self, invoke_id: str, command: str):
+        """The earlier result (a dict) or its future, or None for a new invoke."""
+        self._prune()
+        entry = self._entries.get(invoke_id)
+        if entry is None or entry[1] != command:
+            return None
+        self._entries.move_to_end(invoke_id)
+        return entry[2]
+
+    def start(self, invoke_id: str, command: str, future: asyncio.Future) -> None:
+        self._entries[invoke_id] = (self._clock(), command, future)
+        self._entries.move_to_end(invoke_id)
+        self._prune()
+
+    def finish(self, invoke_id: str, command: str, result: dict | None) -> None:
+        """Keep ``result`` for repeats; None forgets the id (it did not run)."""
+        if result is None:
+            self._entries.pop(invoke_id, None)
+            return
+        self._entries[invoke_id] = (self._clock(), command, result)
+        self._prune()
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 def shared_command_pool() -> concurrent.futures.ThreadPoolExecutor:
@@ -270,8 +324,11 @@ class LinkSession:
         guide_capabilities: Callable[[], dict] | None = None,
         command_pool: concurrent.futures.Executor | None = None,
         register_timeout: float | None = None,
+        invoke_cache: InvokeCache | None = None,
     ) -> None:
         self._command_pool = command_pool
+        # Recent invoke ids and their results (Service keeps one across reconnects).
+        self._invoke_cache = invoke_cache if invoke_cache is not None else InvokeCache()
         # How long link.register may go unanswered (None: REGISTER_TIMEOUT_S,
         # read when the session runs). Every frame on the control stream (the
         # 2xx response, any message) restarts this clock, so a VM that is
@@ -1065,6 +1122,39 @@ class LinkSession:
                      (time.monotonic() - started) * 1000)
             await self.send({"method": "link.result", "id": invoke_id, **result})
             return
+        cache = self._invoke_cache
+        earlier = cache.get(invoke_id, command)
+        if earlier is not None:
+            if isinstance(earlier, asyncio.Future):
+                log.info("invoke %s repeated while it runs; waiting for that run", shown)
+                result = await asyncio.shield(earlier)
+                if result is None:
+                    return
+            else:
+                log.info("invoke %s repeated; sending the earlier result, not running it again", shown)
+                result = earlier
+            await self.send({"method": "link.result", "id": invoke_id, **result})
+            return
+        pending: asyncio.Future = asyncio.get_running_loop().create_future()
+        cache.start(invoke_id, command, pending)
+        # The run is a task of its own: when this session ends (and cancels what
+        # waits here) the command still finishes, and its result stays in the
+        # cache for the repeat Muse sends on the next session.
+        run = asyncio.ensure_future(self._run_invoke(invoke_id, command, params, timeout_ms, shown))
+
+        def settle(task: asyncio.Future) -> None:
+            result = None if task.cancelled() or task.exception() is not None else task.result()
+            cache.finish(invoke_id, command, result)
+            if not pending.done():
+                pending.set_result(result)
+        run.add_done_callback(settle)
+        result = await asyncio.shield(run)
+        if result is not None:
+            await self.send({"method": "link.result", "id": invoke_id, **result})
+
+    async def _run_invoke(self, invoke_id, command: str, params: dict,
+                          timeout_ms, shown: str) -> dict | None:
+        """Run one command; its link.result fields, or None when it did not run."""
         await self._invokes.acquire()
         started = time.monotonic()
         guard = self._owner_guard
@@ -1094,7 +1184,7 @@ class LinkSession:
             result = await asyncio.shield(worker)
             if result is _NOT_RUN:
                 log.info("%s not run: this session's pairing is gone", shown)
-                return
+                return None
             summary = describe_result(result)
             # Validate JSON before leaving the callback boundary. Sending
             # remains outside so a broken transport is never retried as a
@@ -1109,7 +1199,7 @@ class LinkSession:
             summary = f"failed ({printable(type(exc).__name__)})"
         log.info("%s %s in %d ms", shown, summary,
                  (time.monotonic() - started) * 1000)
-        await self.send({"method": "link.result", "id": invoke_id, **result})
+        return result
 
 
 def printable(text: str) -> str:
