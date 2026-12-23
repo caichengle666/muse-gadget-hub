@@ -93,6 +93,8 @@ def setup(state_dir: str, proxy: str = "", relay: str | None = None) -> dict:
                         datefmt="%H:%M:%S", handlers=handlers, force=True)
     from musegadget.service import log_uncaught
     log_uncaught()      # thread crashes go to the log file, not only logcat
+    if not (proxy or "").strip():
+        _use_android_proxy()
     try:
         network.apply_proxy(proxy, state)
     except network.ProxyError as exc:
@@ -122,6 +124,34 @@ def clear_ai_chat() -> dict:
     out = msglog.clear()
     control.publish()
     return out
+
+
+def _use_android_proxy(get_property=None) -> str | None:
+    """No proxy set in the app: use the one set in Android (Wi-Fi or global proxy),
+    which Android hands every app as the http(s).proxyHost/Port system properties.
+    Only through $https_proxy, so proxy.txt and an explicit setting still win.
+    Returns the proxy used, or None."""
+    if os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY"):
+        return None
+    if get_property is None:
+        try:
+            from java.lang import System     # Chaquopy
+            get_property = System.getProperty
+        except Exception:
+            return None
+    for scheme in ("https", "http"):
+        try:
+            host_name = str(get_property(f"{scheme}.proxyHost") or "").strip()
+            port = str(get_property(f"{scheme}.proxyPort") or "").strip()
+        except Exception:
+            continue
+        if host_name and re.fullmatch(r"[A-Za-z0-9._:\[\]-]{1,253}", host_name):
+            port = port if port.isdigit() and 0 < int(port) < 65536 else "8080"
+            shown = f"[{host_name}]" if ":" in host_name and not host_name.startswith("[") else host_name
+            os.environ["https_proxy"] = f"http://{shown}:{port}"
+            log.info("using the proxy set in Android")
+            return os.environ["https_proxy"]
+    return None
 
 
 def clear_log() -> dict:
@@ -335,6 +365,16 @@ def self_check(phone: str | dict = "", proxy: str = "") -> dict:
         "warn" if any(r["level"] == "warn" for r in rows) else "ok")
     return {"level": worst, "rows": rows, "version": __version__,
             "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def device_report(phone: str = "") -> dict:
+    """报告此设备: {text, url}. The text holds no token, device id, IP or account;
+    the app shows it whole before it opens the GitHub form with it."""
+    from musegadget import devicereport
+    try:
+        return devicereport.report(phone)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def _account_dir(account: str) -> Path:
@@ -629,8 +669,12 @@ def run(display_name: str) -> dict:
         loop = asyncio.new_event_loop()
         _run.update(loop=loop, services=services)
     kept.restore()              # trigger.start keep=true ones from last time
+    from musegadget import crashreport
     try:
-        loop.run_until_complete(_run_all(services, state, accounts_on))
+        # Only a real fault counts (an exception here, or the app's JVM crash
+        # file): Android ends app processes by itself, and an update is never one.
+        with crashreport.watch_run(crashreport.run_version(), state):
+            loop.run_until_complete(_run_all(services, state, accounts_on))
     finally:
         triggers.stop_all()
         with _lock:

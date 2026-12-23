@@ -383,6 +383,7 @@ class MainActivity : Activity() {
         checkRows = ui.column()
         ui.add(check, checkRows, 4)
         ui.add(check, ui.secondary("一键自检") { runSelfCheck() }, 10)
+        ui.add(check, ui.flat("报告此设备", Palette.SUB) { reportDevice() }, 6)
 
         for ((label, card) in sections) chips.addView(ui.chip(label) { scrollTo(card) },
             LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = ui.dp(8) })
@@ -489,10 +490,15 @@ class MainActivity : Activity() {
         Py.call("self_check", phoneChecks().toString(), Prefs.proxy(this))
     } catch (e: Exception) { JSONObject().put("error", e.message ?: "自检出错") }
 
+    /** A self check under way: a second tap waits for it instead of queueing another run. */
+    @Volatile private var checking = false
+
     private fun runSelfCheck() {
+        if (checking) return
+        checking = true
         checkState.text = "正在自检…（代理最多等 3 秒）"
         background.post {
-            val r = selfCheckJson()
+            val r = try { selfCheckJson() } finally { checking = false }
             main.post { if (!isFinishing && !isDestroyed) showSelfCheck(r) }
         }
     }
@@ -537,6 +543,24 @@ class MainActivity : Activity() {
             "proxy" -> { selectNet(false); sections["网络"]?.let { scrollTo(it) }; proxy.requestFocus() }
             "accounts" -> sections["账号"]?.let { scrollTo(it) }
             "run" -> reconnect()
+        }
+    }
+
+    /** 报告此设备: show the whole redacted report, then open the GitHub form filled with it. */
+    private fun reportDevice() {
+        toast("正在生成报告…")
+        background.post {
+            val r = try { Py.call("device_report", phoneChecks().toString()) }
+                catch (e: Exception) { JSONObject().put("error", e.message ?: "出错了") }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                if (r.has("error")) { toast("没生成：${r.optString("error")}"); return@post }
+                AlertDialog.Builder(this).setTitle("报告此设备")
+                    .setMessage("下面是要发到 GitHub 的全部内容（不含令牌、设备 ID、IP 和账号），打开后还可以修改：\n\n" +
+                        r.optString("text"))
+                    .setPositiveButton("打开 GitHub") { _, _ -> openUrl(r.optString("url")) }
+                    .setNegativeButton("取消", null).show()
+            }
         }
     }
 

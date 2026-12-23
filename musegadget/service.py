@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import enum
 import logging
 import socket
 import sys
@@ -37,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from musegadget import (__version__, config, control, device_guide, link_client, linkstatus,
+from musegadget import (__version__, config, control, crashreport, device_guide, link_client, linkstatus,
                         muse_api, network, notify, server_hosts, tls, updater)
 from musegadget.executor import Executor
 from musegadget.identity import Identity
@@ -58,6 +59,9 @@ OWNER_POLL_S = 1.0
 # Device access tokens live about 4 hours; rotate at 3.
 TOKEN_REFRESH_AGE_S = 3 * 3600
 TOKEN_RETRY_S = 300
+# How long a stop waits for a token rotation under way to save its pair (under
+# every supervisor's stop timeout, so the process ends before a hard kill).
+ROTATION_STOP_WAIT_S = 8.0
 # Saving rotated tokens: tried this many times, these seconds apart (~30 s in all).
 # Meanwhile the rotated tokens are kept in memory and in the sidecar file.
 SAVE_RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0, 15.0)
@@ -81,6 +85,123 @@ def select_vm(vms: list[dict], preferred_vm_id: object = None) -> dict | None:
             if muse_api.vm_session_id(vm) == preferred_vm_id:
                 return vm
     return next((v for v in vms if v.get("is_default")), vms[0] if vms else None)
+
+
+class Rotation(enum.Enum):
+    """How a device token rotation (rotate_tokens()) ended."""
+    SAVED = "saved"             # the rotated pair is saved
+    UNSAVED = "unsaved"         # rotated, but pairing.json could not be written (sidecar tried)
+    REFUSED = "refused"         # 401, and no earlier rotation of this token was cut short
+    REFUSED_AFTER_CUT = "refused_after_cut"   # 401 after a rotation of this token was cut short
+    NOT_USED = "not_used"       # the API never used the token: it can go again
+    UNANSWERED = "unanswered"   # the API may have rotated with no answer kept: goes again only later
+    REPLACED = "replaced"       # the pairing was removed or replaced meanwhile: nothing saved
+
+
+def rotate_tokens(pairing: dict, node_id: str, api: str, sdk_token: str | None,
+                  directory: Path | None = None,
+                  current: Callable[[], dict | None] | None = None):
+    """Rotate ``pairing``'s device tokens, blocking: journal the rotation, send
+    the one refresh request, and save the rotated pair the moment it arrives,
+    from this thread, so a stopping or cancelled service can't lose it.
+
+    Returns ``(Rotation, rotated or None, HTTP status, why it failed)``. Never
+    raises for the network or the disk. ``current``: the pairing in force (the
+    service's view, which includes rotated tokens not yet saved)."""
+    current = current or (lambda: config.load_pairing(directory))
+    cut_before = False
+    with config.owner_lock(directory):
+        if current() != pairing:
+            return Rotation.REPLACED, None, None, None
+        try:
+            cut_before = config.begin_rotation(pairing, directory)
+        except OSError as exc:
+            # No journal (a scanner holds the folder): rotate anyway, as the
+            # access token would otherwise run out; only the trace is missing.
+            log.warning("token rotation journal not saved (%s)", type(exc).__name__)
+    (tokens, status), error = muse_api.with_error(
+        muse_api.refresh_device_token, pairing["refresh_token"], node_id, api, sdk_token)
+    if tokens:
+        rotated = {
+            **pairing,
+            "access_token": tokens["access_token"],
+            "refresh_token": tokens["refresh_token"],
+            "access_token_saved_at": int(time.time()),
+            "pairing_id": config.pairing_owner(pairing),
+        }
+        with config.owner_lock(directory):
+            if current() != pairing:
+                return Rotation.REPLACED, None, status, None
+            try:
+                config.save_json(config.PAIRING_FILE, rotated, directory)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    config.save_json(config.PAIRING_SIDECAR, rotated, directory)
+                config.end_rotation(directory)
+                return Rotation.UNSAVED, rotated, status, None
+            config.delete_json(config.PAIRING_SIDECAR, directory)
+            config.end_rotation(directory)
+        return Rotation.SAVED, rotated, status, None
+    if status == 401:
+        with config.owner_lock(directory):
+            if current() == pairing:
+                if cut_before:
+                    # Keep the trace (later refusals are still "after a cut"),
+                    # but nothing is held back any more: the token was refused.
+                    with contextlib.suppress(OSError):
+                        record = config.rotation_journal(pairing, directory) or {}
+                        config.save_json(config.ROTATION_FILE,
+                                         {**record, "refused_at": int(time.time())}, directory)
+                else:
+                    config.end_rotation(directory)
+        return ((Rotation.REFUSED_AFTER_CUT if cut_before else Rotation.REFUSED),
+                None, status, error)
+    if muse_api.may_have_rotated(status):
+        return Rotation.UNANSWERED, None, status, error
+    if not cut_before:
+        with config.owner_lock(directory):
+            if current() == pairing:
+                config.end_rotation(directory)   # provably unused: no trace needed
+    return Rotation.NOT_USED, None, status, error
+
+
+def _rotation_thread(*args) -> concurrent.futures.Future:
+    """rotate_tokens() on a daemon thread of its own: cancelling what awaits it
+    never cancels the rotation, and a stop past ROTATION_STOP_WAIT_S ends the
+    process without waiting for it."""
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    future.set_running_or_notify_cancel()
+
+    def run() -> None:
+        try:
+            future.set_result(rotate_tokens(*args))
+        except BaseException as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=run, name="musegadget-token-rotation", daemon=True).start()
+    return future
+
+
+async def _finish_rotation(result: asyncio.Future) -> bool:
+    """Give a rotation under way at most ROTATION_STOP_WAIT_S to save its pair."""
+    if not result.done():
+        log.info("stopping: waiting up to %.0f s for the token rotation under way",
+                 ROTATION_STOP_WAIT_S)
+        await asyncio.wait({result}, timeout=ROTATION_STOP_WAIT_S)
+    if not result.done():
+        log.warning("stopped with the token rotation still under way; "
+                    "the saved pair is the one before it")
+        return False
+    return True
+
+
+def reconnect_delay(outcome: "Outcome", healthy: bool, backoff: "Backoff") -> float:
+    """How long to wait before the next connection: HEALTHY_RECONNECT_S (about a
+    second) after a link that had been working (up HEALTHY_SESSION_S or longer)
+    simply dropped, else the growing backoff."""
+    if healthy and outcome is Outcome.CLOSED:
+        return HEALTHY_RECONNECT_S
+    return backoff.next_delay()
 
 
 @dataclass
@@ -127,6 +248,10 @@ class Service:
     # (asyncio.to_thread: API calls, proxy timing, DNS).
     _command_pool: concurrent.futures.ThreadPoolExecutor | None = field(
         default=None, init=False, repr=False)
+    # Recent link.invoke ids and results: a repeat after a lost result (often on
+    # the next session) gets the earlier result instead of running again.
+    _invoke_cache: link_client.InvokeCache = field(
+        default_factory=link_client.InvokeCache, init=False, repr=False)
     _rotated: dict | None = field(default=None, init=False, repr=False)   # not saved yet
     _persist_task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _refresh_401s: list = field(default_factory=list, init=False, repr=False)
@@ -254,9 +379,7 @@ class Service:
                 if switched and quick_switches < len(network.pool()):
                     quick_switches += 1
                     healthy = True      # reconnect through the new proxy at once
-            delay = (HEALTHY_RECONNECT_S
-                     if healthy and outcome is Outcome.CLOSED
-                     else backoff.next_delay())
+            delay = reconnect_delay(outcome, healthy, backoff)
             linkstatus.step(acct, "wait", f"{delay:.0f}s")
             log.info("reconnecting in %.0fs", delay)
             await self._sleep(delay)
@@ -311,6 +434,7 @@ class Service:
             guide_capabilities=self.guide_capabilities,
             command_pool=self.command_pool(),
             register_timeout=self.register_timeout(),
+            invoke_cache=self._invoke_cache,
         )
         self._last_register_timed_out = False
         log.info("connecting to %s as %s",
@@ -374,10 +498,32 @@ class Service:
         """Once registered: confirm or report a program update."""
         await session.registered.wait()
         control.set_connected(self.account, True)
+        await self._report_crash(session)
         try:
             await asyncio.to_thread(updater.on_registered)
         except Exception:
             log.exception("reporting the update failed")
+
+    @staticmethod
+    async def _report_crash(session: LinkSession) -> None:
+        """Send the pending crash report (crashreport) once; it stays saved until
+        a send succeeds, so a session that ends first leaves it for the next."""
+        try:
+            message = crashreport.claim_pending()
+        except Exception:
+            return
+        if message is None:
+            return
+        try:
+            await session.send(message)
+        except BaseException as exc:
+            crashreport.release()
+            if not isinstance(exc, Exception):
+                raise
+            log.info("could not report the previous crash: %s", type(exc).__name__)
+            return
+        crashreport.sent()
+        log.info("reported the previous crash to the Muse")
 
     async def _watch_owner(self, session: LinkSession,
                            stop: asyncio.Event) -> None:
@@ -408,52 +554,66 @@ class Service:
 
     async def _maybe_refresh(self, pairing: dict,
                              force: bool = False) -> dict | None:
-        """Return current pairing, rotating tokens first if they are due."""
+        """Return current pairing, rotating tokens first if they are due.
+
+        The rotation runs on a thread of its own that saves the rotated pair the
+        moment it arrives (rotate_tokens), so a stop or a cancelled session can't
+        lose it. A rotation that may have reached the API with no answer kept
+        leaves its journal (config.ROTATION_FILE): that refresh token is not sent
+        again for TOKEN_RETRY_S, even after a restart, because the server takes a
+        token one rotation behind but never two.
+        """
         if not force and pairing.get("access_token_saved_at", 0) \
                 > time.time() - TOKEN_REFRESH_AGE_S:
             return pairing
         if not force and time.monotonic() - self._last_refresh_attempt < TOKEN_RETRY_S:
             return pairing
+        journal = config.rotation_journal(pairing, self.directory)
+        if journal is not None and "refused_at" not in journal:
+            started = journal.get("started_at")
+            if type(started) in (int, float) and 0 <= time.time() - started < TOKEN_RETRY_S:
+                # Sent again now, a rotation the API took but whose answer was
+                # lost would use up the one step behind the server allows.
+                linkstatus.step(self.account, "token", "waiting after an unanswered renewal")
+                return None if force else pairing
         self._last_refresh_attempt = time.monotonic()
         linkstatus.step(self.account, "token", "forced" if force else "due")
-        (tokens, status), self._refresh_error = await asyncio.to_thread(
-            muse_api.with_error, muse_api.refresh_device_token,
-            pairing["refresh_token"], self.identity.node_id,
-            muse_api.api_root(pairing.get("api_url_v2", "")),
-            self.sdk_token)
-        if not tokens:
-            linkstatus.failed(self.account, "token", self._refresh_error
-                              or ("no answer" if status is None else f"HTTP {status}"))
-        if tokens:
+        result = await self._await_rotation(_rotation_thread(
+            pairing, self.identity.node_id,
+            muse_api.api_root(pairing.get("api_url_v2", "")), self.sdk_token,
+            self.directory, self._pairing))
+        if result is None:
+            return None         # stopping: the rotation saves its own pair if it lands
+        outcome, rotated, status, self._refresh_error = result
+        if outcome in (Rotation.SAVED, Rotation.UNSAVED):
             self._refresh_401s.clear()
-            rotated = {
-                **pairing,
-                "access_token": tokens["access_token"],
-                "refresh_token": tokens["refresh_token"],
-                "access_token_saved_at": int(time.time()),
-                "pairing_id": config.pairing_owner(pairing),
-            }
-            # The old refresh token is spent now: from here on only the rotated
-            # one works, so it is never dropped because a save failed.
-            try:
-                with config.owner_lock(self.directory):
-                    if self._pairing() != pairing:
-                        log.warning("pairing changed while its token rotated; "
-                                    "not saving the rotated one")
-                        return None
-                    self._rotated = rotated
-                    self._save_rotated(rotated)
-            except OSError as exc:
-                log.warning("could not save the rotated device token (%s); "
-                            "keeping it and trying again", exc)
+            if outcome is Rotation.UNSAVED:
+                # The old refresh token is spent: from here on only the rotated
+                # one works, so it is never dropped because a save failed.
+                log.warning("could not save the rotated device token; "
+                            "keeping it and trying again")
                 self._rotated = rotated
-                with contextlib.suppress(OSError):
-                    config.save_json(config.PAIRING_SIDECAR, rotated, self.directory)
                 if self._persist_task is None or self._persist_task.done():
                     self._persist_task = asyncio.ensure_future(self._persist_rotated())
+            elif self._rotated is not None and \
+                    config.pairing_owner(self._rotated) == config.pairing_owner(rotated):
+                self._rotated = None
             log.info("device token rotated")
             return rotated
-        if status == 401:
+        if outcome is Rotation.REPLACED:
+            latest = self._pairing()
+            if latest is not None and config.pairing_owner(latest) == config.pairing_owner(pairing):
+                return latest           # newer tokens were saved meanwhile: use them
+            log.warning("pairing changed while its token rotated; not saving the rotated one")
+            return None
+        linkstatus.failed(self.account, "token", self._refresh_error
+                          or ("no answer" if status in (None, muse_api.NO_ANSWER)
+                              else f"HTTP {status}"))
+        if outcome is Rotation.UNANSWERED:
+            log.warning("token renewal had no answer the device could keep; "
+                        "its token goes again in %d min", TOKEN_RETRY_S // 60)
+            return None if force else pairing
+        if outcome in (Rotation.REFUSED, Rotation.REFUSED_AFTER_CUT):
             latest = self._pairing()
             if latest is not None and latest != pairing \
                     and config.pairing_owner(latest) == config.pairing_owner(pairing):
@@ -466,12 +626,31 @@ class Service:
                 self._refresh_401s.clear()
                 self._rotated = None
                 config.forget_owner(self.directory, pairing=pairing)
-                log.error("pairing revoked; run winpair.py to set up again")
+                log.error("pairing revoked%s; run winpair.py to set up again",
+                          " after a token renewal was cut short twice"
+                          if outcome is Rotation.REFUSED_AFTER_CUT else "")
                 return None
             log.warning("device token refresh refused (401, %d of %d before unpairing); "
                         "trying again later", len(self._refresh_401s), REVOKE_401_COUNT)
             return None
-        return None if force else pairing
+        return None if force else pairing     # NOT_USED: the current token still works
+
+    async def _await_rotation(self, rotation: concurrent.futures.Future):
+        """The rotation's result; once the service stops (or this is cancelled)
+        it waits at most ROTATION_STOP_WAIT_S more, then gives up on it (None).
+        The rotation saves its own pair either way."""
+        result = asyncio.wrap_future(rotation)
+        stopping = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({result, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            await _finish_rotation(result)
+            raise
+        finally:
+            stopping.cancel()
+        if not result.done() and not await _finish_rotation(result):
+            return None
+        return result.result()
 
     def _save_rotated(self, rotated: dict) -> None:
         """Save rotated tokens (under the owner lock): pairing.json, else the
@@ -551,9 +730,11 @@ async def supervise(service: Service) -> None:
             return
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             if time.monotonic() - started >= RESTART_HEALTHY_S:
                 delay = RESTART_MIN_S
+            with contextlib.suppress(Exception):
+                crashreport.record_fault(exc)     # told to Muse on the next registration
             log.exception("account %s: the connection loop failed; starting it again in %.0fs",
                           account, delay)
         with contextlib.suppress(Exception):

@@ -132,6 +132,14 @@ WINDOWS_SPECS = {
         "required": {},
         "optional": {},
     },
+    "device.diagnose": {
+        "description": ("Check this device and say what to fix: a checklist of the connection per account, "
+                        "the proxy, the CA list, device token renewal, the state folder, disk, recent crashes "
+                        "and stuck calls, each ok/warn/problem with a one-line fix. Read-only; "
+                        "one run at a time."),
+        "required": {},
+        "optional": {},
+    },
     "screen.capture": {
         "description": (
             "Screenshot of the desktop, a monitor, a window or an area. " + screen.SAVED_DOC +
@@ -238,6 +246,14 @@ LINUX_SPECS = {
         "required": {},
         "optional": {},
     },
+    "device.diagnose": {
+        "description": ("Check this device and say what to fix: a checklist of the connection per account, "
+                        "the proxy, the CA list, device token renewal, the state folder, disk, recent crashes "
+                        "and stuck calls, each ok/warn/problem with a one-line fix. Read-only; "
+                        "one run at a time."),
+        "required": {},
+        "optional": {},
+    },
 }
 for _module in _DESKTOP_MODULES:
     WINDOWS_SPECS.update(getattr(_module, "SPECS", {}))
@@ -267,6 +283,14 @@ ANDROID_SPECS = {
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
     "device.health": {
         "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text).",
+        "required": {},
+        "optional": {},
+    },
+    "device.diagnose": {
+        "description": ("Check this device and say what to fix: a checklist of the connection per account, "
+                        "the proxy, the CA list, device token renewal, the state folder, disk, recent crashes "
+                        "and stuck calls, each ok/warn/problem with a one-line fix. Read-only; "
+                        "one run at a time."),
         "required": {},
         "optional": {},
     },
@@ -464,6 +488,9 @@ class Executor:
                 result = self.file_op(command.split(".")[1], params)
             elif command == "device.health":
                 result = ok(device_health(self.windows, self.android))
+            elif command == "device.diagnose":
+                from musegadget import diagnose
+                result = ok(diagnose.run())
             elif command == device_guide.COMMAND:
                 # The link answers it before it reaches here; code.run's call() does not
                 # go through the link, so the executor answers it too.
@@ -765,6 +792,13 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     from musegadget import server_hosts
     if server_hosts.relay():
         health["relay"] = server_hosts.relay()      # the owner's relay domain in use
+    try:
+        from musegadget import crashreport
+        crash = crashreport.last_crash()
+        if crash:
+            health["last_crash"] = crash     # redacted: type and file:line only
+    except Exception:
+        pass
     health.update(control.health())
     for account in health.get("accounts") or ():
         account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox

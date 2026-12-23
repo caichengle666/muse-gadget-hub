@@ -16,6 +16,15 @@ The Android APK bundles Chaquopy (MIT, https://chaquo.com/chaquopy/),
 CPython (PSF License), cryptography (Apache 2.0 / BSD), websockets (BSD)
 and python-socks (Apache 2.0), each under its own license.
 
+Robustness work (invoke de-duplication, interrupted token renewal handling,
+crash reports, device.diagnose, the compromised CA root check, the device
+report form and SHA256SUMS) follows ideas from Muse Gadget Everywhere
+(https://github.com/hypery11/muse-gadget-everywhere, Apache License 2.0,
+Copyright 2026 the project contributors); it was re-implemented here, and no
+code was copied from it. The token rotation journal, the crash report format
+(link.error_report) and the compromised root fingerprints follow the upstream
+Muse Gadget SDK (Apache License 2.0, Meta Platforms, Inc. and affiliates).
+
 Not affiliated with or endorsed by Meta. "Muse" is a trademark of its
 owner. Community device: pairing requires Developer mode / "Allow
 community devices" in the Muse app.

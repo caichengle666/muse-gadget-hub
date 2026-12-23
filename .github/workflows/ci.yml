@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
   workflow_call:
 
@@ -20,6 +20,8 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt pytest
       - run: python -m pytest tests -q
+      - name: No compromised CA root (CVE-2026-144304) in the Python CA lists
+        run: python tools/check_ca_roots.py --python
 
   gui:
     runs-on: ubuntu-24.04

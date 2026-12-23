@@ -25,6 +25,7 @@ class App : Application() {
             override fun onActivitySaveInstanceState(a: Activity, b: Bundle) {}
             override fun onActivityDestroyed(a: Activity) {}
         })
+        installCrashNote(stateDir(this))
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this))
     }
@@ -40,6 +41,28 @@ class App : Application() {
         val foreground: Boolean get() = resumed > 0
 
         fun stateDir(context: Context): File = File(context.filesDir, "state")
+
+        /**
+         * Before an uncaught JVM exception ends the process, note only its type and where it was
+         * thrown (file:line in method, never its message) in jvm-crash.json; the daemon's next run
+         * reports it to Muse once (musegadget/crashreport.py). Then Android's own handler runs.
+         */
+        private fun installCrashNote(dir: File) {
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                try {
+                    val frame = error.stackTrace.firstOrNull()
+                    val note = JSONObject().put("cause", error.javaClass.simpleName.ifEmpty { "Throwable" }.take(47))
+                    if (frame != null) note.put("detail", "${frame.fileName ?: "?"}:${frame.lineNumber} in ${frame.methodName}".take(95))
+                    dir.mkdirs()
+                    val tmp = File(dir, "jvm-crash.json.tmp")
+                    tmp.writeText(note.toString())
+                    tmp.renameTo(File(dir, "jvm-crash.json"))
+                } catch (_: Throwable) {
+                }
+                previous?.uncaughtException(thread, error)
+            }
+        }
     }
 }
 

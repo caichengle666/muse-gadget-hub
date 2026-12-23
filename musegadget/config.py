@@ -41,6 +41,10 @@ PAIRING_FILE = "pairing.json"
 # be replaced (a virus scanner or backup holding it); load_pairing() prefers it
 # while it is newer and names the same pairing.
 PAIRING_SIDECAR = PAIRING_FILE + ".new"
+# Journal of a device token rotation under way (service.rotate_tokens): written
+# before the refresh request goes, removed once the rotated pair is saved or the
+# request provably never used the token. Names the token by hash only.
+ROTATION_FILE = ".rotation.json"
 SDK_TOKEN_ENV = "MUSEGADGET_SDK_TOKEN"
 SDK_TOKEN_FILE = "sdk_token"
 OWNER_LOCK_FILE = ".owner.lock"
@@ -336,10 +340,29 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+    _sync_dir(directory)
     _restrict_acl_once(path, created)
     # A file replaced from a temp file takes the folder's ACL, and the folder may
     # predate this program (--state-dir): restrict the folder too, once.
     _restrict_acl_once(directory, False)
+
+
+def _sync_dir(directory: Path) -> None:
+    """Make the rename itself durable (POSIX: fsync the folder), so a power cut
+    right after save_json returns keeps the new file. Windows has no folder fsync;
+    MoveFileEx there is already write-through enough for NTFS metadata."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 INBOX_READ_RETRY_S = 0.2
@@ -472,7 +495,46 @@ def pairing_is(owner: object, directory: Path | None = None, sleep=time.sleep) -
 # swept. The identity and SDK token stay (KEEP_FILES): pairing again reuses them.
 # The inbox chat id belongs to the Muse paired: pairing another one must not
 # send messages to a chat id of the old one.
-PAIRING_OWNED_FILES = (PAIRING_FILE, PAIRING_SIDECAR, MUSE_FILE, INBOX_FILE)
+PAIRING_OWNED_FILES = (PAIRING_FILE, PAIRING_SIDECAR, MUSE_FILE, INBOX_FILE, ROTATION_FILE)
+
+
+def token_hash(token: object) -> str:
+    """What names a token in the device's own records: a SHA-256 prefix, never
+    any of its characters."""
+    return hashlib.sha256(token.encode()).hexdigest()[:32] if isinstance(token, str) and token else ""
+
+
+def begin_rotation(pairing: dict, directory: Path | None = None) -> bool:
+    """Journal a token rotation of ``pairing`` before its request goes, so a
+    stop, crash or power cut before the rotated pair is saved leaves a trace.
+    Call under owner_lock(). Returns whether this refresh token was journalled
+    already (an earlier rotation of it was cut short or had no answer). Raises
+    OSError when the journal can't be written."""
+    journaled = rotation_journal(pairing, directory) is not None
+    if not journaled:
+        save_json(ROTATION_FILE, {"refresh_token_hash": token_hash(pairing.get("refresh_token")),
+                                  "started_at": int(time.time())}, directory)
+    return journaled
+
+
+def rotation_journal(pairing: object, directory: Path | None = None) -> dict | None:
+    """The journal of a rotation of this pairing's refresh token that was cut
+    short or went unanswered, or None (no journal, another token, unreadable)."""
+    try:
+        record = load_json(ROTATION_FILE, directory)
+    except (OSError, ValueError):
+        return None
+    token = pairing.get("refresh_token") if isinstance(pairing, dict) else None
+    if isinstance(record, dict) and token and record.get("refresh_token_hash") == token_hash(token):
+        return record
+    return None
+
+
+def end_rotation(directory: Path | None = None) -> None:
+    """Close the journal: the rotated pair is saved, or the request provably
+    never used the token. A journal a failed delete leaves names a token no
+    pairing has any more, so it is harmless."""
+    delete_json(ROTATION_FILE, directory)
 
 
 def forget_owner(directory: Path | None = None, *, pairing: dict | None = None) -> bool:

@@ -102,7 +102,7 @@ if __name__ == "__main__" and recover_interrupted_update(early_state_dir(sys.arg
     restart_process(own_argv(sys.argv[1:]))
 
 
-from musegadget import (__version__, autoupdate, capabilities, commands, config, control,  # noqa: E402
+from musegadget import (__version__, autoupdate, capabilities, commands, config, control, crashreport,  # noqa: E402
                         host, kept, guard, identity, msglog, network, server_hosts, session, triggers,
                         updater)
 from musegadget.executor import Executor  # noqa: E402
@@ -152,11 +152,21 @@ def main(argv: list[str] | None = None) -> int:
                     help="account whose commands take the mouse and keyboard at once "
                          "(default: the one in primary.txt in the state dir, else main, "
                          "else the first)")
+    ap.add_argument("--report", action="store_true",
+                    help="print a redacted device report (no token, device id, IP or account) "
+                         "and a link to file it on GitHub, then exit")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
     if args.state_dir:
         os.environ[config.STATE_DIR_ENV] = args.state_dir
+    if args.report:
+        from musegadget import devicereport
+        report = devicereport.report()
+        print(report["text"])
+        print("在浏览器里打开下面的链接，看过内容再提交 / Open this link, check the text, then submit:")
+        print(report["url"])
+        return 0
     state = config.state_dir()
     if recover_interrupted_update(state):   # before proxy, pairing and logging setup
         restart_process(own_argv(sys.argv[1:] if argv is None else list(argv)))
@@ -255,9 +265,11 @@ def main(argv: list[str] | None = None) -> int:
     kept.restore()              # trigger.start keep=true ones from last time
     autoupdate.start()          # newest final release, checked in the background (idle only)
     try:
-        asyncio.run(_run_all(services, (state, names), follow_file=not args.primary,
-                             status_state=state,
-                             daemon_started_at=daemon_started_at))
+        # A crash of this run is told to Muse once, after the next registration.
+        with crashreport.watch_run(crashreport.run_version(), state):
+            asyncio.run(_run_all(services, (state, names), follow_file=not args.primary,
+                                 status_state=state,
+                                 daemon_started_at=daemon_started_at))
     except KeyboardInterrupt:
         log.info("stopped")
     finally:

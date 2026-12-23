@@ -302,6 +302,21 @@ def _post_refresh(
     return None
 
 
+# refresh_device_token()'s status when the request went and no usable answer came back.
+NO_ANSWER = 0
+
+
+def may_have_rotated(status: int | None) -> bool:
+    """Whether a refresh that ended with ``status`` and no tokens may still have
+    rotated the pair on the server, so its refresh token may now be one behind
+    (the server takes a token one rotation behind, never two). A request that
+    never reached the API whole (None), a 3xx/4xx and a 503 (the API did not use
+    the token) can't have; no usable answer (NO_ANSWER) and any other 5xx can."""
+    if status is None or 300 <= status < 500 or status == 503:
+        return False
+    return status == NO_ANSWER or status >= 500
+
+
 def refresh_device_token(
     refresh_token: str, device_id: str, root: str = api_root(),
     sdk_token: str | None = None,
@@ -309,9 +324,12 @@ def refresh_device_token(
     """Rotate the device token pair with the refresh token.
 
     Returns ``(tokens, status)``: ``tokens`` is None on failure, and
-    ``status`` is the HTTP status that ended the attempt, or None for a
-    transport failure. A 401 means the pairing is gone and the device must be
-    paired again.
+    ``status`` is the HTTP status that ended the attempt, None when the request
+    never reached the API whole (connecting, TLS, the proxy, sending), or
+    NO_ANSWER when it went and no usable answer came back (may_have_rotated()).
+    A 401 means the refresh token was refused. One attempt only: a request that
+    may have reached the API is never sent again here, as each one the server
+    takes rotates the pair.
 
     The access token is never presented, as on the ESP32: the server can
     accept it and answer 200 with replacement tokens that every endpoint then
@@ -321,7 +339,7 @@ def refresh_device_token(
     # prefix; doubling it makes the server reject it. Same rule as the ESP32.
     raw_refresh = refresh_token.rsplit(":", 1)[-1]
     try:
-        return _post_refresh(f"Bearer hatch_refresh:{raw_refresh}", device_id, root, sdk_token), 200
+        tokens = _post_refresh(f"Bearer hatch_refresh:{raw_refresh}", device_id, root, sdk_token)
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             log.warning("token refresh rejected: device must be paired again")
@@ -329,7 +347,24 @@ def refresh_device_token(
             log.warning("token refresh failed: HTTP %d", exc.code)
         _fail(f"token refresh HTTP {exc.code}")
         return None, exc.code
-    except (urllib.error.URLError, http.client.HTTPException, ValueError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        # The answer came and could not be read: the request went, and may have rotated the pair.
+        log.warning("token refresh got no answer it could use: %s", type(exc).__name__)
+        _fail(f"token refresh: no usable answer ({type(exc).__name__})")
+        return None, NO_ANSWER
+    except (urllib.error.URLError, ValueError) as exc:
+        # urllib raises URLError only while it connects and sends, and a ValueError
+        # here is a request that could not be built: the API never had it whole.
         log.warning("token refresh failed: %s", exc)
         _fail(f"token refresh: {type(exc).__name__}: {exc}")
         return None, None
+    except Exception as exc:
+        # While waiting for the answer or reading it (or something unexpected):
+        # the request may have gone, and may have rotated the pair.
+        log.warning("token refresh got no answer it could use: %s", type(exc).__name__)
+        _fail(f"token refresh: no usable answer ({type(exc).__name__})")
+        return None, NO_ANSWER
+    if not tokens:
+        _fail("token refresh: answer without tokens")
+        return None, NO_ANSWER
+    return tokens, 200

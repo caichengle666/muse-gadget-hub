@@ -266,6 +266,18 @@ python .\winpair.py --bridge <本地电脑IP>:19355 --bridge-token <口令>
 ```
 身份和凭证落在 VPS，配对后关中继。中继端口别裸露公网，优先 Tailscale/WireGuard 组网或 SSH 隧道；口令用长随机串，拿到口令等于控制这颗蓝牙芯片。
 
+## 稳定性和故障报告
+
+- 断线重连：已经稳定连了 30 秒以上的连接断开，约 1 秒后就重连；一直连不上的才按 2、4、8…最多 60 秒退避。
+- 同一条命令不会执行两次：结果在路上丢了时，Muse 会用同一个编号再发一次。守护进程记得最近 64 条命令（10 分钟内）的结果，重发时直接回上次的结果，不再执行（`input.*`、`app.start`、`system.run` 都不会重复）；第一次还在执行时，重发的等它做完。
+- 设备令牌续期中途断网或进程被杀，不会丢配对：续期前先在状态目录记一笔（`.rotation.json`，只有令牌的哈希），新令牌一到就在后台线程里原子写入 `pairing.json`（先写临时文件、fsync，再替换，Linux 上还 fsync 目录），停止时最多等 8 秒让它写完。没收到回答的续期，5 分钟内（重启后也一样）不会再用同一个令牌续，因为服务器只认落后一次的旧令牌；连续两次续期都中断才可能需要重新配对。
+- 崩溃报告：守护进程或某个账号的连接循环因异常退出时，记下异常类型和出错位置（文件名:行号 函数名，不含报错文字、路径、令牌）；下次连上 Muse 后按官方协议发一次 `link.error_report`，没发成功就留到下一次。`device.health` 的 `last_crash` 显示最近一次（`sent` 表示 Muse 是否已收到）。正常停止、重启电脑、更新都不算崩溃。安卓应用的 Kotlin 崩溃也会记下，下次启动守护时报告。`MUSEGADGET_ERROR_REPORT=0` 关闭。
+- `device.diagnose`：逐项检查并给出处理办法（ok / warn / problem）：每个账号的连接、代理、CA 证书列表、令牌续期、状态目录能否写、磁盘、最近的崩溃、卡住的调用；安卓还有无障碍、电池优化、通知、截图权限。同时只跑一次，第二个请求等第一个的结果。
+- 被泄露的根证书：CA 列表里还有 `emSign ECC Root CA - G3` 或 `Comodo AAA Services root`（CVE-2026-144304）时，连接 Muse 和 API 不信任它们，`device.diagnose` 会提示。安卓版的 Chaquopy 升到 17.2.0（它自带的 CA 列表已去掉这个根）；CI 发现打包了这些根就失败（`tools/check_ca_roots.py`）。
+- 安卓：App 里没填代理时，用系统设置里的代理（Wi-Fi 或全局代理）；「一键自检」连点不会排队跑多次。
+- 报告此设备：安卓「健康自检 → 报告此设备」，电脑上 `python windaemon.py --report`，生成一段不含令牌、设备 ID、IP、账号、主机名的报告，先给你看全文，再打开填好的 GitHub [设备报告](https://github.com/caichengle666/muse-gadget-hub/issues/new?template=device_report.yml)。
+- 发布页多一个 `SHA256SUMS`，可以核对下载的文件：`sha256sum -c SHA256SUMS --ignore-missing`。
+
 ## 故障排查
 
 - App 列表没有设备：确认允许社群设备已开；广播必须是双 UUID 轮播（默认 gadget 形态）；setup-only 广播 App 不列。
@@ -702,6 +714,18 @@ on a local PC, then on the VPS
 `python .\winpair.py --bridge <local-IP>:19355 --bridge-token <secret>`.
 Keep the relay port off the public internet (Tailscale/WireGuard/SSH
 tunnel); the token grants control of the radio.
+
+## Stability and reports
+
+- Reconnect: a link that had been up for 30 s or more reconnects about 1 s after it drops; one that never came up backs off 2, 4, 8… up to 60 s.
+- A command never runs twice: when its result is lost, Muse sends the same invoke id again. The daemon keeps the results of the last 64 invokes (10 minutes) and answers a repeat with the earlier result instead of running it again (`input.*`, `app.start`, `system.run`); a repeat while the first still runs waits for that run.
+- An interrupted device token renewal (network drop, process killed) does not lose the pairing: the renewal is journalled first (`.rotation.json`, token hash only), the rotated tokens are written atomically (temp file, fsync, replace, and on Linux a directory fsync) from the renewal's own thread the moment they arrive, and a stop waits up to 8 s for that. A renewal that got no answer is not sent again with the same token for 5 minutes, across restarts too, because the server accepts a token one renewal behind but not two; only two interrupted renewals in a row can require pairing again.
+- Crash reports: when the daemon or one account's connection loop ends in an exception, its type and where it was raised (file:line in function; never its message, a path or a token) are recorded and sent once as the official `link.error_report` after the next successful registration, kept until a send succeeds. `device.health` shows it as `last_crash` (`sent`: whether Muse has it). A stop, a reboot or an update is not a crash. The Android app's Kotlin crashes are noted too and reported when the daemon next starts. `MUSEGADGET_ERROR_REPORT=0` turns this off.
+- `device.diagnose`: a checklist (ok / warn / problem, each with a one-line fix) of every account's link, the proxy, the CA list, token renewal, the state folder, disk, recent crashes and stuck calls; on Android also accessibility, battery optimisation, notifications and screenshots. One run at a time; a second request gets the first one's answer.
+- Compromised roots: when the CA list still holds `emSign ECC Root CA - G3` or `Comodo AAA Services root` (CVE-2026-144304), connections to Muse and its API leave them out and `device.diagnose` says so. The Android build moves to Chaquopy 17.2.0, whose CA list no longer has that root, and CI fails when a build packages one (`tools/check_ca_roots.py`).
+- Android: with no proxy set in the app, the proxy set in Android (Wi-Fi or global) is used; tapping the self check twice no longer queues two runs.
+- Report this device: on Android "健康自检 → 报告此设备", on a computer `python windaemon.py --report`. It shows the whole report first (no token, device id, IP address, account or host name), then opens the [device report](https://github.com/caichengle666/muse-gadget-hub/issues/new?template=device_report.yml) form filled in.
+- Releases carry `SHA256SUMS`: `sha256sum -c SHA256SUMS --ignore-missing`.
 
 ## Troubleshooting
 
