@@ -4,7 +4,7 @@ name: Release
 # tests run, the APK, the control center and both zips are built here, and a
 # GitHub release is published with muse-gadget-android.apk (64-bit),
 # muse-gadget-android-armv7.apk (32-bit ARM, Python 3.11),
-# muse-gadget-windows.zip and muse-gadget-linux.zip.
+# muse-gadget-windows.zip and muse-gadget-linux.zip, plus SHA256SUMS for all four.
 # Run it by hand (workflow_dispatch) for a dry run: same build, artifacts only.
 #
 # Repository secrets for the APK release key (the same key as every earlier APK,
@@ -96,6 +96,8 @@ jobs:
           bash ./gradlew --no-daemon assembleRelease "-PmuseAbi32=${{ matrix.abi32 }}" "${props[@]}"
           apk=$(ls app/build/outputs/apk/release/*.apk | head -n1)
           cp "$apk" "$GITHUB_WORKSPACE/${{ matrix.out }}"
+      - name: No compromised CA root (CVE-2026-144304) packaged in the APK
+        run: python3 tools/check_ca_roots.py "${{ matrix.out }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -130,6 +132,11 @@ jobs:
         with:
           path: out
           merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: out
+        run: |
+          sha256sum muse-gadget-android.apk muse-gadget-android-armv7.apk muse-gadget-windows.zip muse-gadget-linux.zip > SHA256SUMS
+          cat SHA256SUMS
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,12 +144,12 @@ jobs:
         run: |
           ls -l out
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip out/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
           else
             # A tag like v0.2.8rc1 / v0.2.8b2 / v0.2.8-dev is a pre-release: never "latest",
             # so device.update without version= keeps installing the last real release.
             pre=""
             if echo "${TAG#v}" | grep -Eiq '(a|b|c|rc|dev|alpha|beta|pre)[0-9]*$|-'; then pre="--prerelease"; fi
-            gh release create "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip \
+            gh release create "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip out/SHA256SUMS \
               --title "$TAG" --generate-notes --verify-tag $pre --repo "$GITHUB_REPOSITORY"
           fi
