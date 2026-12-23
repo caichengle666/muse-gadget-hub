@@ -29,7 +29,9 @@ enum EventLog {
                 try? data.write(to: url)
             }
             appended += 1
-            if appended % 200 == 0 { trim() }
+            // Trim on the first write of each launch too: iOS may end the app
+            // long before it reaches 200 writes, and the file would keep growing.
+            if appended == 1 || appended % 200 == 0 { trim() }
         }
         return l
     }

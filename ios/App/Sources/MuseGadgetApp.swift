@@ -96,7 +96,11 @@ final class Lab: ObservableObject {
 
     /// Quietly re-open the tunnel and refresh 连接 / 挂载 (no log line unless something changed).
     func recheck() {
-        log = EventLog.recent(300)   // pick up what happened in the background
+        // Pick up what happened in the background; read the file off the main thread.
+        Task.detached {
+            let recent = EventLog.recent(300)
+            await MainActor.run { self.log = recent }
+        }
         guard paired, !busy else { return }
         Task.detached {
             let r = Bridge.status()
