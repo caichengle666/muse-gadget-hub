@@ -51,14 +51,14 @@ enum Commands {
             "timeout_ms": 15000,
         ],
         "input.keyboard": [
-            "description": "Type text into the focused field (any language; pasted by default, so the input method never changes it) or press keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
+            "description": "Type text into the focused field (any language; pasted when this app is in front, otherwise typed through this app's own XCTest automation, so the input method never changes it; the first time takes up to a minute and the phone shows Automation Running) or press keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
                 "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste). iOS lets the app use the clipboard only while it is in front, so when another app is in front ASCII text goes key by key on its own and other text is typed by WebDriverAgent, started on demand when installed."],
                 "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\")."],
             ],
-            "timeout_ms": 60000,
+            "timeout_ms": 150000,
         ],
         "clipboard.set": [
             "description": "Put text on the iPhone clipboard.",
@@ -339,25 +339,27 @@ enum Commands {
                 await restorePasteboard()
                 if let e = bridgeError(r) { return e }
                 done.append("pasted")
+            } else if params["via"] as? String != "hid", await typeInProcess(text) == nil {
+                // Another app is in front, so the clipboard is closed to us: type
+                // through this app's own XCTest, any language, no input method.
+                done.append("typed_xctest")
             } else if text.unicodeScalars.allSatisfy({ $0.isASCII }) {
-                // iOS does not let a background app write the clipboard (and the
-                // app is in the background whenever another app is being typed
-                // into), so a paste would put nothing in. ASCII goes key by key.
+                // No XCTest automation: ASCII goes key by key over HID.
                 let r = await off { Bridge.type(text) }
                 if let e = bridgeError(r) { return e }
                 done.append("typed_keys")
                 note = "Muse Gadget 在后台，iOS 不让它写剪贴板，已改成逐键输入；中文输入法下字母会变成拼音候选，要先切到英文键盘"
             } else if params["via"] as? String != "hid" {
-                // Chinese / emoji while another app is in front: the clipboard is
-                // closed to us, so start WebDriverAgent (if installed) and type with it.
+                // Last resort for Chinese / emoji: WebDriverAgent, if installed.
+                let why = xctAutomationError ?? xctError
                 if let e = await ensureWDA() {
-                    return fail(backgroundPasteboard + "。中文和 emoji 要用 WebDriverAgent 打字，但它没起来：\(e)")
+                    return fail(backgroundPasteboard + "。中文和 emoji 要用 XCTest 打字：\(why.isEmpty ? "未就绪" : why)；WebDriverAgent 也不可用：\(e)")
                 }
                 guard let r = await wdaType(text) else { return fail("WebDriverAgent started but did not answer; try again") }
                 if (r["ok"] as? Bool) != true { return r }
                 done.append("typed_wda")
             } else {
-                return fail(backgroundPasteboard + "。via=hid 只能逐键打 ASCII；中文和 emoji 要用 WebDriverAgent")
+                return fail(backgroundPasteboard + "。via=hid 只能逐键打 ASCII；中文和 emoji 要用 XCTest 或 WebDriverAgent")
             }
         }
         var keys: [String] = []

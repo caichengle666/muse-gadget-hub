@@ -10,7 +10,8 @@ crate-type = ["staticlib"]
 
 [dependencies]
 # MIT, https://github.com/jkcoxson/idevice at 49e95846, vendored in vendor/idevice
-# with one addition: XCUITestService::run_on_rsd (XCTest over our own tunnel).
+# with additions: XCUITestService::run_on_rsd (XCTest over our own tunnel) and
+# self_session_on_rsd (testmanagerd sessions for this app's own XCTest).
 idevice = { path = "vendor/idevice", default-features = false, features = [
     "ring", "remote_pairing", "rsd", "tunnel_tcp_stack", "dvt", "core_device", "display_stream",
     "mobile_image_mounter", "tss", "xpc",

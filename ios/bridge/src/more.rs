@@ -481,13 +481,15 @@ pub extern "C" fn mg_app_names() -> *mut c_char {
     })
 }
 
-// ---- experiment: UI automation inside this app (no WebDriverAgent) ----------
+// ---- UI automation inside this app (no WebDriverAgent) ---------------------
 
 static XCT_HOLD: StdMutex<Option<tokio::task::JoinHandle<()>>> = StdMutex::new(None);
 
-/// Authorize process `pid` (this app) for UI automation and keep the session
-/// open in the background. Then the app loads XCTest from the Developer Disk
-/// Image and reads other apps' accessibility trees itself.
+/// Be the IDE for this app's own XCTest: open testmanagerd's control session
+/// (authorizing `pid`, this app) and a test session under a fresh identifier,
+/// and keep both open in the background. The app then sets
+/// XCTestSessionIdentifier to the returned `session`, loads XCTest from the
+/// Developer Disk Image and turns on automation mode in itself.
 #[no_mangle]
 pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
     if let Some(t) = XCT_HOLD.lock().unwrap().take() {
@@ -511,10 +513,11 @@ pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
         Ok(v) => v,
         Err(e) => return out(json!({"ok": false, "error": e})),
     };
+    let session = uuid::Uuid::new_v4();
     let r = RT.block_on(async {
         tokio::time::timeout(
             Duration::from_secs(30),
-            XCUITestService::authorize_pid_on_rsd(adapter, handshake, major, pid),
+            XCUITestService::self_session_on_rsd(adapter, handshake, major, pid, session),
         )
         .await
     });
@@ -527,7 +530,7 @@ pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
                 }
             });
             *XCT_HOLD.lock().unwrap() = Some(task);
-            out(json!({"ok": true, "pid": pid, "ios": major}))
+            out(json!({"ok": true, "pid": pid, "ios": major, "session": session.to_string().to_uppercase()}))
         }
         Ok(Err(e)) => out(json!({"ok": false, "error": format!("authorize: {e:?}")})),
         Err(_) => out(json!({"ok": false, "error": "authorize timed out (30 s)"})),

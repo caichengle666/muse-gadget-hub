@@ -70,6 +70,35 @@ static NSDictionary *convert(NSDictionary *d, int depth) {
     return o;
 }
 
+// XCTest raises an assertion when its daemon session times out; on the thread
+// that runs our calls that becomes an exception we catch instead of a crash.
+@interface MGXCTAssertions : NSAssertionHandler
+@end
+@implementation MGXCTAssertions
+- (void)handleFailureInMethod:(SEL)selector object:(id)object file:(NSString *)fileName lineNumber:(NSInteger)line description:(NSString *)format, ... {
+    [NSException raise:NSInternalInconsistencyException format:@"%@ %@", NSStringFromSelector(selector), format ?: @""];
+}
+- (void)handleFailureInFunction:(NSString *)functionName file:(NSString *)fileName lineNumber:(NSInteger)line description:(NSString *)format, ... {
+    [NSException raise:NSInternalInconsistencyException format:@"%@ %@", functionName, format ?: @""];
+}
+@end
+
+static void guardAssertions(void) {
+    NSMutableDictionary *d = [NSThread currentThread].threadDictionary;
+    if (![d[NSAssertionHandlerKey] isKindOfClass:[MGXCTAssertions class]]) d[NSAssertionHandlerKey] = [MGXCTAssertions new];
+}
+
+/// Wait for an XCTest completion block, at most `timeout` s.
+static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSString *_Nullable))) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSString *result = nil;
+    start(^(NSString *e) { result = e; dispatch_semaphore_signal(sem); });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        return [NSString stringWithFormat:@"no answer within %.0f s", timeout];
+    }
+    return result;
+}
+
 @implementation MGXCT
 
 + (NSString *)loadFrameworks {
@@ -152,6 +181,83 @@ static NSDictionary *convert(NSDictionary *d, int depth) {
     } @catch (NSException *e) {
         if (error) *error = describeException(e);
         return -1;
+    }
+}
+
++ (void)useSession:(NSString *)sessionId {
+    // Read by XCTest when it starts its daemon session (as testmanagerd would
+    // have set them for a runner it launched).
+    setenv("XCTestSessionIdentifier", sessionId.UTF8String, 1);
+    setenv("XCTestManagerVariant", "DDI", 1);
+}
+
++ (id)daemonSession {
+    Class c = NSClassFromString(@"XCTRunnerDaemonSession");
+    return c ? call0(c, @"sharedSession") : nil;
+}
+
++ (NSString *)startAutomation:(NSTimeInterval)timeout {
+    guardAssertions();
+    @try {
+        Class c = NSClassFromString(@"XCTRunnerDaemonSession");
+        if (!c) return @"XCTRunnerDaemonSession not found";
+        SEL initSel = NSSelectorFromString(@"initiateSharedSessionWithCompletion:");
+        if ([c respondsToSelector:initSel]) {
+            NSString *e = waitFor(timeout, ^(void (^done)(NSString *)) {
+                ((void (*)(id, SEL, void (^)(id)))objc_msgSend)(c, initSel, ^(id sessionOrError) {
+                    done([sessionOrError isKindOfClass:[NSError class]] ? [(NSError *)sessionOrError localizedDescription] : nil);
+                });
+            });
+            if (e) return [@"daemon session: " stringByAppendingString:e];
+        }
+        id session = [self daemonSession];
+        if (!session) return @"daemon session: none";
+        // Only this call: XCTest's other set-up calls end automation mode again.
+        SEL enable = NSSelectorFromString(@"enableAutomationModeWithError:");
+        if ([session respondsToSelector:enable]) {
+            NSError *err = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
+            if (!ok) return [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
+        }
+        return nil;
+    } @catch (NSException *e) {
+        return describeException(e);
+    }
+}
+
+/// Send a synthesized event record through XCTest; nil = delivered.
++ (NSString *)synthesize:(id)record timeout:(NSTimeInterval)timeout {
+    id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+    id synth = device ? call0(device, @"eventSynthesizer") : nil;
+    SEL sel = NSSelectorFromString(@"synthesizeEvent:completion:");
+    id target = synth;
+    if (![target respondsToSelector:sel]) {
+        target = call0([self daemonSession], @"daemonProxy");
+        sel = NSSelectorFromString(@"_XCT_synthesizeEvent:completion:");
+        if (![target respondsToSelector:sel]) return @"no XCTest event synthesizer (automation not started)";
+    }
+    return waitFor(timeout, ^(void (^done)(NSString *)) {
+        ((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(target, sel, record, ^(NSError *error) {
+            done(error.localizedDescription);
+        });
+    });
+}
+
++ (NSString *)typeText:(NSString *)text {
+    guardAssertions();
+    @try {
+        Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
+        Class pathClass = NSClassFromString(@"XCPointerEventPath");
+        if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"type", 1);
+        id path = ((id (*)(id, SEL))objc_msgSend)([pathClass alloc], NSSelectorFromString(@"initForTextInput"));
+        if (!record || !path) return @"could not build the typing event";
+        // typingSpeed in characters per second, as XCUIElement.typeText uses.
+        ((void (*)(id, SEL, id, double, long, BOOL))objc_msgSend)(path, NSSelectorFromString(@"typeText:atOffset:typingSpeed:shouldRedact:"), text, 0.0, 60, NO);
+        ((void (*)(id, SEL, id))objc_msgSend)(record, NSSelectorFromString(@"addPointerEventPath:"), path);
+        return [self synthesize:record timeout:10 + text.length / 10.0];
+    } @catch (NSException *e) {
+        return describeException(e);
     }
 }
 

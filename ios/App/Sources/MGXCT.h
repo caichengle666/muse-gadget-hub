@@ -8,8 +8,18 @@ NS_ASSUME_NONNULL_BEGIN
 @interface MGXCT : NSObject
 /// Load XCTest and its automation frameworks from /System/Developer. nil = OK.
 + (nullable NSString *)loadFrameworks;
+/// Name the testmanagerd test session this process joins (the IDE side,
+/// opened by the bridge). Call before loadFrameworks.
++ (void)useSession:(NSString *)sessionId;
 /// Mark this process as a UI testing process. nil = OK.
 + (nullable NSString *)prepare;
+/// Connect XCTest's daemon session and turn on automation mode (the phone
+/// shows "Automation Running"). Blocks up to `timeout` s; call off the main
+/// thread. nil = OK.
++ (nullable NSString *)startAutomation:(NSTimeInterval)timeout;
+/// Type text into the focused field as XCTest does: any script, the input
+/// method is bypassed. Blocks until done. nil = OK.
++ (nullable NSString *)typeText:(NSString *)text;
 /// The accessibility tree of an app: {type, label, identifier, value, title,
 /// placeholder, frame {x,y,width,height}, enabled, selected, focused, children}.
 + (nullable NSDictionary *)treeOf:(NSString *)bundleId error:(NSString *_Nullable *_Nullable)error;

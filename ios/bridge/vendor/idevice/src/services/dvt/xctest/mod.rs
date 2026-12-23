@@ -736,6 +736,17 @@ pub(super) async fn init_session<R: ReadWrite + 'static>(
     session_id: &uuid::Uuid,
     xctest_config: &XCTestConfiguration,
 ) -> Result<(), IdeviceError> {
+    let _ = xctest_config; // used by caller for bootstrap reply handling
+    init_session_with_id(main_channel, ios_major_version, session_id).await
+}
+
+/// Muse Gadget addition: `init_session` without a test configuration (the
+/// session a process that runs XCTest itself joins by its identifier).
+pub(super) async fn init_session_with_id<R: ReadWrite + 'static>(
+    main_channel: &mut OwnedChannel<R>,
+    ios_major_version: u8,
+    session_id: &uuid::Uuid,
+) -> Result<(), IdeviceError> {
     let uuid_bytes = AuxValue::Array(archive_nsuuid_to_bytes(session_id)?);
 
     if ios_major_version >= 17 {
@@ -762,11 +773,7 @@ pub(super) async fn init_session<R: ReadWrite + 'static>(
             )
             .await?;
         debug!("init_session (iOS 11-16) reply: {:?}", reply.data);
-    } else {
-        return Ok(());
     }
-
-    let _ = xctest_config; // used by caller for bootstrap reply handling
     Ok(())
 }
 
@@ -1984,6 +1991,35 @@ impl XCUITestService {
         proxy.init_ctrl_session(ios_major_version).await?;
         proxy.authorize_test(ios_major_version, pid).await?;
         Ok((ctrl, handle))
+    }
+
+    /// Muse Gadget addition: the IDE side for a process that runs XCTest in
+    /// itself (no runner app): a control session that authorizes `pid` and a
+    /// test session under `session_id`, which the process names in its own
+    /// `XCTestSessionIdentifier`. Keep the returned clients alive for as long
+    /// as the process automates.
+    pub async fn self_session_on_rsd(
+        mut handle: crate::tcp::handle::AdapterHandle,
+        handshake: RsdHandshake,
+        ios_major_version: u8,
+        pid: u64,
+        session_id: uuid::Uuid,
+    ) -> Result<
+        (
+            RemoteServerClient<Box<dyn ReadWrite>>,
+            RemoteServerClient<Box<dyn ReadWrite>>,
+            crate::tcp::handle::AdapterHandle,
+        ),
+        IdeviceError,
+    > {
+        let mut ctrl = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "testmanagerd-ctrl", false).await?;
+        let mut main = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "testmanagerd-main", false).await?;
+        let mut ctrl_proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
+        let mut main_proxy = TestManagerProxy::open(&mut main, ios_major_version).await?;
+        ctrl_proxy.init_ctrl_session(ios_major_version).await?;
+        init_session_with_id(&mut main_proxy.channel, ios_major_version, &session_id).await?;
+        ctrl_proxy.authorize_test(ios_major_version, pid).await?;
+        Ok((ctrl, main, handle))
     }
 
     /// Muse Gadget addition: run the XCTest bundle over an RSD tunnel the

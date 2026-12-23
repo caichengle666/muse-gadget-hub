@@ -398,23 +398,53 @@ extension Commands {
         if xctLog.count > 30 { xctLog.removeFirst() }
     }
 
-    /// Set up in-process UI automation once. nil = ready, else why not.
+    /// Set up in-process UI automation once: this app is both the IDE (the
+    /// bridge opens testmanagerd's sessions for its own pid) and the runner
+    /// (XCTest from the Developer Disk Image), so no WebDriverAgent is needed.
+    /// nil = ready, else why not.
     static func ensureInProcess() async -> String? {
         if xctReady { return nil }
         if !xctError.isEmpty { return xctError }
-        if let e = MGXCT.loadFrameworks() { xctError = "load: \(e)"; xctNote(xctError); return xctError }
-        xctNote("XCTest loaded")
         let pid = UInt64(getpid())
         let r = await off { Bridge.xctAuthorize(pid) }
-        if (r["ok"] as? Bool) != true { xctError = "authorize: \(r["error"] ?? "?")"; xctNote(xctError); return xctError }
-        xctNote("pid \(pid) authorized")
+        guard (r["ok"] as? Bool) == true, let session = r["session"] as? String else {
+            xctError = "authorize: \(r["error"] ?? "?")"; xctNote(xctError); return xctError
+        }
+        xctNote("pid \(pid) authorized, session \(session.prefix(8))")
+        // The session must be named before XCTest loads and reads it.
+        MGXCT.useSession(session)
+        if let e = MGXCT.loadFrameworks() { xctError = "load: \(e)"; xctNote(xctError); return xctError }
+        xctNote("XCTest loaded")
         if let e = MGXCT.prepare() { xctError = "prepare: \(e)"; xctNote(xctError); return xctError }
+        if let e = await offText { MGXCT.startAutomation(90) } {
+            // Reading trees still works without automation mode; typing does not.
+            xctNote("automation: \(e)")
+            xctAutomationError = e
+        } else {
+            xctNote("automation mode on")
+        }
         var err: NSString?
         let state = MGXCT.state(of: "com.apple.springboard", error: &err)
         if state < 0 { xctError = "springboard state: \(err ?? "?")"; xctNote(xctError); return xctError }
         xctNote("springboard state \(state)")
         xctReady = true
         return nil
+    }
+
+    static var xctAutomationError: String?
+
+    /// Run blocking XCTest work off the caller; its error string or nil.
+    static func offText(_ work: @escaping @Sendable () -> String?) async -> String? {
+        let r = await off { ["error": work() ?? NSNull()] }
+        return r["error"] as? String
+    }
+
+    /// Type any text through this app's own XCTest (input method bypassed).
+    /// nil = typed, else why not.
+    static func typeInProcess(_ text: String) async -> String? {
+        if let e = await ensureInProcess() { return e }
+        if let e = xctAutomationError { return "automation mode is off: \(e)" }
+        return await offText { MGXCT.typeText(text) }
     }
 
     /// The app in front: a running app whose XCUIApplication state is 4 (foreground).
