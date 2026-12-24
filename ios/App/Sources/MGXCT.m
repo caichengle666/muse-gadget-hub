@@ -200,33 +200,64 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
     return c ? call0(c, @"sharedSession") : nil;
 }
 
+static BOOL sharedOpened = NO;
+
++ (BOOL)sessionOpened { return sharedOpened; }
+
 + (NSString *)startAutomation:(NSTimeInterval)timeout {
     guardAssertions();
     @try {
         Class c = NSClassFromString(@"XCTRunnerDaemonSession");
         if (!c) return @"XCTRunnerDaemonSession not found";
+        // XCTest opens its shared daemon session once per process; a second
+        // initiate raises "Cannot initiate shared session more than once". Later
+        // starts (after a failed type, a stop) only turn automation mode on again.
         SEL initSel = NSSelectorFromString(@"initiateSharedSessionWithCompletion:");
-        if ([c respondsToSelector:initSel]) {
-            NSString *e = waitFor(timeout, ^(void (^done)(NSString *)) {
-                ((void (*)(id, SEL, void (^)(id)))objc_msgSend)(c, initSel, ^(id sessionOrError) {
-                    done([sessionOrError isKindOfClass:[NSError class]] ? [(NSError *)sessionOrError localizedDescription] : nil);
+        if (!sharedOpened && [c respondsToSelector:initSel]) {
+            NSString *e = nil;
+            @try {
+                e = waitFor(timeout, ^(void (^done)(NSString *)) {
+                    ((void (*)(id, SEL, void (^)(id)))objc_msgSend)(c, initSel, ^(id sessionOrError) {
+                        done([sessionOrError isKindOfClass:[NSError class]] ? [(NSError *)sessionOrError localizedDescription] : nil);
+                    });
                 });
-            });
+            } @catch (NSException *x) {
+                if (![x.reason containsString:@"more than once"]) @throw;
+                e = nil;        // opened earlier in this process: use it
+            }
             if (e) return [@"daemon session: " stringByAppendingString:e];
+            sharedOpened = YES;
         }
         id session = [self daemonSession];
         if (!session) return @"daemon session: none";
         // Only this call: XCTest's other set-up calls end automation mode again.
         SEL enable = NSSelectorFromString(@"enableAutomationModeWithError:");
-        if ([session respondsToSelector:enable]) {
-            NSError *err = nil;
-            BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
-            if (!ok) return [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
-        }
+        if (![session respondsToSelector:enable]) return @"automation mode: this iOS has no enableAutomationModeWithError:";
+        NSError *err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
+        if (!ok) return [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
         return nil;
     } @catch (NSException *e) {
         return describeException(e);
     }
+}
+
++ (NSString *)frontOf:(NSArray<NSString *> *)bundleIds timeout:(NSTimeInterval)timeout {
+    if (bundleIds.count == 0) return nil;
+    __block NSString *found = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSThread *t = [[NSThread alloc] initWithBlock:^{
+        guardAssertions();
+        for (NSString *b in bundleIds) {
+            NSString *err = nil;
+            if ([MGXCT stateOf:b error:&err] == 4) { @synchronized ([MGXCT class]) { found = b; } break; }
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    t.name = @"MGXCT.front";
+    [t start];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    @synchronized ([MGXCT class]) { return found; }
 }
 
 /// Send a synthesized event record through XCTest; nil = delivered.

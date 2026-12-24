@@ -439,10 +439,15 @@ extension Commands {
                 running.append(b)
             }
         }
-        for b in running {
-            var err: NSString?
-            if MGXCT.state(of: b, error: &err) == 4 { return b }
+        // Asked off the main thread with a deadline: XCTest delivers its answers
+        // through the main run loop, so a synchronous ask from here could wait
+        // forever (and take the whole link down with it).
+        let candidates = running
+        let r = await off {
+            if let f = MGXCT.front(of: candidates, timeout: 3) { return ["front": f] }
+            return [:]
         }
+        if let b = r["front"] as? String { return b }
         xctNote("front app not found: \(running.count) running apps matched, none in front")
         return "com.apple.springboard"
     }

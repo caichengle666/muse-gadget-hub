@@ -29,6 +29,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// answered an earlier read is not asked again until it does
 /// ("app_unresponsive: ..."). At most 3000 nodes.
 + (nullable NSDictionary *)treeOf:(NSString *)bundleId timeout:(NSTimeInterval)timeout error:(NSString *_Nullable *_Nullable)error;
+/// The first of `bundleIds` whose XCUIApplicationState is 4 (in front), asked on
+/// a thread of its own with an overall deadline, so a slow answer never blocks
+/// the caller (never call XCTest on the main thread: its replies need it).
+/// nil = none in front or no answer in time.
++ (nullable NSString *)frontOf:(NSArray<NSString *> *)bundleIds timeout:(NSTimeInterval)timeout;
+/// Whether XCTest's shared daemon session was opened in this process (it can
+/// be opened only once per process).
++ (BOOL)sessionOpened;
 /// XCUIApplicationState of an app (4 = running in front), -1 on error.
 + (NSInteger)stateOf:(NSString *)bundleId error:(NSString *_Nullable *_Nullable)error;
 @end

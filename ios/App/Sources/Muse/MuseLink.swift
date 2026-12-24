@@ -37,6 +37,11 @@ final class MuseLink: ObservableObject {
     private var firstRefusal = Date.distantPast
     private(set) var activeSession: LinkSession?
     static let userAgent = "musegadget-ios/0.1.6"
+    /// The version Muse shows for this device: the app's own (Info.plist).
+    static let appVersion: String = {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return v ?? "0.0.0"
+    }()
     nonisolated static let displayName = "Muse Gadget iPhone"
 
     private lazy var http: URLSession = {
@@ -569,7 +574,7 @@ final class LinkSession {
                     "node_id": nodeId,
                     "display_name": MuseLink.displayName,
                     "platform": "linux",
-                    "version": "0.2.0",
+                    "version": MuseLink.appVersion,
                     "device_family": "gadget",
                     "model_id": "musegadget-iphone",
                     "metadata": ["model_name": "Muse Gadget iPhone"],

@@ -63,6 +63,8 @@ actor XCTSession {
     /// testmanagerd's sessions are held on the tunnel in use.
     private var authorized = false
     private var automation = false
+    /// A type went through since automation was turned on: "ready" is proven, not assumed.
+    private var typedOnce = false
     private var failure: (level: Level, at: Date, error: String)?
     private var lastUse = Date.distantPast
     private var idleWatch: Task<Void, Never>?
@@ -78,9 +80,15 @@ actor XCTSession {
     func ready(_ level: Level, force: Bool = false) async -> String? {
         if authorized, (await Commands.off { Bridge.xctState() })["current"] as? Bool != true {
             // The tunnel was reopened (lock, network change): testmanagerd ended them.
-            note("会话已失效（隧道重连过），重新打开")
             authorized = false
             automation = false
+            typedOnce = false
+            if MGXCT.sessionOpened() {
+                // XCTest opens its daemon session once per process, so it cannot
+                // follow the new tunnel: only a fresh start of the app can.
+                return await fail(level, "session_dead: 隧道重连过，XCTest 会话每次启动只能开一次")
+            }
+            note("会话已失效（隧道重连过），重新打开")
         }
         if authorized, level == .read || automation {
             lastUse = Date()
@@ -92,6 +100,10 @@ actor XCTSession {
         await show(.starting, level == .write ? "正在开启自动化…（第一次最多 1 分钟）" : "正在连接 XCTest…", "")
 
         if let e = await Commands.offText({ DDI.ensureMounted() }) { return await fail(level, e) }
+        if !authorized, MGXCT.sessionOpened() {
+            // Closed earlier in this run: XCTest cannot open its session again.
+            return await fail(level, "session_dead: 本次启动已关过一次自动化，要重开 App 才能再开")
+        }
         if !authorized {
             let r = await Commands.off { Bridge.xctAuthorize(UInt64(getpid())) }
             guard (r["ok"] as? Bool) == true, let session = r["session"] as? String else {
@@ -112,15 +124,18 @@ actor XCTSession {
             configured = true
         }
         if level == .write, !automation {
-            if let e = await Commands.offText({ MGXCT.startAutomation(90) }) { return await fail(level, "automation: \(e)") }
+            if let e = await Commands.offText({ MGXCT.startAutomation(60) }) { return await fail(level, "automation: \(e)") }
             automation = true
             note("自动化已开启")
         }
         failure = nil
         lastUse = Date()
         watchIdle()
-        if automation {
-            await show(.ready, "已开启：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
+        if automation, typedOnce {
+            await show(.ready, "已开启并实际打过字：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
+        } else if automation {
+            await show(.ready, "已开启，还没实际打过字（第一次打中文时才能确认）",
+                       Self.iosMajor >= 18 ? "如果打中文报错，先打开「设置 › 开发者 › 启用 UI 自动化」" : "")
         } else {
             await show(.reading, "能读控件；打中文时会自动开启自动化", "")
         }
@@ -134,8 +149,9 @@ actor XCTSession {
         _ = await Commands.off { Bridge.xctRelease() }
         authorized = false
         automation = false
+        typedOnce = false
         note("已关闭自动化：\(why)")
-        await show(.off, "已关闭（\(why)），下次打中文会自动重开", "")
+        await show(.off, "已关闭（\(why)）", MGXCT.sessionOpened() ? "要再打中文，把 Muse Gadget 从后台划掉重新打开" : "下次打中文会自动开启")
     }
 
     private func watchIdle() {
@@ -165,11 +181,19 @@ actor XCTSession {
             if let e = await ready(.write, force: attempt > 0) { return .failed(e) }
             let r = await Commands.offText { MGXCT.typeText(text) }
             lastUse = Date()
-            guard let r else { return .typed(verified: await verify(text)) }
+            guard let r else {
+                if !typedOnce {
+                    typedOnce = true
+                    await show(.ready, "已开启并实际打过字：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
+                }
+                return .typed(verified: await verify(text))
+            }
             if r.hasPrefix("unknown:") { return .unknown(r) }
             note("打字失败：\(r)")
-            authorized = false
+            // Keep the daemon session (it opens once per process); turn automation
+            // mode on again on the retry.
             automation = false
+            typedOnce = false
             if attempt == 0 { note("重开会话后再试一次") } else { return .failed(r) }
         }
         return .failed("typing failed")
@@ -198,7 +222,8 @@ actor XCTSession {
 
     func report() async -> [String: Any] {
         let s = await MainActor.run { (AutomationStatus.shared.phase.rawValue, AutomationStatus.shared.detail, AutomationStatus.shared.hint) }
-        var r: [String: Any] = ["state": s.0, "automation": automation, "idle_close_s": Self.idleClose]
+        var r: [String: Any] = ["state": s.0, "automation": automation, "typing_confirmed": typedOnce,
+                                "session_opened": MGXCT.sessionOpened(), "idle_close_s": Self.idleClose]
         if !s.1.isEmpty { r["detail"] = s.1 }
         if !s.2.isEmpty { r["hint"] = s.2 }
         if let f = failure { r["last_error"] = f.error }
@@ -234,6 +259,9 @@ actor XCTSession {
     /// What went wrong and what to do, for someone who has never heard of XCTest.
     static func explain(_ e: String) -> (String, String) {
         let l = e.lowercased()
+        if l.hasPrefix("session_dead") || l.contains("more than once") {
+            return ("自动化会话断了", "把 Muse Gadget 从后台划掉重新打开（XCTest 每次启动只能开一次会话）")
+        }
         if l.hasPrefix("tunnel") || l.contains("lockdown") || l.contains("authorize timed out") {
             return ("开发者服务没连上", "首页第 2 步点「连接」；先确认回环 VPN 和 Wi-Fi 都开着")
         }
