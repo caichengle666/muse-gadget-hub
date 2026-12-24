@@ -195,7 +195,8 @@ enum Commands {
                                     "vpn": (r["ok"] as? Bool) == true ? "on" : LoopbackVPN.describe(LoopbackVPN.state()),
                                     "vpn_interface": LoopbackVPN.describe(LoopbackVPN.state()),
                                     "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
-                                    "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background"]
+                                    "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background",
+                                    "memory_mb": EventLog.memory().used, "memory_left_mb": EventLog.memory().left]
             if let e = r["error"] as? String { p["error"] = e }
             if !lastError.isEmpty { p["last_error"] = lastError }
             p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")

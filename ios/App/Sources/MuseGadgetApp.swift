@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 @main
 struct MuseGadgetApp: App {
+    init() { EventLog.startHeartbeat() }
     var body: some Scene {
         WindowGroup { ThemedRoot() }
     }
@@ -66,9 +67,11 @@ final class Lab: ObservableObject {
             Task { @MainActor in self?.watchVPN(false) }
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            EventLog.appState = "后台"
             EventLog.add("App 进入后台")
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            EventLog.appState = "前台"
             EventLog.add("App 回到前台")
         }
         watchVPN(true)

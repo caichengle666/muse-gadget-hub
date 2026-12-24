@@ -425,17 +425,50 @@ extension Commands {
 
     /// The app in front: a running app whose XCUIApplication state is 4 (foreground).
     static func frontmostBundle() async -> String {
-        // One ask (as WebDriverAgent and iCTRL do): XCTest's accessibility client
-        // names the active app's pid, testmanagerd its bundle id.
-        if MGXCT.sessionOpened() {
-            let r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
-            if let b = r["bundle_id"] as? String, !b.isEmpty {
-                lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
-                lastFrontHow = ["how": r["how"] ?? "", "active": r["active"] ?? []]
-                return b
-            }
-            xctNote("front app: XCTest gave no answer, falling back to the process list")
+        // One ask (as WebDriverAgent): XCTest's accessibility client names the
+        // active apps' pids; testmanagerd, or the process list, their bundle ids.
+        let r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
+        if let b = r["bundle_id"] as? String, !b.isEmpty {
+            lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
+            lastFrontHow = ["how": r["how"] ?? "", "active": r["active"] ?? []]
+            return b
         }
+        let pids = (r["pids"] as? [NSNumber] ?? []).map { $0.intValue }
+        let (running, byPid) = await runningApps()
+        if !pids.isEmpty {
+            // SpringBoard is always active: the first other app is in front.
+            let named = pids.map { ($0, byPid[$0] ?? "pid \($0)") }
+            if let hit = named.first(where: { byPid[$0.0] != nil && $0.1 != "com.apple.springboard" }) {
+                lastFrontPid = hit.0
+                lastFrontHow = ["how": "not_springboard", "active": named.map { $0.1 }]
+                return hit.1
+            }
+            if named.contains(where: { $0.1 == "com.apple.springboard" }) {
+                lastFrontPid = 0
+                lastFrontHow = ["how": "only", "active": named.map { $0.1 }]
+                return "com.apple.springboard"
+            }
+            xctNote("front app: active pids \(pids) not in the process list")
+        } else {
+            xctNote("front app: XCTest named no active app, asking each running app")
+        }
+        // Asked off the main thread with a deadline: XCTest delivers its answers
+        // through the main run loop, so a synchronous ask from here could wait
+        // forever (and take the whole link down with it).
+        let candidates = running
+        let s = await off {
+            if let f = MGXCT.front(of: candidates, timeout: 3) { return ["front": f] }
+            return [:]
+        }
+        if let b = s["front"] as? String { lastFrontHow = ["how": "state"]; return b }
+        lastFrontHow = ["how": "none_in_front"]
+        xctNote("front app not found: \(running.count) running apps matched, none in front")
+        return "com.apple.springboard"
+    }
+
+    /// Running apps (this one left out) and pid -> bundle id, from the process
+    /// list matched against the installed apps' paths.
+    static func runningApps() async -> ([String], [Int: String]) {
         // Process paths and app paths come in different forms ("file://",
         // "/private/var/..." vs "/var/...", a trailing "/"): compare them normalized,
         // and fall back to the .app folder name when the full path still differs.
@@ -451,32 +484,29 @@ extension Commands {
             return (String(p[..<r.upperBound]) as NSString).lastPathComponent
         }
         let pr = await off { Bridge.processes() }
-        let paths = (pr["processes"] as? [[String: Any]] ?? []).compactMap { ($0["path"] as? String).map(norm) }
-        let dirs = Set(paths.compactMap(appDir))
+        let procs: [(Int, String)] = (pr["processes"] as? [[String: Any]] ?? []).compactMap { p in
+            guard let path = p["path"] as? String else { return nil }
+            return ((p["pid"] as? NSNumber)?.intValue ?? 0, norm(path))
+        }
         let ar = await off { Bridge.apps(all: true) }
         let apps = ar["apps"] as? [[String: Any]] ?? []
         let mine = Bundle.main.bundleIdentifier ?? ""
         var running: [String] = []
+        var byPid: [Int: String] = [:]
         for a in apps {
             guard let b = a["bundle_id"] as? String, b != mine else { continue }
             let base = norm(a["path"] as? String ?? "")
             guard !base.isEmpty else { continue }
-            if paths.contains(where: { $0.hasPrefix(base + "/") || $0 == base }) || appDir(base).map({ dirs.contains($0) }) == true {
-                running.append(b)
-            }
+            let dir = appDir(base)
+            let hits = procs.filter { $0.1.hasPrefix(base + "/") || $0.1 == base || (dir != nil && appDir($0.1) == dir) }
+            if !hits.isEmpty { running.append(b) }
+            for h in hits where h.0 > 0 { byPid[h.0] = b }
         }
-        // Asked off the main thread with a deadline: XCTest delivers its answers
-        // through the main run loop, so a synchronous ask from here could wait
-        // forever (and take the whole link down with it).
-        let candidates = running
-        let r = await off {
-            if let f = MGXCT.front(of: candidates, timeout: 3) { return ["front": f] }
-            return [:]
+        // SpringBoard is not an installed app: name it by its executable.
+        for (pid, path) in procs where path.hasSuffix("/SpringBoard") || path.hasSuffix("/SpringBoard.app") {
+            byPid[pid] = "com.apple.springboard"
         }
-        if let b = r["front"] as? String { lastFrontHow = ["how": "state"]; return b }
-        lastFrontHow = ["how": "none_in_front"]
-        xctNote("front app not found: \(running.count) running apps matched, none in front")
-        return "com.apple.springboard"
+        return (running, byPid)
     }
 
     /// The pid frontmostBundle found the app in front by (0 = by the old way).

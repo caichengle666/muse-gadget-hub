@@ -28,7 +28,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setSnapshotDepth:(int)depth;
 + (int)snapshotDepth;
 /// The app in front as XCTest's accessibility client sees it, in one ask:
-/// {"pid": n, "bundle_id": "..."} (this app left out), nil when no answer in time.
+/// {"pid": n, "bundle_id": "...", "how": ..., "active": [...], "pids": [...]} (this
+/// app left out); only {"pids": [...]} (most recent first) when the daemon
+/// session is not open to name them; nil when no answer in time.
 + (nullable NSDictionary *)frontApp:(NSTimeInterval)timeout;
 /// Open a link with its default app through testmanagerd (works while this app
 /// is in the background, iOS 16.4+). nil = opened.

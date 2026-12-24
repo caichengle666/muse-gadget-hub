@@ -240,7 +240,13 @@ static pid_t pidOnScreen(id proxy) {
                 if (p > 0 && p != me && ![pids containsObject:@(p)]) [pids addObject:@(p)];
             }
             if (pids.count == 0) { dispatch_semaphore_signal(sem); return; }
-            id proxy = call0([MGXCT daemonSession], @"daemonProxy");
+            // Without the daemon session (reading only) the caller names the pids.
+            id proxy = [MGXCT sessionOpened] ? call0([MGXCT daemonSession], @"daemonProxy") : nil;
+            if (!proxy) {
+                @synchronized ([MGXCT class]) { found = @{@"pids": pids.copy}; }
+                dispatch_semaphore_signal(sem);
+                return;
+            }
             NSMutableDictionary<NSNumber *, NSString *> *bundles = [NSMutableDictionary dictionary];
             for (NSNumber *p in pids) {
                 NSString *b = bundleForPid(proxy, p.intValue, 1.0);
@@ -261,8 +267,9 @@ static pid_t pidOnScreen(id proxy) {
             NSMutableArray *all = [NSMutableArray array];
             for (NSNumber *p in pids) [all addObject:bundles[p] ?: [NSString stringWithFormat:@"pid %@", p]];
             NSString *bundle = bundles[@(pick)];
-            if (bundle.length > 0) {
-                @synchronized ([MGXCT class]) { found = @{@"pid": @(pick), @"bundle_id": bundle, @"how": how, @"active": all}; }
+            @synchronized ([MGXCT class]) {
+                found = bundle.length > 0 ? @{@"pid": @(pick), @"bundle_id": bundle, @"how": how, @"active": all, @"pids": pids.copy}
+                                          : @{@"pids": pids.copy};
             }
         } @catch (NSException *e) {}
         dispatch_semaphore_signal(sem);
