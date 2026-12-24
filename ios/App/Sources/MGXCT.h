@@ -42,31 +42,25 @@ NS_ASSUME_NONNULL_BEGIN
 /// SpringBoard's lock state: 1 locked, 0 unlocked, -1 unknown. Works with no
 /// passcode set (WebDriverAgent reads the same notification).
 + (int)lockState;
-/// The accessibility tree of an app: {type, label, identifier, value, title,
-/// placeholder, frame {x,y,width,height}, enabled, selected, focused, children}.
-+ (nullable NSDictionary *)treeOf:(NSString *)bundleId error:(NSString *_Nullable *_Nullable)error;
-/// The same with a deadline, run on its own thread. An app that has not
-/// answered an earlier read is not asked again until it does
-/// ("app_unresponsive: ..."). At most 3000 nodes.
-+ (nullable NSDictionary *)treeOf:(NSString *)bundleId timeout:(NSTimeInterval)timeout error:(NSString *_Nullable *_Nullable)error;
-/// The first of `bundleIds` whose XCUIApplicationState is 4 (in front), asked on
-/// a thread of its own with an overall deadline, so a slow answer never blocks
-/// the caller (never call XCTest on the main thread: its replies need it).
-/// nil = none in front or no answer in time.
-+ (nullable NSString *)frontOf:(NSArray<NSString *> *)bundleIds timeout:(NSTimeInterval)timeout;
+/// The accessibility tree of an active app (pid from frontApp; 0 = SpringBoard),
+/// read from XCTest's accessibility client without an XCUIApplication:
+/// {type, label, identifier, value, title, placeholder, frame {x,y,width,height},
+/// enabled, selected, focused, children}. Run on its own thread with a deadline;
+/// an app that has not answered an earlier read is not asked again until it
+/// does ("app_unresponsive: ..."). At most 3000 nodes.
++ (nullable NSDictionary *)treeOfPid:(int)pid timeout:(NSTimeInterval)timeout error:(NSString *_Nullable *_Nullable)error;
 /// How the last event went out: "direct" (the record synthesized itself in
 /// this process) or "daemon" (through testmanagerd).
 + (NSString *)lastPath;
 /// The last XCTest failure raised on the main thread that was logged instead of
-/// ending the app ("" = none).
+/// ending the app ("" = none); each one is also posted as notification
+/// "MGXCTFailure" (object: the text) for the event log.
 + (NSString *)lastSwallowedFailure;
 /// How many of XCTest's idle waits were switched off when it loaded.
 + (int)idleWaitsSkipped;
 /// Whether XCTest's shared daemon session was opened in this process (it can
 /// be opened only once per process).
 + (BOOL)sessionOpened;
-/// XCUIApplicationState of an app (4 = running in front), -1 on error.
-+ (NSInteger)stateOf:(NSString *)bundleId error:(NSString *_Nullable *_Nullable)error;
 @end
 
 NS_ASSUME_NONNULL_END

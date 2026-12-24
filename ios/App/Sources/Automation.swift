@@ -254,11 +254,13 @@ actor XCTSession {
         MainWatch.begin()
         defer { MainWatch.end() }
         let bundle = await Commands.frontmostBundle()
+        let frontPid = await Commands.lastFrontPid
+        let pid = Int32(frontPid)
         let longest = await Commands.treeWait(bundle)
         let wait = min(longest, 8)
         let read = await Commands.off {
             var err: NSString?
-            if let root = MGXCT.tree(of: bundle, timeout: wait, error: &err) { return ["root": root] }
+            if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
             return ["error": (err as String?) ?? "?"]
         }
         guard let root = read["root"] as? [String: Any] else {

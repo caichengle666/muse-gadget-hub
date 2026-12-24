@@ -66,6 +66,11 @@ final class Lab: ObservableObject {
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.watchVPN(false) }
         }
+        // XCTest reported a failure on the main thread (it would have ended the
+        // app): write it down so it is seen and fixed, not just survived.
+        NotificationCenter.default.addObserver(forName: Notification.Name("MGXCTFailure"), object: nil, queue: .main) { n in
+            EventLog.add("XCTest 在主线程报了失败（已拦下，没有闪退，请把这行发给开发）：\(String(describing: n.object ?? "").prefix(300))")
+        }
         NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             EventLog.appState = "后台"
             EventLog.add("App 进入后台")

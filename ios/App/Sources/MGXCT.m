@@ -141,6 +141,10 @@ static void mgRaise(id cls, SEL sel, NSString *name, NSString *format, ...) {
     if ([NSThread isMainThread] && fromXCUIAutomation(__builtin_return_address(0))) {
         @synchronized ([MGXCT class]) { lastSwallowed = [NSString stringWithFormat:@"%@: %@", name, reason]; }
         NSLog(@"MGXCT: XCTest failure on the main thread not raised: %@: %@", name, reason);
+        NSString *line = [NSString stringWithFormat:@"%@: %@", name, reason];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"MGXCTFailure" object:line];
+        });
         return;
     }
     @throw [NSException exceptionWithName:name reason:reason userInfo:nil];
@@ -465,55 +469,6 @@ static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(
     }
 }
 
-/// One XCUIApplication per bundle id: creating one makes XCTest wait for the
-/// app's process, and a wait that times out reports a test failure.
-+ (id)app:(NSString *)bundleId {
-    static NSMutableDictionary *made;
-    @synchronized ([MGXCT class]) {
-        if (!made) made = [NSMutableDictionary dictionary];
-        if (made[bundleId]) return made[bundleId];
-    }
-    Class c = NSClassFromString(@"XCUIApplication");
-    if (!c) return nil;
-    id app = ((id (*)(id, SEL, id))objc_msgSend)([c alloc], NSSelectorFromString(@"initWithBundleIdentifier:"), bundleId);
-    if (app) { @synchronized ([MGXCT class]) { made[bundleId] = app; } }
-    return app;
-}
-
-+ (NSDictionary *)treeOf:(NSString *)bundleId error:(NSString **)error {
-    @try {
-        id app = [self app:bundleId];
-        if (!app) { if (error) *error = @"XCUIApplication not loaded"; return nil; }
-        NSError *err = nil;
-        SEL snapSel = NSSelectorFromString(@"snapshotWithError:");
-        if (![app respondsToSelector:snapSel]) { if (error) *error = @"snapshotWithError: missing"; return nil; }
-        id snap = ((id (*)(id, SEL, NSError **))objc_msgSend)(app, snapSel, &err);
-        if (!snap) { if (error) *error = err.localizedDescription ?: @"no snapshot"; return nil; }
-        id dict = call0(snap, @"dictionaryRepresentation");
-        if (![dict isKindOfClass:[NSDictionary class]]) { if (error) *error = @"snapshot has no dictionaryRepresentation"; return nil; }
-        NSInteger left = 3000;
-        NSDictionary *rf = frameOf(((NSDictionary *)dict)[@"frame"]);
-        CGRect screen = CGRectMake([rf[@"x"] doubleValue], [rf[@"y"] doubleValue], [rf[@"width"] doubleValue], [rf[@"height"] doubleValue]);
-        return convert(dict, 0, &left, screen);
-    } @catch (NSException *e) {
-        if (error) *error = describeException(e);
-        return nil;
-    }
-}
-
-+ (NSInteger)stateOf:(NSString *)bundleId error:(NSString **)error {
-    @try {
-        id app = [self app:bundleId];
-        if (!app) { if (error) *error = @"XCUIApplication not loaded"; return -1; }
-        SEL s = NSSelectorFromString(@"state");
-        if (![app respondsToSelector:s]) { if (error) *error = @"state missing"; return -1; }
-        return ((NSInteger (*)(id, SEL))objc_msgSend)(app, s);
-    } @catch (NSException *e) {
-        if (error) *error = describeException(e);
-        return -1;
-    }
-}
-
 + (void)useSession:(NSString *)sessionId {
     // Read by XCTest when it starts its daemon session (as testmanagerd would
     // have set them for a runner it launched).
@@ -567,24 +522,6 @@ static BOOL sharedOpened = NO;
     } @catch (NSException *e) {
         return describeException(e);
     }
-}
-
-+ (NSString *)frontOf:(NSArray<NSString *> *)bundleIds timeout:(NSTimeInterval)timeout {
-    if (bundleIds.count == 0) return nil;
-    __block NSString *found = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSThread *t = [[NSThread alloc] initWithBlock:^{
-        guardAssertions();
-        for (NSString *b in bundleIds) {
-            NSString *err = nil;
-            if ([MGXCT stateOf:b error:&err] == 4) { @synchronized ([MGXCT class]) { found = b; } break; }
-        }
-        dispatch_semaphore_signal(sem);
-    }];
-    t.name = @"MGXCT.front";
-    [t start];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
-    @synchronized ([MGXCT class]) { return found; }
 }
 
 /// Send a synthesized event record through XCTest; nil = delivered.
@@ -642,34 +579,98 @@ static NSString *lastPath = @"";
     }
 }
 
-static NSMutableSet<NSString *> *busyApps;
+// MARK: the tree, read straight from the accessibility client (WebDriverAgent's
+// FBXCAXClientProxy snapshotForElement:attributes:inDepth:). No XCUIApplication:
+// creating one makes XCTest wait for the app and report a timeout as a test
+// failure, which with no test running ends the app (crash 2026-12-25 05:59).
 
-+ (NSDictionary *)treeOf:(NSString *)bundleId timeout:(NSTimeInterval)timeout error:(NSString **)error {
+static NSArray *snapshotAttributes(void) {
+    static NSArray *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class c = NSClassFromString(@"XCElementSnapshot");
+        SEL s = NSSelectorFromString(@"sanitizedElementSnapshotHierarchyAttributesForAttributes:isMacOS:");
+        if ([c respondsToSelector:s]) names = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(c, s, nil, NO);
+    });
+    return names;
+}
+
+/// The accessibility element of an active app: by pid, or SpringBoard (the
+/// system application) for pid 0.
+static id elementFor(int pid, NSString **error) {
+    id ax = axClient();
+    if (!ax) { *error = @"XCTest accessibility client not loaded"; return nil; }
+    if (pid <= 0) {
+        id sys = call0(ax, @"systemApplication");
+        if (!sys) *error = @"no system application element";
+        return sys;
+    }
+    NSArray *apps = call0(ax, @"activeApplications");
+    for (id el in [apps isKindOfClass:[NSArray class]] ? apps : @[]) {
+        if (pidOf(el) == pid) return el;
+    }
+    *error = [NSString stringWithFormat:@"not_active: pid %d is no longer an active app", pid];
+    return nil;
+}
+
++ (NSDictionary *)treeOfPid:(int)pid error:(NSString **)error {
+    NSString *e = nil;
+    @try {
+        id el = elementFor(pid, &e);
+        if (!el) { if (error) *error = e; return nil; }
+        id ax = axClient();
+        SEL rs = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:error:");
+        if (![ax respondsToSelector:rs]) { if (error) *error = @"requestSnapshotForElement: missing"; return nil; }
+        id params = call0(ax, @"defaultParameters");
+        NSError *err = nil;
+        id result = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(ax, rs, el, snapshotAttributes(), params, &err);
+        if (!result) { if (error) *error = err.localizedDescription ?: @"no snapshot"; return nil; }
+        id snap = nil;
+        @try { snap = [result valueForKey:@"_rootElementSnapshot"]; } @catch (NSException *x) {}
+        if (!snap) snap = result;
+        id dict = call0(snap, @"dictionaryRepresentation");
+        if (![dict isKindOfClass:[NSDictionary class]]) { if (error) *error = @"snapshot has no dictionaryRepresentation"; return nil; }
+        NSInteger left = 3000;
+        NSDictionary *rf = frameOf(((NSDictionary *)dict)[@"frame"]);
+        CGRect screen = CGRectMake([rf[@"x"] doubleValue], [rf[@"y"] doubleValue], [rf[@"width"] doubleValue], [rf[@"height"] doubleValue]);
+        return convert(dict, 0, &left, screen);
+    } @catch (NSException *x) {
+        if (error) *error = describeException(x);
+        return nil;
+    }
+}
+
+static NSMutableSet<NSNumber *> *busyApps;
+
++ (NSDictionary *)treeOfPid:(int)pid timeout:(NSTimeInterval)timeout error:(NSString **)error {
+    NSNumber *key = @(pid);
     @synchronized ([MGXCT class]) {
         if (!busyApps) busyApps = [NSMutableSet set];
-        if ([busyApps containsObject:bundleId]) {
-            if (error) *error = [NSString stringWithFormat:@"app_unresponsive: %@ has not answered an earlier read yet; a screenshot and taps still work", bundleId];
+        if ([busyApps containsObject:key]) {
+            if (error) *error = [NSString stringWithFormat:@"app_unresponsive: pid %d has not answered an earlier read yet; a screenshot and taps still work", pid];
             return nil;
         }
-        [busyApps addObject:bundleId];
+        [busyApps addObject:key];
     }
     // The read runs on its own thread: an app whose main thread is stuck never
     // answers, and that must not hold up every later call.
     NSMutableDictionary *box = [NSMutableDictionary dictionary];
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSThread *t = [[NSThread alloc] initWithBlock:^{
         guardAssertions();
         NSString *e = nil;
-        NSDictionary *t = [MGXCT treeOf:bundleId error:&e];
+        NSDictionary *tree = [MGXCT treeOfPid:pid error:&e];
         @synchronized (box) {
-            if (t) box[@"tree"] = t;
+            if (tree) box[@"tree"] = tree;
             if (e) box[@"error"] = e;
         }
-        @synchronized ([MGXCT class]) { [busyApps removeObject:bundleId]; }
+        @synchronized ([MGXCT class]) { [busyApps removeObject:key]; }
         dispatch_semaphore_signal(sem);
-    });
+    }];
+    t.name = @"MGXCT.tree";
+    [t start];
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
-        if (error) *error = [NSString stringWithFormat:@"app_unresponsive: %@ did not answer within %.0f s; a screenshot and taps still work", bundleId, timeout];
+        if (error) *error = [NSString stringWithFormat:@"app_unresponsive: pid %d did not answer within %.0f s; a screenshot and taps still work", pid, timeout];
         return nil;
     }
     @synchronized (box) {

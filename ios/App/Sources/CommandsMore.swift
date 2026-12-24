@@ -423,7 +423,7 @@ extension Commands {
         return r["error"] as? String
     }
 
-    /// The app in front: a running app whose XCUIApplication state is 4 (foreground).
+    /// The app in front (its pid in lastFrontPid, 0 = SpringBoard).
     static func frontmostBundle() async -> String {
         // One ask (as WebDriverAgent): XCTest's accessibility client names the
         // active apps' pids; testmanagerd, or the process list, their bundle ids.
@@ -434,7 +434,7 @@ extension Commands {
             return b
         }
         let pids = (r["pids"] as? [NSNumber] ?? []).map { $0.intValue }
-        let (running, byPid) = await runningApps()
+        let byPid = await runningApps()
         if !pids.isEmpty {
             // SpringBoard is always active: the first other app is in front.
             let named = pids.map { ($0, byPid[$0] ?? "pid \($0)") }
@@ -450,25 +450,18 @@ extension Commands {
             }
             xctNote("front app: active pids \(pids) not in the process list")
         } else {
-            xctNote("front app: XCTest named no active app, asking each running app")
+            xctNote("front app: XCTest named no active app")
         }
-        // Asked off the main thread with a deadline: XCTest delivers its answers
-        // through the main run loop, so a synchronous ask from here could wait
-        // forever (and take the whole link down with it).
-        let candidates = running
-        let s = await off {
-            if let f = MGXCT.front(of: candidates, timeout: 3) { return ["front": f] }
-            return [:]
-        }
-        if let b = s["front"] as? String { lastFrontHow = ["how": "state"]; return b }
-        lastFrontHow = ["how": "none_in_front"]
-        xctNote("front app not found: \(running.count) running apps matched, none in front")
+        // No answer: the home screen. (Asking each running app's XCUIApplication
+        // its state made XCTest wait per app and, on a timeout, end this app.)
+        lastFrontPid = 0
+        lastFrontHow = ["how": "no_active_app"]
         return "com.apple.springboard"
     }
 
-    /// Running apps (this one left out) and pid -> bundle id, from the process
+    /// pid -> bundle id of the running apps (this one left out), from the process
     /// list matched against the installed apps' paths.
-    static func runningApps() async -> ([String], [Int: String]) {
+    static func runningApps() async -> [Int: String] {
         // Process paths and app paths come in different forms ("file://",
         // "/private/var/..." vs "/var/...", a trailing "/"): compare them normalized,
         // and fall back to the .app folder name when the full path still differs.
@@ -491,7 +484,6 @@ extension Commands {
         let ar = await off { Bridge.apps(all: true) }
         let apps = ar["apps"] as? [[String: Any]] ?? []
         let mine = Bundle.main.bundleIdentifier ?? ""
-        var running: [String] = []
         var byPid: [Int: String] = [:]
         for a in apps {
             guard let b = a["bundle_id"] as? String, b != mine else { continue }
@@ -499,14 +491,13 @@ extension Commands {
             guard !base.isEmpty else { continue }
             let dir = appDir(base)
             let hits = procs.filter { $0.1.hasPrefix(base + "/") || $0.1 == base || (dir != nil && appDir($0.1) == dir) }
-            if !hits.isEmpty { running.append(b) }
             for h in hits where h.0 > 0 { byPid[h.0] = b }
         }
         // SpringBoard is not an installed app: name it by its executable.
         for (pid, path) in procs where path.hasSuffix("/SpringBoard") || path.hasSuffix("/SpringBoard.app") {
             byPid[pid] = "com.apple.springboard"
         }
-        return (running, byPid)
+        return byPid
     }
 
     /// The pid frontmostBundle found the app in front by (0 = by the old way).
@@ -526,11 +517,12 @@ extension Commands {
     static func readTreeInProcess() async -> (nodes: [Node], error: String?) {
         if let e = await ensureInProcess() { return ([], e) }
         let bundle = await frontmostBundle()
+        let pid = Int32(lastFrontPid)
         let wait = treeWait(bundle)
         // Off the main thread: the read waits up to `wait` s.
         let read = await off {
             var err: NSString?
-            if let root = MGXCT.tree(of: bundle, timeout: wait, error: &err) { return ["root": root] }
+            if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
             return ["error": (err as String?) ?? "?"]
         }
         guard let root = read["root"] as? [String: Any] else {
@@ -696,11 +688,12 @@ extension Commands {
         let front = await frontmostBundle()
         var alert: [String: Any]?
         var owner = ""
-        for bundle in [front, "com.apple.springboard"] where alert == nil {
+        let frontPid = Int32(lastFrontPid)
+        for (bundle, pid) in [(front, frontPid), ("com.apple.springboard", Int32(0))] where alert == nil {
             let wait = min(treeWait(bundle), 8)
             let read = await off {
                 var err: NSString?
-                if let root = MGXCT.tree(of: bundle, timeout: wait, error: &err) { return ["root": root] }
+                if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
                 return [:]
             }
             if let root = read["root"] as? [String: Any], let a = findAlert(root) {
