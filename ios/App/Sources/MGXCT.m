@@ -125,7 +125,87 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
         if (errors.count == 0) [errors addObject:@"no XCTest under /System/Developer (Developer Disk Image mounted?)"];
         return [NSString stringWithFormat:@"XCUIApplication not available: %@", [errors componentsJoinedByString:@"; "]];
     }
+    [self skipIdleWaits];
     return nil;
+}
+
+// Replace a method's implementation; YES when the class had it.
+static BOOL replaceMethod(Class c, NSString *sel, id block) {
+    if (!c) return NO;
+    Method m = class_getInstanceMethod(c, NSSelectorFromString(sel));
+    if (!m) return NO;
+    method_setImplementation(m, imp_implementationWithBlock(block));
+    return YES;
+}
+
+static int idleWaitsSkipped = 0;
+
+/// This process is both the test runner and a busy app (SwiftUI, the Muse link,
+/// keep-alive). XCTest waits for "the runner's main run loop is idle" and for
+/// the front app to settle before and after each event, up to about a minute
+/// each time, and some of that waiting sits on our main thread: the call then
+/// hangs and the link drops. Answer every idle question with "idle now", as
+/// WebDriverAgent-style runners do for their quiescence waits.
++ (void)skipIdleWaits {
+    int n = 0;
+    void (^runNow)(id, id) = ^(id me, id block) { if (block) ((void (^)(void))block)(); };
+    for (NSString *cls in @[@"XCTRunnerAutomationSession", @"XCTAutomationSession"]) {
+        Class c = NSClassFromString(cls);
+        n += replaceMethod(c, @"notifyWhenMainRunLoopIsIdle:", runNow);
+        n += replaceMethod(c, @"notifyWhenAnimationsAreIdle:", runNow);
+    }
+    Class auto2 = NSClassFromString(@"XCTAutomationSession");
+    n += replaceMethod(auto2, @"_XCT_notifyWhenMainRunLoopIsIdle", ^(id me) {});
+    n += replaceMethod(auto2, @"_XCT_notifyWhenAnimationsAreIdle", ^(id me) {});
+    Class ax = NSClassFromString(@"XCAXClient_iOS");
+    n += replaceMethod(ax, @"waitForQuiescenceOnAllForegroundApplicationsAsPreEvent:", ^(id me, BOOL pre) {});
+    n += replaceMethod(ax, @"notifyWhenEventLoopIsIdleForApplication:reply:", ^(id me, id app, id reply) {
+        if (reply) ((void (^)(void))reply)();
+    });
+    Class proc = NSClassFromString(@"XCUIApplicationProcess");
+    BOOL (^yes)(id) = ^BOOL(id me) { return YES; };
+    for (NSString *sel in @[@"shouldSkipPreEventQuiescence", @"shouldSkipPostEventQuiescence", @"isQuiescent", @"eventLoopHasIdled"]) {
+        n += replaceMethod(proc, sel, yes);
+    }
+    Class app = NSClassFromString(@"XCUIApplication");
+    n += replaceMethod(app, @"_waitForQuiescence", ^(id me) {});
+    n += replaceMethod(app, @"_waitForQuiescenceIncludingAnimationsIdle:", ^(id me, BOOL a) {});
+    n += replaceMethod(app, @"_waitForQuiescenceIncludingAnimationsIdle:isPreEvent:", ^(id me, BOOL a, BOOL b) {});
+    idleWaitsSkipped = n;
+}
+
++ (int)idleWaitsSkipped { return idleWaitsSkipped; }
+
+/// Events are confirmed right away instead of after XCTest's settle interval.
++ (void)noEventConfirmationDelay {
+    @try {
+        id session = [self daemonSession];
+        for (NSString *sel in @[@"setImplicitEventConfirmationIntervalForCurrentContextWithoutSideEffects:",
+                                @"setImplicitEventConfirmationIntervalForCurrentContext:"]) {
+            SEL s = NSSelectorFromString(sel);
+            if ([session respondsToSelector:s]) ((void (*)(id, SEL, double))objc_msgSend)(session, s, 0.0);
+        }
+    } @catch (NSException *e) {}
+}
+
+/// Run `work` on a thread of its own; give up waiting after `timeout` s
+/// ("unknown: ..."). The thread keeps the XCTest assertion guard.
+static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(^work)(void)) {
+    __block NSString *result = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSThread *t = [[NSThread alloc] initWithBlock:^{
+        guardAssertions();
+        NSString *r = nil;
+        @try { r = work(); } @catch (NSException *e) { r = describeException(e); }
+        @synchronized ([MGXCT class]) { result = r; }
+        dispatch_semaphore_signal(sem);
+    }];
+    t.name = name;
+    [t start];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        return [NSString stringWithFormat:@"unknown: no answer within %.0f s", timeout];
+    }
+    @synchronized ([MGXCT class]) { return result; }
 }
 
 + (NSString *)prepare {
@@ -236,6 +316,7 @@ static BOOL sharedOpened = NO;
         NSError *err = nil;
         BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
         if (!ok) return [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
+        [self noEventConfirmationDelay];
         return nil;
     } @catch (NSException *e) {
         return describeException(e);
@@ -261,7 +342,25 @@ static BOOL sharedOpened = NO;
 }
 
 /// Send a synthesized event record through XCTest; nil = delivered.
+static NSString *lastPath = @"";
+
++ (NSString *)lastPath { return lastPath; }
+
 + (NSString *)synthesize:(id)record timeout:(NSTimeInterval)timeout {
+    // 1. The record synthesizes itself in this process: no daemon round trip and
+    //    no idle waits. Run on its own thread so a stuck call cannot hold us.
+    SEL direct = NSSelectorFromString(@"synthesizeWithError:");
+    if ([record respondsToSelector:direct]) {
+        NSString *r = onOwnThread(timeout, @"MGXCT.synthesize", ^NSString *{
+            NSError *err = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(record, direct, &err);
+            return ok && !err ? nil : [@"direct: " stringByAppendingString:err.localizedDescription ?: @"refused"];
+        });
+        if (!r) { lastPath = @"direct"; return nil; }
+        if ([r hasPrefix:@"unknown:"]) { lastPath = @"direct"; return r; }   // may have typed: never resend
+        // Refused before anything was sent: try XCTest's daemon below.
+    }
+    lastPath = @"daemon";
     id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
     id synth = device ? call0(device, @"eventSynthesizer") : nil;
     SEL sel = NSSelectorFromString(@"synthesizeEvent:completion:");

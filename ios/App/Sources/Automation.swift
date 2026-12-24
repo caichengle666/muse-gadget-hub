@@ -117,7 +117,8 @@ actor XCTSession {
         if !loaded {
             if let e = MGXCT.loadFrameworks() { return await fail(level, "load: \(e)") }
             loaded = true
-            note("XCTest 已加载")
+            MainWatch.start()
+            note("XCTest 已加载（关掉 \(MGXCT.idleWaitsSkipped()) 处空闲等待）")
         }
         if !configured {
             if let e = MGXCT.prepare() { return await fail(level, "prepare: \(e)") }
@@ -179,8 +180,11 @@ actor XCTSession {
     func type(_ text: String) async -> Typed {
         for attempt in 0..<2 {
             if let e = await ready(.write, force: attempt > 0) { return .failed(e) }
+            let started = Date()
+            note("开始打字 \(text.count) 字")
             let r = await Commands.offText { MGXCT.typeText(text) }
             lastUse = Date()
+            note("打字返回（\(MGXCT.lastPath())，\(String(format: "%.1f", Date().timeIntervalSince(started))) 秒）：\(r ?? "ok")")
             guard let r else {
                 if !typedOnce {
                     typedOnce = true
@@ -223,7 +227,9 @@ actor XCTSession {
     func report() async -> [String: Any] {
         let s = await MainActor.run { (AutomationStatus.shared.phase.rawValue, AutomationStatus.shared.detail, AutomationStatus.shared.hint) }
         var r: [String: Any] = ["state": s.0, "automation": automation, "typing_confirmed": typedOnce,
-                                "session_opened": MGXCT.sessionOpened(), "idle_close_s": Self.idleClose]
+                                "session_opened": MGXCT.sessionOpened(), "idle_close_s": Self.idleClose,
+                                "event_path": MGXCT.lastPath(), "idle_waits_skipped": Int(MGXCT.idleWaitsSkipped()),
+                                "main_thread_stalls": MainWatch.report()]
         if !s.1.isEmpty { r["detail"] = s.1 }
         if !s.2.isEmpty { r["hint"] = s.2 }
         if let f = failure { r["last_error"] = f.error }
@@ -277,5 +283,44 @@ actor XCTSession {
                                                     : "\(setting)；没有这个开关就把 Muse Gadget 从后台划掉重新打开，再点「开启」")
         }
         return ("开启失败", "把 Muse Gadget 从后台划掉重新打开，再点「开启」；还不行把「记录」页截图发给开发者")
+    }
+}
+
+
+/// Notices when the main thread stops answering (it runs the Muse link and the
+/// screen), and writes it to 记录 with how long, so a stall can be traced to the
+/// step that caused it.
+final class MainWatch: @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var started = false
+    private static var stalls: [String] = []
+
+    static func start() {
+        lock.lock(); defer { lock.unlock() }
+        guard !started else { return }
+        started = true
+        let t = Thread {
+            while true {
+                let answered = DispatchSemaphore(value: 0)
+                let sent = Date()
+                DispatchQueue.main.async { answered.signal() }
+                if answered.wait(timeout: .now() + 3) == .timedOut {
+                    _ = EventLog.add("主线程卡住了（3 秒没响应），在等它…")
+                    answered.wait()
+                    let s = Date().timeIntervalSince(sent)
+                    let line = "主线程卡了 \(String(format: "%.0f", s)) 秒"
+                    _ = EventLog.add(line)
+                    lock.lock(); stalls.append(EventLog.line(line)); if stalls.count > 10 { stalls.removeFirst() }; lock.unlock()
+                }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+        t.name = "MuseGadget.mainwatch"
+        t.start()
+    }
+
+    static func report() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return stalls
     }
 }

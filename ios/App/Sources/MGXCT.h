@@ -34,6 +34,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// the caller (never call XCTest on the main thread: its replies need it).
 /// nil = none in front or no answer in time.
 + (nullable NSString *)frontOf:(NSArray<NSString *> *)bundleIds timeout:(NSTimeInterval)timeout;
+/// How the last event went out: "direct" (the record synthesized itself in
+/// this process) or "daemon" (through testmanagerd).
++ (NSString *)lastPath;
+/// How many of XCTest's idle waits were switched off when it loaded.
++ (int)idleWaitsSkipped;
 /// Whether XCTest's shared daemon session was opened in this process (it can
 /// be opened only once per process).
 + (BOOL)sessionOpened;
