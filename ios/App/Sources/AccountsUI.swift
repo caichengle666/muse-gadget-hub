@@ -6,11 +6,17 @@ import UniformTypeIdentifiers
 enum AccountColor {
     /// Same eight colours and the same rule as Android (Chat.kt) and Windows, so an
     /// account looks the same on every device: Java's String.hashCode over UTF-16.
-    static let palette: [Color] = [0x6366F1, 0xEC4899, 0x22C55E, 0xF97316,
-                                   0x06B6D4, 0xA855F7, 0xEAB308, 0xEF4444].map { rgb in
-        Color(red: Double((rgb >> 16) & 0xFF) / 255, green: Double((rgb >> 8) & 0xFF) / 255,
-              blue: Double(rgb & 0xFF) / 255)
+    private static let rgb: [UInt32] = [0x6366F1, 0xEC4899, 0x22C55E, 0xF97316,
+                                        0x06B6D4, 0xA855F7, 0xEAB308, 0xEF4444]
+
+    private static func color(_ v: UInt32) -> Color {
+        let r = Double((v >> 16) & 0xFF) / 255.0
+        let g = Double((v >> 8) & 0xFF) / 255.0
+        let b = Double(v & 0xFF) / 255.0
+        return Color(red: r, green: g, blue: b)
     }
+
+    static let palette: [Color] = rgb.map(color)
 
     static func of(_ id: String) -> Color {
         var h: Int32 = 0
