@@ -36,7 +36,7 @@ final class MuseLink: ObservableObject {
     private var refusedRefreshes = 0
     private var firstRefusal = Date.distantPast
     private(set) var activeSession: LinkSession?
-    static let userAgent = "musegadget-ios/0.1.5"
+    static let userAgent = "musegadget-ios/0.1.6"
     nonisolated static let displayName = "Muse Gadget iPhone"
 
     private lazy var http: URLSession = {
