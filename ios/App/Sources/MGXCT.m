@@ -485,14 +485,11 @@ static BOOL sharedOpened = NO;
 
 + (BOOL)sessionOpened { return sharedOpened; }
 
-+ (NSString *)startAutomation:(NSTimeInterval)timeout {
++ (NSString *)openSession:(NSTimeInterval)timeout {
     guardAssertions();
     @try {
         Class c = NSClassFromString(@"XCTRunnerDaemonSession");
         if (!c) return @"XCTRunnerDaemonSession not found";
-        // XCTest opens its shared daemon session once per process; a second
-        // initiate raises "Cannot initiate shared session more than once". Later
-        // starts (after a failed type, a stop) only turn automation mode on again.
         SEL initSel = NSSelectorFromString(@"initiateSharedSessionWithCompletion:");
         if (!sharedOpened && [c respondsToSelector:initSel]) {
             NSString *e = nil;
@@ -509,6 +506,19 @@ static BOOL sharedOpened = NO;
             if (e) return [@"daemon session: " stringByAppendingString:e];
             sharedOpened = YES;
         }
+        return [self daemonSession] ? nil : @"daemon session: none";
+    } @catch (NSException *e) {
+        return describeException(e);
+    }
+}
+
++ (NSString *)startAutomation:(NSTimeInterval)timeout {
+    guardAssertions();
+    @try {
+        // XCTest opens its shared daemon session once per process; later starts
+        // (after a failed type, a stop) only turn automation mode on again.
+        NSString *opened = [self openSession:timeout];
+        if (opened) return opened;
         id session = [self daemonSession];
         if (!session) return @"daemon session: none";
         // Only this call: XCTest's other set-up calls end automation mode again.

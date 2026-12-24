@@ -427,7 +427,10 @@ extension Commands {
     static func frontmostBundle() async -> String {
         // One ask (as WebDriverAgent): XCTest's accessibility client names the
         // active apps' pids; testmanagerd, or the process list, their bundle ids.
-        let r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
+        var r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
+        if (r["pids"] as? [NSNumber] ?? []).isEmpty, await escalate("no active apps") {
+            r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
+        }
         if let b = r["bundle_id"] as? String, !b.isEmpty {
             lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
             lastFrontHow = ["how": r["how"] ?? "", "active": r["active"] ?? []]
@@ -514,16 +517,36 @@ extension Commands {
         return bundle == "com.apple.springboard" ? 15 : 10
     }
 
+    /// testmanagerd refuses accessibility requests ("Not authorized for
+    /// performing UI testing actions", no active apps) until automation mode is
+    /// on: turn it on once and say whether to ask again.
+    static func escalate(_ why: String) async -> Bool {
+        if await XCTSession.shared.writing { return false }
+        xctNote("读控件被拒（\(why)），开启自动化后重试")
+        return await XCTSession.shared.ready(.write) == nil
+    }
+
+    static func notAuthorized(_ e: String) -> Bool {
+        e.localizedCaseInsensitiveContains("not authorized") || e.localizedCaseInsensitiveContains("authoriz")
+    }
+
     static func readTreeInProcess() async -> (nodes: [Node], error: String?) {
         if let e = await ensureInProcess() { return ([], e) }
-        let bundle = await frontmostBundle()
-        let pid = Int32(lastFrontPid)
-        let wait = treeWait(bundle)
-        // Off the main thread: the read waits up to `wait` s.
-        let read = await off {
-            var err: NSString?
-            if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
-            return ["error": (err as String?) ?? "?"]
+        var bundle = await frontmostBundle()
+        func readOnce(_ bundle: String) async -> [String: Any] {
+            let pid = Int32(lastFrontPid)
+            let wait = treeWait(bundle)
+            // Off the main thread: the read waits up to `wait` s.
+            return await off {
+                var err: NSString?
+                if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
+                return ["error": (err as String?) ?? "?"]
+            }
+        }
+        var read = await readOnce(bundle)
+        if read["root"] == nil, notAuthorized(read["error"] as? String ?? ""), await escalate("tree") {
+            bundle = await frontmostBundle()
+            read = await readOnce(bundle)
         }
         guard let root = read["root"] as? [String: Any] else {
             return ([], "tree of \(bundle): \(read["error"] as? String ?? "?")")

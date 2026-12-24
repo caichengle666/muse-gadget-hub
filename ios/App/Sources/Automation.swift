@@ -124,6 +124,12 @@ actor XCTSession {
             if let e = MGXCT.prepare() { return await fail(level, "prepare: \(e)") }
             configured = true
         }
+        if !MGXCT.sessionOpened() {
+            // Reading needs the daemon session too (XCUIApplication used to open it
+            // on its own); automation mode and its banner wait for writing.
+            if let e = await Commands.offText({ MGXCT.openSession(30) }) { return await fail(level, "session: \(e)") }
+            note("XCTest 会话已打开（只读）")
+        }
         if level == .write, !automation {
             if let e = await Commands.offText({ MGXCT.startAutomation(60) }) { return await fail(level, "automation: \(e)") }
             automation = true

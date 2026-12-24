@@ -463,33 +463,49 @@ enum Commands {
     // MARK: keyboard
 
     /// Lock the screen. On iOS 27 a short power press over HID no longer locks
-    /// (WebDriverAgent found the same): press it through XCTest for 0.5 s, else
-    /// over HID for 0.5 s, then wait for SpringBoard to say locked.
+    /// (WebDriverAgent found the same): press it through XCTest for 0.5 s; when
+    /// that is refused or the phone stays unlocked 1.5 s later, over HID for
+    /// 0.5 s; each time wait for SpringBoard to say locked.
     static func pressLock() async -> [String: Any] {
         if MGXCT.lockState() == 1 { return ok(["locked": true, "lock_via": "already"]) }
-        var via = "xctest"
-        var why = ""
+        func waitLocked(_ seconds: Double) async -> Int32 {
+            var st = MGXCT.lockState()
+            for _ in 0..<Int(seconds * 5) where st != 1 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                st = MGXCT.lockState()
+            }
+            return st
+        }
+        var tried: [String] = []
+        var xct = ""
+        // 1. XCTest's own button press, 0.5 s (how WebDriverAgent locks iOS 27).
         if let e = await XCTSession.shared.ready(.write) {
-            why = e
+            xct = "not ready: \(e)"
         } else if let e = await offText({ MGXCT.deviceEventPage(0x0C, usage: 0x30, duration: 0.5) }) {
-            why = e
+            xct = "refused: \(e)"
+        } else {
+            tried.append("xctest")
+            let st = await waitLocked(1.5)
+            if st == 1 { return ok(["locked": true, "lock_via": "xctest"]) }
+            if st < 0 { return ok(["locked": NSNull(), "lock_via": "xctest", "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
+            xct = "sent, phone did not lock"
         }
-        if !why.isEmpty {
-            via = "hid"
-            let r = await off { Bridge.button("lock") }
-            if let e = bridgeError(r) { return e }
+        // 2. The same button over HID, 0.5 s.
+        let r = await off { Bridge.button("lock") }
+        if let e = bridgeError(r) {
+            var f = e
+            f["xctest"] = xct
+            return f
         }
-        for _ in 0..<15 {
-            let st = MGXCT.lockState()
-            if st == 1 { return ok(["locked": true, "lock_via": via]) }
-            if st < 0 { return ok(["locked": NSNull(), "lock_via": via, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        }
-        var r = fail("pressed the lock button (\(via)) but the phone did not lock within 3 s")
-        r["reason"] = "not_locked"
-        r["lock_via"] = via
-        if !why.isEmpty { r["xctest"] = why }
-        return r
+        tried.append("hid")
+        let st = await waitLocked(2)
+        if st == 1 { return ok(["locked": true, "lock_via": "hid", "xctest": xct]) }
+        if st < 0 { return ok(["locked": NSNull(), "lock_via": "hid", "xctest": xct, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
+        var f = fail("pressed the lock button (\(tried.joined(separator: " then "))) but the phone did not lock")
+        f["reason"] = "not_locked"
+        f["lock_via"] = tried
+        f["xctest"] = xct
+        return f
     }
 
     static let buttons: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute", "siri"]

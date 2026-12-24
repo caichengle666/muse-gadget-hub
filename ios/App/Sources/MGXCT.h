@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)useSession:(NSString *)sessionId;
 /// Mark this process as a UI testing process. nil = OK.
 + (nullable NSString *)prepare;
+/// Connect XCTest's daemon session only (no automation mode, no banner): the
+/// accessibility client's requests (active apps, trees) need it, or testmanagerd
+/// answers "Not authorized for performing UI testing actions". nil = OK.
++ (nullable NSString *)openSession:(NSTimeInterval)timeout;
 /// Connect XCTest's daemon session and turn on automation mode (the phone
 /// shows "Automation Running"). Blocks up to `timeout` s; call off the main
 /// thread. nil = OK.
