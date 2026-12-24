@@ -65,7 +65,7 @@ ios/project.yml the XcodeGen project.
 - **配对入口**：配对后 App 不再广播，所以设置 › 开发者模式里不会再出现「与 Muse Gadget 配对」，手机「配对设备」里也可能不列 Muse Gadget，这是正常的，连接和控制不受影响。配对丢了在「工具 › 配对 › 重新配对（本机）」重新配。
 - **控件树更快（2026-12-25）**：手机只走 30 层（`ui.tree depth` 可调，结果带 `depth`、`read_ms`），屏幕外的子树不展开，长列表里看得见的行不再被截掉；每次无障碍请求 5 秒超时；前台 App 用 pid 一次查到；`waitForQuiescence…` 这类等待全部关掉。
 - **打字更稳**：第一个字单独发并停 0.5 秒，其余 12 字/秒（`type_cps` 可调）；打之前先查有没有键盘或选中的输入框，没有就不发（`reason=no_focus`）；结果带 `field_before`、`keyboard_before/after`，键盘被收起时 `keyboard_dismissed=true` 并提醒截图确认。
-- **手势**：按时间表发报文，时长和请求一致；中途出错会抬指；双击在同一会话里 80 ms 间隔；滑动停住 120 ms 再抬（不甩），要惯性滚动加 `fling=true`；新增 `pinch`（双指缩放）、`drag_collect`（按住一个图标、另一指点其他图标叠上去再一起拖走，即桌面多选）、`multi`（自定义最多 5 指）。
+- **手势**：按时间表发报文，时长和请求一致；中途出错会抬指；双击在同一会话里 80 ms 间隔；上下滑动停住 120 ms 再抬（不甩），左右滑动是 180 ms 快速甩动，桌面翻页更快（`fling` 可改）；新增 `pinch`（双指缩放）、`drag_collect`（按住一个图标、另一指点其他图标叠上去再一起拖走，即桌面多选）、`multi`（自定义最多 5 指）。
 - **其他**：截图复用 DVT 连接，`screen.capture skip_same=true` 画面没变时不传图；后台时 `app.start uri=` 经 XCTest 打开任何链接；新增 `ui.alert`（读系统/App 弹窗，accept / dismiss / button=）；锁屏状态改读 SpringBoard 的 lockstate，没设密码的手机也准。
 - **安装（Sideloadly）**：Fake2 / Anisette 报错崩溃时，用 Recover 重新下载 Anisette 数据，并先彻底关掉 Muse Gadget App 再安装。
 

@@ -22,7 +22,7 @@ enum Commands {
             "timeout_ms": 30000,
         ],
         "input.touch": [
-            "description": "Touch the screen: tap (default), double, long, swipe, drag, pinch, drag_collect, multi. drag presses and holds still at x/y (hold_ms), moves to end_x/end_y, holds there (end_hold_ms) and lifts: use it to move a home screen icon (in edit mode; hold over another icon about 1 s to make a folder), a slider or a list row. swipe moves and rests 120 ms before lifting, so a list scrolls by the distance moved (fling=true lifts while moving, for momentum). pinch: two fingers around x/y, scale >1 zooms in, <1 zooms out. drag_collect: hold the icon at x/y, a second finger taps each of taps [[x, y], ...] to stack them, then all go to end_x/end_y (home screen multi-select). multi: fingers = [[{x, y, t_ms}, ...], ...], one list per finger, up to 5 down at once. x/y (and end_x/end_y, taps, fingers) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
+            "description": "Touch the screen: tap (default), double, long, swipe, drag, pinch, drag_collect, multi. drag presses and holds still at x/y (hold_ms), moves to end_x/end_y, holds there (end_hold_ms) and lifts: use it to move a home screen icon (in edit mode; hold over another icon about 1 s to make a folder), a slider or a list row. swipe up/down moves and rests 120 ms before lifting, so a list scrolls by the distance moved; a sideways swipe (direction left/right, or mostly horizontal) is a quick 180 ms flick that turns a page. fling=true/false overrides. pinch: two fingers around x/y, scale >1 zooms in, <1 zooms out. drag_collect: hold the icon at x/y, a second finger taps each of taps [[x, y], ...] to stack them, then all go to end_x/end_y (home screen multi-select). multi: fingers = [[{x, y, t_ms}, ...], ...], one list per finger, up to 5 down at once. x/y (and end_x/end_y, taps, fingers) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
             "required": [String: Any](),
             "optional": [
                 "action": ["type": "string", "description": "tap / double / long / swipe / drag / pinch / drag_collect / multi."],
@@ -31,7 +31,7 @@ enum Commands {
                 "taps": ["type": "array", "description": "drag_collect: the other icons to add, [[x, y], ...]."],
                 "fingers": ["type": "array", "description": "multi: one list of points {x, y, t_ms} per finger; t_ms counts from the start; a finger touches from its first point to its last."],
                 "gap_ms": ["type": "integer", "description": "double: time between the two taps. Default 80."],
-                "fling": ["type": "boolean", "description": "swipe: lift while still moving so the list keeps scrolling. Default false."],
+                "fling": ["type": "boolean", "description": "swipe: lift while still moving (momentum). Default true for sideways swipes (page turns), false for up/down."],
                 "hold_ms": ["type": "integer", "description": "drag: hold still before moving. Default 600 (enough to pick up an icon in edit mode); 1200 picks one up from the normal home screen."],
                 "end_hold_ms": ["type": "integer", "description": "drag: hold at the end before lifting. Default 1000 (makes a folder over another icon)."],
                 "x": ["type": "number", "description": "X."],
@@ -39,7 +39,7 @@ enum Commands {
                 "end_x": ["type": "number", "description": "swipe end X."],
                 "end_y": ["type": "number", "description": "swipe end Y."],
                 "direction": ["type": "string", "description": "swipe without coordinates: up / down / left / right (scrolls the content that way)."],
-                "duration_ms": ["type": "integer", "description": "swipe or long length, or the move part of a drag. Defaults: swipe 400, long 800, drag 800."],
+                "duration_ms": ["type": "integer", "description": "swipe or long length, or the move part of a drag. Defaults: swipe 400 (sideways 180), long 800, drag 800."],
                 "unit": ["type": "string", "description": "pixels (default) or fraction."],
                 "via": ["type": "string", "description": "auto (default: WebDriverAgent when it is running, else the CoreDevice HID path) or hid."],
             ],
@@ -294,11 +294,14 @@ enum Commands {
             case "right": (x1, y1, x2, y2) = (0.15, 0.5, 0.85, 0.5)
             default: return fail("direction must be up, down, left or right")
             }
-            let ms = UInt32(number(params["duration_ms"]) ?? 400)
+            // Left/right turns pages (home screen, photos, tabs): a quick flick that
+            // lifts while moving, as a finger does. Up/down scrolls and stops.
+            let sideways = dir == "left" || dir == "right"
+            let ms = UInt32(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
             if params["via"] as? String != "hid", let w = await wdaTouch("swipe", x1, y1, x2, y2, ms: Int(ms)) {
                 return (w["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "wda"]) : w
             }
-            let fling = (params["fling"] as? Bool) ?? false
+            let fling = (params["fling"] as? Bool) ?? sideways
             let r = await off { swipeHID(x1, y1, x2, y2, ms: ms, fling: fling) }
             return bridgeError(r) ?? ok(["swiped": dir])
         }
@@ -345,8 +348,10 @@ enum Commands {
         case "swipe":
             guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
-            let ms = UInt32(number(params["duration_ms"]) ?? 400)
-            let fling = (params["fling"] as? Bool) ?? false
+            // Mostly sideways = a page turn: quick and flung, unless told otherwise.
+            let sideways = abs(uex - ux) > 2 * abs(uey - uy)
+            let ms = UInt32(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
+            let fling = (params["fling"] as? Bool) ?? sideways
             let r = await off { swipeHID(ux, uy, uex, uey, ms: ms, fling: fling) }
             return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull()])
         default:
