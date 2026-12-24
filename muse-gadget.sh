@@ -208,6 +208,8 @@ run_item() {
            pair --account "$name" && echo "配对成功。选 5 停止再选 5 开启后所有账号一起在线。" ;;
         9) set_primary ;;
         10) set_note ;;
+        11) if [ -x "$PY" ]; then MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.chatview
+            else echo "还没装依赖：先选 2 或 3 启动一次。"; fi ;;
         *) echo "没有这个选项。" ;;
     esac
 }
@@ -234,6 +236,7 @@ while true; do
     echo "  8  再配对一个 Muse 账号（多账号控制这台电脑）"
     echo "  9  设定主账号（多账号时，它随时能拿到控制权）"
     echo " 10  给账号写备注（显示在账号名字旁边）"
+    echo " 11  对话（账号之间互发的消息，像群聊一样看）"
     echo "  0  退出"
     echo ""
     read -r -p "请输入数字后回车：" pick
