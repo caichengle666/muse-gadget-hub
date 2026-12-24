@@ -4,12 +4,18 @@ import UniformTypeIdentifiers
 
 /// A stable colour per account id (the same on every launch), for avatars and bubbles.
 enum AccountColor {
-    static let palette: [Color] = [.blue, .green, .orange, .purple, .pink, .teal, .indigo, .red, .mint, .brown]
+    /// Same eight colours and the same rule as Android (Chat.kt) and Windows, so an
+    /// account looks the same on every device: Java's String.hashCode over UTF-16.
+    static let palette: [Color] = [0x6366F1, 0xEC4899, 0x22C55E, 0xF97316,
+                                   0x06B6D4, 0xA855F7, 0xEAB308, 0xEF4444].map { rgb in
+        Color(red: Double((rgb >> 16) & 0xFF) / 255, green: Double((rgb >> 8) & 0xFF) / 255,
+              blue: Double(rgb & 0xFF) / 255)
+    }
 
     static func of(_ id: String) -> Color {
-        var h: UInt32 = 5381
-        for u in id.unicodeScalars { h = (h &* 33) &+ u.value }
-        return palette[Int(h % UInt32(palette.count))]
+        var h: Int32 = 0
+        for u in id.utf16 { h = h &* 31 &+ Int32(u) }
+        return palette[Int(h & 0x7FFFFFFF) % palette.count]
     }
 }
 
