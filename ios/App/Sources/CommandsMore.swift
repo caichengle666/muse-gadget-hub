@@ -1324,6 +1324,8 @@ enum Triggers {
     final class Item {
         let id: String
         let params: [String: Any]
+        /// The account that started it: its steps act as that account (control lock).
+        let account: String?
         var state = "running"
         var fires = 0
         var lastError = ""
@@ -1331,7 +1333,7 @@ enum Triggers {
         var checks = 0
         var lastCheck: Date?
         var task: Task<Void, Never>?
-        init(id: String, params: [String: Any]) { self.id = id; self.params = params }
+        init(id: String, params: [String: Any], account: String?) { self.id = id; self.params = params; self.account = account }
     }
 
     static var items: [String: Item] = [:]
@@ -1371,7 +1373,7 @@ enum Triggers {
         counter += 1
         let id = (p["trigger_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "t\(counter)"
         items[id]?.task?.cancel()
-        let item = Item(id: id, params: p)
+        let item = Item(id: id, params: p, account: AccountContext.current)
         items[id] = item
         let interval = max(500, min(Int(Commands.number(p["interval_ms"]) ?? 1500), 600000))
         let maxFires = max(1, min(Int(Commands.number(p["max_fires"]) ?? 1), 10000))
@@ -1391,7 +1393,9 @@ enum Triggers {
                 if now && !wasHolding && err == nil {
                     item.fires += 1
                     item.lastFire = Date()
-                    if !steps.isEmpty {
+                    if !steps.isEmpty, let why = Accounts.shared.claim(item.account) {
+                        item.lastError = why
+                    } else if !steps.isEmpty {
                         let r = await Commands.runSteps(steps, matched: at)
                         if let pl = r["payload"] as? [String: Any], (pl["completed"] as? Bool) == false {
                             item.lastError = pl["error"] as? String ?? "steps stopped"
@@ -1412,6 +1416,7 @@ enum Triggers {
 
     static func describe(_ i: Item) -> [String: Any] {
         var d: [String: Any] = ["trigger_id": i.id, "when": i.params["when"] ?? "", "state": i.state, "fires": i.fires, "checks": i.checks]
+        if let a = i.account { d["account"] = a }
         if let t = i.lastCheck { d["last_check"] = ISO8601DateFormatter().string(from: t) }
         if !i.lastError.isEmpty { d["last_error"] = i.lastError }
         if let t = i.lastFire { d["last_fire"] = ISO8601DateFormatter().string(from: t) }

@@ -411,21 +411,16 @@ final class Lab: ObservableObject {
     }
 }
 
-/// The Muse side: import the pairing, go online, run what Muse sends.
+/// The Muse side: every paired account goes online together, runs what its Muse sends.
 @MainActor
 final class Online: ObservableObject {
-    let link = MuseLink()
+    let accounts = Accounts.shared
     @Published var on = false
-    @Published var importNote = ""
     @Published var relayText = UserDefaults.standard.string(forKey: MuseServerHosts.relayKey) ?? ""
     @Published var relayNote = ""
 
     init() {
-        link.onInvoke = { [weak self] command, params in
-            guard let self else { return ["ok": false, "error": "gone"] }
-            return await Commands.run(command, params, link: self.link)
-        }
-        on = UserDefaults.standard.bool(forKey: "muse_online") && link.paired
+        on = UserDefaults.standard.bool(forKey: "muse_online") && accounts.anyPaired
         KeepAlive.shared.boot()
         if on { start() }
     }
@@ -459,13 +454,13 @@ final class Online: ObservableObject {
         KeepAlive.shared.start()
         // Open the developer-services tunnel early so the first command is quick.
         Task.detached { _ = Bridge.connect() }
-        link.connect()
+        accounts.setOnline(true)
     }
 
     func set(_ value: Bool) {
-        on = value && link.paired
+        on = value && accounts.anyPaired
         UserDefaults.standard.set(on, forKey: "muse_online")
-        if on { start() } else { advertise(false); link.disconnect(); KeepAlive.shared.stop() }
+        if on { start() } else { advertise(false); accounts.setOnline(false); KeepAlive.shared.stop() }
     }
 
     /// Save the relay (中转) and reconnect so it takes effect now.
@@ -475,63 +470,75 @@ final class Online: ObservableObject {
             UserDefaults.standard.set(value, forKey: MuseServerHosts.relayKey)
             relayText = value
             relayNote = value.isEmpty ? "已清空：直连官方服务器" : "已保存：API 和 Noise 经 \(value) 转发（端到端加密不变）"
-            if on { link.disconnect(); start() }
+            if on { accounts.reconnectAll() }
         } catch let e as MuseServerHosts.RelayError {
             relayNote = e.message
         } catch {
             relayNote = "\(error)"
         }
     }
-
-    func importText(_ text: String) {
-        if let problem = link.importPairing(text) {
-            importNote = problem
-        } else {
-            importNote = "已导入。打开「上线」让 Muse 连上这台 iPhone"
-        }
-    }
-
-    func importFile(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else {
-            importNote = "读不了这个文件"
-            return
-        }
-        importText(text)
-    }
 }
 
-/// Pair this iPhone/iPad as a new Muse device over Bluetooth: it advertises
-/// "MG-ios"; on another phone, the Muse app adds it (Settings > Devices).
+/// Pair this iPhone/iPad as a new Muse device over Bluetooth, for the account chosen
+/// (Accounts.pairTarget): it advertises "MG-ios"; on another phone, the Muse app adds it.
 struct BluetoothPairing: View {
-    @ObservedObject var online: Online
+    @ObservedObject var accounts: Accounts
     @StateObject private var peripheral = MuseBLEPeripheral()
     @State private var token = ""
+    @State private var note = ""
+
+    private var target: String { accounts.pairTarget.trimmingCharacters(in: .whitespaces) }
+    private var savedToken: Bool { Accounts.validName(target) && accounts.hasToken(target) }
 
     var body: some View {
-        Section("蓝牙配对（新设备）") {
-            SecureField("SDK 令牌（mgst_ 开头）", text: $token)
+        Section {
+            TextField("账号名（英文、数字、- 或 _，如 main、dev1）", text: $accounts.pairTarget)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .disabled(peripheral.isRunning)
+            SecureField(savedToken ? "已保存令牌，可留空（填写则替换）" : "SDK 令牌（mgst_ 开头）", text: $token)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .disabled(peripheral.isRunning)
+            if accounts.link(target)?.paired == true {
+                Text("「\(target)」已经配对过：这次配对成功后会替换它原来的配对（Muse App 里旧的设备记录要自己删）。")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
             if peripheral.isRunning {
                 Button("停止蓝牙配对", role: .destructive) { peripheral.stop() }
             } else {
-                Button("开始蓝牙配对") {
-                    peripheral.onPaired = { record in MainActor.assumeIsolated { online.link.importRecord(record) } }
-                    peripheral.start(sdkToken: token)
-                }
+                Button("开始蓝牙配对") { begin() }
             }
             Text(phaseText).font(.footnote).foregroundStyle(.secondary)
+            if !note.isEmpty { Text(note).font(.footnote).foregroundStyle(.secondary) }
+        } header: {
+            Text("蓝牙配对（新账号或重新配对）")
+        } footer: {
+            Text("每个账号要用它自己 Muse 的 SDK 令牌。配对成功后这个账号自动上线（已打开「上线」时）。")
         }
+    }
+
+    private func begin() {
+        note = ""
+        let name = target
+        guard Accounts.validName(name) else { note = "账号名只能是 1–32 个英文字母、数字、- 或 _"; return }
+        let typed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty {
+            if let e = accounts.saveToken(name, typed) { note = e; return }
+            token = ""
+        }
+        guard let use = Accounts.sdkToken(name) else { note = "先填这个账号的 SDK 令牌（mgst_ 开头）"; return }
+        peripheral.onPaired = { record in
+            MainActor.assumeIsolated { Accounts.shared.importRecord(record, into: name) }
+        }
+        peripheral.start(sdkToken: use)
     }
 
     private var phaseText: String {
         switch peripheral.phase {
         case .idle: return "在另一台手机的 Muse App 里：设置 › 设备 › 开发者模式打开社区设备，添加「MG-ios」。配对时保持这个页面打开。"
         case .starting: return "正在打开蓝牙…"
-        case .advertising: return "正在广播 MG-ios，去另一台手机的 Muse App 添加它"
+        case .advertising: return "正在为账号「\(target)」广播 MG-ios，去另一台手机的 Muse App 添加它"
         case .connected: return "Muse App 已连上，按提示确认"
-        case .paired(let node): return "配对成功（\(node)），已保存。打开上面的「上线」"
+        case .paired(let node): return "配对成功（\(node)），已存进账号「\(target)」"
         case .failed(let why): return "失败：\(why)"
         }
     }
@@ -539,28 +546,16 @@ struct BluetoothPairing: View {
 
 struct MuseSection: View {
     @ObservedObject var online: Online
-    @ObservedObject var link: MuseLink
-    @State private var picking = false
+    @ObservedObject var accounts: Accounts
 
     var body: some View {
-        Section("Muse") {
+        Section {
             HStack {
-                Circle().fill(link.connected ? Palette.ok : (online.on ? Palette.warn : Color.gray)).frame(width: 9, height: 9)
-                Text(link.status).font(.subheadline)
+                Circle().fill(accounts.anyConnected ? Palette.ok : (online.on ? Palette.warn : Color.gray)).frame(width: 9, height: 9)
+                Text(accounts.summary).font(.subheadline)
             }
-            if !link.lastCommand.isEmpty {
-                Text("最近命令：\(link.lastCommand)").font(.footnote).foregroundStyle(.secondary)
-            }
-            Toggle("上线（Muse 可以控制这台 iPhone）", isOn: Binding(get: { online.on }, set: { online.set($0) }))
-                .disabled(!link.paired)
-            Button(link.paired ? "重新导入配对文件" : "导入配对文件") { picking = true }
-            Button("从剪贴板导入配对") { online.importText(UIPasteboard.general.string ?? "") }
-            if link.paired {
-                Button("忘记配对", role: .destructive) { online.set(false); link.forget() }
-            }
-            if !online.importNote.isEmpty {
-                Text(online.importNote).font(.footnote).foregroundStyle(.secondary)
-            }
+            Toggle("上线（所有已配对账号一起上线）", isOn: Binding(get: { online.on }, set: { online.set($0) }))
+                .disabled(!accounts.anyPaired)
             DisclosureGroup("中转（可选，自备）") {
                 TextField("中转域名，如 muse.example.com", text: $online.relayText)
                     .textInputAutocapitalization(.never)
@@ -573,9 +568,10 @@ struct MuseSection: View {
                     Text(online.relayNote).font(.footnote).foregroundStyle(.secondary)
                 }
             }
-        }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.json, .plainText, .data]) { result in
-            if case .success(let url) = result { online.importFile(url) }
+        } header: {
+            Text("Muse")
+        } footer: {
+            Text("账号的导入、导出、备注、主账号、删除都在「首页 › 账号」里。")
         }
     }
 }
@@ -620,11 +616,12 @@ struct StepRow: View {
 
 /// Step 4 watches the Muse link itself so it updates when Muse connects.
 struct MuseStepRow: View {
-    @ObservedObject var link: MuseLink
+    @ObservedObject var accounts: Accounts
     var body: some View {
         StepRow(number: 4, title: "Muse 上线",
-                detail: link.connected ? "Muse 可以控制这台 iPhone" : (link.paired ? "在下面打开「上线」" : "先导入 Muse 配对"),
-                done: link.connected)
+                detail: accounts.anyConnected ? "\(accounts.onlineCount) 个账号在线，Muse 可以控制这台 iPhone"
+                    : (accounts.anyPaired ? "点上面的「上线」" : "先在下面「账号」里导入配对或蓝牙配对"),
+                done: accounts.anyConnected)
     }
 }
 
@@ -656,36 +653,57 @@ struct TypingStepRow: View {
 struct ContentView: View {
     @StateObject private var lab = Lab()
     @StateObject private var online = Online()
+    @ObservedObject private var accounts = Accounts.shared
+    @ObservedObject private var chat = ChatLog.shared
     @ObservedObject private var keep = KeepAlive.shared
     @ObservedObject private var look = Look.shared
     @Environment(\.colorScheme) private var scheme
 
     @State private var tab = 0
+    static let chatTab = 1
+    static let museTab = 2
 
     var body: some View {
         TabView(selection: $tab) {
             page("Muse Gadget") {
                 Section {
-                    HeaderCard(online: online, link: online.link, lab: lab)
+                    HeaderCard(online: online, accounts: accounts, lab: lab)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                 }
                 setupSection
                 if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
+                AccountsSection(accounts: accounts, chat: chat,
+                                openChat: { tab = Self.chatTab },
+                                pair: { name in accounts.pairTarget = name; tab = Self.museTab })
             }
             .tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
 
+            ChatPage(chat: chat, accounts: accounts)
+                .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right.fill") }
+                .badge(chat.unread)
+                .tag(Self.chatTab)
+
             page("Muse") {
-                MuseSection(online: online, link: online.link)
-                BluetoothPairing(online: online)
+                MuseSection(online: online, accounts: accounts)
+                BluetoothPairing(accounts: accounts)
             }
-            .tabItem { Label("Muse", systemImage: "antenna.radiowaves.left.and.right") }.tag(1)
+            .tabItem { Label("Muse", systemImage: "antenna.radiowaves.left.and.right") }.tag(Self.museTab)
 
-            page("工具") { toolSections }
-            .tabItem { Label("工具", systemImage: "wrench.and.screwdriver.fill") }.tag(2)
-
-            page("运行记录") { logSection }
-            .tabItem { Label("记录", systemImage: "list.bullet.rectangle.fill") }.tag(3)
+            page("工具") {
+                Section {
+                    NavigationLink {
+                        List { logSection }
+                            .scrollContentBackground(.hidden)
+                            .background(Palette.background(scheme).ignoresSafeArea())
+                            .navigationTitle("运行记录")
+                    } label: {
+                        Label("运行记录", systemImage: "list.bullet.rectangle")
+                    }
+                }
+                toolSections
+            }
+            .tabItem { Label("工具", systemImage: "wrench.and.screwdriver.fill") }.tag(3)
 
             page("设置") {
                 backgroundSection
@@ -816,7 +834,7 @@ struct ContentView: View {
                     done: lab.ddiMounted,
                     button: lab.needsMount ? "挂载" : (lab.connected && !lab.ddiMounted ? "重连" : nil),
                     disabled: lab.busy) { lab.needsMount ? lab.mount() : lab.connect() }
-            MuseStepRow(link: online.link)
+            MuseStepRow(accounts: accounts)
             TypingStepRow(status: AutomationStatus.shared, busy: lab.busy || !lab.connected) { lab.startTyping() }
         } header: {
             Text("设置进度")

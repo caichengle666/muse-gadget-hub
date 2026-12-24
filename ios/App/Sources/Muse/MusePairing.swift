@@ -184,6 +184,11 @@ struct MusePairingRecord: Codable, Equatable, Sendable {
     var noise_host: String
     var preferred_vm_id: String
     var sdk_token: String?
+    /// When the tokens were saved (seconds since 1970), as the PC and Android hubs keep it:
+    /// an import never replaces newer tokens of the same pairing with older ones.
+    var access_token_saved_at: Double?
+    /// The hubs' id of this pairing, kept so an exported file names the same owner.
+    var pairing_id: String?
 
     init(node_id: String, access_token: String, refresh_token: String, username: String = "",
          api_url: String = "", api_url_v2: String = MuseBLEConstants.defaultAPIBase,
@@ -202,6 +207,7 @@ struct MusePairingRecord: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case node_id, access_token, refresh_token, username, api_url, api_url_v2, noise_host, preferred_vm_id, sdk_token
+        case access_token_saved_at, pairing_id
     }
 
     init(from decoder: Decoder) throws {
@@ -215,6 +221,12 @@ struct MusePairingRecord: Codable, Equatable, Sendable {
         noise_host = (try? c.decodeIfPresent(String.self, forKey: .noise_host)) ?? MuseBLEConstants.defaultNoiseHost
         preferred_vm_id = (try? c.decodeIfPresent(String.self, forKey: .preferred_vm_id)) ?? ""
         sdk_token = try? c.decodeIfPresent(String.self, forKey: .sdk_token)
+        if let d = try? c.decodeIfPresent(Double.self, forKey: .access_token_saved_at) {
+            access_token_saved_at = d
+        } else if let i = try? c.decodeIfPresent(Int.self, forKey: .access_token_saved_at) {
+            access_token_saved_at = Double(i)
+        }
+        pairing_id = try? c.decodeIfPresent(String.self, forKey: .pairing_id)
     }
 }
 

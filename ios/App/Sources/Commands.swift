@@ -7,7 +7,7 @@ import UIKit
 /// developer services.
 @MainActor
 enum Commands {
-    static var specs: [String: Any] { baseSpecs.merging(moreSpecs) { a, _ in a } }
+    static var specs: [String: Any] { baseSpecs.merging(moreSpecs) { a, _ in a }.merging(Messages.specs) { a, _ in a } }
 
     static let baseSpecs: [String: Any] = [
         "screen.capture": [
@@ -82,7 +82,7 @@ enum Commands {
             "timeout_ms": 10000,
         ],
         "device.health": [
-            "description": "Status: developer services connected, Developer Disk Image, screen size, last error.",
+            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this iPhone and who controls touch and keys (with several), recent_messages (sends between accounts: who, when, ok; no text).",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 15000,
@@ -113,6 +113,12 @@ enum Commands {
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
     7. Several steps in one go: `input.sequence`; react later: `trigger.start`.
     8. Also: `location.set` / `location.clear`, `device.log`, `device.info`.
+    9. Several Muse accounts can be paired on this iPhone. Only one controls touch and keys at a time: an
+       account that touches or types holds control until 60 s after its last action (the primary account
+       takes it at once); the others are refused with the holder and the seconds left (`device.health` shows
+       them). `message.send to_account=... text=...` sends a chat message to another account's Muse here
+       (marked with who sent it; at most one every 5 s and 60 an hour to one account); `message.inbox` shows
+       or sets the chat they land in (only your own may be set).
 
     Notes: each touch or key takes about a second (the phone opens a short screen session for input).
     The app must stay running in the background and the loopback VPN on. No passcode entry or unlock.
@@ -192,7 +198,12 @@ enum Commands {
             p["keep_alive_sound"] = KeepAlive.shared.running
             p["location_keepalive"] = KeepAlive.shared.locationKeep
             p["background_events"] = Array(KeepAlive.shared.events.suffix(12))
+            if let account = AccountContext.current { p["account"] = account }
+            if let accounts = Accounts.shared.health() { p["accounts"] = accounts }
+            p["recent_messages"] = ChatLog.shared.recent(ChatLog.healthCount, text: false)
             return ok(p)
+        case "message.send": return await Messages.send(params)
+        case "message.inbox": return Messages.inboxCommand(params)
         default:
             return await runMore(command, params, link: link)
         }

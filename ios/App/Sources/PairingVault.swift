@@ -64,3 +64,82 @@ enum PairingVault {
 
     static var stored: Bool { read("rp_pairing.plist") != nil }
 }
+
+/// The Muse accounts' credentials in the Keychain, one item per account and file
+/// ("<account>/pairing.json", "<account>/sdk_token"), beside the copies in each
+/// account's folder. Like PairingVault (the phone's own developer pairing, which
+/// every account shares), the items outlive deleting the app, so a reinstall comes
+/// back with every account. ThisDeviceOnly: never in a backup or iCloud.
+enum AccountVault {
+    static let files = ["pairing.json", "sdk_token"]
+    private static let service = "MuseGadget.accounts"
+
+    private static func query(_ account: String, _ file: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: "\(account)/\(file)"]
+    }
+
+    static func read(_ account: String, _ file: String) -> Data? {
+        var q = query(account, file)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return out as? Data
+    }
+
+    @discardableResult
+    static func write(_ account: String, _ file: String, _ data: Data) -> Bool {
+        let q = query(account, file)
+        let attrs: [String: Any] = [kSecValueData as String: data,
+                                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        if SecItemUpdate(q as CFDictionary, attrs as CFDictionary) == errSecSuccess { return true }
+        var add = q
+        attrs.forEach { add[$0.key] = $0.value }
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func remove(_ account: String, _ file: String) {
+        SecItemDelete(query(account, file) as CFDictionary)
+    }
+
+    static func removeAll(_ account: String) {
+        for file in files { remove(account, file) }
+    }
+
+    /// Every account that has something in the Keychain.
+    static func accounts() -> [String] {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
+                                kSecReturnAttributes as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitAll]
+        var out: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let items = out as? [[String: Any]] else { return [] }
+        var names: [String] = []
+        for item in items {
+            guard let key = item[kSecAttrAccount as String] as? String,
+                  let name = key.split(separator: "/").first.map(String.init),
+                  !names.contains(name) else { continue }
+            names.append(name)
+        }
+        return names
+    }
+
+    /// Put back any file an account's folder lost (a reinstall); the names restored.
+    @discardableResult
+    static func restore(_ account: String, into dir: URL) -> [String] {
+        var restored: [String] = []
+        for file in files {
+            let url = dir.appendingPathComponent(file)
+            if FileManager.default.fileExists(atPath: url.path) { continue }
+            guard let d = read(account, file) else { continue }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if (try? d.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil {
+                restored.append(file)
+            }
+        }
+        return restored
+    }
+}

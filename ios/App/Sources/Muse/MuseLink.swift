@@ -11,12 +11,18 @@ import Foundation
 /// link.register, link.invoke -> link.result, and /fs/upload for screenshots.
 @MainActor
 final class MuseLink: ObservableObject {
+    /// The account this link belongs to (its folder under accounts/, its Keychain items).
+    let account: String
     @Published private(set) var paired = false
     @Published private(set) var connected = false
     @Published private(set) var status = "未导入配对" {
-        didSet { if status != oldValue { EventLog.add("Muse：\(status)") } }
+        didSet { if status != oldValue { EventLog.add("Muse[\(account)]：\(status)") } }
     }
     @Published private(set) var lastCommand = ""
+    /// The Muse's own name, as its VM said (/api/gadget/me); kept in muse.json.
+    @Published private(set) var museName = ""
+    /// Muse removed this device (link.unpaired) and the pairing was dropped here.
+    var onUnpaired: (@MainActor (String) -> Void)?
 
     /// Runs a command Muse invoked; returns the link.result body ("ok", "payload" / "error").
     var onInvoke: (@MainActor (_ command: String, _ params: [String: Any]) async -> [String: Any])?
@@ -43,34 +49,81 @@ final class MuseLink: ObservableObject {
         return URLSession(configuration: cfg)
     }()
 
-    private static var pairingFile: URL { Bridge.supportDir.appendingPathComponent("pairing.json") }
+    private var dir: URL { Accounts.dir(account) }
+    private var pairingFile: URL { dir.appendingPathComponent("pairing.json") }
     /// Journal of a token refresh under way (hash of its refresh token and when it went),
     /// so one cut short (network drop, app killed) is not sent again at once.
-    private static var rotationFile: URL { Bridge.supportDir.appendingPathComponent("rotation.json") }
+    private var rotationFile: URL { dir.appendingPathComponent("rotation.json") }
+    private var museFile: URL { dir.appendingPathComponent("muse.json") }
     /// The server takes a refresh token one rotation behind, never two: after a refresh
     /// that got no answer, wait this long before the same token goes again.
     static let tokenRetry: TimeInterval = 300
 
-    init() {
-        if let data = try? Data(contentsOf: Self.pairingFile),
+    init(account: String) {
+        self.account = account
+        if let data = try? Data(contentsOf: pairingFile),
            let parsed = try? JSONDecoder().decode(MusePairingRecord.self, from: data) {
             record = parsed
             paired = true
             status = "已配对（未连接）"
         }
+        if let data = try? Data(contentsOf: museFile),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let name = obj["muse_name"] as? String {
+            museName = Self.cleanName(name)
+        }
+    }
+
+    nonisolated static func cleanName(_ raw: String) -> String {
+        String(String(raw.unicodeScalars.filter { $0.value >= 32 && $0.value != 127 }).trimmingCharacters(in: .whitespaces).prefix(64))
+    }
+
+    /// The pairing as a file for another device (the hubs' pairing.json), newest tokens.
+    func exportText() -> String? {
+        guard var rec = record else { return nil }
+        if rec.access_token_saved_at == nil { rec.access_token_saved_at = Date().timeIntervalSince1970 }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? enc.encode(rec) else { return nil }
+        return String(decoding: data, as: UTF8.self) + "\n"
     }
 
     // MARK: pairing (pairing.json exported by the PC or Android hub)
 
-    /// nil when imported, else why not.
-    func importPairing(_ text: String) -> String? {
+    /// Text that is a pairing.json (from a hub's 导出配对, or this app's), parsed.
+    nonisolated static func parse(_ text: String) -> MusePairingRecord? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
         guard let data = trimmed.data(using: .utf8),
               let parsed = try? JSONDecoder().decode(MusePairingRecord.self, from: data),
-              !parsed.node_id.isEmpty, !parsed.access_token.isEmpty, !parsed.refresh_token.isEmpty else {
+              !parsed.node_id.isEmpty, !parsed.access_token.isEmpty, !parsed.refresh_token.isEmpty else { return nil }
+        return parsed
+    }
+
+    static let olderTokens = "这台 iPhone 上这个配对的令牌更新，导入旧文件会让它失效"
+    static let otherPairing = "这个账号已经有另一份配对；要换，先「忘记配对」或换一个账号名"
+
+    /// nil when imported, else why not. `force`: take it even when the tokens here are newer
+    /// (the owner chose to); `replace`: take another pairing over this one (a new Bluetooth pairing).
+    func importPairing(_ text: String, force: Bool = false, replace: Bool = false) -> String? {
+        guard var parsed = Self.parse(text) else {
             return "不是配对文件（要电脑或安卓「导出配对」得到的 pairing.json）"
         }
+        if let current = record, !replace {
+            if current.node_id != parsed.node_id { return Self.otherPairing }
+            if !force, (current.access_token_saved_at ?? 0) > (parsed.access_token_saved_at ?? 0) {
+                return Self.olderTokens
+            }
+        }
+        if parsed.access_token_saved_at == nil { parsed.access_token_saved_at = Date().timeIntervalSince1970 }
+        let otherOwner = record.map { $0.node_id != parsed.node_id } ?? true
         guard save(parsed) else { return "保存失败" }
+        try? FileManager.default.removeItem(at: rotationFile)
+        if otherOwner {
+            // Another pairing (maybe another Muse): its old inbox chat and name are stray.
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("inbox.json"))
+            try? FileManager.default.removeItem(at: museFile)
+            museName = ""
+        }
         disconnect()
         record = parsed
         paired = true
@@ -83,13 +136,17 @@ final class MuseLink: ObservableObject {
         guard let data = try? JSONEncoder().encode(parsed), let text = String(data: data, encoding: .utf8) else {
             return "保存失败"
         }
-        return importPairing(text)
+        return importPairing(text, force: true, replace: true)
     }
 
+    /// Drop this account's pairing here (its SDK token stays): files and Keychain.
     func forget() {
         disconnect()
-        try? FileManager.default.removeItem(at: Self.pairingFile)
-        try? FileManager.default.removeItem(at: Self.rotationFile)
+        for name in ["pairing.json", "rotation.json", "muse.json", "inbox.json"] {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+        AccountVault.remove(account, "pairing.json")
+        museName = ""
         record = nil
         paired = false
         status = "未导入配对"
@@ -98,8 +155,10 @@ final class MuseLink: ObservableObject {
     @discardableResult
     private func save(_ value: MusePairingRecord) -> Bool {
         guard let data = try? JSONEncoder().encode(value) else { return false }
+        AccountVault.write(account, "pairing.json", data)
         do {
-            try data.write(to: Self.pairingFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: pairingFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             return true
         } catch {
             return false
@@ -151,6 +210,7 @@ final class MuseLink: ObservableObject {
                 case .rotated(let newAccess, let newRefresh):
                     current.access_token = newAccess
                     current.refresh_token = newRefresh
+                    current.access_token_saved_at = Date().timeIntervalSince1970
                     record = current
                     refusedRefreshes = 0
                     if !save(current) { EventLog.add("新令牌没保存成功，先用内存里的") }
@@ -202,6 +262,7 @@ final class MuseLink: ObservableObject {
                 onRegistered: { [weak self] in
                     self?.connected = true
                     self?.status = "已连接 Muse，等待指令"
+                    Task { @MainActor [weak self] in await self?.readMuseName() }
                 },
                 onInvoke: { [weak self] command, params in
                     guard let self else { return ["ok": false, "error": "session closed"] }
@@ -230,6 +291,8 @@ final class MuseLink: ObservableObject {
             case .unpaired:
                 forget()
                 status = "Muse 已移除这台设备"
+                runTask = nil
+                onUnpaired?(account)
                 return
             case .authRejected:
                 backoff = 2
@@ -245,6 +308,39 @@ final class MuseLink: ObservableObject {
             }
         }
         runTask = nil
+    }
+
+    // MARK: chat (messages between accounts) and the Muse's name
+
+    /// Post `message` to this account's Muse as a chat message from this device (the hubs'
+    /// LinkSession.send_chat): nil when Muse took it, else why not.
+    func sendChat(_ message: String, chat: String?) async -> String? {
+        guard let session = activeSession, connected, let rec = record else { return "not connected" }
+        var body: [String: Any] = ["message": message, "output_modality": "text", "device_id": rec.node_id]
+        if let chat, !chat.isEmpty { body["session_id"] = chat }
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return "could not encode the message" }
+        let (code, _) = await session.request(method: "POST", path: "/chat/stream", body: data, service: .daemon,
+                                              headers: [MuseHeader(key: "content-type", value: "application/json")],
+                                              timeout: 30)
+        if (200..<300).contains(code) { return nil }
+        return code == 0 ? "notify failed: no answer from Muse" : "notify failed: Muse answered HTTP \(code)"
+    }
+
+    /// Ask the VM what this Muse is called (shown instead of the account id), once per session.
+    private func readMuseName() async {
+        guard let session = activeSession else { return }
+        let (code, data) = await session.request(method: "GET", path: "/api/gadget/me", body: Data(), service: .gadget,
+                                                 headers: [], timeout: 20)
+        guard (200..<300).contains(code),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        let result = (obj["result"] as? [String: Any]) ?? obj
+        guard let raw = result["muse_name"] as? String else { return }
+        let name = Self.cleanName(raw)
+        guard !name.isEmpty, name != museName else { return }
+        museName = name
+        if let d = try? JSONSerialization.data(withJSONObject: ["muse_name": name]) {
+            try? d.write(to: museFile, options: .atomic)
+        }
     }
 
     // MARK: Muse REST API
@@ -297,6 +393,7 @@ final class MuseLink: ObservableObject {
         let rawRefresh = rec.refresh_token.split(separator: ":").last.map(String.init) ?? rec.refresh_token
         var body: [String: Any] = ["device_id": rec.node_id]
         if let token = rec.sdk_token, !token.isEmpty { body["sdk_token"] = token }
+        else if let token = Accounts.sdkToken(account) { body["sdk_token"] = token }
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return .notUsed }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -340,18 +437,18 @@ final class MuseLink: ObservableObject {
         let journal: [String: Any] = ["refresh_token_hash": Self.tokenHash(rec.refresh_token),
                                       "started_at": Date().timeIntervalSince1970]
         if let data = try? JSONSerialization.data(withJSONObject: journal) {
-            try? data.write(to: Self.rotationFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? data.write(to: rotationFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
     private func endRotation() {
-        try? FileManager.default.removeItem(at: Self.rotationFile)
+        try? FileManager.default.removeItem(at: rotationFile)
     }
 
     /// How long to wait before this pairing's refresh token may go again: a refresh of it
     /// that got no answer (or was cut short by the app being killed) less than tokenRetry ago.
     private func rotationHold(for rec: MusePairingRecord) -> TimeInterval? {
-        guard let data = try? Data(contentsOf: Self.rotationFile),
+        guard let data = try? Data(contentsOf: rotationFile),
               let journal = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (journal["refresh_token_hash"] as? String) == Self.tokenHash(rec.refresh_token),
               let started = journal["started_at"] as? Double else { return nil }
@@ -546,6 +643,22 @@ final class LinkSession {
         }
     }
 
+    /// One small request on this session (any service); (0, empty) when it failed or timed out.
+    /// A request whose 2xx status came but whose body was still running at the timeout
+    /// (a chat reply streaming) counts as answered.
+    func request(method: String, path: String, body: Data, service: MuseServiceType,
+                 headers: [MuseHeader], timeout: Double) async -> (Int32, Data) {
+        guard let ws, let transport else { return (0, Data()) }
+        let all = headers + [MuseHeader(key: "x-request-id", value: UUID().uuidString.lowercased()),
+                             MuseHeader(key: "x-app-id", value: "musegadget")]
+        do {
+            let sent = try transport.encryptHttpRequest(method: method, path: path, body: body, service: service, headers: all)
+            return await exchange(sent, over: ws, timeout: timeout)
+        } catch {
+            return (0, Data())
+        }
+    }
+
     private func exchange(_ request: (streamId: Int64, frames: [Data]), over socket: URLSessionWebSocketTask,
                           timeout: Double) async -> (Int32, Data) {
         let id = request.streamId
@@ -563,16 +676,17 @@ final class LinkSession {
                 guard self?.responses[id] === response else { return }
                 response.timer = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1e9))
-                    self?.finish(id, failed: true)
+                    self?.finish(id, failed: true, timedOut: true)
                 }
             }
         }
     }
 
-    private func finish(_ id: Int64, failed: Bool = false) {
+    private func finish(_ id: Int64, failed: Bool = false, timedOut: Bool = false) {
         guard let response = responses.removeValue(forKey: id) else { return }
         response.timer?.cancel()
-        response.waiter.resume(returning: failed ? (0, Data()) : (response.status, response.data))
+        let answered = timedOut && (200..<300).contains(response.status)
+        response.waiter.resume(returning: failed && !answered ? (0, Data()) : (response.status, response.data))
     }
 
     private func auxiliary(_ frame: MuseServiceFrame) {

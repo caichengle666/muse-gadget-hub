@@ -117,7 +117,7 @@ struct LookPicker: View {
 struct HeaderCard: View {
     @ObservedObject var look = Look.shared
     @ObservedObject var online: Online
-    @ObservedObject var link: MuseLink
+    @ObservedObject var accounts: Accounts
     @ObservedObject var lab: Lab
 
     private var version: String {
@@ -147,22 +147,22 @@ struct HeaderCard: View {
                 dot("配对", lab.paired)
                 dot("服务", lab.connected)
                 dot("DDI", lab.ddiMounted)
-                dot("Muse", link.connected)
+                dot("Muse", accounts.anyConnected)
             }
-            Text(lab.vpn == .on || lab.connected ? link.status : LoopbackVPN.hint(lab.vpn))
+            Text(lab.vpn == .on || lab.connected ? accounts.summary : LoopbackVPN.hint(lab.vpn))
                 .font(.caption).foregroundStyle(.white.opacity(0.8)).lineLimit(2)
             Button {
                 online.set(!online.on)
             } label: {
-                Text(online.on ? "下线" : (link.paired ? "上线" : "先导入 Muse 配对"))
+                Text(online.on ? "下线" : (accounts.anyPaired ? "上线" : "先添加账号（导入配对或蓝牙配对）"))
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(acc.headA)
                     .frame(maxWidth: .infinity).padding(.vertical, 15)
                     .background(RoundedRectangle(cornerRadius: 16).fill(Color.white))
             }
             .buttonStyle(.plain)
-            .disabled(!link.paired)
-            .opacity(link.paired ? 1 : 0.6)
+            .disabled(!accounts.anyPaired)
+            .opacity(accounts.anyPaired ? 1 : 0.6)
         }
         .padding(20)
         .background(
@@ -171,8 +171,8 @@ struct HeaderCard: View {
         )
     }
 
-    private var pill: String { link.connected ? "在线" : (online.on ? "连接中" : "离线") }
-    private var pillColor: Color { link.connected ? Palette.ok : (online.on ? Palette.warn : Color.white.opacity(0.25)) }
+    private var pill: String { accounts.anyConnected ? "在线" : (online.on ? "连接中" : "离线") }
+    private var pillColor: Color { accounts.anyConnected ? Palette.ok : (online.on ? Palette.warn : Color.white.opacity(0.25)) }
 
     private func dot(_ name: String, _ on: Bool) -> some View {
         HStack(spacing: 5) {

@@ -38,6 +38,21 @@ ios/project.yml the XcodeGen project.
 - Token refresh is journalled in `rotation.json` (token hash only). One that got no answer (network drop, app killed) is not sent again with the same token for 5 minutes, as the server accepts a token one refresh behind but not two; a network failure backs off and retries; only 3 refusals (401) in a row over 10 minutes ask to import the pairing again. Before, any failed refresh stopped the connection.
 - CI checks that the bridge's webpki-roots holds no compromised root (`emSign ECC Root CA - G3`, CVE-2026-144304); 1.0.12 does not.
 
+## 多账号 / Several Muse accounts（同安卓）
+
+- **一台 iPhone 放多个 Muse 账号**：首页「账号」列出每个账号（显示 Muse 的名字，重名时加 1、2…；没有就显示账号 ID），下面一行是「主账号 / 辅助账号 · 控制中 N s · 已配对 / 未配对 · 有令牌 / 缺令牌」，右边是在线 / 离线标签。每个账号有自己的配对和 SDK 令牌，存在 `Application Support/accounts/<账号名>/`（pairing.json、sdk_token、rotation.json、inbox.json、muse.json），同时也存进钥匙串（每个账号一份，删 App 重装后自动恢复）。打开「上线」后所有已配对账号同时连 Muse。
+- **从旧版本升级**：原来唯一的配对自动变成账号 `main`（主账号），不用重新导入。本机开发者配对（rp_pairing.plist）是整台手机共用的，不分账号。
+- **主账号**：点账号即设为主账号（存在 `primary.txt`）。删除或忘记主账号时，下一个已配对账号自动接任。
+- **控制锁**：同一时间只有一个账号能点按、打字、开关 App（input.touch / input.keyboard / input.sequence / ui.act / app.* / clipboard.set / location.*）。用过的账号保持控制 60 秒，别的账号这期间被拒（返回持有者和剩余秒数）；主账号可以直接接过来。只有一个账号时不检查。触发器的步骤按启动它的账号算。读屏、截图不受限。
+- **备注**：每个账号最多 32 个字（`notes.json`），只在本机显示。
+- **账号菜单（⋯）**：设为主账号、写备注、保存/更换 SDK 令牌、蓝牙配对 / 重新配对（Muse 页的蓝牙配对填上账号名，成功后才替换旧配对）、导入配对或令牌文件、从剪贴板导入、导出配对文件、导出令牌文件、忘记配对（令牌保留）、删除账号（配对、令牌、备注、钥匙串都删；Muse 云端的设备记录要在 Muse App 里删）。
+- **导入 / 导出**：文件格式和电脑版、安卓一样：`pairing.json`（JSON，含 access_token_saved_at，旧令牌不会覆盖新令牌，除非你选「仍然导入」）和 `sdk_token`（一行 mgst_ 令牌）。导出写到「文件 App › 我的 iPhone › Muse Gadget › <账号名>/」。配对导入到别的设备后，这里要「忘记配对」，两边不能同时用。导出的文件是登录凭据，用完删掉。
+- **账号间发消息**：`message.send`（to_account 用账号 ID 或显示的名字，text，可选 chat）以当前账号身份给另一个账号的 Muse 发一条聊天消息，带上发送者；同一对账号每 5 秒最多 1 条、每小时最多 60 条；对方要在线。`message.inbox` 查看 / 设置 / 清除默认会话（只能改自己的，可以看别人的）。iOS 的 trigger.start 没有 notify 选项，所以没有 notify_account。
+- **「对话」页**：像群聊一样看账号之间的消息：先是会话列表（「全部」和每一对账号「龙王 ⇄ 小弟」，最后一条、时间、未读数），点进去是聊天记录（最新在最下面，头像用账号名第一个字和固定颜色，名字旁标主账号 / 辅助账号，气泡下面是「→ 接收方」、时间、✓ 送达 / ✗ 失败原因），「全部」里可以按账号筛选；右上角「清空」。记录存在 `ai-chat.json`，最多 200 条，重启还在。首页账号下面有一行最新消息，点了跳到「对话」。`device.health` 里有 `recent_messages`（谁发给谁、时间、成功与否，不含正文）和多账号时的 `accounts` / `control`。
+- 运行记录移到了「工具 › 运行记录」（底部标签超过 5 个 iOS 会收进「更多」）。
+
+- Several Muse accounts on one iPhone, each with its own pairing.json and SDK token (folder + Keychain item per account), all online at once; the old single pairing becomes account `main`. Primary account (primary.txt), a control lock (one account drives touch/keys at a time, 60 s hold, primary preempts), notes (≤32 chars), per-account BLE pairing / re-pairing, import/export in the hubs' formats through the Files app, delete / forget. `message.send` / `message.inbox` between accounts (1 per 5 s, 60/hour per pair), the 对话 tab (Telegram-style threads), ai-chat.json (newest 200), and `recent_messages` in device.health.
+
 ## 已知限制 / Known limits（2026-12-23 实测）
 
 - **要解锁状态**：手机锁屏时进不了桌面，点按、读控件树都只能在锁屏界面上；要操作 App 得先解锁。
