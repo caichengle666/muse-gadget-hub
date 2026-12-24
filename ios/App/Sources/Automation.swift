@@ -208,7 +208,7 @@ actor XCTSession {
     // MARK: helpers
 
     private func note(_ line: String) {
-        Commands.xctNote(line)
+        Task { @MainActor in Commands.xctNote(line) }
         _ = EventLog.add("XCTest：\(line)")
     }
 

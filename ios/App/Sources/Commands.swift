@@ -369,7 +369,11 @@ enum Commands {
                 // This app's own XCTest: any language, the input method bypassed. Plain
                 // ASCII uses it only when automation is already on; otherwise HID keys
                 // type it without turning automation (and its banner) on.
-                if params["via"] as? String != "hid", !ascii || (await XCTSession.shared.writing) {
+                var useXCT = false
+                if params["via"] as? String != "hid" {
+                    useXCT = ascii ? await XCTSession.shared.writing : true
+                }
+                if useXCT {
                     switch await XCTSession.shared.type(text) {
                     case .typed(let verified):
                         done.append("typed_xctest")

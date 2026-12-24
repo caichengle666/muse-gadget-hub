@@ -62,13 +62,18 @@ jobs:
       - name: Build the app (unsigned)
         working-directory: ios
         run: |
+          mkdir -p build
           xcodebuild -version
           xcodebuild -project MuseGadget.xcodeproj -scheme MuseGadget -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build/DD \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tail -n 40
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > build/xcodebuild.log 2>&1 \
+            || { grep -E "error:|BUILD FAILED" build/xcodebuild.log | head -n 60; tail -n 40 build/xcodebuild.log; exit 1; }
+          tail -n 20 build/xcodebuild.log
+          test -x build/DD/Build/Products/Release-iphoneos/MuseGadget.app/MuseGadget || { echo "::error::MuseGadget.app has no executable"; exit 1; }
           mkdir -p build/Payload
           ditto build/DD/Build/Products/Release-iphoneos/MuseGadget.app build/Payload/MuseGadget.app
           cp NOTICE LICENSE-MuseDive.txt build/Payload/MuseGadget.app/
+          test -x build/Payload/MuseGadget.app/MuseGadget
           (cd build && zip -qry MuseGadget-unsigned.ipa Payload && shasum -a 256 MuseGadget-unsigned.ipa)
       - name: WebDriverAgent runner (unsigned, Appium's real-device build)
         working-directory: ios
