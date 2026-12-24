@@ -109,12 +109,48 @@ def setup(state_dir: str, proxy: str = "", relay: str | None = None) -> dict:
     return result
 
 
+def _chat_people() -> dict:
+    """{account: {name, label, note, role}} for the accounts on this phone now, as the
+    账号 card shows them (Muse name or id, the owner's note, 主账号/辅助账号)."""
+    listed = accounts()
+    names = [a["name"] for a in listed]
+    primary = config.effective_primary(names, config.state_dir())
+    return {a["name"]: {"name": a["name"], "label": a["label"], "note": a["note"],
+                        "role": "主账号" if a["name"] == primary else "辅助账号"} for a in listed}
+
+
+def chat_names(entry: dict, people: dict) -> dict:
+    """``entry`` with who sent it and to whom as shown now: an account still on this
+    device takes its current name, note and role; one deleted since keeps what was
+    saved when it was sent. Adds from_name / to_name (label, else the id)."""
+    out = dict(entry)
+    for side in ("from", "to"):
+        account = out.get(f"{side}_account") or ""
+        now = people.get(account)
+        if now:
+            if now["label"] and (now["label"] != account or not out.get(f"{side}_label")):
+                out[f"{side}_label"] = now["label"]
+            out[f"{side}_note"] = now["note"]
+            out[f"{side}_role"] = now["role"]
+        out[f"{side}_name"] = out.get(f"{side}_label") or account or "?"
+        out.setdefault(f"{side}_note", "")
+        out.setdefault(f"{side}_role", "")
+    return out
+
+
 def ai_chat(count: int = 50) -> dict:
-    """AI 对话 for the home card: the newest messages between accounts, with text.
-    Read from the file, so it shows while the daemon is stopped too."""
+    """AI 对话 (home preview and the 对话 screen): the newest messages between accounts,
+    newest first, with text and who sent it to whom as shown now; plus the accounts on
+    this phone (for the filter). Read from the file, so it shows while the daemon is
+    stopped too. Each entry's ``seq`` only grows: the screen counts unread above it."""
     if msglog.path() is None:
         msglog.use_dir(config.state_dir())
-    return {"messages": msglog.recent(count), "cap": msglog.CAP}
+    try:
+        people = _chat_people()
+    except Exception:       # a broken account folder never hides the log
+        people = {}
+    messages = [chat_names(e, people) for e in msglog.recent(count)]
+    return {"messages": messages, "cap": msglog.CAP, "accounts": list(people.values())}
 
 
 def clear_ai_chat() -> dict:

@@ -15,6 +15,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 FILE = "ai-chat.json"
@@ -28,6 +29,7 @@ _lock = threading.Lock()
 _memory: list = []
 _path: Path | None = None
 _cache: tuple = (None, [])     # (file stamp, entries): the file is read again only when it changed
+_last_seq = 0
 
 
 def _short(value, limit: int) -> str:
@@ -102,10 +104,23 @@ def _save(entries: list) -> None:
         raise
 
 
+def _next_seq(entries: list) -> int:
+    """A number that only grows (microseconds since 1970, bumped past the newest kept
+    one): the 对话 screens count what is unread as the entries above the last seq seen,
+    and it keeps growing after a clear, so a new message is never taken as already read."""
+    global _last_seq
+    newest = max((e.get("seq") for e in entries if isinstance(e.get("seq"), int)), default=0)
+    _last_seq = max(time.time_ns() // 1000, _last_seq + 1, newest + 1)
+    return _last_seq
+
+
 def record(from_account: str | None, to_account: str | None, ok: bool, error: str = "",
            from_label: str = "", to_label: str = "", via: str = "message.send",
-           body: str | None = None) -> dict:
-    """Keep one delivery attempt, newest first, with its text (``body``)."""
+           body: str | None = None, from_note: str = "", to_note: str = "",
+           from_role: str = "", to_role: str = "") -> dict:
+    """Keep one delivery attempt, newest first, with its text (``body``).
+    The shown names, the owner's notes and the roles (主账号/辅助账号) are kept as they
+    were when it was sent, so an account renamed or deleted later still reads right."""
     entry = {
         "from_account": _short(from_account, NAME_CHARS),
         "from_label": _short(from_label or from_account, NAME_CHARS),
@@ -116,6 +131,10 @@ def record(from_account: str | None, to_account: str | None, ok: bool, error: st
         "via": via,
         "text": _text(body),
     }
+    for key, value in (("from_note", from_note), ("to_note", to_note),
+                       ("from_role", from_role), ("to_role", to_role)):
+        if value:
+            entry[key] = _short(value, NAME_CHARS)
     if not ok:
         text = str(error or "failed")
         if body and body.strip() and len(body.strip()) >= 3:
@@ -123,6 +142,7 @@ def record(from_account: str | None, to_account: str | None, ok: bool, error: st
         entry["error"] = _short(text, ERROR_CHARS)
     with _lock:
         entries = _load()
+        entry["seq"] = _next_seq(entries)
         entries.insert(0, entry)
         try:
             _save(entries)

@@ -96,7 +96,8 @@ const AccentPalette kAccents[] = {
 };
 constexpr int kAccentCount = static_cast<int>(sizeof(kAccents) / sizeof(kAccents[0]));
 
-enum Page { PAGE_HOME, PAGE_ACCOUNTS, PAGE_SETTINGS };
+// Values are kept by --page= across a self-restart: add new pages at the end.
+enum Page { PAGE_HOME, PAGE_ACCOUNTS, PAGE_SETTINGS, PAGE_CHAT };
 enum Action {
     ACT_NONE = 0,
     ACT_NAV_HOME, ACT_NAV_ACCOUNTS, ACT_NAV_SETTINGS,
@@ -106,15 +107,18 @@ enum Action {
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
     ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE,
-    ACT_CLEAR_AI_CHAT, ACT_TOGGLE_AI_CHAT,
+    ACT_CLEAR_AI_CHAT, ACT_NAV_CHAT, ACT_OPEN_CHAT, ACT_CHAT_BACK,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
     ACT_DLG_CHECK_0 = 210,
     ACT_DLG_TAB_0 = 230,
     ACT_DLG_BUTTON_0 = 250,  // FIELD_BUTTON fields, by field index
+    ACT_CHAT_THREAD_0 = 400, // 对话 list rows, by index (at most kChatMaxThreads)
+    ACT_CHAT_FILTER_0 = 700, // 对话 全部: 0 = every account, then one per account (at most kChatMaxFilters)
 };
-enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT, STYLE_CHECK, STYLE_ADD_TILE };
+enum ButtonStyle { STYLE_NORMAL, STYLE_PRIMARY, STYLE_DANGER, STYLE_ON_HERO, STYLE_ON_HERO_DANGER, STYLE_NAV, STYLE_SWATCH, STYLE_SEGMENT, STYLE_CHECK, STYLE_ADD_TILE, STYLE_CHAT_ROW };
+constexpr int kChatMaxThreads = 250, kChatMaxFilters = 40;
 enum FieldKind { FIELD_TEXT, FIELD_PASSWORD, FIELD_MULTILINE, FIELD_COMBO, FIELD_CHECK, FIELD_NOTE, FIELD_LOG, FIELD_BUTTON };
 enum NoticeKind { NOTICE_INFO, NOTICE_SUCCESS, NOTICE_WARNING, NOTICE_ERROR };
 
@@ -294,8 +298,11 @@ struct Account {
     }
 };
 // One AI 对话 entry (ai-chat.json in the state dir, written by the daemon; newest first, at most 200).
+// from / to are the names as shown now (an account still here: its shown name, note and role from
+// the accounts list; one deleted since: what the daemon saved when it was sent; else the id).
 struct ChatMsg {
-    std::wstring from, to, time, text, error;
+    std::wstring fromId, toId, from, to, fromNote, toNote, fromRole, toRole, time, text, error;
+    long long seq = 0;   // only grows (msglog): unread = above the seq last seen
     bool ok = false;
 };
 struct BtAdapter {
@@ -621,12 +628,17 @@ AppState ReadState(TaskCache& cache) {
         if (messages && messages->kind == Json::Array) for (const auto& item : messages->array) {
             if (item.kind != Json::Object) continue;
             ChatMsg m;
-            m.from = JsonString(item.get(L"from_label"), JsonString(item.get(L"from_account")));
-            m.to = JsonString(item.get(L"to_label"), JsonString(item.get(L"to_account")));
+            m.fromId = JsonString(item.get(L"from_account")); m.toId = JsonString(item.get(L"to_account"));
+            m.from = JsonString(item.get(L"from_label")); m.to = JsonString(item.get(L"to_label"));
+            m.fromNote = JsonString(item.get(L"from_note")); m.toNote = JsonString(item.get(L"to_note"));
+            m.fromRole = JsonString(item.get(L"from_role")); m.toRole = JsonString(item.get(L"to_role"));
+            m.seq = static_cast<long long>(JsonNumber(item.get(L"seq"), 0));
             const std::wstring when = JsonString(item.get(L"time"));   // 2026-12-22T14:30:00+08:00 (local)
             m.time = when.size() >= 16 ? when.substr(5, 5) + L" " + when.substr(11, 5) : when;
             m.text = JsonString(item.get(L"text")); m.error = JsonString(item.get(L"error")); m.ok = JsonBool(item.get(L"ok"));
-            for (auto& ch : m.text) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+            std::wstring clean; clean.reserve(m.text.size());   // keep line breaks: the bubbles wrap them
+            for (wchar_t ch : m.text) { if (ch == L'\r') continue; clean.push_back(ch == L'\t' ? L' ' : ch); }
+            m.text = std::move(clean);
             state.chat.push_back(std::move(m));
             if (state.chat.size() >= 200) break;
         }
@@ -674,6 +686,17 @@ AppState ReadState(TaskCache& cache) {
         ++counts[a.shown];
     }
     for (auto& a : state.accounts) if (counts[a.shown] > 1) a.shown += std::to_wstring(++seen[a.shown]);
+    // 对话: who sent each message to whom, as the accounts are shown now (same rule as droidapp.chat_names).
+    auto resolve = [&](const std::wstring& id, std::wstring& name, std::wstring& note, std::wstring& role) {
+        for (const auto& a : state.accounts) {
+            if (a.name != id) continue;
+            if (a.Shown() != id || name.empty()) name = a.Shown();
+            note = a.note; role = a.primary ? L"主账号" : L"辅助账号";
+            break;
+        }
+        if (name.empty()) name = id.empty() ? L"?" : id;
+    };
+    for (auto& m : state.chat) { resolve(m.fromId, m.from, m.fromNote, m.fromRole); resolve(m.toId, m.to, m.toNote, m.toRole); }
     QueryTaskState(cache);
     state.taskKnown = cache.known; state.taskExists = cache.exists; state.taskRunning = cache.running; state.taskElevated = cache.elevated;
     state.running = state.snapshotFresh || state.taskRunning || state.daemonAlive;
@@ -881,6 +904,10 @@ void DrawNavIcon(HDC dc, RECT rc, Page page, COLORREF color) {
         Gdiplus::PointF roof[3] = {{cx - 9 * u, cy - 1 * u}, {cx, cy - 9 * u}, {cx + 9 * u, cy - 1 * u}};
         gp.g.DrawLines(&pen, roof, 3);
         Gdiplus::GraphicsPath body; RoundPath(body, Gdiplus::RectF(cx - 6.5f * u, cy - 3 * u, 13 * u, 11 * u), 2 * u); gp.g.DrawPath(&pen, &body);
+    } else if (page == PAGE_CHAT) {
+        Gdiplus::GraphicsPath bubble; RoundPath(bubble, Gdiplus::RectF(cx - 9 * u, cy - 8 * u, 18 * u, 13 * u), 4 * u); gp.g.DrawPath(&pen, &bubble);
+        Gdiplus::PointF tail[3] = {{cx - 4 * u, cy + 5 * u}, {cx - 6 * u, cy + 9 * u}, {cx + 1 * u, cy + 5 * u}};
+        gp.g.DrawLines(&pen, tail, 3);
     } else if (page == PAGE_ACCOUNTS) {
         gp.g.DrawEllipse(&pen, cx - 4 * u, cy - 9 * u, 8 * u, 8 * u);
         gp.g.DrawArc(&pen, cx - 8.5f * u, cy + 1 * u, 17 * u, 14 * u, 180, 180);
@@ -1035,7 +1062,7 @@ void ApplyControls(HWND parent) {
     }
     if (batch) EndDeferWindowPos(batch);
     if (focusLost && (parent == g_content || parent == g_hwnd)) {
-        const Action nav = g_page == PAGE_HOME ? ACT_NAV_HOME : g_page == PAGE_ACCOUNTS ? ACT_NAV_ACCOUNTS : ACT_NAV_SETTINGS;
+        const Action nav = g_page == PAGE_HOME ? ACT_NAV_HOME : g_page == PAGE_ACCOUNTS ? ACT_NAV_ACCOUNTS : g_page == PAGE_CHAT ? ACT_NAV_CHAT : ACT_NAV_SETTINGS;
         auto it = g_controls.find(nav); if (it != g_controls.end() && it->second.hwnd) SetFocus(it->second.hwnd);
     }
 }
@@ -1140,47 +1167,295 @@ int FlowButtons(HDC dc, int x, int y, int maxW, const std::vector<FlowItem>& ite
     return items.empty() ? 0 : cy - y + h;
 }
 
-bool g_chatExpanded = false;
-// AI 对话: what the accounts on this PC sent each other (ai-chat.json), newest first.
-int BuildAiChat(HDC dc, int x, int y, int w) {
-    const auto& chat = g_state.chat;
-    const size_t shown = chat.empty() ? 0 : std::min<size_t>(chat.size(), g_chatExpanded ? 50 : 5);
-    const int itemH = 50;
-    const int cardH = 80 + (shown ? static_cast<int>(shown) * itemH : 30) + (chat.size() > shown ? 26 : 0) + 8;
-    Card(dc, Rc(x, y, w, cardH));
-    TextL(dc, L"home.chatTitle", L"AI 对话：账号之间互发的消息", L"AI 对话", Rc(x + 20, y + 18, w - 260, 24), C_TEXT, 16, true);
-    Text(dc, L"账号之间互发的消息，保存在本机，最多 200 条，旧的自动删除", Rc(x + 20, y + 44, w - 260, 20), C_SUB, 12);
-    int bx = x + w - 20 - 76;
-    Place(dc, ACT_CLEAR_AI_CHAT, Rc(bx, y + 22, 76, 34), L"清空", STYLE_NORMAL, C_CARD, !chat.empty(), false, L"清空 AI 对话");
-    if (chat.size() > 5) {
-        bx -= 86;
-        Place(dc, ACT_TOGGLE_AI_CHAT, Rc(bx, y + 22, 76, 34), g_chatExpanded ? L"收起" : L"展开", STYLE_NORMAL, C_CARD, true, false,
-              g_chatExpanded ? L"收起 AI 对话" : L"展开 AI 对话");
-    }
-    int ry = y + 76;
-    if (!shown) {
-        TextL(dc, L"home.chatEmpty", L"", L"暂无。账号之间用 message.send 或 notify_account 发消息后显示在这里。", Rc(x + 20, ry, w - 40, 22), C_SUB, 13);
-        return y + cardH;
-    }
-    for (size_t i = 0; i < shown; ++i) {
-        const ChatMsg& m = chat[i];
-        if (i > 0 && dc) FillRect(dc, Rc(x + 20, ry - 6, w - 40, 1), C_LINE);
-        const COLORREF c = m.ok ? C_GREEN : C_RED;
-        if (dc) Circle(dc, D(x + 26), D(ry + 10) - g_scrollPx, D(8), c);
-        const std::wstring meta = m.time + L"  ·  " + (m.ok ? L"成功" : L"失败");
-        Text(dc, m.from + L" → " + m.to, Rc(x + 40, ry, w - 220, 20), C_TEXT, 13, true);
-        Text(dc, meta, Rc(x + w - 180, ry, 160, 20), m.ok ? C_SUB : C_RED, 12, false, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        std::wstring body = m.text.empty() ? L"（无正文）" : m.text;
-        if (!m.ok && !m.error.empty()) body += L"  ·  原因：" + m.error;
-        Text(dc, body, Rc(x + 40, ry + 21, w - 60, 20), m.text.empty() ? C_HINT : C_SUB, 12);
-        PlaceLabel(dc, L"home.chat" + std::to_wstring(i), Rc(x + 20, ry, w - 40, itemH - 8),
-                   m.from + L" 发给 " + m.to + L"，" + m.time + L"，" + (m.ok ? L"成功" : L"失败") + L"，" + body);
-        ry += itemH;
-    }
-    if (chat.size() > shown)
-        TextL(dc, L"home.chatMore", L"", L"共 " + std::to_wstring(chat.size()) + L" 条，点展开看更多（最多显示 50 条）", Rc(x + 20, ry - 4, w - 40, 22), C_HINT, 12);
-    return y + cardH;
+// ---------------------------------------------------------------------------------------------
+// 对话: the AI 对话 log (ai-chat.json) as a conversation list and group-chat threads.
+// Unread: a message is read once its seq is at or below the seq last seen for 全部 ("*") or
+// for its own account pair, kept in ui-theme.ini [chat] (the same rule as the Android app).
+// ---------------------------------------------------------------------------------------------
+int MeasureWrapped(const std::wstring& text, int widthPx, int size);
+void SelectPage(Page page);
+void LayoutMain();
+const wchar_t* const kChatAll = L"*";
+// Avatar colours; an account always gets the same one (same hash and order as Android's Chat.colors).
+const COLORREF kChatColors[8] = {RGB(99, 102, 241), RGB(236, 72, 153), RGB(34, 197, 94), RGB(249, 115, 22),
+                                 RGB(6, 182, 212), RGB(168, 85, 247), RGB(234, 179, 8), RGB(239, 68, 68)};
+COLORREF ChatColor(const std::wstring& account) {
+    uint32_t h = 0; for (wchar_t ch : account) h = h * 31u + static_cast<uint32_t>(static_cast<unsigned short>(ch));
+    return kChatColors[(h & 0x7FFFFFFFu) % 8u];
 }
+std::wstring ChatPair(const std::wstring& a, const std::wstring& b) { return a <= b ? a + L"|" + b : b + L"|" + a; }
+std::wstring ChatInitial(const std::wstring& name) {
+    size_t i = 0; while (i < name.size() && iswspace(name[i])) ++i;
+    if (i >= name.size()) return L"?";
+    const size_t n = (IS_HIGH_SURROGATE(name[i]) && i + 1 < name.size()) ? 2 : 1;
+    std::wstring out = name.substr(i, n); for (auto& c : out) c = static_cast<wchar_t>(towupper(c));
+    return out;
+}
+std::wstring OneLine(std::wstring s) { for (auto& c : s) if (c == L'\n') c = L' '; return s; }
+std::map<std::wstring, long long> g_chatSeen;   // cache of [chat] seen:<key>
+long long ChatSeen(const std::wstring& key) {
+    auto it = g_chatSeen.find(key); if (it != g_chatSeen.end()) return it->second;
+    wchar_t buffer[32]{};
+    GetPrivateProfileStringW(L"chat", (L"seen:" + key).c_str(), L"0", buffer, 32, g_settingsFile.c_str());
+    const long long v = wcstoll(buffer, nullptr, 10);
+    g_chatSeen[key] = v; return v;
+}
+void ChatMarkSeen(const std::wstring& key, long long seq) {
+    if (seq <= ChatSeen(key)) return;
+    g_chatSeen[key] = seq;
+    CreateDirectoryW(g_stateDir.c_str(), nullptr);
+    WritePrivateProfileStringW(L"chat", (L"seen:" + key).c_str(), std::to_wstring(seq).c_str(), g_settingsFile.c_str());
+}
+bool ChatUnread(const ChatMsg& m) {
+    return m.seq > 0 && m.seq > std::max(ChatSeen(kChatAll), ChatSeen(ChatPair(m.fromId, m.toId)));
+}
+int ChatUnreadCount() { int n = 0; for (const auto& m : g_state.chat) if (ChatUnread(m)) ++n; return n; }
+
+struct ChatThreadView { std::wstring key, title, a, b, aName, bName; ChatMsg last; int unread = 0; };
+// A row drawn by a STYLE_CHAT_ROW button (the list rows and the home preview), by action.
+struct ChatRowView { bool all = false; std::wstring a, b, aName, bName, title, preview, time; int unread = 0; bool bad = false; };
+std::map<int, ChatRowView> g_chatRows;
+std::vector<ChatThreadView> g_chatThreads;      // the list as last laid out (rows by index)
+std::vector<std::wstring> g_chatFilterIds;      // the 全部 filter buttons as last laid out ("" = every account)
+std::wstring g_chatOpen;                        // open conversation: kChatAll or a pair key; empty: the list
+std::wstring g_chatFilter;                      // 全部 narrowed to one account id; empty: every account
+std::map<std::wstring, long long> g_chatSeenAtOpen;  // seen marks when the conversation was opened (新消息 line)
+
+// 全部 first, then one per account pair, newest conversation first (g_state.chat is newest first).
+std::vector<ChatThreadView> ChatThreads() {
+    std::vector<ChatThreadView> out;
+    if (g_state.chat.empty()) return out;
+    ChatThreadView all; all.key = kChatAll; all.title = L"全部"; all.last = g_state.chat.front(); all.unread = ChatUnreadCount();
+    out.push_back(all);
+    std::map<std::wstring, size_t> index;
+    std::map<std::wstring, std::wstring> names, roles;
+    for (const auto& m : g_state.chat) {
+        names.emplace(m.fromId, m.from); names.emplace(m.toId, m.to);
+        roles.emplace(m.fromId, m.fromRole); roles.emplace(m.toId, m.toRole);
+        const std::wstring key = ChatPair(m.fromId, m.toId);
+        auto it = index.find(key);
+        if (it == index.end()) {
+            ChatThreadView t; t.key = key; t.last = m;
+            t.a = std::min(m.fromId, m.toId); t.b = std::max(m.fromId, m.toId);
+            index[key] = out.size(); out.push_back(t); it = index.find(key);
+        }
+        if (ChatUnread(m)) ++out[it->second].unread;
+    }
+    for (size_t i = 1; i < out.size(); ++i) {
+        auto& t = out[i];
+        if (roles[t.b] == L"主账号" && roles[t.a] != L"主账号") std::swap(t.a, t.b);   // the 主账号 first
+        t.aName = names[t.a].empty() ? t.a : names[t.a]; t.bName = names[t.b].empty() ? t.b : names[t.b];
+        t.title = t.aName + L" ⇄ " + t.bName;
+    }
+    if (out.size() > static_cast<size_t>(kChatMaxThreads)) out.resize(kChatMaxThreads);
+    return out;
+}
+void ChatAvatar(HDC dc, int cx, int cy, int dPx, COLORREF color, const std::wstring& text, int fontSize, COLORREF ring = 0, bool hasRing = false) {
+    if (!dc) return;
+    if (hasRing) Circle(dc, cx, cy, dPx + D(4), ring);
+    Circle(dc, cx, cy, dPx, color);
+    Text(dc, text, RECT{cx - dPx / 2, cy - dPx / 2, cx + dPx / 2, cy + dPx / 2}, RGB(255, 255, 255), fontSize, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+void PaintChatRow(HDC dc, RECT rc, const Control& c, bool hot, bool focused) {
+    FillRect(dc, rc, c.surface);
+    auto it = g_chatRows.find(static_cast<int>(c.action));
+    if (it == g_chatRows.end()) return;
+    const ChatRowView& r = it->second;
+    RoundRectFill(dc, rc, hot ? Blend(C_ACCENT, C_CARD, 18) : C_CARD, hot ? Blend(C_ACCENT, C_CARD, 150) : C_LINE, 12);
+    const int h = rc.bottom - rc.top, cy = rc.top + h / 2, ax = rc.left + D(16);
+    if (r.all) {
+        const AccentPalette& accent = kAccents[g_accentIndex];
+        Gp gp(dc); const float d = static_cast<float>(D(44));
+        Gdiplus::RectF e(static_cast<float>(ax), cy - d / 2, d, d);
+        Gdiplus::LinearGradientBrush brush(e, GpColor(accent.a), GpColor(accent.b), Gdiplus::LinearGradientModeForwardDiagonal);
+        gp.g.FillEllipse(&brush, e);
+    }
+    if (r.all) Text(dc, L"对", RECT{ax, cy - D(22), ax + D(44), cy + D(22)}, RGB(255, 255, 255), 17, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    else {
+        ChatAvatar(dc, ax + D(14), cy - D(7), D(28), ChatColor(r.a), ChatInitial(r.aName), 12);
+        ChatAvatar(dc, ax + D(30), cy + D(8), D(28), ChatColor(r.b), ChatInitial(r.bName), 12, hot ? Blend(C_ACCENT, C_CARD, 18) : C_CARD, true);
+    }
+    const int tx = ax + D(58), right = rc.right - D(16), timeW = D(96);
+    Text(dc, r.title, RECT{tx, rc.top + D(10), right - timeW, cy}, C_TEXT, 14, true);
+    Text(dc, r.preview, RECT{tx, cy + D(2), right - D(48), rc.bottom - D(10)}, r.bad ? C_RED : C_SUB, 12);
+    Text(dc, r.time, RECT{right - timeW, rc.top + D(10), right, cy}, C_HINT, 11, false, kLine | DT_RIGHT);
+    if (r.unread > 0) {
+        const std::wstring n = r.unread > 99 ? L"99+" : std::to_wstring(r.unread);
+        const int bw = std::max(D(20), TextWidthPx(dc, n, 11, true) + D(12));
+        RECT b{right - bw, cy + D(4), right, cy + D(24)};
+        RoundRectFill(dc, b, C_RED, C_RED, 10, 0);
+        Text(dc, n, b, RGB(255, 255, 255), 11, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (focused) {
+        Gp gp(dc); Gdiplus::Pen pen(GpColor(C_ACCENT), static_cast<float>(D(2))); const float o = static_cast<float>(D(1));
+        Gdiplus::GraphicsPath path; RoundPath(path, Gdiplus::RectF(rc.left + o, rc.top + o, rc.right - rc.left - 2 * o, rc.bottom - rc.top - 2 * o), static_cast<float>(D(12)));
+        gp.g.DrawPath(&pen, &path);
+    }
+}
+void OpenChatThread(const std::wstring& key) {
+    g_chatOpen = key; g_chatFilter.clear();
+    for (const auto& m : g_state.chat) ChatSeen(ChatPair(m.fromId, m.toId));   // load the marks, then keep a copy
+    ChatSeen(kChatAll);
+    g_chatSeenAtOpen = g_chatSeen;
+    if (g_page != PAGE_CHAT) SelectPage(PAGE_CHAT);
+    g_scrollPx = 1 << 28;   // newest at the bottom: LayoutContent clamps it to the end
+    LayoutMain();
+}
+bool ChatNewSinceOpen(const ChatMsg& m) {
+    if (m.seq <= 0) return false;
+    auto seen = [](const std::wstring& key) { auto it = g_chatSeenAtOpen.find(key); return it == g_chatSeenAtOpen.end() ? 0LL : it->second; };
+    return m.seq > std::max(seen(kChatAll), seen(ChatPair(m.fromId, m.toId)));
+}
+
+// Home: one line with the newest message and the unread count; it opens the 对话 page.
+int BuildChatPreview(HDC dc, int x, int y, int w) {
+    if (!dc) {
+        ChatRowView r; r.all = true; r.title = L"对话"; r.unread = ChatUnreadCount();
+        if (g_state.chat.empty()) r.preview = L"暂无消息。账号之间用 message.send 或 notify_account 发消息后显示在这里。";
+        else {
+            const ChatMsg& m = g_state.chat.front();
+            r.preview = m.from + L" → " + m.to + L"：" + (m.text.empty() ? L"（无正文）" : OneLine(m.text));
+            r.time = m.time; r.bad = !m.ok;
+        }
+        g_chatRows[ACT_OPEN_CHAT] = r;
+        const std::wstring unread = r.unread ? L"，" + std::to_wstring(r.unread) + L" 条未读" : L"";
+        Place(dc, ACT_OPEN_CHAT, Rc(x, y, w, 68), L"对话", STYLE_CHAT_ROW, C_BG, true, false,
+              L"打开对话：" + r.preview + (r.time.empty() ? L"" : L"，" + r.time) + unread);
+    }
+    return y + 68;
+}
+
+// The 对话 page: the conversation list, or one conversation as a group chat.
+int BuildChatList(HDC dc, int width) {
+    int y = BuildHeading(dc, width, L"对话", L"本机账号之间互发的消息（message.send / notify_account），最多保留 200 条");
+    const int w = width - kPad * 2, x = kPad;
+    Place(dc, ACT_CLEAR_AI_CHAT, Rc(x + w - 96, 30, 96, 36), L"清空", STYLE_NORMAL, C_BG, !g_state.chat.empty(), false, L"清空全部对话");
+    if (!dc) { g_chatThreads = ChatThreads(); }
+    if (g_chatThreads.empty()) {
+        Card(dc, Rc(x, y, w, 80));
+        TextL(dc, L"chat.empty", L"", L"暂无。账号之间用 message.send 或 notify_account 发消息后显示在这里。", Rc(x + 20, y + 28, w - 40, 24), C_SUB, 13);
+        return y + 100;
+    }
+    for (size_t i = 0; i < g_chatThreads.size(); ++i) {
+        const ChatThreadView& t = g_chatThreads[i];
+        const Action action = static_cast<Action>(ACT_CHAT_THREAD_0 + static_cast<int>(i));
+        if (!dc) {
+            ChatRowView r; r.all = t.key == kChatAll; r.a = t.a; r.b = t.b; r.aName = t.aName; r.bName = t.bName;
+            r.title = t.title; r.unread = t.unread; r.time = t.last.time; r.bad = !t.last.ok;
+            const std::wstring body = t.last.text.empty() ? L"（无正文）" : OneLine(t.last.text);
+            r.preview = (r.all ? t.last.from + L" → " + t.last.to : t.last.from) + L"：" + body;
+            g_chatRows[static_cast<int>(action)] = r;
+            Place(dc, action, Rc(x, y, w, 68), t.title, STYLE_CHAT_ROW, C_BG, true, false,
+                  L"对话 " + t.title + L"，最新 " + r.time + L" " + r.preview + (t.unread ? L"，" + std::to_wstring(t.unread) + L" 条未读" : L""));
+        }
+        y += 76;
+    }
+    Text(dc, L"保存在本机，最多 200 条，旧的自动删除。", Rc(x, y + 4, w, 20), C_HINT, 12, false, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    return y + 40;
+}
+int BuildChatThread(HDC dc, int width) {
+    const int w = width - kPad * 2, x = kPad;
+    const bool all = g_chatOpen == kChatAll;
+    std::wstring title = L"全部";
+    if (!all) for (const auto& t : g_chatThreads) if (t.key == g_chatOpen) title = t.title;
+    if (!all && title == L"全部") for (const auto& t : ChatThreads()) if (t.key == g_chatOpen) title = t.title;
+    Place(dc, ACT_CHAT_BACK, Rc(x, 24, 108, 36), L"‹ 对话列表", STYLE_NORMAL, C_BG, true, false, L"返回对话列表");
+    TextL(dc, L"chat.title", L"对话：" + title, title, Rc(x + 122, 24, w - 122 - 110, 36), C_TEXT, 20, true);
+    if (all) Place(dc, ACT_CLEAR_AI_CHAT, Rc(x + w - 96, 24, 96, 36), L"清空", STYLE_NORMAL, C_BG, !g_state.chat.empty(), false, L"清空全部对话");
+    int y = 76;
+    // 全部: narrow to one account (accounts here now, then any still in the log).
+    if (all) {
+        std::vector<std::pair<std::wstring, std::wstring>> ids;
+        auto add = [&](const std::wstring& id, const std::wstring& name) {
+            if (id.empty()) return;
+            for (const auto& p : ids) if (p.first == id) return;
+            ids.emplace_back(id, name.empty() ? id : name);
+        };
+        for (const auto& a : g_state.accounts) add(a.name, a.Shown());
+        for (const auto& m : g_state.chat) { add(m.fromId, m.from); add(m.toId, m.to); }
+        if (ids.size() >= 2) {
+            if (!dc) { g_chatFilterIds.assign(1, L""); }
+            int cx = x;
+            auto seg = [&](size_t index, const std::wstring& label, const std::wstring& id) {
+                if (index >= static_cast<size_t>(kChatMaxFilters)) return;
+                const int bw = std::max(72, ToDip(TextWidthPx(nullptr, label, 13, true)) + 32);
+                if (cx > x && cx + bw > x + w) { cx = x; y += 42; }
+                if (!dc && index > 0) g_chatFilterIds.push_back(id);
+                Place(dc, static_cast<Action>(ACT_CHAT_FILTER_0 + static_cast<int>(index)), Rc(cx, y, bw, 34), label, STYLE_SEGMENT, C_BG, true,
+                      g_chatFilter == id, L"只看 " + label);
+                cx += bw + 8;
+            };
+            seg(0, L"全部账号", L"");
+            for (size_t i = 0; i < ids.size(); ++i) seg(i + 1, ids[i].second, ids[i].first);
+            y += 48;
+        } else g_chatFilter.clear();
+    }
+    std::vector<const ChatMsg*> list;
+    for (auto it = g_state.chat.rbegin(); it != g_state.chat.rend(); ++it) {   // oldest first, newest at the bottom
+        const ChatMsg& m = *it;
+        if (!all && ChatPair(m.fromId, m.toId) != g_chatOpen) continue;
+        if (all && !g_chatFilter.empty() && m.fromId != g_chatFilter && m.toId != g_chatFilter) continue;
+        list.push_back(&m);
+    }
+    if (list.empty()) {
+        TextL(dc, L"chat.none", L"", g_state.chat.empty() ? L"暂无消息。" : L"这个对话没有消息。", Rc(x, y + 8, w, 24), C_SUB, 13);
+        return y + 60;
+    }
+    const int indent = 52, maxBubble = std::min(640, w - indent - 60);
+    const ChatMsg* previous = nullptr; bool marked = false; int index = 0;
+    for (const ChatMsg* pm : list) {
+        const ChatMsg& m = *pm;
+        if (!marked && ChatNewSinceOpen(m)) {
+            marked = true; previous = nullptr;
+            if (dc) FillRect(dc, Rc(x, y + 14, w, 1), Blend(C_ACCENT, C_BG, 120));
+            const int lw = 120;
+            if (dc) FillRect(dc, Rc(x + (w - lw) / 2, y + 4, lw, 20), C_BG);
+            Text(dc, L"以下为新消息", Rc(x + (w - lw) / 2, y + 4, lw, 20), C_ACCENT, 12, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            y += 30;
+        }
+        const COLORREF color = ChatColor(m.fromId);
+        if (!previous || previous->fromId != m.fromId) {
+            y += previous ? 14 : 4;
+            if (dc) ChatAvatar(dc, D(x + 18), D(y + 18) - g_scrollPx, D(36), color, ChatInitial(m.from), 14);
+            const std::wstring name = (!m.fromNote.empty() && m.fromNote != m.from) ? m.from + L" · " + m.fromNote : m.from;
+            const int nameW = std::min(w - indent - 100, ToDip(TextWidthPx(nullptr, name, 14, true)) + 4);
+            Text(dc, name, Rc(x + indent, y + 6, nameW, 22), color, 14, true);
+            if (!m.fromRole.empty()) Badge(dc, Rc(x + indent + nameW + 8, y + 7, 64, 20), m.fromRole, m.fromRole == L"主账号" ? C_ACCENT : C_SUB);
+            PlaceLabel(dc, L"chat.who" + std::to_wstring(index), Rc(x + indent, y + 6, w - indent, 22), L"发送者 " + name + L" " + m.fromRole);
+            y += 34;
+        }
+        const std::wstring body = m.text.empty() ? L"（无正文）" : m.text;
+        const int innerPx = D(maxBubble - 24);
+        const int textH = std::max(18, ToDip(MeasureWrapped(body, innerPx, 13)) + 2);
+        int bubbleW = maxBubble;
+        if (body.find(L'\n') == std::wstring::npos) bubbleW = std::min(maxBubble, ToDip(TextWidthPx(nullptr, body, 13, false)) + 28);
+        bubbleW = std::max(bubbleW, 48);
+        const int bubbleH = textH + 18;
+        if (dc) {
+            RoundRectFill(dc, Rc(x + indent, y, bubbleW, bubbleH), Blend(color, C_CARD, g_darkTheme ? 40 : 26), C_LINE, 12);
+            Text(dc, body, Rc(x + indent + 12, y + 9, bubbleW - 24, textH), m.text.empty() ? C_HINT : C_TEXT, 13, false, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        }
+        y += bubbleH + 4;
+        const std::wstring meta = L"→ " + m.to + (m.toRole.empty() ? L"" : L"（" + m.toRole + L"）") + L"  ·  " + m.time + L"  ·  ";
+        const int metaW = ToDip(TextWidthPx(nullptr, meta, 11, false)) + 2;
+        Text(dc, meta, Rc(x + indent + 4, y, std::min(metaW, w - indent - 90), 18), C_SUB, 11);
+        Text(dc, m.ok ? L"✓ 已送达" : L"✗ 未送达", Rc(x + indent + 4 + std::min(metaW, w - indent - 90), y, 80, 18), m.ok ? C_GREEN : C_RED, 11, true);
+        PlaceLabel(dc, L"chat.msg" + std::to_wstring(index), Rc(x + indent, y - bubbleH - 4, w - indent, bubbleH + 22),
+                   m.from + L" 发给 " + m.to + L"，" + m.time + L"，" + (m.ok ? L"已送达" : L"未送达") + L"：" + body);
+        y += 20;
+        if (!m.ok && !m.error.empty()) { Text(dc, L"原因：" + m.error, Rc(x + indent + 4, y - 2, w - indent - 8, 18), C_RED, 11); y += 18; }
+        previous = &m; ++index;
+    }
+    // Shown with the window open: read now (per pair, and 全部 when not narrowed).
+    if (!dc && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd)) {
+        std::map<std::wstring, long long> newest;
+        for (const ChatMsg* m : list) { long long& v = newest[ChatPair(m->fromId, m->toId)]; v = std::max(v, m->seq); }
+        for (const auto& [pair, seq] : newest) ChatMarkSeen(pair, seq);
+        if (all && g_chatFilter.empty()) ChatMarkSeen(kChatAll, list.back()->seq);
+    }
+    return y + 24;
+}
+int BuildChat(HDC dc, int width) { return g_chatOpen.empty() ? BuildChatList(dc, width) : BuildChatThread(dc, width); }
 
 int BuildHome(HDC dc, int width) {
     int y = BuildHeading(dc, width, L"设备总览", L"守护进程、Muse 连接与最近命令");
@@ -1291,7 +1566,7 @@ int BuildHome(HDC dc, int width) {
     }
     if (!anyCommand) TextL(dc, L"home.cmdEmpty", L"", L"暂无命令记录", Rc(x + leftW + gap + 20, rowY, rightW - 40, 22), C_SUB, 13);
     y += cardH + 16;
-    return BuildAiChat(dc, x, y, w) + 12;
+    return BuildChatPreview(dc, x, y, w) + 12;
 }
 
 int BuildAccounts(HDC dc, int width) {
@@ -1507,6 +1782,7 @@ int BuildPage(HDC dc, int widthDip) {
         case PAGE_HOME: return BuildHome(dc, widthDip);
         case PAGE_ACCOUNTS: return BuildAccounts(dc, widthDip);
         case PAGE_SETTINGS: return BuildSettings(dc, widthDip);
+        case PAGE_CHAT: return BuildChat(dc, widthDip);
     }
     return 0;
 }
@@ -1565,12 +1841,18 @@ void LayoutMain() {
     for (auto& [id, c] : g_controls) if (c.parent == g_hwnd) c.placed = false;
     g_navOrder.clear();
     g_layoutParent = g_hwnd;
-    const struct { Action action; Page page; const wchar_t* label; } nav[3] = {
-        {ACT_NAV_HOME, PAGE_HOME, L"设备总览"}, {ACT_NAV_ACCOUNTS, PAGE_ACCOUNTS, L"账号管理"}, {ACT_NAV_SETTINGS, PAGE_SETTINGS, L"设置"}};
-    for (int i = 0; i < 3; ++i) {
+    const struct { Action action; Page page; const wchar_t* label; } nav[4] = {
+        {ACT_NAV_HOME, PAGE_HOME, L"设备总览"}, {ACT_NAV_CHAT, PAGE_CHAT, L"对话"},
+        {ACT_NAV_ACCOUNTS, PAGE_ACCOUNTS, L"账号管理"}, {ACT_NAV_SETTINGS, PAGE_SETTINGS, L"设置"}};
+    const int unread = ChatUnreadCount();
+    for (int i = 0; i < 4; ++i) {
         RECT rc{D(12), D(kHeaderH + 16 + i * 52), D(kSidebarW - 12), D(kHeaderH + 16 + i * 52 + 46)};
-        Place(nullptr, nav[i].action, rc, nav[i].label, STYLE_NAV, C_BG, true, g_page == nav[i].page,
-              std::wstring(nav[i].label) + (g_page == nav[i].page ? L"（当前页）" : L""));
+        // The 对话 label carries its unread count, so the button repaints when it changes.
+        std::wstring label = nav[i].label;
+        if (nav[i].page == PAGE_CHAT && unread > 0) label += L"\t" + std::to_wstring(unread);
+        Place(nullptr, nav[i].action, rc, label, STYLE_NAV, C_BG, true, g_page == nav[i].page,
+              std::wstring(nav[i].label) + (nav[i].page == PAGE_CHAT && unread > 0 ? L"，" + std::to_wstring(unread) + L" 条未读" : L"")
+              + (g_page == nav[i].page ? L"（当前页）" : L""));
     }
     ApplyControls(g_hwnd);
     UpdateMainLabels();
@@ -1641,7 +1923,7 @@ void PaintMain(HDC dc, int width, int height) {
         Circle(dc, bar.left + D(20), (bar.top + bar.bottom) / 2, D(8), c);
         Text(dc, g_notice.text, RECT{bar.left + D(32), bar.top, bar.right - D(200), bar.bottom}, c, 12, true);
     } else {
-        Text(dc, L"Ctrl+1/2/3 切换页面  ·  F5 刷新", RECT{bar.left + D(16), bar.top, bar.right - D(200), bar.bottom}, C_HINT, 12);
+        Text(dc, L"Ctrl+1/2/3/4 切换页面  ·  F5 刷新", RECT{bar.left + D(16), bar.top, bar.right - D(200), bar.bottom}, C_HINT, 12);
     }
     Text(dc, StatusTimeText(), RECT{bar.right - D(200), bar.top, bar.right - D(16), bar.bottom}, C_HINT, 12, false, kLine | DT_RIGHT);
 }
@@ -1676,14 +1958,26 @@ void PaintButton(HDC dc, RECT rc, const Control& c, UINT state) {
             return;
         }
         case STYLE_NAV: {
-            const Page page = c.action == ACT_NAV_HOME ? PAGE_HOME : c.action == ACT_NAV_ACCOUNTS ? PAGE_ACCOUNTS : PAGE_SETTINGS;
+            const Page page = c.action == ACT_NAV_HOME ? PAGE_HOME : c.action == ACT_NAV_ACCOUNTS ? PAGE_ACCOUNTS
+                : c.action == ACT_NAV_CHAT ? PAGE_CHAT : PAGE_SETTINGS;
             const bool active = g_page == page;
+            // "对话\t3": the name, then the unread count drawn as a red pill on the right.
+            const size_t tab = c.label.find(L'\t');
+            const std::wstring name = tab == std::wstring::npos ? c.label : c.label.substr(0, tab);
+            const std::wstring count = tab == std::wstring::npos ? L"" : c.label.substr(tab + 1);
             if (active) RoundRectFill(dc, rc, Blend(C_ACCENT, C_BG, g_darkTheme ? 40 : 28), C_LINE, 10, 0);
             else if (hot) RoundRectFill(dc, rc, Blend(C_TEXT, C_BG, 14), C_LINE, 10, 0);
             if (active) RoundRectFill(dc, RECT{rc.left, rc.top + D(12), rc.left + D(3), rc.bottom - D(12)}, C_ACCENT, C_ACCENT, 2, 0);
             const COLORREF tint = active ? C_ACCENT : C_SUB;
             DrawNavIcon(dc, RECT{rc.left + D(12), rc.top, rc.left + D(40), rc.bottom}, page, tint);
-            Text(dc, c.label, RECT{rc.left + D(48), rc.top, rc.right - D(8), rc.bottom}, active ? C_TEXT : C_SUB, 14, active);
+            Text(dc, name, RECT{rc.left + D(48), rc.top, rc.right - D(8), rc.bottom}, active ? C_TEXT : C_SUB, 14, active);
+            if (!count.empty()) {
+                const std::wstring n = count.size() > 2 ? L"99+" : count;
+                const int bw = std::max(D(22), TextWidthPx(dc, n, 11, true) + D(12)), cy = (rc.top + rc.bottom) / 2;
+                RECT b{rc.right - D(12) - bw, cy - D(10), rc.right - D(12), cy + D(10)};
+                RoundRectFill(dc, b, C_RED, C_RED, 10, 0);
+                Text(dc, n, b, RGB(255, 255, 255), 11, true, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
             if (focused) {
                 Gp gp(dc); Gdiplus::Pen pen(GpColor(C_ACCENT), static_cast<float>(D(2))); const float o = static_cast<float>(D(1));
                 Gdiplus::GraphicsPath path; RoundPath(path, Gdiplus::RectF(rc.left + o, rc.top + o, rc.right - rc.left - 2 * o, rc.bottom - rc.top - 2 * o), static_cast<float>(D(10)));
@@ -1711,6 +2005,9 @@ void PaintButton(HDC dc, RECT rc, const Control& c, UINT state) {
             }
             return;
         }
+        case STYLE_CHAT_ROW:
+            PaintChatRow(dc, rc, c, hot, focused);
+            return;
         case STYLE_ADD_TILE: {
             const COLORREF tint = hot ? C_ACCENT : C_SUB;
             {
@@ -1976,9 +2273,9 @@ void ClearAiChat() {
     const std::wstring question = L"清空 AI 对话？\n\n本机保存的 " + std::to_wstring(g_state.chat.size()) + L" 条账号间消息会被删除，不影响账号和配对。";
     if (MessageBoxW(g_hwnd, question.c_str(), L"清空 AI 对话", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
     const bool ok = DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
-    if (ok) g_state.chat.clear();
+    if (ok) { g_state.chat.clear(); g_chatOpen.clear(); g_chatFilter.clear(); g_scrollPx = 0; }
     SetNotice(ok ? L"AI 对话已清空。" : L"没有清空：文件可能被占用，稍后再试。", ok ? NOTICE_SUCCESS : NOTICE_WARNING);
-    LayoutContent(); RequestRefresh();
+    LayoutMain(); RequestRefresh();
 }
 void OpenFolder(const std::wstring& path) {
     CreateDirectoryW(path.c_str(), nullptr);
@@ -3556,8 +3853,21 @@ void Dispatch(Action action) {
     if (code >= ACT_MODE_DARK && code <= ACT_MODE_SYSTEM) {
         g_themeMode = code - ACT_MODE_DARK; SaveSetting(L"appearance", L"mode", g_themeMode); RefreshTheme(); return;
     }
+    if (code >= ACT_CHAT_THREAD_0 && code < ACT_CHAT_THREAD_0 + kChatMaxThreads) {
+        const size_t i = static_cast<size_t>(code - ACT_CHAT_THREAD_0);
+        if (i < g_chatThreads.size()) OpenChatThread(g_chatThreads[i].key);
+        return;
+    }
+    if (code >= ACT_CHAT_FILTER_0 && code < ACT_CHAT_FILTER_0 + kChatMaxFilters) {
+        const size_t i = static_cast<size_t>(code - ACT_CHAT_FILTER_0);
+        if (i < g_chatFilterIds.size()) { g_chatFilter = g_chatFilterIds[i]; g_scrollPx = 1 << 28; LayoutMain(); }
+        return;
+    }
     switch (action) {
         case ACT_NAV_HOME: SelectPage(PAGE_HOME); break;
+        case ACT_NAV_CHAT: if (g_page == PAGE_CHAT && !g_chatOpen.empty()) { g_chatOpen.clear(); g_scrollPx = 0; LayoutMain(); } else SelectPage(PAGE_CHAT); break;
+        case ACT_OPEN_CHAT: g_chatOpen.clear(); SelectPage(PAGE_CHAT); break;
+        case ACT_CHAT_BACK: g_chatOpen.clear(); g_chatFilter.clear(); g_scrollPx = 0; LayoutMain(); break;
         case ACT_NAV_ACCOUNTS: case ACT_GOTO_ACCOUNTS: SelectPage(PAGE_ACCOUNTS); break;
         case ACT_NAV_SETTINGS: SelectPage(PAGE_SETTINGS); break;
         case ACT_TOGGLE: ToggleDaemon(); break;
@@ -3595,7 +3905,6 @@ void Dispatch(Action action) {
         case ACT_CLEAR_LOGS: ClearLog(g_logFile, {g_logFile + L".1", g_logFile + L".2", g_stateDir + L"\\winpair.log"}, L"运行日志"); break;
         case ACT_CLEAR_ACTION_LOG: ClearLog(g_actionLogFile, {g_actionLogFile + L".old"}, L"操作日志"); break;
         case ACT_CLEAR_AI_CHAT: ClearAiChat(); break;
-        case ACT_TOGGLE_AI_CHAT: g_chatExpanded = !g_chatExpanded; LayoutContent(); break;
         case ACT_STATE_DIR: OpenFolder(g_stateDir); break;
         case ACT_COMMANDS: OpenFolder(g_commandsDir); break;
         case ACT_RDP:
@@ -3661,6 +3970,13 @@ void ResolvePending() {
     g_fastPoll = !g_pending.empty();
 }
 void OnState(std::unique_ptr<AppState> state) {
+    // An open conversation scrolled to the end follows new messages, like a chat app.
+    if (g_page == PAGE_CHAT && !g_chatOpen.empty() && g_content) {
+        const long long before = g_state.chat.empty() ? 0 : g_state.chat.front().seq;
+        const long long after = state->chat.empty() ? 0 : state->chat.front().seq;
+        RECT client{}; GetClientRect(g_content, &client);
+        if (after != before && g_scrollPx >= D(g_contentHeightDip) - client.bottom - D(60)) g_scrollPx = 1 << 28;
+    }
     g_state = std::move(*state);
     if (g_pairStartPending && !g_busy.count(ACT_TOGGLE) && !g_busy.count(ACT_RESTART)) {
         g_pairStartPending = false;
@@ -3841,7 +4157,10 @@ bool HandleShortcut(const MSG& msg) {
     if (msg.message != WM_KEYDOWN || g_dialog) return false;
     if (msg.hwnd != g_hwnd && !IsChild(g_hwnd, msg.hwnd)) return false;
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    if (ctrl && msg.wParam >= '1' && msg.wParam <= '3') { SelectPage(static_cast<Page>(msg.wParam - '1')); return true; }
+    if (ctrl && msg.wParam >= '1' && msg.wParam <= '4') {   // in sidebar order
+        static const Page order[4] = {PAGE_HOME, PAGE_CHAT, PAGE_ACCOUNTS, PAGE_SETTINGS};
+        SelectPage(order[msg.wParam - '1']); return true;
+    }
     if (msg.wParam == VK_F5) { Dispatch(ACT_REFRESH); return true; }
     if (msg.wParam == VK_TAB && !ctrl && (GetKeyState(VK_MENU) & 0x8000) == 0) return MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
     RECT client{}; if (g_content) GetClientRect(g_content, &client);
@@ -3915,7 +4234,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd) {
     g_commandsDir = GetEnv(L"MUSEGADGET_COMMANDS_DIR"); if (g_commandsDir.empty()) g_commandsDir = g_stateDir + L"\\commands";
     LoadSettings();
     if (g_afterUpdate) g_closeHintShown = true;  // the tray hint was already given by the previous UI
-    if (startPage >= PAGE_HOME && startPage <= PAGE_SETTINGS) g_page = static_cast<Page>(startPage);
+    if (startPage >= PAGE_HOME && startPage <= PAGE_CHAT) g_page = static_cast<Page>(startPage);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file/folder pickers
     // Child Python processes stream UTF-8 output without buffering (pairing progress).
     SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");

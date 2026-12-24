@@ -127,6 +127,16 @@ def label(name: str | None) -> str:
         return _shown(name)
 
 
+def describe(name: str | None) -> dict:
+    """Account ``name`` as the screens show it: {label, note, role}; role is 主账号,
+    辅助账号, or empty for an account this device does not run."""
+    with _lock:
+        if not name:
+            return {"label": "", "note": "", "role": ""}
+        role = "主账号" if name == _primary else ("辅助账号" if name in _connected else "")
+        return {"label": _shown(name), "note": _notes.get(name, ""), "role": role}
+
+
 def _shown(name: str | None) -> str:
     return _shown_cache.get(name, name) if name else ""
 

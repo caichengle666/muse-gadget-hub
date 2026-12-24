@@ -189,8 +189,11 @@ def log_message(source: str | None, target: str | None, ok: bool, error: str = "
     """Note one cross-account delivery with its text in the AI 对话 log (msglog)
     and show it on the account cards at once."""
     try:
-        msglog.record(source, target, ok, error, from_label=control.label(source),
-                      to_label=control.label(target) if target else "", via=via, body=body)
+        sender, receiver = control.describe(source), control.describe(target)
+        msglog.record(source, target, ok, error, from_label=sender["label"],
+                      to_label=receiver["label"] if target else "", via=via, body=body,
+                      from_note=sender["note"], to_note=receiver["note"],
+                      from_role=sender["role"], to_role=receiver["role"])
         control.publish()
     except Exception:       # bookkeeping never breaks a delivery
         log.debug("could not note a message", exc_info=True)

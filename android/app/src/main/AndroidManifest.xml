@@ -49,6 +49,13 @@
             </intent-filter>
         </activity>
 
+        <!-- 对话: the AI 对话 log as a conversation list and group-chat threads. -->
+        <activity
+            android:name=".ChatActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="对话" />
+
         <!-- Reads the clipboard: Android 10+ lets only the app in front read it. -->
         <activity
             android:name=".ClipActivity"

@@ -68,7 +68,7 @@ def test_ring_keeps_only_the_newest_cap_entries():
 def test_entry_fields_and_local_time_with_offset():
     entry = msglog.record("main", "dev1", False, "boom", from_label="龙王", to_label="小马哥")
     assert set(entry) == {"from_account", "from_label", "to_account", "to_label", "time",
-                          "ok", "via", "error", "text"}
+                          "ok", "via", "error", "text", "seq"}
     assert ISO.match(entry["time"]) and entry["ok"] is False and entry["error"] == "boom"
     ok = msglog.record("main", "dev1", True, "ignored")
     assert "error" not in ok
@@ -300,7 +300,7 @@ def test_android_ai_chat_reads_and_clears_the_state_dir_file(tmp_path):
     from musegadget import droidapp
     msglog.forget()
     try:
-        assert droidapp.ai_chat() == {"messages": [], "cap": msglog.CAP}    # uses MUSEGADGET_STATE_DIR
+        assert droidapp.ai_chat() == {"messages": [], "cap": msglog.CAP, "accounts": []}  # uses MUSEGADGET_STATE_DIR
         msglog.record("main", "dev1", True, from_label="龙王", to_label="小马哥", body="你好")
         assert (tmp_path / msglog.FILE).exists()
         out = droidapp.ai_chat(3)["messages"]
@@ -309,3 +309,48 @@ def test_android_ai_chat_reads_and_clears_the_state_dir_file(tmp_path):
         assert droidapp.ai_chat()["messages"] == [] and not (tmp_path / msglog.FILE).exists()
     finally:
         msglog.forget()
+
+
+# --- the 对话 page: names, roles, seq ----------------------------------------
+
+def test_send_keeps_names_notes_and_roles_at_write_time(monkeypatch):
+    monkeypatch.setattr(triggers.notify, "send_wait", lambda text, chat, account: "")
+    control.set_notes({"dev1": "小弟"})
+    send("早上好")
+    entry = msglog.recent(1)[0]
+    assert entry["from_label"] == "龙王" and entry["from_role"] == "主账号"
+    assert entry["to_label"] == "小马哥" and entry["to_note"] == "小弟" and entry["to_role"] == "辅助账号"
+    assert "from_note" not in entry          # empty values are not stored
+
+
+def test_describe_roles():
+    assert control.describe("main") == {"label": "龙王", "note": "", "role": "主账号"}
+    assert control.describe("dev1")["role"] == "辅助账号"
+    assert control.describe("gone") == {"label": "gone", "note": "", "role": ""}
+    assert control.describe(None)["label"] == ""
+
+
+def test_seq_only_grows_even_after_clear(monkeypatch):
+    monkeypatch.setattr(msglog.time, "time_ns", lambda: 1_000_000_000)   # a frozen clock
+    first = msglog.record("main", "dev1", True)["seq"]
+    msglog.record("main", "dev1", True)
+    seqs = [e["seq"] for e in msglog.recent()]
+    assert seqs[0] > seqs[1] == first
+    top = seqs[0]
+    msglog.clear()
+    msglog.record("main", "dev1", True)
+    assert msglog.recent()[0]["seq"] > top
+
+
+def test_chat_names_prefer_the_account_as_it_is_now():
+    from musegadget import droidapp
+    entry = {"from_account": "main", "from_label": "旧名", "to_account": "dev9", "to_label": "已删除",
+             "to_role": "辅助账号", "text": "x"}
+    people = {"main": {"name": "main", "label": "龙王", "note": "老大", "role": "主账号"}}
+    out = droidapp.chat_names(entry, people)
+    assert (out["from_name"], out["from_note"], out["from_role"]) == ("龙王", "老大", "主账号")
+    assert (out["to_name"], out["to_role"], out["to_note"]) == ("已删除", "辅助账号", "")
+    # an account with no Muse name yet (label == id) keeps the name it was sent under
+    people = {"main": {"name": "main", "label": "main", "note": "", "role": "主账号"}}
+    assert droidapp.chat_names(entry, people)["from_name"] == "旧名"
+    assert droidapp.chat_names({"from_account": "a", "to_account": ""}, {})["to_name"] == "?"
