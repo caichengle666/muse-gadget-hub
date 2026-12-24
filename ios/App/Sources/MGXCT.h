@@ -33,6 +33,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Open a link with its default app through testmanagerd (works while this app
 /// is in the background, iOS 16.4+). nil = opened.
 + (nullable NSString *)openURL:(NSString *)url timeout:(NSTimeInterval)timeout;
+/// One hardware button press through XCTest (XCDeviceEvent: HID usage page,
+/// usage, held `duration` s), as WebDriverAgent locks iOS 27 (page 0x0C usage
+/// 0x30, 0.5 s). Needs automation started. nil = sent.
++ (nullable NSString *)deviceEventPage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration;
 /// SpringBoard's lock state: 1 locked, 0 unlocked, -1 unknown. Works with no
 /// passcode set (WebDriverAgent reads the same notification).
 + (int)lockState;

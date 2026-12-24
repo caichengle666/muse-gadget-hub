@@ -461,6 +461,36 @@ enum Commands {
 
     // MARK: keyboard
 
+    /// Lock the screen. On iOS 27 a short power press over HID no longer locks
+    /// (WebDriverAgent found the same): press it through XCTest for 0.5 s, else
+    /// over HID for 0.5 s, then wait for SpringBoard to say locked.
+    static func pressLock() async -> [String: Any] {
+        if MGXCT.lockState() == 1 { return ok(["locked": true, "lock_via": "already"]) }
+        var via = "xctest"
+        var why = ""
+        if let e = await XCTSession.shared.ready(.write) {
+            why = e
+        } else if let e = await offText({ MGXCT.deviceEventPage(0x0C, usage: 0x30, duration: 0.5) }) {
+            why = e
+        }
+        if !why.isEmpty {
+            via = "hid"
+            let r = await off { Bridge.button("lock") }
+            if let e = bridgeError(r) { return e }
+        }
+        for _ in 0..<15 {
+            let st = MGXCT.lockState()
+            if st == 1 { return ok(["locked": true, "lock_via": via]) }
+            if st < 0 { return ok(["locked": NSNull(), "lock_via": via, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        var r = fail("pressed the lock button (\(via)) but the phone did not lock within 3 s")
+        r["reason"] = "not_locked"
+        r["lock_via"] = via
+        if !why.isEmpty { r["xctest"] = why }
+        return r
+    }
+
     static let buttons: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute", "siri"]
 
     static let backgroundPasteboard = "Muse Gadget 在后台时 iOS 不让它读写剪贴板（系统限制）"
@@ -580,6 +610,13 @@ enum Commands {
         }
         for key in keys {
             let name = key == "back" ? "esc" : key
+            if name == "lock" {
+                let r = await pressLock()
+                if (r["ok"] as? Bool) != true { return r }
+                for (k, v) in r["payload"] as? [String: Any] ?? [:] { extra[k] = v }
+                done.append(name)
+                continue
+            }
             let isButton = buttons.contains(name)
             let r = await off { isButton ? Bridge.button(name) : Bridge.key(name) }
             if let e = bridgeError(r) { return e }

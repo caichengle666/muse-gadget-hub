@@ -191,6 +191,10 @@ actor XCTSession {
         lastTypeInfo = [:]
         if let e = await ready(.write) { return .failed(e) }
         let before = await fieldState()
+        if before == nil {
+            // Could not see the screen's controls in time: type anyway, and say so.
+            lastTypeInfo["field_check"] = "unread: \(lastFieldError)"
+        }
         if let b = before {
             lastTypeInfo["keyboard_before"] = b.keyboard
             if let v = b.value { lastTypeInfo["field_before"] = v }
@@ -241,18 +245,26 @@ actor XCTSession {
 
     struct FieldState { var keyboard = false; var focused = false; var value: String? }
 
+    /// Why the last fieldState() could not read the tree.
+    private var lastFieldError = ""
+
     /// The keyboard and the focused field of the app in front, nil when the
     /// tree could not be read in time.
     private func fieldState() async -> FieldState? {
         MainWatch.begin()
         defer { MainWatch.end() }
         let bundle = await Commands.frontmostBundle()
+        let longest = await Commands.treeWait(bundle)
+        let wait = min(longest, 8)
         let read = await Commands.off {
             var err: NSString?
-            if let root = MGXCT.tree(of: bundle, timeout: 3, error: &err) { return ["root": root] }
-            return [:]
+            if let root = MGXCT.tree(of: bundle, timeout: wait, error: &err) { return ["root": root] }
+            return ["error": (err as String?) ?? "?"]
         }
-        guard let root = read["root"] as? [String: Any] else { return nil }
+        guard let root = read["root"] as? [String: Any] else {
+            lastFieldError = "\(bundle): \(read["error"] as? String ?? "?")"
+            return nil
+        }
         var st = FieldState()
         func walk(_ d: [String: Any]) {
             let t = (d["type"] as? NSNumber)?.intValue ?? 0
@@ -272,7 +284,10 @@ actor XCTSession {
     /// Also notes whether the keyboard went away while typing.
     private func verifyAfter(_ text: String, before: FieldState?) async -> Bool? {
         try? await Task.sleep(nanoseconds: 400_000_000)
-        guard let after = await fieldState() else { return nil }
+        guard let after = await fieldState() else {
+            lastTypeInfo["field_check_after"] = "unread: \(lastFieldError)"
+            return nil
+        }
         lastTypeInfo["keyboard_after"] = after.keyboard
         if before?.keyboard == true && !after.keyboard {
             lastTypeInfo["keyboard_dismissed"] = true

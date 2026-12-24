@@ -29,6 +29,7 @@ extension Commands {
                 "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],
                 "all": ["type": "boolean", "description": "Also invisible and empty layout elements. Default false."],
                 "depth": ["type": "integer", "description": "How many levels the phone walks (built-in reader). Default 30; raise it when a deep element is missing, lower it for speed. The result gives depth and read_ms."],
+                "timeout_ms": ["type": "integer", "description": "How long the read may take (default 10000, SpringBoard/home screen 15000)."],
             ],
             "timeout_ms": 60000,
         ] as [String: Any]
@@ -427,11 +428,13 @@ extension Commands {
         // One ask (as WebDriverAgent and iCTRL do): XCTest's accessibility client
         // names the active app's pid, testmanagerd its bundle id.
         if MGXCT.sessionOpened() {
-            let r = await off { MGXCT.frontApp(2) as? [String: Any] ?? [:] }
+            let r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
             if let b = r["bundle_id"] as? String, !b.isEmpty {
                 lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
+                lastFrontHow = ["how": r["how"] ?? "", "active": r["active"] ?? []]
                 return b
             }
+            xctNote("front app: XCTest gave no answer, falling back to the process list")
         }
         // Process paths and app paths come in different forms ("file://",
         // "/private/var/..." vs "/var/...", a trailing "/"): compare them normalized,
@@ -470,21 +473,34 @@ extension Commands {
             if let f = MGXCT.front(of: candidates, timeout: 3) { return ["front": f] }
             return [:]
         }
-        if let b = r["front"] as? String { return b }
+        if let b = r["front"] as? String { lastFrontHow = ["how": "state"]; return b }
+        lastFrontHow = ["how": "none_in_front"]
         xctNote("front app not found: \(running.count) running apps matched, none in front")
         return "com.apple.springboard"
     }
 
     /// The pid frontmostBundle found the app in front by (0 = by the old way).
     static var lastFrontPid = 0
+    /// How frontmostBundle picked it, for ui.windows: how (on_screen, not_springboard,
+    /// only, state, none_in_front) and the active apps it chose from.
+    static var lastFrontHow: [String: Any] = [:]
+
+    /// Seconds a tree read may take: SpringBoard (the home screen, with every
+    /// page and widget) answers slower than an app. ui.tree timeout_ms changes it.
+    static var treeTimeout: Double = 0
+    static func treeWait(_ bundle: String) -> Double {
+        if treeTimeout > 0 { return treeTimeout }
+        return bundle == "com.apple.springboard" ? 15 : 10
+    }
 
     static func readTreeInProcess() async -> (nodes: [Node], error: String?) {
         if let e = await ensureInProcess() { return ([], e) }
         let bundle = await frontmostBundle()
-        // Off the main thread: the read waits up to 6 s.
+        let wait = treeWait(bundle)
+        // Off the main thread: the read waits up to `wait` s.
         let read = await off {
             var err: NSString?
-            if let root = MGXCT.tree(of: bundle, timeout: 6, error: &err) { return ["root": root] }
+            if let root = MGXCT.tree(of: bundle, timeout: wait, error: &err) { return ["root": root] }
             return ["error": (err as String?) ?? "?"]
         }
         guard let root = read["root"] as? [String: Any] else {
@@ -606,7 +622,9 @@ extension Commands {
         let (bundle, e) = await activeBundle()
         guard let bundle else { return treeError(e ?? "no tree") }
         let names = await localizedNames()
-        return ok(["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]])
+        var p: [String: Any] = ["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]]
+        for (k, v) in lastFrontHow { p[k == "how" ? "front_by" : "active_apps"] = v }
+        return ok(p)
     }
 
     /// The first Alert (or Sheet with buttons) in an app's tree, as {title, message, buttons}.
@@ -649,9 +667,10 @@ extension Commands {
         var alert: [String: Any]?
         var owner = ""
         for bundle in [front, "com.apple.springboard"] where alert == nil {
+            let wait = min(treeWait(bundle), 8)
             let read = await off {
                 var err: NSString?
-                if let root = MGXCT.tree(of: bundle, timeout: 4, error: &err) { return ["root": root] }
+                if let root = MGXCT.tree(of: bundle, timeout: wait, error: &err) { return ["root": root] }
                 return [:]
             }
             if let root = read["root"] as? [String: Any], let a = findAlert(root) {
@@ -696,12 +715,20 @@ extension Commands {
         // depth: how many levels the phone walks (default 30; deeper is slower).
         let defaultDepth = MGXCT.snapshotDepth()
         if let d = number(params["depth"]) { MGXCT.setSnapshotDepth(Int32(max(3, min(d, 200)))) }
+        if let t = number(params["timeout_ms"]) { treeTimeout = max(2, min(Double(t) / 1000, 60)) }
         let started = Date()
         let (nodes, error) = await readTree()
         let readMs = Int(Date().timeIntervalSince(started) * 1000)
         let usedDepth = Int(MGXCT.snapshotDepth())
         MGXCT.setSnapshotDepth(defaultDepth)
-        if let error { return treeError(error) }
+        treeTimeout = 0
+        if let error {
+            var r = treeError(error)
+            r["read_ms"] = readMs
+            r["depth"] = usedDepth
+            for (k, v) in lastFrontHow { r[k == "how" ? "front_by" : "active_apps"] = v }
+            return r
+        }
         let all = (params["all"] as? Bool) ?? false
         let maxNodes = max(1, min(Int(number(params["max_nodes"]) ?? 300), 2000))
         lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
@@ -1358,18 +1385,26 @@ extension Commands {
             }
             // In the background iOS won't open links for us; XCTest can (as
             // WebDriverAgent does), with automation mode on.
-            if await XCTSession.shared.ready(.write) == nil {
+            var xctWhy = ""
+            if let e = await XCTSession.shared.ready(.write) {
+                xctWhy = "XCTest not ready: \(e)"
+            } else {
                 let e = await offText { MGXCT.openURL(uri, timeout: 10) }
                 if e == nil { return ok(["opened": uri, "via": "xctest"]) }
-                xctNote("open \(uri) via XCTest: \(e ?? "")")
+                xctWhy = "XCTest refused: \(e ?? "")"
             }
+            xctNote("open \(uri): \(xctWhy)")
             // Else Safari for web links.
             if url.scheme == "http" || url.scheme == "https" {
                 let r = await off { Bridge.appLaunch("com.apple.mobilesafari", restart: false) }
                 if let e = bridgeError(r) { return e }
-                return fail("this app is in the background, so iOS will not open links for it; Safari is open now: type the address there (input.keyboard)")
+                var r = fail("this app is in the background, so iOS will not open links for it; Safari is open now: type the address there (input.keyboard)")
+                r["xctest"] = xctWhy
+                return r
             }
-            return fail("this app is in the background, so iOS will not open \(url.scheme ?? "") links for it")
+            var r = fail("this app is in the background, so iOS will not open \(url.scheme ?? "") links for it")
+            r["xctest"] = xctWhy
+            return r
         }
         let (bundle, err) = await findApp(params)
         guard let bundle else { return err ?? fail("no app") }

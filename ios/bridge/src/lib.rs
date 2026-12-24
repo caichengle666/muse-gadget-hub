@@ -1286,8 +1286,8 @@ pub extern "C" fn mg_hold_drag(x1: u16, y1: u16, x2: u16, y2: u16, move_ms: u32,
 
 const BUTTONS: &[(&str, u64, u64, u64)] = &[
     ("home", 0x0C, 0x40, 80),
-    ("power", 0x0C, 0x30, 200),
-    ("lock", 0x0C, 0x30, 200),
+    ("power", 0x0C, 0x30, 500),
+    ("lock", 0x0C, 0x30, 500),
     ("volume-up", 0x0C, 0xE9, 80),
     ("volume-down", 0x0C, 0xEA, 80),
     ("mute", 0x0C, 0xE2, 80),

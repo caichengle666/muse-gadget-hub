@@ -186,37 +186,83 @@ static id axClient(void) {
     } @catch (NSException *e) {}
 }
 
+static pid_t pidOf(id el) {
+    SEL ps = NSSelectorFromString(@"processIdentifier");
+    if (!el || ![el respondsToSelector:ps]) return 0;
+    return ((pid_t (*)(id, SEL))objc_msgSend)(el, ps);
+}
+
+/// testmanagerd's bundle id for a pid, nil when it does not answer in `wait` s.
+static NSString *bundleForPid(id proxy, pid_t pid, double wait) {
+    SEL bs = NSSelectorFromString(@"_XCT_requestBundleIDForPID:reply:");
+    if (![proxy respondsToSelector:bs]) return nil;
+    __block NSString *bundle = nil;
+    dispatch_semaphore_t s = dispatch_semaphore_create(0);
+    ((void (*)(id, SEL, int, void (^)(NSString *, NSError *)))objc_msgSend)(proxy, bs, pid, ^(NSString *b, NSError *e) {
+        if (!e) bundle = b;
+        dispatch_semaphore_signal(s);
+    });
+    dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)));
+    return bundle;
+}
+
+/// The pid of the element at a point near the top left of the screen (after
+/// WebDriverAgent's FBActiveAppDetectionPoint): the app actually drawn there.
+static pid_t pidOnScreen(id proxy) {
+    SEL s = NSSelectorFromString(@"_XCT_requestElementAtPoint:reply:");
+    if (![proxy respondsToSelector:s]) return 0;
+    CGSize size = [UIScreen mainScreen].bounds.size;
+    CGFloat d = MIN(size.width, size.height) * 0.2;
+    __block pid_t pid = 0;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    ((void (*)(id, SEL, CGPoint, void (^)(id, NSError *)))objc_msgSend)(proxy, s, CGPointMake(d, d), ^(id el, NSError *e) {
+        if (!e) pid = pidOf(el);
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)));
+    return pid;
+}
+
 + (NSDictionary *)frontApp:(NSTimeInterval)timeout {
     __block NSDictionary *found = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     NSThread *t = [[NSThread alloc] initWithBlock:^{
         guardAssertions();
         @try {
-            id ax = axClient();
-            NSArray *apps = call0(ax, @"activeApplications");
+            // activeApplications lists SpringBoard too (it is always active, and
+            // often first): with more than one, the app drawn on screen decides,
+            // else the first one that is not SpringBoard.
+            NSArray *apps = call0(axClient(), @"activeApplications");
             pid_t me = getpid();
-            pid_t pick = 0;
+            NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
             for (id el in [apps isKindOfClass:[NSArray class]] ? apps : @[]) {
-                SEL ps = NSSelectorFromString(@"processIdentifier");
-                if (![el respondsToSelector:ps]) continue;
-                pid_t p = ((pid_t (*)(id, SEL))objc_msgSend)(el, ps);
-                if (p > 0 && p != me) { pick = p; break; }
+                pid_t p = pidOf(el);
+                if (p > 0 && p != me && ![pids containsObject:@(p)]) [pids addObject:@(p)];
             }
-            if (pick > 0) {
-                id proxy = call0([MGXCT daemonSession], @"daemonProxy");
-                SEL bs = NSSelectorFromString(@"_XCT_requestBundleIDForPID:reply:");
-                __block NSString *bundle = nil;
-                if ([proxy respondsToSelector:bs]) {
-                    dispatch_semaphore_t s2 = dispatch_semaphore_create(0);
-                    ((void (*)(id, SEL, int, void (^)(NSString *, NSError *)))objc_msgSend)(proxy, bs, pick, ^(NSString *b, NSError *e) {
-                        if (!e) bundle = b;
-                        dispatch_semaphore_signal(s2);
-                    });
-                    dispatch_semaphore_wait(s2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
+            if (pids.count == 0) { dispatch_semaphore_signal(sem); return; }
+            id proxy = call0([MGXCT daemonSession], @"daemonProxy");
+            NSMutableDictionary<NSNumber *, NSString *> *bundles = [NSMutableDictionary dictionary];
+            for (NSNumber *p in pids) {
+                NSString *b = bundleForPid(proxy, p.intValue, 1.0);
+                if (b.length > 0) bundles[p] = b;
+            }
+            pid_t pick = 0;
+            NSString *how = @"only";
+            if (pids.count > 1) {
+                pid_t seen = pidOnScreen(proxy);
+                if (seen > 0 && [pids containsObject:@(seen)]) { pick = seen; how = @"on_screen"; }
+                if (!pick) {
+                    for (NSNumber *p in pids) {
+                        if (![bundles[p] isEqualToString:@"com.apple.springboard"] && bundles[p].length > 0) { pick = p.intValue; how = @"not_springboard"; break; }
+                    }
                 }
-                if (bundle.length > 0) {
-                    @synchronized ([MGXCT class]) { found = @{@"pid": @(pick), @"bundle_id": bundle}; }
-                }
+            }
+            if (!pick) pick = pids.firstObject.intValue;
+            NSMutableArray *all = [NSMutableArray array];
+            for (NSNumber *p in pids) [all addObject:bundles[p] ?: [NSString stringWithFormat:@"pid %@", p]];
+            NSString *bundle = bundles[@(pick)];
+            if (bundle.length > 0) {
+                @synchronized ([MGXCT class]) { found = @{@"pid": @(pick), @"bundle_id": bundle, @"how": how, @"active": all}; }
             }
         } @catch (NSException *e) {}
         dispatch_semaphore_signal(sem);
@@ -239,6 +285,21 @@ static id axClient(void) {
                 done(e ? e.localizedDescription : (ok ? nil : @"no app opened it"));
             });
         });
+    });
+}
+
++ (NSString *)deviceEventPage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration {
+    return onOwnThread(duration + 5, @"MGXCT.deviceEvent", ^NSString *{
+        Class c = NSClassFromString(@"XCDeviceEvent");
+        SEL f = NSSelectorFromString(@"deviceEventWithPage:usage:duration:");
+        if (!c || ![c respondsToSelector:f]) return @"this iOS has no XCDeviceEvent";
+        id ev = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(c, f, page, usage, duration);
+        id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+        SEL p = NSSelectorFromString(@"performDeviceEvent:error:");
+        if (!ev || ![device respondsToSelector:p]) return @"XCUIDevice cannot send device events";
+        NSError *e = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(device, p, ev, &e);
+        return ok && !e ? nil : (e.localizedDescription ?: @"refused");
     });
 }
 
