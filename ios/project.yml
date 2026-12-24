@@ -12,6 +12,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Muse Gadget
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
         UIBackgroundModes: [audio, bluetooth-peripheral, location]
