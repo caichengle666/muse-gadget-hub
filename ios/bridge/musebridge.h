@@ -22,6 +22,8 @@ char *mg_hid_surfaces(void);
 char *mg_hid_config(const char *json);
 char *mg_drag(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, uint32_t ms);
 char *mg_hold_drag(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, uint32_t move_ms, uint32_t hold_ms, uint32_t end_ms);
+char *mg_double_tap(unsigned short x, unsigned short y, unsigned int gap_ms);
+char *mg_touch_strokes(const char *json);
 char *mg_button(const char *name);
 char *mg_type(const char *text);
 char *mg_key(const char *name);

@@ -18,3 +18,9 @@ App/Sources/Muse/MuseLink.swift is adapted from its MuseBridge.swift. Those
 files include software translated from the Muse Gadget SDK
 (https://github.com/facebookincubator/muse-gadget-sdk), Copyright (c) Meta
 Platforms, Inc. and affiliates, Apache License 2.0.
+
+App/Sources/MGXCT.m follows WebDriverAgent (https://github.com/appium/WebDriverAgent)
+for the snapshot request parameters, the accessibility timeout, the active
+application lookup, opening URLs and the lock state. WebDriverAgent is
+Copyright (c) 2015-present, Facebook, Inc. and Appium contributors, licensed
+under the BSD 3-Clause License.

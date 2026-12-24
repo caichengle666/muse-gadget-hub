@@ -28,8 +28,18 @@ extension Commands {
             "optional": [
                 "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],
                 "all": ["type": "boolean", "description": "Also invisible and empty layout elements. Default false."],
+                "depth": ["type": "integer", "description": "How many levels the phone walks (built-in reader). Default 30; raise it when a deep element is missing, lower it for speed. The result gives depth and read_ms."],
             ],
             "timeout_ms": 60000,
+        ] as [String: Any]
+        d["ui.alert"] = [
+            "description": "A system or app alert on screen (permission prompts, 'Allow notifications', in-app alerts): title, message and buttons with their centers. action=accept taps the last button (Allow/OK), dismiss the first (Don't Allow/Cancel), or button=<text> taps the one with that text. No alert: alert null.",
+            "required": [String: Any](),
+            "optional": [
+                "action": ["type": "string", "description": "get (default), accept or dismiss."],
+                "button": ["type": "string", "description": "Tap the button with this text (contains, case-insensitive)."],
+            ],
+            "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.find"] = [
             "description": "Elements matching text/desc/id/class_name, with refs. No match: reason not_found (with a hint) or no_tree.",
@@ -209,6 +219,7 @@ extension Commands {
         case "ui.find": return await uiFind(params)
         case "ui.act": return await uiAct(params)
         case "ui.wait": return await uiWait(params)
+        case "ui.alert": return await uiAlert(params)
         case "screen.ocr": return await screenOCR(params)
         case "screen.find_image": return await findImage(params)
         case "input.sequence": return await sequence(params)
@@ -413,6 +424,15 @@ extension Commands {
 
     /// The app in front: a running app whose XCUIApplication state is 4 (foreground).
     static func frontmostBundle() async -> String {
+        // One ask (as WebDriverAgent and iCTRL do): XCTest's accessibility client
+        // names the active app's pid, testmanagerd its bundle id.
+        if MGXCT.sessionOpened() {
+            let r = await off { MGXCT.frontApp(2) as? [String: Any] ?? [:] }
+            if let b = r["bundle_id"] as? String, !b.isEmpty {
+                lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
+                return b
+            }
+        }
         // Process paths and app paths come in different forms ("file://",
         // "/private/var/..." vs "/var/...", a trailing "/"): compare them normalized,
         // and fall back to the .app folder name when the full path still differs.
@@ -454,6 +474,9 @@ extension Commands {
         xctNote("front app not found: \(running.count) running apps matched, none in front")
         return "com.apple.springboard"
     }
+
+    /// The pid frontmostBundle found the app in front by (0 = by the old way).
+    static var lastFrontPid = 0
 
     static func readTreeInProcess() async -> (nodes: [Node], error: String?) {
         if let e = await ensureInProcess() { return ([], e) }
@@ -586,8 +609,98 @@ extension Commands {
         return ok(["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]])
     }
 
+    /// The first Alert (or Sheet with buttons) in an app's tree, as {title, message, buttons}.
+    static func findAlert(_ root: [String: Any]) -> [String: Any]? {
+        func type(_ d: [String: Any]) -> Int { (d["type"] as? NSNumber)?.intValue ?? 0 }
+        func texts(_ d: [String: Any], _ out: inout [String], _ buttons: inout [[String: Any]]) {
+            let t = type(d)
+            let label = (d["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if t == 9 {         // Button
+                if !label.isEmpty {
+                    let r = rect(d["frame"])
+                    buttons.append(["text": label, "frame": r])
+                }
+                return
+            }
+            if t == 48, !label.isEmpty { out.append(label) }     // StaticText
+            for c in d["children"] as? [[String: Any]] ?? [] { texts(c, &out, &buttons) }
+        }
+        var found: [String: Any]?
+        func walk(_ d: [String: Any]) {
+            if found != nil { return }
+            if type(d) == 7 {   // Alert
+                var lines: [String] = []
+                var buttons: [[String: Any]] = []
+                texts(d, &lines, &buttons)
+                let title = (d["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? lines.first ?? ""
+                let message = lines.filter { $0 != title }.joined(separator: "\n")
+                found = ["title": title, "message": message, "buttons": buttons]
+                return
+            }
+            for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
+        }
+        walk(root)
+        return found
+    }
+
+    static func uiAlert(_ params: [String: Any]) async -> [String: Any] {
+        if let e = await ensureInProcess() { return treeError(e) }
+        let front = await frontmostBundle()
+        var alert: [String: Any]?
+        var owner = ""
+        for bundle in [front, "com.apple.springboard"] where alert == nil {
+            let read = await off {
+                var err: NSString?
+                if let root = MGXCT.tree(of: bundle, timeout: 4, error: &err) { return ["root": root] }
+                return [:]
+            }
+            if let root = read["root"] as? [String: Any], let a = findAlert(root) {
+                alert = a
+                owner = bundle
+                if imageSize.width <= 0 || rootSize.width <= 0, let first = root["frame"] { rootSize = rect(first).size }
+            }
+            if bundle == "com.apple.springboard" { break }
+        }
+        guard var a = alert else { return ok(["alert": NSNull()]) }
+        let frames = (a["buttons"] as? [[String: Any]] ?? [])
+        a["buttons"] = frames.map { b -> [String: Any] in
+            let r = b["frame"] as? CGRect ?? .zero
+            let bb = bounds(r)
+            return ["text": b["text"] ?? "", "center": [(bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2]]
+        }
+        a["app"] = owner
+        let action = (params["action"] as? String ?? "get").lowercased()
+        var pick: [String: Any]?
+        if let want = params["button"] as? String, !want.isEmpty {
+            pick = frames.first { ($0["text"] as? String ?? "").range(of: want, options: [.caseInsensitive]) != nil }
+            if pick == nil { var r = fail("no button '\(want)' on the alert"); r["alert"] = a; return r }
+        } else if action == "accept" {
+            pick = frames.last
+        } else if action == "dismiss" {
+            pick = frames.first
+        } else if action != "get" {
+            return fail("action must be get, accept or dismiss")
+        }
+        guard let p = pick, let r = p["frame"] as? CGRect, r.width > 0 else {
+            if pick != nil { return fail("the alert's button has no position") }
+            return ok(["alert": a])
+        }
+        let size = rootSize.width > 0 ? rootSize : UIScreen.main.bounds.size
+        let (fx, fy) = (Double(r.midX / size.width), Double(r.midY / size.height))
+        let t = await off { Bridge.tap(fx, fy) }
+        if let e = bridgeError(t) { return e }
+        return ok(["alert": a, "tapped": p["text"] ?? ""])
+    }
+
     static func uiTree(_ params: [String: Any]) async -> [String: Any] {
+        // depth: how many levels the phone walks (default 30; deeper is slower).
+        let defaultDepth = MGXCT.snapshotDepth()
+        if let d = number(params["depth"]) { MGXCT.setSnapshotDepth(Int32(max(3, min(d, 200)))) }
+        let started = Date()
         let (nodes, error) = await readTree()
+        let readMs = Int(Date().timeIntervalSince(started) * 1000)
+        let usedDepth = Int(MGXCT.snapshotDepth())
+        MGXCT.setSnapshotDepth(defaultDepth)
         if let error { return treeError(error) }
         let all = (params["all"] as? Bool) ?? false
         let maxNodes = max(1, min(Int(number(params["max_nodes"]) ?? 300), 2000))
@@ -604,7 +717,7 @@ extension Commands {
         }
         return ok(["nodes": out, "count": out.count, "skipped": skipped,
                    "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
-                   "app": activeApp["name"] ?? ""])
+                   "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs])
     }
 
     static func contains(_ hay: String, _ needle: String) -> Bool {
@@ -1243,7 +1356,14 @@ extension Commands {
                 let opened = await UIApplication.shared.open(url)
                 return opened ? ok(["opened": uri]) : fail("no app opens \(uri)")
             }
-            // In the background iOS won't open links for us: use Safari for web links.
+            // In the background iOS won't open links for us; XCTest can (as
+            // WebDriverAgent does), with automation mode on.
+            if await XCTSession.shared.ready(.write) == nil {
+                let e = await offText { MGXCT.openURL(uri, timeout: 10) }
+                if e == nil { return ok(["opened": uri, "via": "xctest"]) }
+                xctNote("open \(uri) via XCTest: \(e ?? "")")
+            }
+            // Else Safari for web links.
             if url.scheme == "http" || url.scheme == "https" {
                 let r = await off { Bridge.appLaunch("com.apple.mobilesafari", restart: false) }
                 if let e = bridgeError(r) { return e }
@@ -1321,7 +1441,10 @@ extension Commands {
             if let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value { p["storage_free_gb"] = Double(free / 10_000_000) / 100 }
             if let total = (attrs[.systemSize] as? NSNumber)?.int64Value { p["storage_total_gb"] = Double(total / 10_000_000) / 100 }
         }
-        if await wdaAlive(), let r = await http("GET", "/wda/locked"), let locked = r["value"] as? Bool {
+        let state = MGXCT.lockState()
+        if state >= 0 {
+            p["locked"] = state == 1
+        } else if await wdaAlive(), let r = await http("GET", "/wda/locked"), let locked = r["value"] as? Bool {
             p["locked"] = locked
         } else {
             p["locked"] = !UIApplication.shared.isProtectedDataAvailable

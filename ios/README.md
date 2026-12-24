@@ -63,6 +63,10 @@ ios/project.yml the XcodeGen project.
 - **点按/打字的屏幕会话只在操作时开（同 Pinky）**：iOS 只在开着一条屏幕会话（像 iPhone 镜像）时接受注入的点按和按键。现在第一下操作时才开，会话里只用一个 HID 连接和一个虚拟键盘，每秒回 RTCP 接收报告让手机认为会话还有效，最后一次操作 15 秒后关掉（`input.hid_config` 的 idle_close_ms / max_age_s 可调）。以前一直开着、每次重建连接和键盘、不回 RTCP，旧会话会悄悄失效导致点按/打字返回成功却没反应，也更耗电，还会占麦克风和摄像头。每批操作第一下多等约 0.6 秒；打过字后 15 秒内屏幕键盘可能不弹出（系统以为接了实体键盘）。
 - **不和通话抢麦克风**：定位是「始终允许」时只用定位保活，不播静音、不占声音会话；否则才用静音保活，而且微信语音/视频、电话、录音等别的 App 占用声音时会立刻让出、不在通话中重新抢回，结束后再恢复。以前的版本会每 20 秒重新激活声音会话，可能导致通话时麦克风、摄像头异常。
 - **配对入口**：配对后 App 不再广播，所以设置 › 开发者模式里不会再出现「与 Muse Gadget 配对」，手机「配对设备」里也可能不列 Muse Gadget，这是正常的，连接和控制不受影响。配对丢了在「工具 › 配对 › 重新配对（本机）」重新配。
+- **控件树更快（2026-12-25）**：手机只走 30 层（`ui.tree depth` 可调，结果带 `depth`、`read_ms`），屏幕外的子树不展开，长列表里看得见的行不再被截掉；每次无障碍请求 5 秒超时；前台 App 用 pid 一次查到；`waitForQuiescence…` 这类等待全部关掉。
+- **打字更稳**：第一个字单独发并停 0.5 秒，其余 12 字/秒（`type_cps` 可调）；打之前先查有没有键盘或选中的输入框，没有就不发（`reason=no_focus`）；结果带 `field_before`、`keyboard_before/after`，键盘被收起时 `keyboard_dismissed=true` 并提醒截图确认。
+- **手势**：按时间表发报文，时长和请求一致；中途出错会抬指；双击在同一会话里 80 ms 间隔；滑动停住 120 ms 再抬（不甩），要惯性滚动加 `fling=true`；新增 `pinch`（双指缩放）、`drag_collect`（按住一个图标、另一指点其他图标叠上去再一起拖走，即桌面多选）、`multi`（自定义最多 5 指）。
+- **其他**：截图复用 DVT 连接，`screen.capture skip_same=true` 画面没变时不传图；后台时 `app.start uri=` 经 XCTest 打开任何链接；新增 `ui.alert`（读系统/App 弹窗，accept / dismiss / button=）；锁屏状态改读 SpringBoard 的 lockstate，没设密码的手机也准。
 - **安装（Sideloadly）**：Fake2 / Anisette 报错崩溃时，用 Recover 重新下载 Anisette 数据，并先彻底关掉 Muse Gadget App 再安装。
 
 ## Credits / 参考
@@ -77,3 +81,14 @@ the behaviour is reimplemented on idevice.
 
 触摸时间戳单位、虚拟键盘打字、整段会话保持一条显示流、锁屏状态、LocalDevVPN 地址检查，
 参考了 Pinky（Apache-2.0）的实测结论，代码为在 idevice 上重新实现。
+
+The snapshot depth limit (XCAXClient_iOS defaultParameters maxDepth), the
+accessibility request timeout (_setAXTimeout), the front app from
+activeApplications + _XCT_requestBundleIDForPID, opening links through
+openDefaultApplicationForURL, the quiescence waits switched off and the
+SpringBoard lockstate notification follow
+[WebDriverAgent](https://github.com/appium/WebDriverAgent) (BSD-3-Clause,
+Facebook / Appium); see NOTICE.
+
+控件树限深度、无障碍请求超时、用 pid 找前台 App、经 XCTest 打开链接、关闭等空闲、锁屏状态，
+参照 WebDriverAgent（BSD-3-Clause）的做法实现。

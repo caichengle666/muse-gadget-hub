@@ -696,22 +696,64 @@ pub extern "C" fn mg_unmount_ddi() -> *mut c_char {
 pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
     let path = arg(path);
     guarded(async move {
-        let png = {
+        let (png, reused) = {
             let mut guard = conn().await?;
             let c = guard.as_mut().unwrap();
-            let mut server = idevice::dvt::remote_server::RemoteServerClient::connect_rsd(&mut c.adapter, &mut c.handshake)
-                .await
-                .map_err(|e| format!("DVT (is the Developer Disk Image mounted?): {e:?}"))?;
-            server.read_message(0).await.map_err(|e| format!("DVT: {e:?}"))?;
-            let mut shot = idevice::dvt::screenshot::ScreenshotClient::new(&mut server)
-                .await
-                .map_err(|e| format!("screenshot channel: {e:?}"))?;
-            shot.take_screenshot().await.map_err(|e| format!("screenshot: {e:?}"))?
+            let epoch = TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+            // Same lock order as everywhere: CONN, then SHOT.
+            let mut cached = SHOT.lock().await;
+            if cached.as_ref().map(|(e, _)| *e != epoch).unwrap_or(false) { *cached = None; }
+            let mut reused = cached.is_some();
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                if cached.is_none() {
+                    reused = false;
+                    let mut server = idevice::dvt::remote_server::RemoteServerClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                        .await
+                        .map_err(|e| format!("DVT (is the Developer Disk Image mounted?): {e:?}"))?;
+                    server.read_message(0).await.map_err(|e| format!("DVT: {e:?}"))?;
+                    *cached = Some((epoch, server));
+                }
+                let server = &mut cached.as_mut().unwrap().1;
+                let shot: Result<Vec<u8>, String> = async {
+                    let mut shot = idevice::dvt::screenshot::ScreenshotClient::new(server)
+                        .await
+                        .map_err(|e| format!("screenshot channel: {e:?}"))?;
+                    shot.take_screenshot().await.map_err(|e| format!("screenshot: {e:?}"))
+                }
+                .await;
+                match shot {
+                    Ok(png) => break (png, reused),
+                    // A kept DVT connection that went stale: one fresh try.
+                    Err(e) => {
+                        *cached = None;
+                        if tries >= 2 { return Err(e); }
+                    }
+                }
+            }
+        };
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        png.hash(&mut hasher);
+        let digest = hasher.finish();
+        let same = {
+            let mut last = LAST_SHOT.lock().unwrap();
+            let same = *last == Some(digest);
+            *last = Some(digest);
+            same
         };
         tokio::fs::write(&path, &png).await.map_err(|e| format!("write: {e}"))?;
-        Ok(json!({"bytes": png.len()}))
+        Ok(json!({"bytes": png.len(), "same_as_last": same, "reused_connection": reused}))
     })
 }
+
+/// The DVT connection screenshots go through, kept between shots (a new one
+/// costs a connect and a handshake each time), with the tunnel it was made on.
+static SHOT: Lazy<Mutex<Option<(u64, idevice::dvt::remote_server::RemoteServerClient<Box<dyn ReadWrite>>)>>> =
+    Lazy::new(|| Mutex::new(None));
+/// Hash of the last screenshot, to tell an unchanged screen.
+static LAST_SHOT: StdMutex<Option<u64>> = StdMutex::new(None);
 
 // ---- touch and keys ---------------------------------------------------------
 
@@ -971,11 +1013,18 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
 
 enum Gesture {
     Tap(u16, u16),
+    /// Two taps 50 ms long with `gap` ms between them, in one screen session
+    /// (two separate taps were about a second apart and read as two single taps).
+    DoubleTap(u16, u16, u32),
     Drag(u16, u16, u16, u16, u32),
     /// Press and hold still, move, hold at the end, lift: what dragging a home
     /// screen icon (or anything picked up by a long press) needs. A move that
     /// starts at once is read as a swipe (page scroll, pull-down search).
     HoldDrag { from: (u16, u16), to: (u16, u16), move_ms: u32, hold_ms: u32, end_ms: u32 },
+    /// Several fingers: each stroke is a finger that touches at its first point's
+    /// time, follows its points (t ms from the start, linear between them) and
+    /// lifts after its last one. At most 5 strokes touch at once.
+    Strokes(Vec<Vec<(u32, u16, u16)>>),
 }
 
 /// The touchscreen surface to post to. iOS 26 registers CoreDevice's touchscreen
@@ -997,6 +1046,69 @@ fn surfaces_json(list: &[hid::HidSurface]) -> Value {
     })).collect())
 }
 
+/// Contact identities handed to strokes: 2 first, as the single-finger reports use.
+const STROKE_IDS: [u8; 5] = [2, 3, 4, 0, 1];
+
+fn stroke_at(points: &[(u32, u16, u16)], t: u32) -> (u16, u16) {
+    let mut prev = points[0];
+    for p in points {
+        if p.0 >= t {
+            if p.0 == prev.0 { return (p.1, p.2); }
+            let f = (t - prev.0) as f64 / (p.0 - prev.0) as f64;
+            let x = prev.1 as f64 + (p.1 as f64 - prev.1 as f64) * f;
+            let y = prev.2 as f64 + (p.2 as f64 - prev.2 as f64) * f;
+            return (x.round() as u16, y.round() as u16);
+        }
+        prev = *p;
+    }
+    let l = points[points.len() - 1];
+    (l.1, l.2)
+}
+
+/// Play several fingers: one report every 16 ms holding every finger down at
+/// that moment; a finger that ends is sent once more as lifted.
+async fn play_strokes(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id: u64, strokes: &[Vec<(u32, u16, u16)>]) -> Result<(), String> {
+    let end = strokes.iter().filter_map(|s| s.last().map(|p| p.0)).max().unwrap_or(0);
+    // identity per stroke while it is down
+    let mut ids: Vec<Option<u8>> = vec![None; strokes.len()];
+    let mut done: Vec<bool> = vec![false; strokes.len()];
+    let t0 = tokio::time::Instant::now();
+    let mut t: u32 = 0;
+    loop {
+        tokio::time::sleep_until(t0 + Duration::from_millis(t as u64)).await;
+        let mut contacts: Vec<hid::TouchscreenContact> = Vec::new();
+        for (i, s) in strokes.iter().enumerate() {
+            if done[i] || s.is_empty() { continue; }
+            let (first, last) = (s[0].0, s[s.len() - 1].0);
+            if t < first { continue; }
+            if ids[i].is_none() {
+                let used: Vec<u8> = ids.iter().zip(done.iter()).filter(|(x, d)| x.is_some() && !**d).map(|(x, _)| x.unwrap()).collect();
+                ids[i] = STROKE_IDS.iter().copied().find(|c| !used.contains(c));
+                if ids[i].is_none() { return Err("more than 5 fingers touch at once".into()); }
+            }
+            let (x, y) = stroke_at(s, t);
+            // Down until its last point; at the last point it is sent lifted.
+            contacts.push(hid::TouchscreenContact { identity: ids[i].unwrap(), touching: t < last, x, y });
+            if t >= last { done[i] = true; }
+        }
+        if !contacts.is_empty() {
+            let r = hid::build_multitouch_report(&contacts, None).map_err(|e| format!("touch: {e:?}"))?;
+            h.send_report(id, r).await.map_err(|e| format!("touch: {e:?}"))?;
+        }
+        if t >= end { break; }
+        t = (t + 16).min(end);
+    }
+    Ok(())
+}
+
+/// Lift every identity a stroke could hold (after a failure part way).
+async fn lift_all(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id: u64, n: usize) -> Result<(), String> {
+    let contacts: Vec<hid::TouchscreenContact> = STROKE_IDS.iter().take(n.clamp(1, 5))
+        .map(|&c| hid::TouchscreenContact { identity: c, touching: false, x: 0, y: 0 }).collect();
+    let r = hid::build_multitouch_report(&contacts, None).map_err(|e| format!("touch: {e:?}"))?;
+    h.send_report(id, r).await.map_err(|e| format!("touch: {e:?}"))
+}
+
 async fn touch_report(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id: u64, state: u8, x: u16, y: u16) -> Result<(), String> {
     h.send_report(id, hid::build_touchscreen_report(state, x, y, None)).await.map_err(|e| format!("touch: {e:?}"))
 }
@@ -1015,49 +1127,82 @@ async fn touch(g: Gesture) -> Result<Value, String> {
         let (id, surfaces) = s.touchscreen(c).await?;
         let h = s.hid(c).await?;
         use hid::{TOUCHSCREEN_STATE_CONTACT as DOWN, TOUCHSCREEN_STATE_RELEASE as UP};
-        match g {
-            Gesture::Tap(x, y) => {
-                touch_report(h, id, DOWN, x, y).await?;
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                touch_report(h, id, UP, x, y).await?;
-            }
-            Gesture::Drag(x1, y1, x2, y2, ms) => {
-                let steps = (ms / 20).clamp(5, 100);
-                for i in 0..steps {
-                    let t = i as f64 / steps as f64;
-                    let x = (x1 as f64 + (x2 as f64 - x1 as f64) * t).round() as u16;
-                    let y = (y1 as f64 + (y2 as f64 - y1 as f64) * t).round() as u16;
-                    touch_report(h, id, DOWN, x, y).await?;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+        // Every report goes out on a clock (start + planned offset), so a gesture
+        // takes the time asked for instead of steps x (sleep + send time); and a
+        // gesture that fails half way lifts its fingers instead of leaving one
+        // pressed on the screen.
+        let mut last = (0u16, 0u16);
+        let played: Result<(), String> = async {
+            match &g {
+                Gesture::Tap(x, y) => {
+                    last = (*x, *y);
+                    touch_report(h, id, DOWN, *x, *y).await?;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    touch_report(h, id, UP, *x, *y).await?;
                 }
-                touch_report(h, id, DOWN, x2, y2).await?;
-                touch_report(h, id, UP, x2, y2).await?;
-            }
-            Gesture::HoldDrag { from: (x1, y1), to: (x2, y2), move_ms, hold_ms, end_ms } => {
-                // Still contact, reported every 20 ms like a resting finger.
-                async fn rest(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id: u64, x: u16, y: u16, ms: u32) -> Result<(), String> {
-                    let mut left = ms as i64;
-                    loop {
-                        touch_report(h, id, DOWN, x, y).await?;
-                        if left <= 0 { return Ok(()); }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        left -= 20;
+                Gesture::DoubleTap(x, y, gap) => {
+                    last = (*x, *y);
+                    for i in 0..2 {
+                        touch_report(h, id, DOWN, *x, *y).await?;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        touch_report(h, id, UP, *x, *y).await?;
+                        if i == 0 { tokio::time::sleep(Duration::from_millis(*gap as u64)).await; }
                     }
                 }
-                rest(h, id, x1, y1, hold_ms).await?;
-                // Ease in and out so the lift-off point is not overshot.
-                let steps = (move_ms / 16).clamp(10, 300);
-                for i in 1..=steps {
-                    let t = i as f64 / steps as f64;
-                    let e = t * t * (3.0 - 2.0 * t);
-                    let x = (x1 as f64 + (x2 as f64 - x1 as f64) * e).round() as u16;
-                    let y = (y1 as f64 + (y2 as f64 - y1 as f64) * e).round() as u16;
-                    touch_report(h, id, DOWN, x, y).await?;
-                    tokio::time::sleep(Duration::from_millis(16)).await;
+                Gesture::Drag(x1, y1, x2, y2, ms) => {
+                    let steps = (ms / 16).clamp(5, 300);
+                    let t0 = tokio::time::Instant::now();
+                    for i in 0..=steps {
+                        let t = i as f64 / steps as f64;
+                        let x = (*x1 as f64 + (*x2 as f64 - *x1 as f64) * t).round() as u16;
+                        let y = (*y1 as f64 + (*y2 as f64 - *y1 as f64) * t).round() as u16;
+                        tokio::time::sleep_until(t0 + Duration::from_millis((*ms as f64 * t) as u64)).await;
+                        last = (x, y);
+                        touch_report(h, id, DOWN, x, y).await?;
+                    }
+                    touch_report(h, id, UP, *x2, *y2).await?;
                 }
-                rest(h, id, x2, y2, end_ms).await?;
-                touch_report(h, id, UP, x2, y2).await?;
+                Gesture::HoldDrag { from: (x1, y1), to: (x2, y2), move_ms, hold_ms, end_ms } => {
+                    // Still contact, reported every 20 ms like a resting finger.
+                    async fn rest(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id: u64, x: u16, y: u16, ms: u32) -> Result<(), String> {
+                        let t0 = tokio::time::Instant::now();
+                        let mut k = 0u64;
+                        loop {
+                            touch_report(h, id, DOWN, x, y).await?;
+                            k += 1;
+                            if k * 20 > ms as u64 { return Ok(()); }
+                            tokio::time::sleep_until(t0 + Duration::from_millis(k * 20)).await;
+                        }
+                    }
+                    last = (*x1, *y1);
+                    rest(h, id, *x1, *y1, *hold_ms).await?;
+                    // Ease in and out so the lift-off point is not overshot.
+                    let steps = (move_ms / 16).clamp(10, 300);
+                    let t0 = tokio::time::Instant::now();
+                    for i in 1..=steps {
+                        let t = i as f64 / steps as f64;
+                        let e = t * t * (3.0 - 2.0 * t);
+                        let x = (*x1 as f64 + (*x2 as f64 - *x1 as f64) * e).round() as u16;
+                        let y = (*y1 as f64 + (*y2 as f64 - *y1 as f64) * e).round() as u16;
+                        tokio::time::sleep_until(t0 + Duration::from_millis((*move_ms as f64 * t) as u64)).await;
+                        last = (x, y);
+                        touch_report(h, id, DOWN, x, y).await?;
+                    }
+                    rest(h, id, *x2, *y2, *end_ms).await?;
+                    touch_report(h, id, UP, *x2, *y2).await?;
+                }
+                Gesture::Strokes(strokes) => play_strokes(h, id, strokes).await?,
             }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = played {
+            // Lift whatever may still be down (best effort), then report.
+            match &g {
+                Gesture::Strokes(strokes) => { let _ = lift_all(h, id, strokes.len()).await; }
+                _ => { let _ = touch_report(h, id, UP, last.0, last.1).await; }
+            }
+            return Err(e);
         }
         Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces, "kept_stream": gate_kept()}))
     }
@@ -1091,6 +1236,42 @@ pub extern "C" fn mg_tap(x: u16, y: u16) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn mg_drag(x1: u16, y1: u16, x2: u16, y2: u16, ms: u32) -> *mut c_char {
     guarded(touch(Gesture::Drag(x1, y1, x2, y2, ms)))
+}
+
+/// Two quick taps at (x, y), `gap_ms` apart (default 80 when 0).
+#[no_mangle]
+pub extern "C" fn mg_double_tap(x: u16, y: u16, gap_ms: u32) -> *mut c_char {
+    guarded(touch(Gesture::DoubleTap(x, y, if gap_ms == 0 { 80 } else { gap_ms.min(400) })))
+}
+
+/// Several fingers, as JSON: {"strokes": [[[t_ms, x, y], ...], ...]}, x/y in
+/// 0..65535 of the screen. Each stroke is one finger; at most 5 at once; 30 s at most.
+#[no_mangle]
+pub extern "C" fn mg_touch_strokes(json: *const c_char) -> *mut c_char {
+    let text = arg(json);
+    let parsed: Result<Vec<Vec<(u32, u16, u16)>>, String> = (|| {
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("strokes: {e}"))?;
+        let list = v.get("strokes").and_then(|s| s.as_array()).ok_or("strokes: an array is required")?;
+        let mut out = Vec::new();
+        for s in list {
+            let mut pts: Vec<(u32, u16, u16)> = Vec::new();
+            for p in s.as_array().ok_or("strokes: each stroke is an array of [t_ms, x, y]")? {
+                let a = p.as_array().filter(|a| a.len() == 3).ok_or("strokes: each point is [t_ms, x, y]")?;
+                let n = |i: usize| a[i].as_f64().unwrap_or(0.0).max(0.0);
+                let t = n(0).min(30_000.0) as u32;
+                if let Some(l) = pts.last() { if t < l.0 { return Err("strokes: times must not go back".into()); } }
+                pts.push((t, n(1).min(65535.0) as u16, n(2).min(65535.0) as u16));
+            }
+            if !pts.is_empty() { out.push(pts); }
+        }
+        if out.is_empty() { return Err("strokes: nothing to play".into()); }
+        if out.len() > 20 { return Err("strokes: at most 20 strokes".into()); }
+        Ok(out)
+    })();
+    match parsed {
+        Ok(strokes) => guarded(touch(Gesture::Strokes(strokes))),
+        Err(e) => out(err(e)),
+    }
 }
 
 /// Press at (x1, y1) and hold still `hold_ms`, move to (x2, y2) over `move_ms`,

@@ -18,10 +18,24 @@ NS_ASSUME_NONNULL_BEGIN
 /// thread. nil = OK.
 + (nullable NSString *)startAutomation:(NSTimeInterval)timeout;
 /// Type text into the focused field as XCTest does: any script, the input
-/// method is bypassed. Blocks until done. nil = typed; "unknown: ..." = sent
-/// with no answer in time (it may have been typed: never send it again);
+/// method is bypassed, `speed` characters per second (XCTest's own 60 drops
+/// characters in some apps). Blocks until done. nil = typed; "unknown: ..." =
+/// sent with no answer in time (it may have been typed: never send it again);
 /// anything else = not typed.
-+ (nullable NSString *)typeText:(NSString *)text;
++ (nullable NSString *)typeText:(NSString *)text speed:(NSInteger)speed;
+/// How deep the next tree reads go (0 = XCTest's default, unlimited). The phone
+/// stops there, so a shallow read is also a faster one.
++ (void)setSnapshotDepth:(int)depth;
++ (int)snapshotDepth;
+/// The app in front as XCTest's accessibility client sees it, in one ask:
+/// {"pid": n, "bundle_id": "..."} (this app left out), nil when no answer in time.
++ (nullable NSDictionary *)frontApp:(NSTimeInterval)timeout;
+/// Open a link with its default app through testmanagerd (works while this app
+/// is in the background, iOS 16.4+). nil = opened.
++ (nullable NSString *)openURL:(NSString *)url timeout:(NSTimeInterval)timeout;
+/// SpringBoard's lock state: 1 locked, 0 unlocked, -1 unknown. Works with no
+/// passcode set (WebDriverAgent reads the same notification).
++ (int)lockState;
 /// The accessibility tree of an app: {type, label, identifier, value, title,
 /// placeholder, frame {x,y,width,height}, enabled, selected, focused, children}.
 + (nullable NSDictionary *)treeOf:(NSString *)bundleId error:(NSString *_Nullable *_Nullable)error;

@@ -17,14 +17,21 @@ enum Commands {
                 "max_width": ["type": "integer", "description": "Max image width in pixels. Default 720."],
                 "quality": ["type": "integer", "description": "JPEG quality 10-95. Default 60."],
                 "inline": ["type": "boolean", "description": "Include image_base64 in the reply (default true)."],
+                "skip_same": ["type": "boolean", "description": "When the screen is exactly the same as the last capture, reply unchanged=true with no image (for polling or a live preview). Default false."],
             ],
             "timeout_ms": 30000,
         ],
         "input.touch": [
-            "description": "Touch the screen: tap (default), double, long, swipe, drag. drag presses and holds still at x/y (hold_ms), moves to end_x/end_y, holds there (end_hold_ms) and lifts: use it to move a home screen icon (in edit mode; hold over another icon about 1 s to make a folder), a slider or a list row. swipe moves at once (scrolls). x/y (and end_x/end_y) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
+            "description": "Touch the screen: tap (default), double, long, swipe, drag, pinch, drag_collect, multi. drag presses and holds still at x/y (hold_ms), moves to end_x/end_y, holds there (end_hold_ms) and lifts: use it to move a home screen icon (in edit mode; hold over another icon about 1 s to make a folder), a slider or a list row. swipe moves and rests 120 ms before lifting, so a list scrolls by the distance moved (fling=true lifts while moving, for momentum). pinch: two fingers around x/y, scale >1 zooms in, <1 zooms out. drag_collect: hold the icon at x/y, a second finger taps each of taps [[x, y], ...] to stack them, then all go to end_x/end_y (home screen multi-select). multi: fingers = [[{x, y, t_ms}, ...], ...], one list per finger, up to 5 down at once. x/y (and end_x/end_y, taps, fingers) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
             "required": [String: Any](),
             "optional": [
-                "action": ["type": "string", "description": "tap / double / long / swipe / drag."],
+                "action": ["type": "string", "description": "tap / double / long / swipe / drag / pinch / drag_collect / multi."],
+                "scale": ["type": "number", "description": "pinch: end distance / start distance. Default 2 (zoom in); 0.5 zooms out."],
+                "distance": ["type": "number", "description": "pinch: start distance between the fingers in pixels."],
+                "taps": ["type": "array", "description": "drag_collect: the other icons to add, [[x, y], ...]."],
+                "fingers": ["type": "array", "description": "multi: one list of points {x, y, t_ms} per finger; t_ms counts from the start; a finger touches from its first point to its last."],
+                "gap_ms": ["type": "integer", "description": "double: time between the two taps. Default 80."],
+                "fling": ["type": "boolean", "description": "swipe: lift while still moving so the list keeps scrolling. Default false."],
                 "hold_ms": ["type": "integer", "description": "drag: hold still before moving. Default 600 (enough to pick up an icon in edit mode); 1200 picks one up from the normal home screen."],
                 "end_hold_ms": ["type": "integer", "description": "drag: hold at the end before lifting. Default 1000 (makes a folder over another icon)."],
                 "x": ["type": "number", "description": "X."],
@@ -180,7 +187,7 @@ enum Commands {
                                     "ddi_mounted": (r["ddi_mounted"] as? Bool) == true,
                                     "missing_services": r["missing"] ?? [],
                                     "tunnel_reopened": r["reopened"] ?? false,
-                                    "locked": r["locked"] ?? NSNull(),
+                                    "locked": lockedNow(passcodeLocked: r["locked"]),
                                     "hid_stream": r["hid_stream"] ?? false,
                                     // The services answering is proof the loopback route works, whatever the
                                     // interface list says (LocalDevVPN may not show as 10.7.0.2); the raw read
@@ -222,10 +229,23 @@ enum Commands {
 
     // MARK: screen
 
+    /// Locked or not: SpringBoard's lock state (right with or without a passcode,
+    /// as WebDriverAgent reads it), else what lockdown says about the passcode.
+    static func lockedNow(passcodeLocked: Any?) -> Any {
+        switch MGXCT.lockState() {
+        case 1: return true
+        case 0: return false
+        default: return passcodeLocked ?? NSNull()
+        }
+    }
+
     static func capture(_ params: [String: Any], link: MuseLink) async -> [String: Any] {
         let url = Bridge.supportDir.appendingPathComponent("muse-screen.png")
         let r = await off { Bridge.screenshot(to: url) }
         if let e = bridgeError(r) { return e }
+        if (params["skip_same"] as? Bool) == true, (r["same_as_last"] as? Bool) == true, imageSize.width > 0 {
+            return ok(["unchanged": true, "width": Int(imageSize.width), "height": Int(imageSize.height)])
+        }
         guard let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage else {
             return fail("screenshot could not be read")
         }
@@ -278,13 +298,17 @@ enum Commands {
             if params["via"] as? String != "hid", let w = await wdaTouch("swipe", x1, y1, x2, y2, ms: Int(ms)) {
                 return (w["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "wda"]) : w
             }
-            let r = await off { Bridge.drag(x1, y1, x2, y2, ms: ms) }
+            let fling = (params["fling"] as? Bool) ?? false
+            let r = await off { swipeHID(x1, y1, x2, y2, ms: ms, fling: fling) }
             return bridgeError(r) ?? ok(["swiped": dir])
         }
+        if action == "multi" { return await multiTouch(params, fraction: fraction) }
         guard let x = number(params["x"]), let y = number(params["y"]) else { return fail("x and y are required") }
         guard let (ux, uy) = unit(x, y, fraction: fraction) else {
             return fail("call screen.capture first (x/y are its image pixels), or pass unit=fraction")
         }
+        if action == "pinch" { return await pinch(params, ux, uy) }
+        if action == "drag_collect" { return await dragCollect(params, ux, uy, fraction: fraction) }
         // WebDriverAgent, when it is running, synthesizes touches through XCTest
         // (works where the CoreDevice HID path is gated, e.g. iOS 27.2).
         if params["via"] as? String != "hid" {
@@ -301,10 +325,11 @@ enum Commands {
             let r = await off { Bridge.tap(ux, uy) }
             return bridgeError(r) ?? ok(["tapped": [x, y], "surface": r["surface"] ?? NSNull()])
         case "double":
-            let r1 = await off { Bridge.tap(ux, uy) }
-            if let e = bridgeError(r1) { return e }
-            let r2 = await off { Bridge.tap(ux, uy) }
-            return bridgeError(r2) ?? ok(["double_tapped": [x, y]])
+            // Both taps in one screen session, 80 ms apart: two separate taps were
+            // about a second apart and read as two single taps.
+            let gap = UInt32(max(30, min(number(params["gap_ms"]) ?? 80, 400)))
+            let r = await off { Bridge.doubleTap(ux, uy, gapMs: gap) }
+            return bridgeError(r) ?? ok(["double_tapped": [x, y]])
         case "long":
             let ms = UInt32(number(params["duration_ms"]) ?? 800)
             let r = await off { Bridge.drag(ux, uy, ux, uy, ms: ms) }
@@ -320,12 +345,113 @@ enum Commands {
         case "swipe":
             guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
-            let ms = UInt32(number(params["duration_ms"]) ?? (action == "drag" ? 1200 : 400))
-            let r = await off { Bridge.drag(ux, uy, uex, uey, ms: ms) }
+            let ms = UInt32(number(params["duration_ms"]) ?? 400)
+            let fling = (params["fling"] as? Bool) ?? false
+            let r = await off { swipeHID(ux, uy, uex, uey, ms: ms, fling: fling) }
             return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull()])
         default:
-            return fail("action must be tap, double, long, swipe or drag")
+            return fail("action must be tap, double, long, swipe, drag, pinch, drag_collect or multi")
         }
+    }
+
+    /// A swipe that stops where it ends: the finger rests 120 ms before lifting,
+    /// so a list scrolls by the distance moved instead of flinging on. fling=true
+    /// lifts while still moving (the old swipe: momentum scrolling).
+    nonisolated static func swipeHID(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, ms: UInt32, fling: Bool) -> [String: Any] {
+        if fling { return Bridge.drag(x1, y1, x2, y2, ms: ms) }
+        return Bridge.holdDrag(x1, y1, x2, y2, moveMs: max(ms, 100), holdMs: 0, endMs: 120)
+    }
+
+    /// Two fingers around (cx, cy) moving apart (scale > 1, zoom in) or together
+    /// (scale < 1, zoom out).
+    static func pinch(_ params: [String: Any], _ cx: Double, _ cy: Double) async -> [String: Any] {
+        let scale = max(0.2, min(number(params["scale"]) ?? 2, 5))
+        let ms = max(150, min(number(params["duration_ms"]) ?? 500, 5000))
+        // Half the finger distance as a fraction of the screen width; the y offset
+        // is scaled so the fingers sit on a 45° line in real pixels.
+        let size = UIScreen.main.bounds.size
+        let aspect = size.height > 0 ? Double(size.width / size.height) : 0.5
+        var start = scale >= 1 ? 0.08 : 0.25
+        if let d = number(params["distance"]), imageSize.width > 0 { start = d / Double(imageSize.width) / 2 }
+        start = max(0.03, min(start, 0.45))
+        let end = max(0.03, min(start * scale, 0.45))
+        func finger(_ sign: Double) -> [(Double, Double, Double)] {
+            let a = (cx + sign * start, cy + sign * start * aspect)
+            let b = (cx + sign * end, cy + sign * end * aspect)
+            return [(0, a.0, a.1), (60, a.0, a.1), (60 + ms, b.0, b.1), (60 + ms + 120, b.0, b.1)]
+        }
+        let strokes = [finger(-1), finger(1)]
+        let r = await off { Bridge.strokes(strokes) }
+        return bridgeError(r) ?? ok(["pinched": scale, "duration_ms": Int(ms)])
+    }
+
+    /// Several icons at once (iOS home screen): one finger picks up the icon at
+    /// x/y and keeps holding, a second finger taps each of taps [[x, y], ...] to
+    /// add it to the stack, then the first carries them all to end_x/end_y and
+    /// lets go there.
+    static func dragCollect(_ params: [String: Any], _ ux: Double, _ uy: Double, fraction: Bool) async -> [String: Any] {
+        guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
+              let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
+        var taps: [(Double, Double)] = []
+        for t in params["taps"] as? [Any] ?? [] {
+            let pair = t as? [Any] ?? []
+            guard pair.count == 2, let a = number(pair[0]), let b = number(pair[1]), let p = unit(a, b, fraction: fraction) else {
+                return fail("taps is a list of [x, y]")
+            }
+            taps.append(p)
+        }
+        if taps.isEmpty { return fail("taps: give the icons to add, as [[x, y], ...]") }
+        if taps.count > 20 { return fail("taps: at most 20") }
+        let hold = max(300, min(number(params["hold_ms"]) ?? 800, 3000))
+        let move = max(200, min(number(params["duration_ms"]) ?? 900, 5000))
+        let endHold = max(100, min(number(params["end_hold_ms"]) ?? 600, 3000))
+        // Finger 1: press, hold, lift the icon a little (so iOS starts the drag), wait
+        // while finger 2 taps, carry it to the end, rest, lift.
+        let nudge = 0.03
+        let t1 = hold + 300
+        var tapStrokes: [[(Double, Double, Double)]] = []
+        var t = t1 + 250
+        for p in taps {
+            tapStrokes.append([(t, p.0, p.1), (t + 90, p.0, p.1)])
+            t += 700
+        }
+        let t2 = t + 100
+        let holder: [(Double, Double, Double)] = [
+            (0, ux, uy), (hold, ux, uy), (t1, ux + nudge, uy + nudge), (t2, ux + nudge, uy + nudge),
+            (t2 + move, uex, uey), (t2 + move + endHold, uex, uey),
+        ]
+        let all = [holder] + tapStrokes
+        let r = await off { Bridge.strokes(all) }
+        return bridgeError(r) ?? ok(["collected": taps.count + 1, "dropped_at": [ex, ey]])
+    }
+
+    /// Fingers as the caller draws them: fingers = [[{x, y, t_ms}, ...], ...]
+    /// (or [x, y, t_ms] triples); each inner list is one finger, down from its
+    /// first point to its last. At most 5 down at once.
+    static func multiTouch(_ params: [String: Any], fraction: Bool) async -> [String: Any] {
+        guard let fingers = params["fingers"] as? [Any], !fingers.isEmpty else {
+            return fail("fingers is required: [[{x, y, t_ms}, ...], ...], one list per finger")
+        }
+        var strokes: [[(Double, Double, Double)]] = []
+        for f in fingers {
+            var pts: [(Double, Double, Double)] = []
+            for p in f as? [Any] ?? [] {
+                var x: Double?, y: Double?, t: Double?
+                if let d = p as? [String: Any] { x = number(d["x"]); y = number(d["y"]); t = number(d["t_ms"] ?? d["t"]) }
+                else if let a = p as? [Any], a.count == 3 { x = number(a[0]); y = number(a[1]); t = number(a[2]) }
+                guard let x, let y, let t, let (ux, uy) = unit(x, y, fraction: fraction) else {
+                    return fail("each point is {x, y, t_ms} (or [x, y, t_ms]); call screen.capture first or pass unit=fraction")
+                }
+                if let last = pts.last, t < last.0 { return fail("t_ms must not go back within a finger") }
+                pts.append((max(0, t), ux, uy))
+            }
+            if pts.isEmpty { return fail("a finger has no points") }
+            strokes.append(pts)
+        }
+        if strokes.count > 20 { return fail("at most 20 fingers in one call") }
+        let all = strokes
+        let r = await off { Bridge.strokes(all) }
+        return bridgeError(r) ?? ok(["fingers": strokes.count])
     }
 
     // MARK: keyboard
@@ -401,11 +527,22 @@ enum Commands {
                         handled = true
                         if verified == false { note = "已发送，但读回输入框没看到这段文字：请截图确认输入框是否选中" }
                         if let verified { extra["verified"] = verified }
+                        let info = await XCTSession.shared.typeInfo()
+                        for (k, v) in info { extra[k] = v }
+                        if (info["keyboard_dismissed"] as? Bool) == true {
+                            note = (note.isEmpty ? "" : note + "；") + "打字后键盘收起了，有的聊天框（如闲鱼）会当成编辑结束：截图确认文字还在"
+                        }
                     case .unknown(let e):
                         // Sent and unanswered: it may be in already, so nothing else types it again.
                         return ok(["done": done + ["typed_xctest_unconfirmed"], "verified": NSNull(),
                                    "note": "已发出但手机没及时回应，可能已经打进去了；为免重复没有再发，请截图确认（\(e)）"])
                     case .failed(let e):
+                        // Nothing to type into, or part typed already: no other path should type it.
+                        if e.hasPrefix("no_focus") || e.hasPrefix("partial:") {
+                            var r = fail(e)
+                            r["reason"] = e.hasPrefix("no_focus") ? "no_focus" : "partial"
+                            return r
+                        }
                         why = e
                     }
                 }

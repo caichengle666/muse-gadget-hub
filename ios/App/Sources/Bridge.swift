@@ -108,6 +108,16 @@ enum Bridge {
     static func holdDrag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, moveMs: UInt32, holdMs: UInt32, endMs: UInt32) -> [String: Any] {
         tunnel(repeatable: false) { mg_hold_drag(unit(x1), unit(y1), unit(x2), unit(y2), moveMs, holdMs, endMs) }
     }
+    static func doubleTap(_ x: Double, _ y: Double, gapMs: UInt32 = 80) -> [String: Any] {
+        tunnel(repeatable: false) { mg_double_tap(unit(x), unit(y), gapMs) }
+    }
+    /// Several fingers: each stroke is [(t_ms, x 0-1, y 0-1)], one finger each.
+    static func strokes(_ strokes: [[(Double, Double, Double)]]) -> [String: Any] {
+        let list = strokes.map { $0.map { [Int($0.0.rounded()), Int(unit($0.1)), Int(unit($0.2))] } }
+        let data = (try? JSONSerialization.data(withJSONObject: ["strokes": list])) ?? Data()
+        let json = String(decoding: data, as: UTF8.self)
+        return tunnel(repeatable: false) { mg_touch_strokes(json) }
+    }
     static func hidConfig(_ json: String) -> [String: Any] { call { mg_hid_config(json) } }
     static func hidSurfaces() -> [String: Any] { tunnel(repeatable: true) { mg_hid_surfaces() } }
     static func button(_ name: String) -> [String: Any] { tunnel(repeatable: false) { mg_button(name) } }

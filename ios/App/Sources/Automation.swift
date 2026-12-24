@@ -174,16 +174,48 @@ actor XCTSession {
     /// Automation is on now (typing through XCTest costs nothing more).
     var writing: Bool { authorized && automation }
 
+    /// What the last type() saw: the field's text before, the keyboard before
+    /// and after (an app that ends editing when the keyboard hides drops text).
+    private(set) var lastTypeInfo: [String: Any] = [:]
+    func typeInfo() -> [String: Any] { lastTypeInfo }
+
+    /// Characters per second after the first one (60 dropped characters in some
+    /// apps; about 12 did not). UserDefaults type_cps changes it.
+    static var typingSpeed: Int { max(1, min(UserDefaults.standard.object(forKey: "type_cps") as? Int ?? 12, 60)) }
+
     /// Type into the focused field. A sent event that got no answer is never
     /// sent again (it may have been typed); one that was refused is retried
-    /// once on a fresh session.
+    /// once on a fresh session. The first character goes alone and slowly, then
+    /// a 0.5 s pause (the field and its input method settle), then the rest.
     func type(_ text: String) async -> Typed {
+        lastTypeInfo = [:]
+        if let e = await ready(.write) { return .failed(e) }
+        let before = await fieldState()
+        if let b = before {
+            lastTypeInfo["keyboard_before"] = b.keyboard
+            if let v = b.value { lastTypeInfo["field_before"] = v }
+            if !b.keyboard && !b.focused {
+                note("打字前没看到键盘也没有选中的输入框，没有发送")
+                return .failed("no_focus: 屏幕上没有键盘也没有选中的输入框，先点一下输入框再打字")
+            }
+        }
+        let speed = Self.typingSpeed
         for attempt in 0..<2 {
             if let e = await ready(.write, force: attempt > 0) { return .failed(e) }
             let started = Date()
-            note("开始打字 \(text.count) 字")
+            note("开始打字 \(text.count) 字（首字单发，其余 \(speed) 字/秒）")
             MainWatch.begin()
-            let r = await Commands.offText { MGXCT.typeText(text) }
+            let r = await Commands.offText {
+                let first = String(text.prefix(1))
+                let rest = String(text.dropFirst())
+                if let e = MGXCT.typeText(first, speed: 6) { return e }
+                if rest.isEmpty { return nil }
+                Thread.sleep(forTimeInterval: 0.5)
+                if let e = MGXCT.typeText(rest, speed: speed) {
+                    return e.hasPrefix("unknown:") ? e : "partial: 第一个字已打出，其余失败：\(e)"
+                }
+                return nil
+            }
             MainWatch.end()
             lastUse = Date()
             note("打字返回（\(MGXCT.lastPath())，\(String(format: "%.1f", Date().timeIntervalSince(started))) 秒）：\(r ?? "ok")")
@@ -192,9 +224,11 @@ actor XCTSession {
                     typedOnce = true
                     await show(.ready, "已开启并实际打过字：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
                 }
-                return .typed(verified: await verify(text))
+                return .typed(verified: await verifyAfter(text, before: before))
             }
             if r.hasPrefix("unknown:") { return .unknown(r) }
+            // Part of it is in already: typing it all again would double it.
+            if r.hasPrefix("partial:") { return .failed(r) }
             note("打字失败：\(r)")
             // Keep the daemon session (it opens once per process); turn automation
             // mode on again on the retry.
@@ -205,33 +239,48 @@ actor XCTSession {
         return .failed("typing failed")
     }
 
-    /// Read the focused field back: true = the text is in it, false = it is not,
-    /// nil = cannot tell (no focused field found, a secure field, a slow app).
-    private func verify(_ text: String) async -> Bool? {
+    struct FieldState { var keyboard = false; var focused = false; var value: String? }
+
+    /// The keyboard and the focused field of the app in front, nil when the
+    /// tree could not be read in time.
+    private func fieldState() async -> FieldState? {
         MainWatch.begin()
         defer { MainWatch.end() }
-        return await readBack(text)
-    }
-
-    private func readBack(_ text: String) async -> Bool? {
-        try? await Task.sleep(nanoseconds: 400_000_000)
         let bundle = await Commands.frontmostBundle()
         let read = await Commands.off {
             var err: NSString?
-            if let root = MGXCT.tree(of: bundle, timeout: 4, error: &err) { return ["root": root] }
+            if let root = MGXCT.tree(of: bundle, timeout: 3, error: &err) { return ["root": root] }
             return [:]
         }
         guard let root = read["root"] as? [String: Any] else { return nil }
-        var value: String?
+        var st = FieldState()
         func walk(_ d: [String: Any]) {
-            if value != nil { return }
-            if (d["focused"] as? Bool) == true, let v = d["value"] as? String { value = v; return }
+            let t = (d["type"] as? NSNumber)?.intValue ?? 0
+            if t == 19 { st.keyboard = true }      // XCUIElementType.keyboard
+            if !st.focused, (d["focused"] as? Bool) == true {
+                st.focused = true
+                st.value = d["value"] as? String
+            }
             for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
         }
         walk(root)
-        guard let v = value, !v.isEmpty, !v.allSatisfy({ $0 == "•" || $0 == "●" }) else { return nil }
-        let probe = String(text.suffix(20))
-        return v.contains(probe)
+        return st
+    }
+
+    /// Read the field back after typing: true = the text is in it, false = it is
+    /// not, nil = cannot tell (no focused field, a secure field, a slow app).
+    /// Also notes whether the keyboard went away while typing.
+    private func verifyAfter(_ text: String, before: FieldState?) async -> Bool? {
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        guard let after = await fieldState() else { return nil }
+        lastTypeInfo["keyboard_after"] = after.keyboard
+        if before?.keyboard == true && !after.keyboard {
+            lastTypeInfo["keyboard_dismissed"] = true
+            note("打字后键盘收起了：有的聊天框会当成编辑结束")
+        }
+        if let v = after.value { lastTypeInfo["field_after"] = String(v.suffix(200)) }
+        guard let v = after.value, !v.isEmpty, !v.allSatisfy({ $0 == "•" || $0 == "●" }) else { return nil }
+        return v.contains(String(text.suffix(20)))
     }
 
     // MARK: report

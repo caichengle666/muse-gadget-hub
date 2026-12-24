@@ -1,6 +1,8 @@
 #import "MGXCT.h"
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <notify.h>
+#import <unistd.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -48,8 +50,11 @@ static NSString *str(id v) {
 }
 
 /// dictionaryRepresentation (keys are XCUIElementAttributeName strings) -> our
-/// shape, at most `*left` nodes and 60 levels (a huge screen stays cheap).
-static NSDictionary *convert(NSDictionary *d, int depth, NSInteger *left) {
+/// shape, at most `*left` nodes and 60 levels (a huge screen stays cheap). A
+/// node wholly off `screen` keeps its own entry but not its children, so the
+/// node budget goes to what is on screen (a long list's visible rows are not
+/// cut off by the rows scrolled away above or below them).
+static NSDictionary *convert(NSDictionary *d, int depth, NSInteger *left, CGRect screen) {
     (*left)--;
     NSMutableDictionary *o = [NSMutableDictionary dictionary];
     o[@"type"] = d[@"elementType"] ?: @0;
@@ -58,15 +63,21 @@ static NSDictionary *convert(NSDictionary *d, int depth, NSInteger *left) {
     o[@"value"] = str(d[@"value"]);
     o[@"title"] = str(d[@"title"]);
     o[@"placeholder"] = str(d[@"placeholderValue"]);
-    o[@"frame"] = frameOf(d[@"frame"]);
+    NSDictionary *f = frameOf(d[@"frame"]);
+    o[@"frame"] = f;
     o[@"enabled"] = d[@"enabled"] ?: @YES;
     o[@"selected"] = d[@"selected"] ?: @NO;
     o[@"focused"] = d[@"hasFocus"] ?: @NO;
+    CGRect r = CGRectMake([f[@"x"] doubleValue], [f[@"y"] doubleValue], [f[@"width"] doubleValue], [f[@"height"] doubleValue]);
+    BOOL away = depth > 0 && !CGRectIsEmpty(screen) && r.size.width > 0 && r.size.height > 0 && !CGRectIntersectsRect(r, screen);
     NSMutableArray *kids = [NSMutableArray array];
-    if (depth < 60) {
-        for (id c in d[@"children"] ?: @[]) {
+    NSArray *children = d[@"children"] ?: @[];
+    if (away && children.count > 0) {
+        o[@"offscreen_pruned"] = @(children.count);
+    } else if (depth < 60) {
+        for (id c in children) {
             if (*left <= 0) { o[@"truncated"] = @YES; break; }
-            if ([c isKindOfClass:[NSDictionary class]]) [kids addObject:convert(c, depth + 1, left)];
+            if ([c isKindOfClass:[NSDictionary class]]) [kids addObject:convert(c, depth + 1, left, screen)];
         }
     }
     o[@"children"] = kids;
@@ -102,6 +113,12 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
     return result;
 }
 
+static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(^work)(void));
+
+@interface MGXCT ()
++ (id)daemonSession;
+@end
+
 @implementation MGXCT
 
 + (NSString *)loadFrameworks {
@@ -126,7 +143,115 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
         return [NSString stringWithFormat:@"XCUIApplication not available: %@", [errors componentsJoinedByString:@"; "]];
     }
     [self skipIdleWaits];
+    [self tuneSnapshots];
     return nil;
+}
+
+// MARK: snapshot request parameters (after WebDriverAgent's
+// XCAXClient_iOS+FBSnapshotReqParams and FBXCAXClientProxy, BSD-3-Clause)
+
+static int snapshotDepth = 30;
+static IMP originalDefaultParameters = NULL;
+
++ (void)setSnapshotDepth:(int)depth { snapshotDepth = depth; }
++ (int)snapshotDepth { return snapshotDepth; }
+
+static id axClient(void) {
+    id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+    return device ? call0(device, @"accessibilityInterface") : nil;
+}
+
+/// XCTest asks XCAXClient_iOS.defaultParameters for every snapshot: add our
+/// maxDepth, so the phone stops walking the tree there instead of sending it all.
++ (void)tuneSnapshots {
+    Class c = NSClassFromString(@"XCAXClient_iOS");
+    Method m = c ? class_getInstanceMethod(c, NSSelectorFromString(@"defaultParameters")) : NULL;
+    if (m && !originalDefaultParameters) {
+        originalDefaultParameters = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^id(id me) {
+            NSDictionary *base = ((id (*)(id, SEL))originalDefaultParameters)(me, NSSelectorFromString(@"defaultParameters"));
+            NSMutableDictionary *r = [NSMutableDictionary dictionaryWithDictionary:[base isKindOfClass:[NSDictionary class]] ? base : @{}];
+            if (snapshotDepth > 0) r[@"maxDepth"] = @(snapshotDepth);
+            return r.copy;
+        }));
+    }
+    // Each accessibility request gives up after 5 s instead of XCTest's longer default.
+    @try {
+        id ax = axClient();
+        SEL s = NSSelectorFromString(@"_setAXTimeout:error:");
+        if ([ax respondsToSelector:s]) {
+            NSError *e = nil;
+            ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(ax, s, 5.0, &e);
+        }
+    } @catch (NSException *e) {}
+}
+
++ (NSDictionary *)frontApp:(NSTimeInterval)timeout {
+    __block NSDictionary *found = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSThread *t = [[NSThread alloc] initWithBlock:^{
+        guardAssertions();
+        @try {
+            id ax = axClient();
+            NSArray *apps = call0(ax, @"activeApplications");
+            pid_t me = getpid();
+            pid_t pick = 0;
+            for (id el in [apps isKindOfClass:[NSArray class]] ? apps : @[]) {
+                SEL ps = NSSelectorFromString(@"processIdentifier");
+                if (![el respondsToSelector:ps]) continue;
+                pid_t p = ((pid_t (*)(id, SEL))objc_msgSend)(el, ps);
+                if (p > 0 && p != me) { pick = p; break; }
+            }
+            if (pick > 0) {
+                id proxy = call0([MGXCT daemonSession], @"daemonProxy");
+                SEL bs = NSSelectorFromString(@"_XCT_requestBundleIDForPID:reply:");
+                __block NSString *bundle = nil;
+                if ([proxy respondsToSelector:bs]) {
+                    dispatch_semaphore_t s2 = dispatch_semaphore_create(0);
+                    ((void (*)(id, SEL, int, void (^)(NSString *, NSError *)))objc_msgSend)(proxy, bs, pick, ^(NSString *b, NSError *e) {
+                        if (!e) bundle = b;
+                        dispatch_semaphore_signal(s2);
+                    });
+                    dispatch_semaphore_wait(s2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
+                }
+                if (bundle.length > 0) {
+                    @synchronized ([MGXCT class]) { found = @{@"pid": @(pick), @"bundle_id": bundle}; }
+                }
+            }
+        } @catch (NSException *e) {}
+        dispatch_semaphore_signal(sem);
+    }];
+    t.name = @"MGXCT.frontApp";
+    [t start];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    @synchronized ([MGXCT class]) { return found; }
+}
+
++ (NSString *)openURL:(NSString *)url timeout:(NSTimeInterval)timeout {
+    NSURL *u = [NSURL URLWithString:url];
+    if (!u) return [NSString stringWithFormat:@"not a link: %@", url];
+    return onOwnThread(timeout, @"MGXCT.openURL", ^NSString *{
+        id session = [MGXCT daemonSession];
+        SEL s = NSSelectorFromString(@"openDefaultApplicationForURL:completion:");
+        if (![session respondsToSelector:s]) return @"this iOS cannot open links through XCTest (needs 16.4+, automation started)";
+        return waitFor(timeout, ^(void (^done)(NSString *)) {
+            ((void (*)(id, SEL, id, void (^)(bool, NSError *)))objc_msgSend)(session, s, u, ^(bool ok, NSError *e) {
+                done(e ? e.localizedDescription : (ok ? nil : @"no app opened it"));
+            });
+        });
+    });
+}
+
++ (int)lockState {
+    static int token = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (notify_register_check("com.apple.springboard.lockstate", &token) != NOTIFY_STATUS_OK) token = -1;
+    });
+    if (token < 0) return -1;
+    uint64_t state = UINT64_MAX;
+    if (notify_get_state(token, &state) != NOTIFY_STATUS_OK || state == UINT64_MAX) return -1;
+    return state != 0 ? 1 : 0;
 }
 
 // Replace a method's implementation; YES when the class had it.
@@ -167,6 +292,9 @@ static int idleWaitsSkipped = 0;
     for (NSString *sel in @[@"shouldSkipPreEventQuiescence", @"shouldSkipPostEventQuiescence", @"isQuiescent", @"eventLoopHasIdled"]) {
         n += replaceMethod(proc, sel, yes);
     }
+    // The process-level waits WebDriverAgent also switches off.
+    n += replaceMethod(proc, @"waitForQuiescenceIncludingAnimationsIdle:", ^(id me, BOOL a) {});
+    n += replaceMethod(proc, @"waitForQuiescenceIncludingAnimationsIdle:isPreEvent:", ^(id me, BOOL a, BOOL b) {});
     Class app = NSClassFromString(@"XCUIApplication");
     n += replaceMethod(app, @"_waitForQuiescence", ^(id me) {});
     n += replaceMethod(app, @"_waitForQuiescenceIncludingAnimationsIdle:", ^(id me, BOOL a) {});
@@ -248,7 +376,9 @@ static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(
         id dict = call0(snap, @"dictionaryRepresentation");
         if (![dict isKindOfClass:[NSDictionary class]]) { if (error) *error = @"snapshot has no dictionaryRepresentation"; return nil; }
         NSInteger left = 3000;
-        return convert(dict, 0, &left);
+        NSDictionary *rf = frameOf(((NSDictionary *)dict)[@"frame"]);
+        CGRect screen = CGRectMake([rf[@"x"] doubleValue], [rf[@"y"] doubleValue], [rf[@"width"] doubleValue], [rf[@"height"] doubleValue]);
+        return convert(dict, 0, &left, screen);
     } @catch (NSException *e) {
         if (error) *error = describeException(e);
         return nil;
@@ -377,7 +507,8 @@ static NSString *lastPath = @"";
     });
 }
 
-+ (NSString *)typeText:(NSString *)text {
++ (NSString *)typeText:(NSString *)text speed:(NSInteger)speed {
+    if (speed < 1) speed = 1;
     guardAssertions();
     @try {
         Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
@@ -387,9 +518,9 @@ static NSString *lastPath = @"";
         id path = ((id (*)(id, SEL))objc_msgSend)([pathClass alloc], NSSelectorFromString(@"initForTextInput"));
         if (!record || !path) return @"could not build the typing event";
         // typingSpeed in characters per second, as XCUIElement.typeText uses.
-        ((void (*)(id, SEL, id, double, long, BOOL))objc_msgSend)(path, NSSelectorFromString(@"typeText:atOffset:typingSpeed:shouldRedact:"), text, 0.0, 60, NO);
+        ((void (*)(id, SEL, id, double, long, BOOL))objc_msgSend)(path, NSSelectorFromString(@"typeText:atOffset:typingSpeed:shouldRedact:"), text, 0.0, (long)speed, NO);
         ((void (*)(id, SEL, id))objc_msgSend)(record, NSSelectorFromString(@"addPointerEventPath:"), path);
-        return [self synthesize:record timeout:10 + text.length / 10.0];
+        return [self synthesize:record timeout:10 + 1.5 * text.length / (double)speed];
     } @catch (NSException *e) {
         return describeException(e);
     }
