@@ -16,7 +16,7 @@ enum AccountColor {
         return Color(red: r, green: g, blue: b)
     }
 
-    static let palette: [Color] = rgb.map(color)
+    static let palette: [Color] = AccountColor.rgb.map { AccountColor.color($0) }
 
     static func of(_ id: String) -> Color {
         var h: Int32 = 0
