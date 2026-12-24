@@ -57,6 +57,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// How the last event went out: "direct" (the record synthesized itself in
 /// this process) or "daemon" (through testmanagerd).
 + (NSString *)lastPath;
+/// The last XCTest failure raised on the main thread that was logged instead of
+/// ending the app ("" = none).
++ (NSString *)lastSwallowedFailure;
 /// How many of XCTest's idle waits were switched off when it loaded.
 + (int)idleWaitsSkipped;
 /// Whether XCTest's shared daemon session was opened in this process (it can

@@ -115,6 +115,42 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
 
 static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(^work)(void));
 
+// MARK: failures with no test running (after WebDriverAgent's FBFailureProofTestCase)
+//
+// XCTest reports a wait that timed out (creating an XCUIApplication, a snapshot)
+// as a test failure. With no test case running it raises an exception, and it
+// does so from a block on the main run loop, where nothing of ours can catch it:
+// the app aborts (seen 2026-12-25, _XCUIHandleIssueInCurrentTest on the main
+// thread). Raised from XCUIAutomation on the main thread, it is logged instead;
+// on our own threads it still raises, into the @try around each call.
+
+static IMP originalRaise = NULL;
+static NSString *lastSwallowed = @"";
+
+static BOOL fromXCUIAutomation(void *ret) {
+    Dl_info info;
+    if (!ret || !dladdr(ret, &info) || !info.dli_fname) return NO;
+    return strstr(info.dli_fname, "XCUIAutomation") != NULL || strstr(info.dli_fname, "XCTest") != NULL;
+}
+
+static void mgRaise(id cls, SEL sel, NSString *name, NSString *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    NSString *reason = format ? [[NSString alloc] initWithFormat:format arguments:ap] : @"";
+    va_end(ap);
+    if ([NSThread isMainThread] && fromXCUIAutomation(__builtin_return_address(0))) {
+        @synchronized ([MGXCT class]) { lastSwallowed = [NSString stringWithFormat:@"%@: %@", name, reason]; }
+        NSLog(@"MGXCT: XCTest failure on the main thread not raised: %@: %@", name, reason);
+        return;
+    }
+    @throw [NSException exceptionWithName:name reason:reason userInfo:nil];
+}
+
+static void failureProof(void) {
+    Method m = class_getClassMethod([NSException class], @selector(raise:format:));
+    if (m && !originalRaise) originalRaise = method_setImplementation(m, (IMP)mgRaise);
+}
+
 @interface MGXCT ()
 + (id)daemonSession;
 @end
@@ -142,6 +178,7 @@ static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(
         if (errors.count == 0) [errors addObject:@"no XCTest under /System/Developer (Developer Disk Image mounted?)"];
         return [NSString stringWithFormat:@"XCUIApplication not available: %@", [errors componentsJoinedByString:@"; "]];
     }
+    failureProof();
     [self skipIdleWaits];
     [self tuneSnapshots];
     return nil;
@@ -372,6 +409,8 @@ static int idleWaitsSkipped = 0;
 
 + (int)idleWaitsSkipped { return idleWaitsSkipped; }
 
++ (NSString *)lastSwallowedFailure { @synchronized ([MGXCT class]) { return lastSwallowed; } }
+
 /// Events are confirmed right away instead of after XCTest's settle interval.
 + (void)noEventConfirmationDelay {
     @try {
@@ -426,10 +465,19 @@ static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(
     }
 }
 
+/// One XCUIApplication per bundle id: creating one makes XCTest wait for the
+/// app's process, and a wait that times out reports a test failure.
 + (id)app:(NSString *)bundleId {
+    static NSMutableDictionary *made;
+    @synchronized ([MGXCT class]) {
+        if (!made) made = [NSMutableDictionary dictionary];
+        if (made[bundleId]) return made[bundleId];
+    }
     Class c = NSClassFromString(@"XCUIApplication");
     if (!c) return nil;
-    return ((id (*)(id, SEL, id))objc_msgSend)([c alloc], NSSelectorFromString(@"initWithBundleIdentifier:"), bundleId);
+    id app = ((id (*)(id, SEL, id))objc_msgSend)([c alloc], NSSelectorFromString(@"initWithBundleIdentifier:"), bundleId);
+    if (app) { @synchronized ([MGXCT class]) { made[bundleId] = app; } }
+    return app;
 }
 
 + (NSDictionary *)treeOf:(NSString *)bundleId error:(NSString **)error {

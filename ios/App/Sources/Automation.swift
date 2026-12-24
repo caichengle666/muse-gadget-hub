@@ -305,6 +305,7 @@ actor XCTSession {
         var r: [String: Any] = ["state": s.0, "automation": automation, "typing_confirmed": typedOnce,
                                 "session_opened": MGXCT.sessionOpened(), "idle_close_s": Self.idleClose,
                                 "event_path": MGXCT.lastPath(), "idle_waits_skipped": Int(MGXCT.idleWaitsSkipped()),
+                                "main_thread_failure": MGXCT.lastSwallowedFailure(),
                                 "main_thread_stalls": MainWatch.report()]
         if !s.1.isEmpty { r["detail"] = s.1 }
         if !s.2.isEmpty { r["hint"] = s.2 }
