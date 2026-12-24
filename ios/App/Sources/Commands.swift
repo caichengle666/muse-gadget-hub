@@ -21,16 +21,18 @@ enum Commands {
             "timeout_ms": 30000,
         ],
         "input.touch": [
-            "description": "Touch the screen: tap (default), double, long, swipe. x/y (and end_x/end_y) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
+            "description": "Touch the screen: tap (default), double, long, swipe, drag. drag presses and holds still at x/y (hold_ms), moves to end_x/end_y, holds there (end_hold_ms) and lifts: use it to move a home screen icon (in edit mode; hold over another icon about 1 s to make a folder), a slider or a list row. swipe moves at once (scrolls). x/y (and end_x/end_y) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
             "required": [String: Any](),
             "optional": [
-                "action": ["type": "string", "description": "tap / double / long / swipe."],
+                "action": ["type": "string", "description": "tap / double / long / swipe / drag."],
+                "hold_ms": ["type": "integer", "description": "drag: hold still before moving. Default 600 (enough to pick up an icon in edit mode); 1200 picks one up from the normal home screen."],
+                "end_hold_ms": ["type": "integer", "description": "drag: hold at the end before lifting. Default 1000 (makes a folder over another icon)."],
                 "x": ["type": "number", "description": "X."],
                 "y": ["type": "number", "description": "Y."],
                 "end_x": ["type": "number", "description": "swipe end X."],
                 "end_y": ["type": "number", "description": "swipe end Y."],
                 "direction": ["type": "string", "description": "swipe without coordinates: up / down / left / right (scrolls the content that way)."],
-                "duration_ms": ["type": "integer", "description": "swipe or long length. Defaults: swipe 400, long 800."],
+                "duration_ms": ["type": "integer", "description": "swipe or long length, or the move part of a drag. Defaults: swipe 400, long 800, drag 800."],
                 "unit": ["type": "string", "description": "pixels (default) or fraction."],
                 "via": ["type": "string", "description": "auto (default: WebDriverAgent when it is running, else the CoreDevice HID path) or hid."],
             ],
@@ -288,7 +290,7 @@ enum Commands {
         if params["via"] as? String != "hid" {
             var ex: Double? = nil, ey: Double? = nil
             if let a = number(params["end_x"]), let b = number(params["end_y"]), let (c, d) = unit(a, b, fraction: fraction) { ex = c; ey = d }
-            let defMs = action == "long" ? 800 : (action == "drag" ? 1200 : 400)
+            let defMs = action == "long" ? 800 : (action == "drag" ? 800 : 400)
             if let r = await wdaTouch(action, ux, uy, ex, ey, ms: Int(number(params["duration_ms"]) ?? Double(defMs))) {
                 if (r["ok"] as? Bool) != true { return r }
                 return ok(["tapped": [x, y], "action": action, "via": "wda"])
@@ -307,14 +309,22 @@ enum Commands {
             let ms = UInt32(number(params["duration_ms"]) ?? 800)
             let r = await off { Bridge.drag(ux, uy, ux, uy, ms: ms) }
             return bridgeError(r) ?? ok(["long_pressed": [x, y]])
-        case "swipe", "drag":
+        case "drag":
+            guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
+                  let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
+            let moveMs = UInt32(number(params["duration_ms"]) ?? 800)
+            let holdMs = UInt32(number(params["hold_ms"]) ?? 600)
+            let endMs = UInt32(number(params["end_hold_ms"]) ?? 1000)
+            let r = await off { Bridge.holdDrag(ux, uy, uex, uey, moveMs: moveMs, holdMs: holdMs, endMs: endMs) }
+            return bridgeError(r) ?? ok(["dragged": [x, y, ex, ey], "hold_ms": Int(holdMs), "end_hold_ms": Int(endMs)])
+        case "swipe":
             guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
             let ms = UInt32(number(params["duration_ms"]) ?? (action == "drag" ? 1200 : 400))
             let r = await off { Bridge.drag(ux, uy, uex, uey, ms: ms) }
             return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull()])
         default:
-            return fail("action must be tap, double, long or swipe")
+            return fail("action must be tap, double, long, swipe or drag")
         }
     }
 

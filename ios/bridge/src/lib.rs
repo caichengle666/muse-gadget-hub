@@ -972,6 +972,10 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
 enum Gesture {
     Tap(u16, u16),
     Drag(u16, u16, u16, u16, u32),
+    /// Press and hold still, move, hold at the end, lift: what dragging a home
+    /// screen icon (or anything picked up by a long press) needs. A move that
+    /// starts at once is read as a swipe (page scroll, pull-down search).
+    HoldDrag { from: (u16, u16), to: (u16, u16), move_ms: u32, hold_ms: u32, end_ms: u32 },
 }
 
 /// The touchscreen surface to post to. iOS 26 registers CoreDevice's touchscreen
@@ -1029,6 +1033,31 @@ async fn touch(g: Gesture) -> Result<Value, String> {
                 touch_report(h, id, DOWN, x2, y2).await?;
                 touch_report(h, id, UP, x2, y2).await?;
             }
+            Gesture::HoldDrag { from: (x1, y1), to: (x2, y2), move_ms, hold_ms, end_ms } => {
+                // Still contact, reported every 20 ms like a resting finger.
+                async fn rest(h: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>, id: u64, x: u16, y: u16, ms: u32) -> Result<(), String> {
+                    let mut left = ms as i64;
+                    loop {
+                        touch_report(h, id, DOWN, x, y).await?;
+                        if left <= 0 { return Ok(()); }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        left -= 20;
+                    }
+                }
+                rest(h, id, x1, y1, hold_ms).await?;
+                // Ease in and out so the lift-off point is not overshot.
+                let steps = (move_ms / 16).clamp(10, 300);
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    let e = t * t * (3.0 - 2.0 * t);
+                    let x = (x1 as f64 + (x2 as f64 - x1 as f64) * e).round() as u16;
+                    let y = (y1 as f64 + (y2 as f64 - y1 as f64) * e).round() as u16;
+                    touch_report(h, id, DOWN, x, y).await?;
+                    tokio::time::sleep(Duration::from_millis(16)).await;
+                }
+                rest(h, id, x2, y2, end_ms).await?;
+                touch_report(h, id, UP, x2, y2).await?;
+            }
         }
         Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces, "kept_stream": gate_kept()}))
     }
@@ -1062,6 +1091,16 @@ pub extern "C" fn mg_tap(x: u16, y: u16) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn mg_drag(x1: u16, y1: u16, x2: u16, y2: u16, ms: u32) -> *mut c_char {
     guarded(touch(Gesture::Drag(x1, y1, x2, y2, ms)))
+}
+
+/// Press at (x1, y1) and hold still `hold_ms`, move to (x2, y2) over `move_ms`,
+/// hold there `end_ms` (over another icon: makes a folder), then lift.
+#[no_mangle]
+pub extern "C" fn mg_hold_drag(x1: u16, y1: u16, x2: u16, y2: u16, move_ms: u32, hold_ms: u32, end_ms: u32) -> *mut c_char {
+    guarded(touch(Gesture::HoldDrag {
+        from: (x1, y1), to: (x2, y2),
+        move_ms: move_ms.clamp(100, 10_000), hold_ms: hold_ms.min(5_000), end_ms: end_ms.min(5_000),
+    }))
 }
 
 const BUTTONS: &[(&str, u64, u64, u64)] = &[

@@ -93,6 +93,9 @@ enum Bridge {
     static func drag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, ms: UInt32 = 400) -> [String: Any] {
         tunnel(repeatable: false) { mg_drag(unit(x1), unit(y1), unit(x2), unit(y2), ms) }
     }
+    static func holdDrag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, moveMs: UInt32, holdMs: UInt32, endMs: UInt32) -> [String: Any] {
+        tunnel(repeatable: false) { mg_hold_drag(unit(x1), unit(y1), unit(x2), unit(y2), moveMs, holdMs, endMs) }
+    }
     static func hidConfig(_ json: String) -> [String: Any] { call { mg_hid_config(json) } }
     static func hidSurfaces() -> [String: Any] { tunnel(repeatable: true) { mg_hid_surfaces() } }
     static func button(_ name: String) -> [String: Any] { tunnel(repeatable: false) { mg_button(name) } }

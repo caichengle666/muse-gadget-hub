@@ -296,7 +296,10 @@ extension Commands {
         case "long": move(pt(fx, fy), 0); steps.append(down); pause(ms); steps.append(up)
         default:
             guard let ex, let ey else { return nil }
-            move(pt(fx, fy), 0); steps.append(down); pause(action == "drag" ? 500 : 50); move(pt(ex, ey), ms); steps.append(up)
+            let isDrag = action == "drag"
+            move(pt(fx, fy), 0); steps.append(down); pause(isDrag ? 600 : 50); move(pt(ex, ey), ms)
+            if isDrag { pause(1000) }
+            steps.append(up)
         }
         let finger: [String: Any] = ["type": "pointer", "id": "finger1", "parameters": ["pointerType": "touch"], "actions": steps]
         let body: [String: Any] = ["actions": [finger]]

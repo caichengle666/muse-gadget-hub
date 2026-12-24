@@ -182,7 +182,7 @@ actor XCTSession {
             if let e = await ready(.write, force: attempt > 0) { return .failed(e) }
             let started = Date()
             note("开始打字 \(text.count) 字")
-            let r = await Commands.offText { MGXCT.typeText(text) }
+            let r = await MainWatch.during { await Commands.offText { MGXCT.typeText(text) } }
             lastUse = Date()
             note("打字返回（\(MGXCT.lastPath())，\(String(format: "%.1f", Date().timeIntervalSince(started))) 秒）：\(r ?? "ok")")
             guard let r else {
@@ -206,6 +206,10 @@ actor XCTSession {
     /// Read the focused field back: true = the text is in it, false = it is not,
     /// nil = cannot tell (no focused field found, a secure field, a slow app).
     private func verify(_ text: String) async -> Bool? {
+        await MainWatch.during { await readBack(text) }
+    }
+
+    private func readBack(_ text: String) async -> Bool? {
         try? await Task.sleep(nanoseconds: 400_000_000)
         let bundle = await Commands.frontmostBundle()
         var err: NSString?
@@ -288,11 +292,14 @@ actor XCTSession {
 
 
 /// Notices when the main thread stops answering (it runs the Muse link and the
-/// screen), and writes it to 记录 with how long, so a stall can be traced to the
-/// step that caused it.
+/// screen) while an XCTest call is under way, and writes it to 记录 with how
+/// long, so a stall can be traced to the step that caused it. Idle otherwise:
+/// the watching thread sleeps until a call begins (no wake-ups, no battery).
 final class MainWatch: @unchecked Sendable {
     private static let lock = NSLock()
     private static var started = false
+    private static var active = 0
+    private static let wake = DispatchSemaphore(value: 0)
     private static var stalls: [String] = []
 
     static func start() {
@@ -301,14 +308,15 @@ final class MainWatch: @unchecked Sendable {
         started = true
         let t = Thread {
             while true {
+                lock.lock(); let on = active > 0; lock.unlock()
+                if !on { wake.wait(); continue }
                 let answered = DispatchSemaphore(value: 0)
                 let sent = Date()
                 DispatchQueue.main.async { answered.signal() }
                 if answered.wait(timeout: .now() + 3) == .timedOut {
                     _ = EventLog.add("主线程卡住了（3 秒没响应），在等它…")
                     answered.wait()
-                    let s = Date().timeIntervalSince(sent)
-                    let line = "主线程卡了 \(String(format: "%.0f", s)) 秒"
+                    let line = "主线程卡了 \(String(format: "%.0f", Date().timeIntervalSince(sent))) 秒"
                     _ = EventLog.add(line)
                     lock.lock(); stalls.append(EventLog.line(line)); if stalls.count > 10 { stalls.removeFirst() }; lock.unlock()
                 }
@@ -317,6 +325,14 @@ final class MainWatch: @unchecked Sendable {
         }
         t.name = "MuseGadget.mainwatch"
         t.start()
+    }
+
+    /// Watch while `work` runs.
+    static func during<T>(_ work: () async -> T) async -> T {
+        lock.lock(); active += 1; let first = active == 1; lock.unlock()
+        if first { wake.signal() }
+        defer { lock.lock(); active -= 1; lock.unlock() }
+        return await work()
     }
 
     static func report() -> [String] {
