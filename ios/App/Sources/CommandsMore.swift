@@ -458,9 +458,14 @@ extension Commands {
     static func readTreeInProcess() async -> (nodes: [Node], error: String?) {
         if let e = await ensureInProcess() { return ([], e) }
         let bundle = await frontmostBundle()
-        var err: NSString?
-        guard let root = MGXCT.tree(of: bundle, timeout: 6, error: &err) as? [String: Any] else {
-            return ([], "tree of \(bundle): \(err ?? "?")")
+        // Off the main thread: the read waits up to 6 s.
+        let read = await off {
+            var err: NSString?
+            if let root = MGXCT.tree(of: bundle, timeout: 6, error: &err) { return ["root": root] }
+            return ["error": (err as String?) ?? "?"]
+        }
+        guard let root = read["root"] as? [String: Any] else {
+            return ([], "tree of \(bundle): \(read["error"] as? String ?? "?")")
         }
         var nodes: [Node] = []
         func walk(_ d: [String: Any]) {

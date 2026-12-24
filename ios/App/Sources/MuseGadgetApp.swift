@@ -102,7 +102,7 @@ final class Lab: ObservableObject {
         }
         guard paired, !busy else { return }
         Task.detached {
-            let r = Bridge.status()
+            let r = await Bridge.run { Bridge.status() }
             let ok = (r["ok"] as? Bool) == true
             let mounted = ok && (r["ddi_mounted"] as? Bool) == true
             let missing = (r["missing"] as? [String]) ?? []
@@ -136,7 +136,7 @@ final class Lab: ObservableObject {
     }
 
     /// Run a blocking bridge call off the main thread and log what it said.
-    func run(_ title: String, _ work: @escaping () -> [String: Any], then: (([String: Any]) -> Void)? = nil) {
+    func run(_ title: String, _ work: @escaping @Sendable () -> [String: Any], then: (([String: Any]) -> Void)? = nil) {
         guard !busy else { return }
         busy = true
         say("\(title)…")
@@ -146,7 +146,7 @@ final class Lab: ObservableObject {
             UIApplication.shared.endBackgroundTask(bg)
         }
         Task.detached {
-            let r = work()
+            let r = await Bridge.run(work)
             await MainActor.run {
                 UIApplication.shared.endBackgroundTask(bg)
                 self.busy = false
@@ -196,7 +196,7 @@ final class Lab: ObservableObject {
             var seen = 0
             while true {
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                let s = await Task.detached { Bridge.pairState() }.value
+                let s = await Bridge.run { Bridge.pairState() }
                 let steps = s["steps"] as? [String] ?? []
                 if steps.count > seen {
                     for line in steps[seen...] { say("配对过程：\(line)") }
@@ -263,7 +263,7 @@ final class Lab: ObservableObject {
             var last = ""
             while true {
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                let s = await Task.detached { Bridge.pairState() }.value
+                let s = await Bridge.run { Bridge.pairState() }
                 let state = s["state"] as? String ?? ""
                 if state != last {
                     last = state
@@ -403,7 +403,7 @@ final class Lab: ObservableObject {
     }
 
     /// Wait a few seconds so the user can switch to the Home Screen first.
-    func delayed(_ title: String, _ work: @escaping () -> [String: Any]) {
+    func delayed(_ title: String, _ work: @escaping @Sendable () -> [String: Any]) {
         run(title + "（3 秒后，先切到桌面）", {
             Thread.sleep(forTimeInterval: 3)
             return work()
@@ -436,7 +436,7 @@ final class Online: ObservableObject {
         // instead of the pairing one, so no code ever shows.
         guard on, UserDefaults.standard.bool(forKey: "host_advert") else { return }
         Task.detached {
-            let r = Bridge.hostAdvert("Muse Gadget")
+            let r = await Bridge.run { Bridge.hostAdvert("Muse Gadget") }
             guard (r["ok"] as? Bool) == true, let port = r["port"] as? Int, let service = r["service"] as? String else { return }
             let txt = (r["txt"] as? [String: String]) ?? [:]
             await MainActor.run {
@@ -453,7 +453,7 @@ final class Online: ObservableObject {
         advertise(true)
         KeepAlive.shared.start()
         // Open the developer-services tunnel early so the first command is quick.
-        Task.detached { _ = Bridge.connect() }
+        Task.detached { _ = await Bridge.run { Bridge.connect() } }
         accounts.setOnline(true)
     }
 

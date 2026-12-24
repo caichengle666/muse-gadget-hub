@@ -213,7 +213,7 @@ enum Commands {
 
     /// Run a blocking bridge call off the main actor.
     static func off(_ work: @escaping @Sendable () -> [String: Any]) async -> [String: Any] {
-        await Task.detached(priority: .userInitiated) { work() }.value
+        await Bridge.run(work)
     }
 
     static func bridgeError(_ r: [String: Any]) -> [String: Any]? {

@@ -57,6 +57,18 @@ enum Bridge {
         _ = finder
     }
 
+    /// Blocking work (FFI calls, XCTest waits) runs here, never on Swift's
+    /// cooperative pool: that pool has only as many threads as CPU cores, and a
+    /// few blocked calls would stall every async task in the app, the Muse link
+    /// included. GCD adds threads when these block.
+    static let workQueue = DispatchQueue(label: "MuseGadget.work", qos: .userInitiated, attributes: .concurrent)
+
+    static func run<T>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { (c: CheckedContinuation<T, Never>) in
+            workQueue.async { c.resume(returning: work()) }
+        }
+    }
+
     static func once(_ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
         guard let p = body() else { return ["ok": false, "error": "no answer"] }
         defer { mg_free(p) }

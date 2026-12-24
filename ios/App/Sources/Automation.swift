@@ -216,8 +216,12 @@ actor XCTSession {
     private func readBack(_ text: String) async -> Bool? {
         try? await Task.sleep(nanoseconds: 400_000_000)
         let bundle = await Commands.frontmostBundle()
-        var err: NSString?
-        guard let root = MGXCT.tree(of: bundle, timeout: 4, error: &err) as? [String: Any] else { return nil }
+        let read = await Commands.off {
+            var err: NSString?
+            if let root = MGXCT.tree(of: bundle, timeout: 4, error: &err) { return ["root": root] }
+            return [:]
+        }
+        guard let root = read["root"] as? [String: Any] else { return nil }
         var value: String?
         func walk(_ d: [String: Any]) {
             if value != nil { return }
