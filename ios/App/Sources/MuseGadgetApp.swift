@@ -468,7 +468,11 @@ final class Online: ObservableObject {
     func set(_ value: Bool) {
         on = value && accounts.anyPaired
         UserDefaults.standard.set(on, forKey: "muse_online")
-        if on { start() } else { advertise(false); accounts.setOnline(false); KeepAlive.shared.stop() }
+        if on { start() } else {
+            advertise(false); accounts.setOnline(false); KeepAlive.shared.stop()
+            // Going offline ends automation mode and its "自动化正在运行" banner.
+            Task { await XCTSession.shared.close("下线") }
+        }
     }
 
     /// Save the relay (中转) and reconnect so it takes effect now.

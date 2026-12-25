@@ -99,10 +99,13 @@ final class KeepAlive: ObservableObject {
     /// Stops unless resident is on.
     func stop() {
         if resident { return }
-        guard running else { return }
+        // Always stop, whatever `running` says, and drop the background flag too,
+        // so the status-bar location arrow goes away (device test 2026-12-25).
         location.stopUpdatingLocation()
+        location.allowsBackgroundLocationUpdates = false
+        let was = running
         running = false
-        event("定位保活关闭")
+        if was { event("定位保活关闭") }
     }
 
     func authorizationChanged() {

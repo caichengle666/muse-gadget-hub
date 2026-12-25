@@ -20,7 +20,7 @@ device.log and device.info.
 Relay (中转): Muse › 中转 takes your own relay domain, like the PC hub's relay.txt: the API goes to
 https://<relay>/api and https://<relay>/hatch-api, Noise to wss://<relay>/v1/noise (still end to end).
 
-Background: coarse location updates (3 km, no GPS, "Always" permission) keep the app alive while Muse is online or pairing, and stop when it goes offline; "离线也常驻" (off by default) keeps them on while offline. No silent audio (removed 2026-12-25 to save battery), so calls and the microphone are never touched. It does not survive a swipe-kill or a reboot; open the app once after either.
+Background: coarse location updates (3 km, no GPS, "Always" permission) keep the app alive while Muse is online or pairing, and stop when it goes offline (going offline also ends automation mode and its banner; typing Chinese again then needs an app restart); "离线也常驻" (off by default) keeps them on while offline. No silent audio (removed 2026-12-25 to save battery), so calls and the microphone are never touched. It does not survive a swipe-kill or a reboot; open the app once after either.
 
 Build: CI (.github/workflows/ios.yml) makes MuseGadget-unsigned.ipa; sign it
 with Sideloadly. ios/bridge is the Rust side (idevice, vendored in ios/bridge/vendor/idevice with XCUITestService::run_on_rsd added), ios/App the SwiftUI app,
@@ -59,7 +59,7 @@ ios/project.yml the XcodeGen project.
 - **密码要本人输**：锁屏密码、Apple ID 密码这类系统密码框，Muse 不代输，需要你自己输入。
 - **没装 WebDriverAgent 时**：点按走 HID（touchscreen surface），控件树走 App 内置读取（XCTest from DDI），已能读到前台 App（例如「设置」）。
 - **键盘打字 / 剪贴板**：iOS 只让在前台的 App 读写剪贴板，Muse 操作别的 App 时 Muse Gadget 在后台，粘贴打字会落空。所以在后台时英文/数字自动改成逐键输入（中文输入法下会变拼音候选，先切英文键盘），中文和 emoji 由 App 自己的 XCTest 打字，不用装 WebDriverAgent。首页第 5 步「中文打字」点「开启」：iOS 18–26 要先打开「设置 › 开发者 › 启用 UI 自动化」；重启手机后第一次开启会要输入锁屏密码；开启后屏幕显示「自动化正在运行」（系统强制，截图里看不到），同时按住两个音量键可停止。DDI 没挂会自动挂；会话因锁屏、断网失效会自动重开；打字超时不重发（可能已输入），打完会读回输入框确认。英文在自动化已开时也走 XCTest（不受中文输入法影响），否则按键逐个输入。读控件树不需要开自动化，单次读取最长 6 秒，卡住的 App 不再反复读。`input.xctest` 可查看/开启/关闭，`idle_close_s` 设闲置自动关闭（默认不关）。装了 WebDriverAgent 时它只作最后备用；`clipboard.set/get` 在后台会直接报这个原因，不再假装成功。
-- **后台保活只用定位（2026-12-25）**：上线或配对时开启粗略定位（3 公里，不用 GPS，不存不传），下线就停，省电；定位权限要选「始终允许」，锁屏才不掉。「设置 › 后台 › 离线也常驻」默认关。去掉了静音播放（太耗电），不再占声音会话和麦克风，通话不受影响。`device.health` 里看 `location_keepalive`、`location_permission`。
+- **后台保活只用定位（2026-12-25）**：上线或配对时开启粗略定位（3 公里，不用 GPS，不存不传），下线就停，省电；定位权限要选「始终允许」，锁屏才不掉。「设置 › 后台 › 离线也常驻」默认关。去掉了静音播放（太耗电），不再占声音会话和麦克风，通话不受影响。`device.health` 里看 `location_keepalive`、`location_permission`。下线时同时关掉自动化（「自动化正在运行」提示消失）；再上线后要打中文，需把 App 从后台划掉重开一次（iOS 限制）。
 - **点按/打字的屏幕会话只在操作时开（同 Pinky）**：iOS 只在开着一条屏幕会话（像 iPhone 镜像）时接受注入的点按和按键。现在第一下操作时才开，会话里只用一个 HID 连接和一个虚拟键盘，每秒回 RTCP 接收报告让手机认为会话还有效，最后一次操作 15 秒后关掉（`input.hid_config` 的 idle_close_ms / max_age_s 可调）。以前一直开着、每次重建连接和键盘、不回 RTCP，旧会话会悄悄失效导致点按/打字返回成功却没反应，也更耗电，还会占麦克风和摄像头。每批操作第一下多等约 0.6 秒；打过字后 15 秒内屏幕键盘可能不弹出（系统以为接了实体键盘）。
 - **配对入口**：配对后 App 不再广播，所以设置 › 开发者模式里不会再出现「与 Muse Gadget 配对」，手机「配对设备」里也可能不列 Muse Gadget，这是正常的，连接和控制不受影响。配对丢了在「工具 › 配对 › 重新配对（本机）」重新配。
 - **控件树更快（2026-12-25）**：手机只走 30 层（`ui.tree depth` 可调，结果带 `depth`、`read_ms`），屏幕外的子树不展开，长列表里看得见的行不再被截掉；每次无障碍请求 5 秒超时；前台 App 用 pid 一次查到；`waitForQuiescence…` 这类等待全部关掉。
