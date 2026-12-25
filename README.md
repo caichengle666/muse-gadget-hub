@@ -145,6 +145,8 @@ python .\windaemon.py            # 可加 --proxy、--name 设备名、--primary
   | 9 | 设定主账号 |
   | 10 | 给账号写备注 |
   | 11 | 对话（账号之间互发的消息；也可 `python -m musegadget.chatview`） |
+  | 12 | 导入配对：别的电脑、安卓或 iPhone 导出的 `pairing.json` 和 `sdk_token`，可以输入文件路径，也可以直接粘贴内容 |
+  | 13 | 导出配对：存到状态目录的 `export/账号名/`，拿到别的设备导入 |
 
 - 状态目录 `/var/lib/muse-gadget`（`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。代理写进程序目录的 `proxy.txt`，中转写 `relay.txt`。
 - 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（有多块蓝牙时 `--hci 1` 指定第二块），再 `sudo .venv/bin/python windaemon.py`。
@@ -180,7 +182,7 @@ iPhone 不用电脑也能被 Muse 控制：需要 iOS 17.4+、开发者模式、
 ## VPS / 没蓝牙的机器
 
 - 推荐把 USB 蓝牙适配器透传到 VPS（如云电脑软件的 USB 重定向），在 VPS 里用 Zadig 换 WinUSB 后按上面直接配对。
-- 或者在别的电脑 / 安卓上配对，导出 `pairing.json` 和 `sdk_token`，在 VPS 的控制中心「导入配对」（或 `python -m musegadget.transfer --account main import pairing.json sdk_token`）。
+- 或者在别的电脑 / 安卓上配对，导出 `pairing.json` 和 `sdk_token`，在 VPS 的控制中心「导入配对」、Linux 菜单 12 粘贴导入（或 `python -m musegadget.transfer --account main import pairing.json sdk_token`）。
 - **蓝牙中继（高级，一般不用）**：实在无法透传 USB 时，本地电脑运行 `python .\hcibridge.py --listen 0.0.0.0:19355 --token <口令>`，VPS 上运行 `python .\winpair.py --bridge <本地电脑IP>:19355 --bridge-token <口令>`，配对完成后关掉中继。中继端口不要暴露在公网（优先用 Tailscale/WireGuard 或 SSH 隧道），口令用长随机串。
 
 ---
@@ -405,7 +407,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - **控制权**：同一时间只有一个账号能动鼠标键盘；用过的账号保持控制 60 秒，期间别的账号会被告知谁在控制、还要等几秒。截图、读界面、执行命令不受限。
 - **主账号**随时能直接拿到控制权：控制中心「设置主账号」、Windows 菜单 12、Linux 菜单 9，或启动时加 `--primary 名字`。只能在这台设备上设置。
 - **名字和备注**：账号显示为它在 Muse 里的名字；可以给每个账号写最多 32 字的备注（如「书房那台」）：控制中心「账号备注」、Windows 菜单 14、Linux 菜单 10、安卓 / iPhone 账号卡片，或 `python -m musegadget.transfer --account main note --text 书房那台`。
-- **导入 / 导出 / 删除**：`pairing.json` 和 `sdk_token` 在电脑、安卓、iPhone 之间通用，换设备不用重新配对：控制中心「导入配对」「导出配对」，或 `python -m musegadget.transfer --account 名字 <子命令>`：`import pairing.json sdk_token`（`--force` 覆盖）、`export --kind pairing|token --out 目录`、`forget`（删配对，留令牌）、`delete`（删账号）。同一份配对不能两台设备同时在线。删除账号后记得在 Muse App 里移除设备。
+- **导入 / 导出 / 删除**：`pairing.json` 和 `sdk_token` 在电脑、安卓、iPhone 之间通用，换设备不用重新配对：控制中心「导入配对」「导出配对」、Linux 菜单 12 / 13（可直接粘贴），或 `python -m musegadget.transfer --account 名字 <子命令>`：`import pairing.json sdk_token`（`--force` 覆盖）、`export --kind pairing|token --out 目录`、`forget`（删配对，留令牌）、`delete`（删账号）。同一份配对不能两台设备同时在线。删除账号后记得在 Muse App 里移除设备。
 
 平台：Windows、Linux、安卓、iPhone ✓（iPhone 删掉 App 重装后账号自动恢复）。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Muse Gadget Linux 菜单：配对、启动、开机自启、开关、日志、多账号。
+# Muse Gadget Linux 菜单：配对、启动、开机自启、开关、日志、多账号、导入导出配对。
 # ./muse-gadget.sh <数字> 直接执行某一项。和官方一样以 root 运行。
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -189,6 +189,110 @@ set_note() {
     fi
 }
 
+# 选一个账号：已有账号的编号，或新账号名字。结果放 $ACCOUNT。
+pick_account() {
+    local ids=() labels=() notes=() id label note n
+    ACCOUNT=""
+    while IFS=$'\t' read -r id label note; do
+        [ -n "$id" ] && ids+=("$id") && labels+=("$label") && notes+=("$note")
+    done < <(account_lines)
+    if [ "${#ids[@]}" -eq 0 ] && [ "$1" = "import" ]; then ACCOUNT="main"; return 0; fi
+    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号。"; return 1; fi
+    for i in "${!ids[@]}"; do echo "  $((i + 1))  $(format_account "${ids[$i]}" "${labels[$i]}" "${notes[$i]}")"; done
+    if [ "$1" = "import" ]; then
+        read -r -p "导入到哪个账号？输入数字，或输入新账号名字（字母、数字、- 或 _）：" n
+    else
+        if [ "${#ids[@]}" -eq 1 ]; then ACCOUNT="${ids[0]}"; return 0; fi
+        read -r -p "导出哪个账号？输入数字后回车：" n
+    fi
+    if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#ids[@]}" ]; then
+        ACCOUNT="${ids[$((n - 1))]}"; return 0
+    fi
+    if [ "$1" = "import" ] && [[ "$n" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then ACCOUNT="$n"; return 0; fi
+    echo "已取消。"; return 1
+}
+
+import_error_text() {
+    case "$1" in
+        *"already paired"*) echo "这个账号已经配了另一个 Muse，不能覆盖。请导入到新账号名字。" ;;
+        *"newer tokens"*) echo "这台电脑上这份配对比要导入的更新，没有用旧的覆盖。" ;;
+        *"not a pairing"*) echo "内容不是 pairing.json 也不是 SDK token，检查是否复制完整。" ;;
+        *) echo "导入失败：$1" ;;
+    esac
+}
+
+# 导入别的电脑 / 手机导出的 pairing.json 和 sdk_token：给文件路径，或直接粘贴内容。
+import_pairing() {
+    ensure_deps || return
+    pick_account import || return
+    local tmp files=() how path line result err
+    tmp="$(mktemp -d)"
+    echo ""
+    echo "  1  粘贴内容（pairing.json 的全部内容，或 SDK token）"
+    echo "  2  输入文件路径"
+    read -r -p "选哪种？" how
+    if [ "$how" = "2" ]; then
+        echo "输入文件路径，一行一个（可以把文件拖进终端），输完空行回车："
+        while IFS= read -r path; do
+            [ -z "$path" ] && break
+            path="${path#\'}"; path="${path%\'}"; path="${path#\"}"; path="${path%\"}"
+            if [ -f "$path" ]; then files+=("$path"); else echo "  找不到：$path"; fi
+        done
+    else
+        local n=0
+        while true; do
+            n=$((n + 1))
+            echo "粘贴第 $n 份内容（pairing.json 或 SDK token），粘完在新的一行输入 END 回车："
+            : > "$tmp/$n"
+            while IFS= read -r line; do
+                [ "$line" = "END" ] && break
+                printf '%s\n' "$line" >> "$tmp/$n"
+            done
+            [ -s "$tmp/$n" ] && files+=("$tmp/$n")
+            read -r -p "还要粘贴另一份吗（token 和 pairing.json 各一份）？[y/N] " line
+            [[ "$line" =~ ^[Yy] ]] || break
+        done
+    fi
+    if [ "${#files[@]}" -eq 0 ]; then echo "没有可导入的内容。"; rm -rf "$tmp"; return; fi
+    result="$(MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" import "${files[@]}" 2>&1)"
+    local ok=$?
+    rm -rf "$tmp"
+    if [ $ok -ne 0 ]; then
+        err="$(printf '%s' "$result" | "$PY" -c 'import json,sys
+try: print(json.loads(sys.stdin.read().splitlines()[-1]).get("error",""))
+except Exception: print("")' 2>/dev/null)"
+        import_error_text "${err:-$result}"
+        return
+    fi
+    echo "已导入到账号 $ACCOUNT。"
+    [ -f "$(account_state_dir "$ACCOUNT")/sdk_token" ] || echo "还缺 SDK token：再选一次导入，把 token 也粘进来。"
+    echo "导入后请在原来的设备上停用这个账号（同一份配对只能一台设备在线）。"
+    if running; then
+        stop_daemon; toggle_daemon >/dev/null; echo "已重启守护进程，几秒后上线。"
+    else
+        echo "选 5 后台启动，或选 3 安装开机自启。"
+    fi
+}
+
+account_state_dir() {
+    if [ "$1" = "main" ]; then echo "$STATE"; else echo "$STATE/accounts/$1"; fi
+}
+
+# 导出配对，拿到另一台电脑或手机上导入，不用重新配对。
+export_pairing() {
+    ensure_deps || return
+    pick_account export || return
+    local out="$STATE/export/$ACCOUNT" r1 r2
+    mkdir -p "$out" && chmod 700 "$out"
+    MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" export --kind pairing --out "$out/pairing.json" >/dev/null; r1=$?
+    MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" export --kind token --out "$out/sdk_token" >/dev/null; r2=$?
+    if [ $r1 -ne 0 ]; then echo "这个账号没有有效的配对，导出失败。"; return; fi
+    chmod 600 "$out"/* 2>/dev/null
+    echo "已导出到：$out"
+    echo "  pairing.json$([ $r2 -eq 0 ] && echo " 和 sdk_token")"
+    echo "里面是这个账号的登录凭据，像密码一样保管。在新设备导入后，记得在这台电脑停用它。"
+}
+
 run_item() {
     case "$1" in
         1) pair && echo "配对成功。接下来选 3 安装开机自启，或选 2 先手动启动。" ;;
@@ -210,6 +314,8 @@ run_item() {
         10) set_note ;;
         11) if [ -x "$PY" ]; then MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.chatview
             else echo "还没装依赖：先选 2 或 3 启动一次。"; fi ;;
+        12) import_pairing ;;
+        13) export_pairing ;;
         *) echo "没有这个选项。" ;;
     esac
 }
@@ -237,6 +343,8 @@ while true; do
     echo "  9  设定主账号（多账号时，它随时能拿到控制权）"
     echo " 10  给账号写备注（显示在账号名字旁边）"
     echo " 11  对话（账号之间互发的消息，像群聊一样看）"
+    echo " 12  导入配对（别的电脑 / 手机导出的，可直接粘贴）"
+    echo " 13  导出配对（搬到别的设备，不用重新配对）"
     echo "  0  退出"
     echo ""
     read -r -p "请输入数字后回车：" pick
