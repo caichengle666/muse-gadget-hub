@@ -291,6 +291,10 @@ actor XCTSession {
             for c in d["children"] as? [[String: Any]] ?? [] { walk(c, own) }
         }
         walk(root, true)
+        if !st.focused, let f = root["keyboard_focus"] as? [String: Any] {
+            st.focused = true
+            st.value = f["value"] as? String
+        }
         if !st.keyboard && !st.focused && pid > 0 {
             // The keyboard may be drawn by SpringBoard's side rather than the app.
             let sys = await Commands.off {

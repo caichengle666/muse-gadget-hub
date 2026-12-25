@@ -668,6 +668,24 @@ static id elementFor(int pid, NSString **error) {
     return nil;
 }
 
+static NSDictionary *keyboardFocusIn(id snap, int depth) {
+    if (!snap || depth > 80) return nil;
+    @try {
+        if ([[snap valueForKey:@"hasKeyboardFocus"] boolValue]) {
+            return @{@"type": [snap valueForKey:@"elementType"] ?: @0,
+                     @"value": str([snap valueForKey:@"value"]),
+                     @"label": str([snap valueForKey:@"label"])};
+        }
+    } @catch (NSException *x) { return nil; }
+    NSArray *kids = nil;
+    @try { kids = [snap valueForKey:@"children"]; } @catch (NSException *x) {}
+    for (id c in [kids isKindOfClass:[NSArray class]] ? kids : @[]) {
+        NSDictionary *f = keyboardFocusIn(c, depth + 1);
+        if (f) return f;
+    }
+    return nil;
+}
+
 + (NSDictionary *)treeOfPid:(int)pid error:(NSString **)error {
     NSString *e = nil;
     @try {
@@ -688,7 +706,13 @@ static id elementFor(int pid, NSString **error) {
         NSInteger left = 3000;
         NSDictionary *rf = frameOf(((NSDictionary *)dict)[@"frame"]);
         CGRect screen = CGRectMake([rf[@"x"] doubleValue], [rf[@"y"] doubleValue], [rf[@"width"] doubleValue], [rf[@"height"] doubleValue]);
-        return convert(dict, 0, &left, screen);
+        NSMutableDictionary *tree = [convert(dict, 0, &left, screen) mutableCopy];
+        // The field being typed into, read from the snapshot objects themselves
+        // (WebDriverAgent's fb_hasKeyboardFocus): dictionaryRepresentation may
+        // leave hasKeyboardFocus out.
+        NSDictionary *focus = keyboardFocusIn(snap, 0);
+        if (focus) tree[@"keyboard_focus"] = focus;
+        return tree;
     } @catch (NSException *x) {
         if (error) *error = describeException(x);
         return nil;
