@@ -3,7 +3,7 @@ import UIKit
 import Vision
 
 /// The rest of the iPhone commands, named and shaped like the hub's Android
-/// gadget: ui.* (accessibility tree through WebDriverAgent), screen.ocr and
+/// gadget: ui.* (accessibility tree read in-app through XCTest, WebDriverAgent as fallback), screen.ocr and
 /// screen.find_image (on the phone), input.sequence, trigger.*, app.*,
 /// location.*, device.log and device.info.
 extension Commands {
@@ -23,7 +23,7 @@ extension Commands {
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.tree"] = [
-            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check). Refs last until the next ui.tree or ui.find. Needs the WebDriverAgent runner installed (device.health wda); started automatically.",
+            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback.",
             "required": [String: Any](),
             "optional": [
                 "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],

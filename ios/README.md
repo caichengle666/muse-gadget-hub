@@ -11,9 +11,9 @@ This build: pair with the phone, connect, mount the Developer Disk Image, then i
 pairing.json (exported by the PC or Android hub), or pair a new device over Bluetooth
 (advertises MG-ios; add it in the Muse app on another phone), and go online: Muse gets
 screen.capture, input.touch, input.keyboard, clipboard.*, device.health, and
-ui.tree / ui.find / ui.act / ui.wait / ui.windows (accessibility tree through WebDriverAgent:
-install a WebDriverAgentRunner *.xctrunner signed with the same Apple ID; the app starts it over
-XCTest), screen.ocr (Apple Vision), screen.find_image, input.sequence, trigger.start/stop/list,
+ui.tree / ui.find / ui.act / ui.wait / ui.windows (accessibility tree read inside the app through
+XCTest; a WebDriverAgentRunner *.xctrunner signed with the same Apple ID is only a fallback),
+screen.ocr (Apple Vision), screen.find_image, input.sequence, trigger.start/stop/list,
 app.list / app.start / app.stop / app.install / app.uninstall, location.set / location.clear,
 device.log and device.info.
 

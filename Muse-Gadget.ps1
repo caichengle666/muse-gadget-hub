@@ -627,7 +627,7 @@ function Switch-Daemon {
 
 function Install-Deps {
     if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-        Write-Host "没找到 Python。去 python.org 装 3.11 以上，安装时勾选 Add python.exe to PATH。" -ForegroundColor Red
+        Write-Host "没找到 Python。去 python.org 装 3.10 以上，安装时勾选 Add python.exe to PATH。" -ForegroundColor Red
         return $false
     }
     python -c "import usb, libusb_package, cryptography, websockets, comtypes, mss, PIL, numpy, python_socks" 2>$null
