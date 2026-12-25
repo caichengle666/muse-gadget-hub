@@ -67,7 +67,9 @@ static NSDictionary *convert(NSDictionary *d, int depth, NSInteger *left, CGRect
     o[@"frame"] = f;
     o[@"enabled"] = d[@"enabled"] ?: @YES;
     o[@"selected"] = d[@"selected"] ?: @NO;
-    o[@"focused"] = d[@"hasFocus"] ?: @NO;
+    // hasFocus is tvOS-style focus; iOS marks the field being typed into with
+    // hasKeyboardFocus (WebDriverAgent's wdHasKeyboardFocus).
+    o[@"focused"] = @([d[@"hasFocus"] boolValue] || [d[@"hasKeyboardFocus"] boolValue]);
     CGRect r = CGRectMake([f[@"x"] doubleValue], [f[@"y"] doubleValue], [f[@"width"] doubleValue], [f[@"height"] doubleValue]);
     BOOL away = depth > 0 && !CGRectIsEmpty(screen) && r.size.width > 0 && r.size.height > 0 && !CGRectIntersectsRect(r, screen);
     NSMutableArray *kids = [NSMutableArray array];

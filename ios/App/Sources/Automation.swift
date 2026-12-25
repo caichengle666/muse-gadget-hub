@@ -204,9 +204,15 @@ actor XCTSession {
         if let b = before {
             lastTypeInfo["keyboard_before"] = b.keyboard
             if let v = b.value { lastTypeInfo["field_before"] = v }
+            lastTypeInfo["editable_fields"] = b.editable
             if !b.keyboard && !b.focused {
-                note("打字前没看到键盘也没有选中的输入框，没有发送")
-                return .failed("no_focus: 屏幕上没有键盘也没有选中的输入框，先点一下输入框再打字")
+                if b.editable == 0 {
+                    note("打字前没看到键盘、选中的输入框，也没有任何输入框，没有发送")
+                    return .failed("no_focus: 屏幕上没有键盘也没有输入框，先点一下输入框再打字")
+                }
+                // The tree does not always show the keyboard or the focus (iOS 27
+                // read by pid): with a field on screen, type and check afterwards.
+                lastTypeInfo["field_check"] = "keyboard not seen in the tree; typed anyway (\(b.editable) field(s) on screen)"
             }
         }
         let speed = Self.typingSpeed
@@ -249,7 +255,7 @@ actor XCTSession {
         return .failed("typing failed")
     }
 
-    struct FieldState { var keyboard = false; var focused = false; var value: String? }
+    struct FieldState { var keyboard = false; var focused = false; var value: String?; var editable = 0 }
 
     /// Why the last fieldState() could not read the tree.
     private var lastFieldError = ""
@@ -274,16 +280,26 @@ actor XCTSession {
             return nil
         }
         var st = FieldState()
-        func walk(_ d: [String: Any]) {
+        func walk(_ d: [String: Any], _ own: Bool) {
             let t = (d["type"] as? NSNumber)?.intValue ?? 0
-            if t == 19 { st.keyboard = true }      // XCUIElementType.keyboard
-            if !st.focused, (d["focused"] as? Bool) == true {
+            if t == 19 || t == 20 { st.keyboard = true }        // Keyboard, Key
+            if own, [45, 49, 50, 52].contains(t) { st.editable += 1 }   // SearchField, TextField, SecureTextField, TextView
+            if own, !st.focused, (d["focused"] as? Bool) == true {
                 st.focused = true
                 st.value = d["value"] as? String
             }
-            for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
+            for c in d["children"] as? [[String: Any]] ?? [] { walk(c, own) }
         }
-        walk(root)
+        walk(root, true)
+        if !st.keyboard && !st.focused && pid > 0 {
+            // The keyboard may be drawn by SpringBoard's side rather than the app.
+            let sys = await Commands.off {
+                var err: NSString?
+                if let r = MGXCT.tree(ofPid: 0, timeout: 4, error: &err) { return ["root": r] }
+                return [:]
+            }
+            if let r = sys["root"] as? [String: Any] { walk(r, false) }
+        }
         return st
     }
 
