@@ -1435,9 +1435,19 @@ extension Commands {
             if let e = await XCTSession.shared.ready(.write) {
                 xctWhy = "XCTest not ready: \(e)"
             } else {
-                let e = await offText { MGXCT.openURL(uri, timeout: 10) }
-                if e == nil { return ok(["opened": uri, "via": "xctest"]) }
-                xctWhy = "XCTest refused: \(e ?? "")"
+                // iOS 27 refuses "prefs:" through LaunchServices (error 115) but
+                // knows Settings' own "App-prefs:" spelling: try both.
+                var tries = [uri]
+                let low = uri.lowercased()
+                if low.hasPrefix("prefs:") { tries.append("App-prefs:" + uri.dropFirst(6)) }
+                if low.hasPrefix("app-prefs:") { tries.append("prefs:" + uri.dropFirst(10)) }
+                var why: [String] = []
+                for u in tries {
+                    let e = await offText { MGXCT.openURL(u, timeout: 10) }
+                    if e == nil { return ok(["opened": u, "via": "xctest"]) }
+                    why.append("\(u): \(e ?? "")")
+                }
+                xctWhy = "XCTest refused: " + why.joined(separator: " | ")
             }
             xctNote("open \(uri): \(xctWhy)")
             // Else Safari for web links.

@@ -348,12 +348,19 @@ static pid_t pidOnScreen(id proxy) {
         if (!system || ![system respondsToSelector:o]) {
             return [first stringByAppendingString:@"; XCUIDevice.system.openURL: not available"];
         }
-        @try {
-            ((void (*)(id, SEL, id))objc_msgSend)(system, o, u);
-        } @catch (NSException *x) {
-            return [NSString stringWithFormat:@"%@; system.openURL: %@", first, describeException(x)];
-        }
-        return nil;
+        // XCUISystem must be called on the main thread; a failure it raises there
+        // is caught by the guard (logged, lastSwallowed) instead of aborting.
+        __block NSString *second = nil;
+        NSString *before = lastSwallowed;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(system, o, u);
+            } @catch (NSException *x) {
+                second = describeException(x);
+            }
+        });
+        if (!second && lastSwallowed != before && lastSwallowed.length) second = lastSwallowed;
+        return second ? [NSString stringWithFormat:@"%@; system.openURL: %@", first, second] : nil;
     });
 }
 
