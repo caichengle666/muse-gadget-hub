@@ -11,7 +11,7 @@ English summary: see [the end of this file](#english-summary).
 | 配对方式 | 电脑蓝牙（先用 Zadig 换驱动） | 电脑蓝牙（免换驱动） | App 用手机蓝牙；或导入电脑的配对文件 | App 蓝牙配对；或导入配对文件 |
 | 执行命令 `system.run` | PowerShell | bash（root） | sh（免 root） | ✗ |
 | 文件 `file.*`、`code.run` | ✓ | ✓ | ✓ | ✗ |
-| 截图 / 坐标网格 | ✓ / ✓ | X11 ✓ / ✓ | 11+ ✓ / ✓ | ✓ / ✗ |
+| 截图 / 坐标网格 | ✓ / ✓ | X11 ✓ / ✓ | 11+ ✓ / ✓ | ✓ / ✓ |
 | 文字识别 / 以图找图 | ✓（可选组件） | X11 ✓（可选组件） | ✗ | ✓ / ✓ |
 | 界面树 `ui.*` | ✓ | ✓（需装 AT-SPI） | ✓（需开无障碍） | ✓ |
 | 点按与手势 | 鼠标 | 鼠标（X11） | 触摸，含双指缩放、多指 | 触摸，含双指缩放、多指、桌面多选 |
@@ -22,9 +22,9 @@ English summary: see [the end of this file](#english-summary).
 | 浏览器 `browser.*` | ✓ | ✓ | ✗ | ✗ |
 | App 启动 | `app.start` | `app.start` | `app.list`、`app.start` | `app.list/start/stop/install/uninstall` |
 | 剪贴板 | ✓ | ✓（要 xclip / xsel / wl-clipboard） | ✓ | 仅 App 在前台时 |
-| 自定义命令、拦截规则 | ✓ | ✓ | ✗ | ✗ |
+| 自定义命令、拦截规则 | ✓ | ✓ | ✗ | ✗ / ✓（App 内规则） |
 | 多个 Muse 账号、账号间消息 | ✓ | ✓ | ✓ | ✓ |
-| 代理 / 自备中转 | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✗ / ✓ |
+| 代理 / 自备中转 | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
 | 自动更新 | ✓ | ✓ | App 内「更新」卡片 | 重新侧载 |
 
 Linux 没有 X11 桌面（服务器、Wayland）时只有 `system.run`、`file.*`、`code.run`、`device.*`、`message.*` 和进程 / 文件触发器。
@@ -233,7 +233,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `marks=true` 把窗口里能操作的控件框出来并编号，编号可直接给 `ui.act` 用。
 - `background=true`（配 `window`，仅 Windows）截被别的窗口挡住的窗口（最小化的不行）。
 
-平台：Windows 全部 ✓。Linux（X11）✓，没有 `background`。安卓 11+ ✓（整屏或区域，有网格，没有 `monitor`/`window`/`marks`/`background`）。iPhone：整屏截图（`max_width`、`quality`、`inline`、`skip_same=true` 画面没变时不传图），没有网格。
+平台：Windows 全部 ✓。Linux（X11）✓，没有 `background`。安卓 11+ ✓（整屏或区域，有网格，没有 `monitor`/`window`/`marks`/`background`）。iPhone：整屏截图（`max_width`、`quality`、`inline`、`skip_same=true` 画面没变时不传图），有网格（标签是截图上的像素，直接给 `input.touch` 用）。
 
 ## 文字识别与以图找图
 
@@ -411,8 +411,9 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `commands` 里的命令（默认 `system.run`、`file.write`、`code.run`，`["*"]` 表示全部）执行前先运行 `exec`，把命令名和参数传给它。退出码 0 放行；不为 0 就拒绝，它打印的最后一行作为原因告诉 Muse。
 - 检查程序起不来、超时或 `guard.json` 写错，都按拒绝处理。没有 `guard.json` 就不检查。自动更新也会先问它。
 - `examples` 文件夹里有一份示例（`guard.json` + `guard.ps1`），拒绝格式化磁盘、删除系统目录、结束系统关键进程等危险操作，复制到状态目录即可启用。它防的是误操作，不防故意绕过。
+- iPhone 在 App「设置 › 拦截规则」里设：禁止的 App（不能打开、安装、卸载，在前台时不能点按和打字，适合支付、银行 App）、禁止的链接、禁止的命令，存成同样格式的 `guard.json`（多了 `block_apps`、`block_urls`、`strict`）。iPhone 不能运行检查程序，`commands` 里列出的命令直接拒绝。详见 [ios/README.md](ios/README.md)。
 
-平台：Windows、Linux ✓；安卓、iPhone ✗。
+平台：Windows、Linux ✓；iPhone ✓（App 内规则）；安卓 ✗。
 
 ## 多个 Muse 账号
 
@@ -436,7 +437,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 ## 网络：代理与自备中转
 
-**代理**：直连 Muse 受限时，把代理地址写进程序目录的 `proxy.txt`（控制中心「编辑代理和中转」、菜单 14），或加 `--proxy http://PROXY_HOST:PORT`。支持 HTTP 和 SOCKS5（`socks5://用户名:密码@地址:端口`，密码里的特殊字符用 % 编码，比如 @ 写成 %40）。可以写多行组成代理池，`direct` 表示直连，程序会自动选最快、能用的那个。代理只用于连接 Muse 和更新，不影响 `system.run` 启动的程序。安卓在账号卡片里填代理，没填时用系统代理。
+**代理**：直连 Muse 受限时，把代理地址写进程序目录的 `proxy.txt`（控制中心「编辑代理和中转」、菜单 14），或加 `--proxy http://PROXY_HOST:PORT`。支持 HTTP 和 SOCKS5（`socks5://用户名:密码@地址:端口`，密码里的特殊字符用 % 编码，比如 @ 写成 %40）。可以写多行组成代理池，`direct` 表示直连，程序会自动选最快、能用的那个。代理只用于连接 Muse 和更新，不影响 `system.run` 启动的程序。安卓在账号卡片里填代理，没填时用系统代理。iPhone 在「Muse › 网络代理」填，写法相同（用第一个）。
 
 **自备中转域名（可选）**：国内网络直连官方服务器会被重置时，可以填一个**你自己部署**的中转域名。默认为空，即直连官方。现成的 Cloudflare Worker 代码和部署步骤见 [`relay-worker/`](relay-worker/README.md)（控制中心和安卓 App 里也有部署说明，可直接复制代码）。
 
@@ -445,7 +446,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - 配对不受影响，照常进行。设了代理时会经代理连中转。
 - 注意：中转能看到设备的 API 令牌，所以必须是你自己部署的，不要用别人的。
 
-平台：代理 Windows / Linux / 安卓；中转 Windows / Linux / 安卓 / iPhone。
+平台：代理 Windows / Linux / 安卓 / iPhone；中转 Windows / Linux / 安卓 / iPhone。
 
 ## 稳定性、故障报告与日志
 
