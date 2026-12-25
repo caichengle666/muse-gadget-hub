@@ -42,6 +42,7 @@
 #include <gdiplus.h>
 #include <setupapi.h>
 #include <bcrypt.h>
+#include <sddl.h>
 #include <urlmon.h>
 #include <string>
 #include <vector>
@@ -106,7 +107,7 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
-    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_PASTE_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE,
     ACT_CLEAR_AI_CHAT, ACT_NAV_CHAT, ACT_OPEN_CHAT, ACT_CHAT_BACK,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
@@ -1580,6 +1581,7 @@ int BuildAccounts(HDC dc, int width) {
     if (count > 0) tools.push_back({ACT_ACCOUNT_NOTE, L"账号备注", STYLE_NORMAL, true});
     tools.push_back({ACT_DEVICE_NAME, L"修改设备名称", STYLE_NORMAL, true});
     tools.push_back({ACT_IMPORT_PAIRING, L"导入配对", STYLE_NORMAL, true});
+    tools.push_back({ACT_PASTE_PAIRING, L"粘贴导入", STYLE_NORMAL, true});
     if (count > 0) tools.push_back({ACT_EXPORT_PAIRING, L"导出配对", STYLE_NORMAL, true});
     if (count > 0) tools.push_back({ACT_DELETE_ACCOUNT, L"删除账号", STYLE_NORMAL, true});
     y += FlowButtons(dc, x, y, w, tools, C_BG) + 18;
@@ -3564,6 +3566,64 @@ std::wstring PythonMissingText(const std::wstring& raw = L"") {
 }
 std::wstring AccountDir(const std::wstring& name) { return name == L"main" ? g_stateDir : g_stateDir + L"\\accounts\\" + name; }
 
+// "粘贴导入": the pasted text becomes the same two files "导入配对" takes (pairing.json and
+// sdk_token) in a folder only this user can open, and they are deleted right after the
+// import. The content is never logged.
+struct PastedFiles {
+    std::wstring dir; std::vector<std::wstring> paths;
+    PastedFiles() = default;
+    PastedFiles(const PastedFiles&) = delete;
+    PastedFiles& operator=(const PastedFiles&) = delete;
+    ~PastedFiles() { Clear(); }
+    void Clear() {
+        for (const auto& p : paths) { DeleteFileW(p.c_str()); DeleteFileW((p + L".tmp").c_str()); }
+        paths.clear();
+        if (!dir.empty()) RemoveDirectoryW(dir.c_str());
+    }
+};
+// The first { … } in the text is pairing.json; an mgst_ token outside it is the SDK token.
+std::wstring WritePastedPairing(const std::wstring& text, PastedFiles& out) {
+    std::wstring json, token; bool sawToken = false, manyTokens = false;
+    const size_t open = text.find(L'{'), close = text.rfind(L'}');
+    const bool hasJson = open != std::wstring::npos && close != std::wstring::npos && close > open;
+    if (hasJson) json = text.substr(open, close - open + 1);
+    auto tokenChar = [](wchar_t c) { return (c < 128 && iswalnum(c)) || c == L'_' || c == L'-'; };
+    for (size_t at = text.find(L"mgst_"); at != std::wstring::npos; at = text.find(L"mgst_", at + 1)) {
+        if (hasJson && at > open && at < close) continue;
+        if (at > 0 && tokenChar(text[at - 1])) continue;
+        size_t end = at + 5; while (end < text.size() && tokenChar(text[end])) ++end;
+        sawToken = true;
+        const std::wstring candidate = text.substr(at, end - at);
+        if (!ValidToken(candidate)) continue;
+        if (token.empty()) token = candidate; else if (candidate != token) manyTokens = true;
+    }
+    if (manyTokens) return L"粘贴了不止一个 SDK token。一次只导入一个账号，请只保留要导入的那个。";
+    if (sawToken && token.empty()) return L"SDK token 格式不对：应以 mgst_ 开头，共 48 位，请检查是否复制完整。";
+    if (json.empty() && token.empty()) return L"没有找到可以导入的内容。请粘贴 pairing.json 的全部内容（从 { 到 }），或 SDK token（mgst_ 开头）。";
+    CreateDirectoryW(g_stateDir.c_str(), nullptr);
+    out.dir = g_stateDir + L"\\.paste-import";
+    // Owner and SYSTEM only, inherited by the files inside.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", SDDL_REVISION_1, &sd, nullptr)) sa.lpSecurityDescriptor = sd;
+    const bool made = CreateDirectoryW(out.dir.c_str(), sa.lpSecurityDescriptor ? &sa : nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    if (sd) LocalFree(sd);
+    if (!made) { out.dir.clear(); return L"无法创建临时文件夹，没有导入。"; }
+    for (const wchar_t* stale : {L"pairing.json", L"sdk_token"}) {  // left over by an earlier run that was cut off
+        const std::wstring path = out.dir + L"\\" + stale; DeleteFileW(path.c_str()); DeleteFileW((path + L".tmp").c_str());
+    }
+    auto write = [&out](const wchar_t* fileName, const std::wstring& content) {
+        const std::wstring path = out.dir + L"\\" + fileName;
+        out.paths.push_back(path);
+        return WriteUtf8File(path, content + L"\n");
+    };
+    if (!json.empty() && !write(L"pairing.json", json)) return L"无法写入临时文件，没有导入。";
+    if (!token.empty() && !write(L"sdk_token", token)) return L"无法写入临时文件，没有导入。";
+    SecureZeroMemory(json.data(), json.size() * sizeof(wchar_t));
+    SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
+    return L"";
+}
+
 void ExportPairing() {
     if (g_state.accounts.empty()) { SetNotice(L"还没有可以导出的账号。", NOTICE_INFO); return; }
     DialogState ds; ds.title = L"导出配对"; ds.okLabel = L"选择保存位置…";
@@ -3735,6 +3795,7 @@ void DeleteAccount() {
     if (apply) RestartDaemon(false);
 }
 
+void RunImportDialog(const std::vector<std::wstring>& picked);
 void ImportPairing() {
     std::vector<std::wstring> files;
     {
@@ -3761,11 +3822,19 @@ void ImportPairing() {
         picker->Release();
     }
     if (files.empty()) return;
+    RunImportDialog(files);
+}
 
+void PastePairing() { RunImportDialog({}); }
+
+// Files picked by "导入配对", or none: "粘贴导入" (a box for the pasted content instead).
+void RunImportDialog(const std::vector<std::wstring>& picked) {
+    const bool paste = picked.empty();
     const bool hasMain = std::any_of(g_state.accounts.begin(), g_state.accounts.end(), [](const Account& a) { return a.name == L"main"; });
-    DialogState ds; ds.title = L"导入配对"; ds.okLabel = L"导入";
-    std::wstring list; for (const auto& f : files) list += L"\n•  " + f.substr(f.find_last_of(L"\\/") + 1);
-    ds.intro = L"把从另一台电脑或安卓手机导出的配对导入到这台电脑，不用重新配对。导入后请在原设备上停用这个账号。" + list;
+    DialogState ds; ds.title = paste ? L"粘贴导入配对" : L"导入配对"; ds.okLabel = L"导入";
+    std::wstring list; for (const auto& f : picked) list += L"\n•  " + f.substr(f.find_last_of(L"\\/") + 1);
+    ds.intro = paste ? L"把另一台电脑或安卓手机导出的 pairing.json 全部内容和 SDK token 粘贴到下面（可以一起粘贴，也可以只粘其中一样），不用重新配对。导入后请在原设备上停用这个账号。"
+                     : L"把从另一台电脑或安卓手机导出的配对导入到这台电脑，不用重新配对。导入后请在原设备上停用这个账号。" + list;
     Field target; target.kind = FIELD_COMBO; target.label = L"导入到";
     std::vector<std::wstring> ids;  // parallel to the options; empty: a new account
     if (!hasMain) { target.options.push_back(L"main（主账号）"); ids.push_back(L"main"); }
@@ -3775,9 +3844,13 @@ void ImportPairing() {
     Field name; name.kind = FIELD_TEXT; name.label = L"新账号名称（选“新账号…”时填写：字母、数字、- 或 _）"; name.hint = L"例如 work";
     Field start; start.kind = FIELD_CHECK; start.checked = true;
     start.label = g_state.running ? L"导入后在后台重启守护进程，让账号立即上线" : L"导入后在后台启动守护进程";
-    ds.fields = {target, name, start};
+    Field box; box.kind = FIELD_MULTILINE; box.label = L"粘贴 pairing.json 内容和 / 或 SDK token（mgst_ 开头）";
+    ds.fields = {target, name};
+    if (paste) ds.fields.push_back(box);
+    ds.fields.push_back(start);
+    const size_t startIndex = ds.fields.size() - 1;
     std::wstring account; bool importedPairing = false, importedToken = false;
-    ds.onOk = [&files, &account, &importedPairing, &importedToken, &ids](DialogState& d) -> std::wstring {
+    ds.onOk = [&picked, paste, &account, &importedPairing, &importedToken, &ids](DialogState& d) -> std::wstring {
         const Field& t = d.fields[0];
         if (t.selected < 0 || t.selected >= static_cast<int>(ids.size())) return L"请选择导入到哪个账号。";
         const std::wstring choice = ids[static_cast<size_t>(t.selected)];
@@ -3787,6 +3860,12 @@ void ImportPairing() {
             for (const auto& a : g_state.accounts) if (a.name == account) return L"已经有叫 " + account + L" 的账号了，请直接在列表里选它。";
         } else {
             account = choice;
+        }
+        std::vector<std::wstring> files = picked;
+        PastedFiles pasted;  // deleted when this attempt returns
+        if (paste) {
+            if (std::wstring error = WritePastedPairing(d.fields[2].value, pasted); !error.empty()) return error;
+            files = pasted.paths;
         }
         // One import run; files refused only because this device holds newer tokens for the
         // same pairing go to `older` (they can be imported anyway with --force).
@@ -3829,10 +3908,11 @@ void ImportPairing() {
         return L"";
     };
     const bool accepted = RunDialog(ds);
+    if (paste) SecureZeroMemory(ds.fields[2].value.data(), ds.fields[2].value.size() * sizeof(wchar_t));
     if (!accepted && !importedPairing && !importedToken) return;
     RequestRefresh(true);
     if (importedPairing) {
-        if (ds.fields[2].checked) {
+        if (ds.fields[startIndex].checked) {
             SetNotice(L"已导入账号 " + account + L"，正在后台启动守护进程。", NOTICE_SUCCESS);
             if (g_state.running) RestartDaemon(); else g_pairStartPending = true;  // starts once the new account shows up
         }
@@ -3886,6 +3966,7 @@ void Dispatch(Action action) {
         }
         case ACT_RESTORE_BT: RestoreBluetoothDriver(); break;
         case ACT_IMPORT_PAIRING: ImportPairing(); break;
+        case ACT_PASTE_PAIRING: PastePairing(); break;
         case ACT_EXPORT_PAIRING: ExportPairing(); break;
         case ACT_DELETE_ACCOUNT: DeleteAccount(); break;
         case ACT_ACCOUNT_NOTE: EditAccountNote(); break;

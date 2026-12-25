@@ -1,6 +1,6 @@
 ﻿<#
   Muse Gadget Windows：托盘状态、配对、启动、开机自启、日志、保持远程桌面活动。
-  Muse-Gadget.bat 默认开托盘，传 menu 打开数字菜单；Muse-Gadget.ps1 <1-13> 直达某项。
+  Muse-Gadget.bat 默认开托盘，传 menu 打开数字菜单；Muse-Gadget.ps1 <1-17> 直达某项。
   本文件须为 UTF-8 带 BOM（Windows PowerShell 5.1 才能正确读中文）。
 #>
 param([string]$Item = "")
@@ -743,6 +743,181 @@ function Set-NetworkRoute {
     Write-Host $hint
 }
 
+# 选导入到哪个账号：已有账号的编号，或新账号名字。没有账号时直接用 main。
+function Select-ImportAccount {
+    $views = @(Get-AccountView)
+    if ($views.Count -eq 0) { return "main" }
+    for ($i = 0; $i -lt $views.Count; $i++) { Write-Host ("  {0}  {1}" -f ($i + 1), (Format-Account $views[$i])) }
+    $hasMain = @($views | Where-Object { $_.name -eq "main" }).Count -gt 0
+    $n = (Read-Host "导入到哪个账号？输入数字，或输入新账号名字（字母、数字、- 或 _）").Trim()
+    $k = 0
+    if ([int]::TryParse($n, [ref]$k) -and $k -ge 1 -and $k -le $views.Count) { return $views[$k - 1].name }
+    if ($n -match '^[A-Za-z0-9_-]{1,32}$' -and -not ($n -eq "main" -and $hasMain)) { return $n }
+    Write-Host "已取消。"
+    return ""
+}
+
+function Get-ImportErrorText([string]$Text) {
+    if ($Text -like "*already paired*") { return "这个账号已经配了另一个 Muse，不能覆盖。请导入到新账号名字。" }
+    if ($Text -like "*newer tokens*") { return "这台电脑上这份配对的令牌比要导入的更新（令牌会轮换），没有用旧的覆盖。" }
+    if ($Text -like "*not a pairing*") { return "内容不是 pairing.json 也不是 SDK token，检查是否复制完整。" }
+    if ($Text -like "*cannot read*") { return "读不了这个文件。" }
+    return "导入失败：$Text"
+}
+
+# python -m musegadget.transfer 的结果：最后一行 JSON。
+function Invoke-TransferImport([string]$Account, [string[]]$Files, [switch]$Force) {
+    $arguments = @("-m", "musegadget.transfer", "--account", $Account, "import")
+    if ($Force) { $arguments += "--force" }
+    $lines = @(& python @arguments @Files 2>&1 | ForEach-Object { "$_" })
+    $last = @($lines | Where-Object { $_.Trim().StartsWith("{") } | Select-Object -Last 1)
+    if ($last.Count -eq 0) { return $null }
+    try { return ($last[0] | ConvertFrom-Json) } catch { return $null }
+}
+
+# 守护进程在运行就重启（新导入的账号随之上线）；自启任务是管理员权限时在管理员窗口里重启。
+function Restart-Daemon {
+    $task = Get-AutostartTask
+    if ($task -and $task.Principal.RunLevel -eq "Highest" -and -not (Test-Admin)) {
+        if (-not (Request-Admin "daemon-restart" -Hidden)) { Write-Host "已在管理员权限下重启守护进程，几秒后上线。" -ForegroundColor Green; return }
+    }
+    Stop-Daemons
+    Start-Sleep -Seconds 1
+    if ((Test-Running) -and -not (Test-Admin)) {
+        if (-not (Request-Admin "daemon-restart" -Hidden)) { Write-Host "已在管理员权限下重启守护进程，几秒后上线。" -ForegroundColor Green }
+        return
+    }
+    Start-Daemon
+}
+
+# 导入另一台电脑或手机导出的 pairing.json 和 SDK token：直接粘贴内容，或给文件路径。
+function Import-Pairing {
+    if (-not (Install-Deps)) { return }
+    $account = Select-ImportAccount
+    if (-not $account) { return }
+    Write-Host ""
+    Write-Host "  1  粘贴内容（pairing.json 的全部内容和 / 或 SDK token，可以一起粘贴）"
+    Write-Host "  2  输入文件路径"
+    Write-Host "  3  读取剪贴板（已经复制好内容时最方便）"
+    $how = (Read-Host "选哪种？直接回车 = 粘贴").Trim()
+    $files = @()
+    $tmp = Join-Path $StateDir ".paste-import"
+    if ($how -eq "2") {
+        Write-Host "输入文件路径，一行一个（可以在资源管理器里按住 Shift 右键 › 复制为路径），输完直接回车："
+        while ($true) {
+            $path = (Read-Host "文件").Trim().Trim('"').Trim("'")
+            if (-not $path) { break }
+            if (Test-Path -LiteralPath $path -PathType Leaf) { $files += $path } else { Write-Host "  找不到：$path" -ForegroundColor Yellow }
+        }
+    } else {
+        $buffer = New-Object Text.StringBuilder
+        if ($how -eq "3") {
+            try { foreach ($line in @(Get-Clipboard)) { [void]$buffer.AppendLine([string]$line) } } catch {}
+        } else {
+            Write-Host "粘贴 pairing.json 的全部内容和 / 或 SDK token（右键或 Ctrl+V），粘完在新的一行输入 END 回车："
+            while ($true) {
+                $line = Read-Host
+                if ($null -eq $line -or $line.Trim() -eq "END") { break }
+                [void]$buffer.AppendLine($line)
+            }
+        }
+        $text = $buffer.ToString()
+        [void]$buffer.Clear()
+        # 第一个 { 到最后一个 } 是 pairing.json；它外面 mgst_ 开头的是 SDK token。
+        $json = ""; $outside = $text
+        $open = $text.IndexOf("{"); $close = $text.LastIndexOf("}")
+        if ($open -ge 0 -and $close -gt $open) {
+            $json = $text.Substring($open, $close - $open + 1)
+            $outside = $text.Substring(0, $open) + "`n" + $text.Substring($close + 1)
+        }
+        $tokens = @([regex]::Matches($outside, '(?<![A-Za-z0-9_-])mgst_[A-Za-z0-9_-]+') | ForEach-Object { $_.Value } | Select-Object -Unique)
+        $text = ""; $outside = ""
+        $valid = @($tokens | Where-Object { $_ -cmatch '^mgst_[A-Za-z0-9_-]{43}$' })
+        if ($valid.Count -gt 1) { Write-Host "粘贴了不止一个 SDK token，一次只导入一个账号。" -ForegroundColor Red; return }
+        if ($tokens.Count -gt 0 -and $valid.Count -eq 0) { Write-Host "SDK token 格式不对：应以 mgst_ 开头，共 48 位，检查是否复制完整。" -ForegroundColor Red; return }
+        if (-not $json -and $valid.Count -eq 0) { Write-Host "没有找到可以导入的内容（pairing.json 从 { 到 }，或 mgst_ 开头的 SDK token）。" -ForegroundColor Red; return }
+        # 只有自己能打开的临时文件夹；导入完马上删除。
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            $security = New-Object Security.AccessControl.DirectorySecurity
+            $security.SetAccessRuleProtection($true, $false)
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, "FullControl", "ContainerInherit, ObjectInherit", "None", "Allow")))
+            [void][IO.Directory]::CreateDirectory($tmp, $security)
+        } catch { New-Item -ItemType Directory -Force -Path $tmp | Out-Null }
+        $utf8 = New-Object Text.UTF8Encoding $false
+        if ($json) { $f = Join-Path $tmp "pairing.json"; [IO.File]::WriteAllText($f, "$json`n", $utf8); $files += $f }
+        if ($valid.Count -eq 1) { $f = Join-Path $tmp "sdk_token"; [IO.File]::WriteAllText($f, "$($valid[0])`n", $utf8); $files += $f }
+        $json = ""; $tokens = @(); $valid = @()
+    }
+    if ($files.Count -eq 0) { Write-Host "没有可导入的内容。"; return }
+    try {
+        $result = Invoke-TransferImport $account $files
+        if (-not $result) {
+            if (-not (Test-Path (Join-Path $Here "musegadget\transfer.py"))) { Write-Host "程序目录里的文件不完整（缺少 musegadget\transfer.py），请用最新版本整个覆盖程序目录。" -ForegroundColor Red }
+            else { Write-Host "导入失败：Python 没有给出结果。" -ForegroundColor Red }
+            return
+        }
+        $rows = @($result.results)
+        $older = @($rows | Where-Object { $_.error -like "*newer tokens*" } | ForEach-Object { $_.file })
+        if ($older.Count -gt 0) {
+            Write-Host "这台电脑上这份配对的令牌比要导入的更新（令牌会轮换，旧令牌可能已经作废）。" -ForegroundColor Yellow
+            if ((Read-Host "仍要用旧令牌覆盖吗？旧令牌作废的话账号会连不上，要重新配对。[y/N]").Trim() -match '^[Yy]') {
+                $forced = Invoke-TransferImport $account $older -Force
+                if ($forced) { $rows = @($rows | Where-Object { $_.error -notlike "*newer tokens*" }) + @($forced.results) }
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $pairingDone = @($rows | Where-Object { $_.imported -eq "pairing" }).Count -gt 0
+    $tokenDone = @($rows | Where-Object { $_.imported -eq "token" }).Count -gt 0
+    foreach ($r in @($rows | Where-Object { $_.error })) {
+        Write-Host ("  " + [IO.Path]::GetFileName([string]$r.file) + "：" + (Get-ImportErrorText ([string]$r.error))) -ForegroundColor Red
+    }
+    if (-not $pairingDone -and -not $tokenDone) { return }
+    if ($pairingDone) { Write-Host "已导入到账号 $account。" -ForegroundColor Green }
+    else { Write-Host "已保存账号 $account 的 SDK token。" -ForegroundColor Green }
+    $dir = if ($account -eq "main") { $StateDir } else { Join-Path (Join-Path $StateDir "accounts") $account }
+    if (-not (Test-Path (Join-Path $dir "sdk_token"))) { Write-Host "还缺 SDK token：再选一次 16，把 token 也粘进来。" }
+    if (-not (Test-Path (Join-Path $dir "pairing.json"))) { Write-Host "还缺 pairing.json：再选一次 16 把它粘进来，或重新配对，才能上线。"; return }
+    Write-Host "导入后请在原来的设备上停用这个账号（同一份配对只能一台设备在线）。"
+    if (Test-Running) {
+        Write-Host "正在重启守护进程，让账号上线..."
+        Restart-Daemon
+    } elseif ((Read-Host "现在在后台启动守护进程，让账号上线吗？[Y/n]").Trim() -notmatch '^[Nn]') {
+        Start-Daemon
+    } else {
+        Write-Host "之后选 7 后台启动，或选 5 安装开机自启。"
+    }
+}
+
+# 导出配对，拿到另一台电脑或手机上导入，不用重新配对。
+function Export-Pairing {
+    $views = @(Get-AccountView)
+    if ($views.Count -eq 0) { Write-Host "还没有配对的账号。"; return }
+    $pick = 0
+    if ($views.Count -gt 1) {
+        for ($i = 0; $i -lt $views.Count; $i++) { Write-Host ("  {0}  {1}" -f ($i + 1), (Format-Account $views[$i])) }
+        $n = 0
+        if (-not [int]::TryParse((Read-Host "导出哪个账号？输入数字后回车").Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $views.Count) {
+            Write-Host "已取消。"; return
+        }
+        $pick = $n - 1
+    }
+    $account = $views[$pick].name
+    $out = Join-Path (Join-Path $StateDir "export") $account
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+    $null = python -m musegadget.transfer --account $account export --kind pairing --out (Join-Path $out "pairing.json") 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-Host "这个账号没有有效的配对，导出失败。" -ForegroundColor Red; return }
+    $null = python -m musegadget.transfer --account $account export --kind token --out (Join-Path $out "sdk_token") 2>&1
+    $withToken = $LASTEXITCODE -eq 0
+    Write-Host "已导出到：$out" -ForegroundColor Green
+    Write-Host ("  pairing.json" + $(if ($withToken) { " 和 sdk_token" } else { "" }))
+    Write-Host "里面是这个账号的登录凭据，像密码一样保管。在新设备导入后，记得在这台电脑停用它。"
+    Start-Process explorer.exe $out
+}
+
 function Invoke-Item([string]$Number) {
     switch ($Number) {
         "1" {
@@ -772,6 +947,7 @@ function Invoke-Item([string]$Number) {
         "7" { Switch-Daemon }
         "daemon-start" { Start-Daemon }
         "daemon-stop" { Stop-Daemon }
+        "daemon-restart" { Restart-Daemon }
         "rdp-confirmed" {
             if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console -Confirmed; return }
             if (Request-Admin "rdp-confirmed" -Hidden) { Connect-Console -Confirmed } else { exit }
@@ -844,6 +1020,8 @@ function Invoke-Item([string]$Number) {
             else { Write-Host "没保存：$result" -ForegroundColor Red }
         }
         "15" { Set-NetworkRoute }
+        "16" { Import-Pairing }
+        "17" { Export-Pairing }
         default { Write-Host "没有这个选项。" }
     }
 }
@@ -852,8 +1030,8 @@ if ($Item -eq "tray") { Start-Tray; exit }
 if ($Item -eq "menu") { $Item = "" }
 
 if ($Item) {
-    $interactiveItems = @("1", "8", "9", "11", "12", "13", "14", "15")
-    $headlessItems = @("4", "5", "6", "7", "10", "daemon-start", "daemon-stop", "rdp-confirmed")
+    $interactiveItems = @("1", "8", "9", "11", "12", "13", "14", "15", "16", "17")
+    $headlessItems = @("4", "5", "6", "7", "10", "daemon-start", "daemon-stop", "daemon-restart", "rdp-confirmed")
     $transcriptStarted = $false
     if ($Item -in $headlessItems) {
         New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
@@ -891,6 +1069,8 @@ while ($true) {
     Write-Host " 13  改 Muse 里显示的设备名称（不改系统机器名）"
     Write-Host " 14  给账号写备注（显示在账号名字旁边）"
     Write-Host " 15  网络：代理 / 中转域名（国内直连被重置时用）"
+    Write-Host " 16  导入配对（粘贴 pairing.json / SDK token，或给文件路径）"
+    Write-Host " 17  导出配对（拿到另一台电脑或手机上导入）"
     Write-Host "  0  退出"
     Write-Host ""
     $pick = (Read-Host "请输入数字后回车").Trim()
