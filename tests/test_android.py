@@ -92,7 +92,7 @@ def test_health_carries_phone_info(bridge):
     ({}, "give x/y or ref"),
     ({"x": 1}, "give both x and y"),
     ({"x": 1, "y": 2, "ref": 3}, "not both"),
-    ({"action": "pinch", "x": 1, "y": 2}, "action must be"),
+    ({"action": "spin", "x": 1, "y": 2}, "action must be"),
     ({"action": "swipe", "x": 1, "y": 2}, "needs end_x"),
 ])
 def test_touch_checks(bridge, params, message):
@@ -652,3 +652,42 @@ def test_kotlin_apk_asset_matches_python_and_never_calls_python():
     assert f'"{droidapp.APK_ASSET_32}"' in body and f'"{droidapp.APK_ASSET}"' in body
     assert "is64Bit()" in body
     assert droidapp.apk_asset(4) == droidapp.APK_ASSET_32 and droidapp.apk_asset(8) == droidapp.APK_ASSET
+
+
+def test_android_pinch_two_fingers_around_the_point(bridge):
+    bridge.answers["info"] = {"screen": {"width": 1080, "height": 2400}}
+    bridge.answers["fingers"] = {"done": True, "fingers": 2, "slices": 3}
+    out = droidcmds.touch({"action": "pinch", "x": 540, "y": 1200, "scale_factor": 2,
+                           "check_foreground": False})
+    op, args = [c for c in bridge.calls if c[0] == "fingers"][0]
+    a, b = args["fingers"]
+    assert a[0][0] == 0 and a[-1][0] == 60 + 500 + 120
+    assert a[0][1] < 540 < b[0][1] and a[0][2] < 1200 < b[0][2]
+    assert abs((540 - a[-1][1]) - 2 * (540 - a[0][1])) <= 1       # twice as far apart
+    assert out["pinched"] == 2 and out["fingers"] == 2 and "note" not in out
+    out = droidcmds.touch({"action": "pinch", "x": 540, "y": 1200, "scale_factor": 0.5,
+                           "check_foreground": False})
+    a, _ = bridge.calls[-1][1]["fingers"]
+    assert 540 - a[-1][1] < 540 - a[0][1]                            # closer together
+    out = droidcmds.touch({"action": "pinch", "x": 270, "y": 600, "scale": 0.5,
+                           "check_foreground": False})
+    assert "scale_factor" in out["note"]
+    a, b = bridge.calls[-1][1]["fingers"]
+    assert (a[0][1] + b[0][1]) // 2 == 540                           # image pixels / scale
+
+
+def test_android_multi_fingers_keep_their_timing(bridge):
+    bridge.answers["fingers"] = {"done": True, "fingers": 2, "slices": 2}
+    droidcmds.touch({"action": "multi", "check_foreground": False, "fingers": [
+        [{"x": 100, "y": 100, "t_ms": 0}, {"x": 100, "y": 100, "t_ms": 800}],
+        [[300, 300, 200], [500, 300, 600]]]})
+    assert bridge.calls[-1] == ("fingers", {"fingers": [[[0, 100, 100], [800, 100, 100]],
+                                                        [[200, 300, 300], [600, 500, 300]]]})
+    with pytest.raises(DroidError, match="go back"):
+        droidcmds.touch({"action": "multi", "check_foreground": False,
+                         "fingers": [[[0, 0, 500], [0, 0, 100]]]})
+    with pytest.raises(DroidError, match="fingers is required"):
+        droidcmds.touch({"action": "multi", "check_foreground": False})
+    with pytest.raises(DroidError, match="at most 10"):
+        droidcmds.touch({"action": "multi", "check_foreground": False,
+                         "fingers": [[[0, 0, 0]]] * 11})

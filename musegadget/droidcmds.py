@@ -24,7 +24,7 @@ _ACTIONS = ("click", "long_click", "set_text", "clear", "focus", "scroll_forward
             "copy", "paste", "cut", "show_on_screen")
 _KEYS = ("back", "home", "recents", "notifications", "quick_settings", "enter",
          "backspace", "delete", "lock", "screenshot", "power", "split_screen")
-_TOUCH = ("tap", "double", "long", "swipe", "drag")
+_TOUCH = ("tap", "double", "long", "swipe", "drag", "pinch", "multi")
 
 _SCALE = {
     "scale": {"type": "number", "description": "screen.capture scale, if x/y are image pixels."},
@@ -140,7 +140,15 @@ SPECS = {
         ),
         "required": {},
         "optional": {
-            "action": {"type": "string", "description": "tap (default)/double/long/swipe/drag."},
+            "action": {"type": "string", "description": (
+                "tap (default)/double/long/swipe/drag/pinch/multi. pinch: two fingers around x/y, "
+                "scale >1 zooms in, <1 zooms out. multi: draw the fingers yourself with fingers=.")},
+            "scale_factor": {"type": "number", "description": "pinch: how far the fingers spread (2 = twice as far apart, 0.5 = half). Default 2. Alias: pinch_scale."},
+            "distance": {"type": "number", "description": "pinch: starting distance between the fingers, in the same units as x/y. Default about 1/6 of the screen width (zoom in) or 1/2 (zoom out)."},
+            "fingers": {"type": "array", "description": (
+                "multi: one list per finger of points {x, y, t_ms} (or [x, y, t_ms]); the finger is down "
+                "from its first point to its last and moves straight between them, a repeated point holds. "
+                "Up to 10 fingers (the phone's limit), Android 8.0+.")},
             "x": {"type": "number", "description": "X coordinate."},
             "y": {"type": "number", "description": "Y coordinate."},
             "ref": {"type": "integer", "description": "Touch the center of this node instead of x/y (refused if stale)."},
@@ -596,11 +604,87 @@ def _remember_at(x: int, y: int) -> None:
         TARGET.remember(under)
 
 
+def _fingers(params: dict) -> list[list[list[int]]]:
+    """multi's fingers as [[[t_ms, x, y], ...], ...] in screen pixels."""
+    fingers = params.get("fingers")
+    if not isinstance(fingers, list) or not fingers:
+        raise DroidError("fingers is required: [[{x, y, t_ms}, ...], ...], one list per finger")
+    if len(fingers) > 10:
+        raise DroidError("at most 10 fingers in one call")
+    out = []
+    for n, finger in enumerate(fingers, 1):
+        if not isinstance(finger, list) or not finger:
+            raise DroidError(f"finger {n} has no points")
+        pts = []
+        for p in finger:
+            if isinstance(p, dict):
+                x, y, t = p.get("x"), p.get("y"), p.get("t_ms", p.get("t"))
+            elif isinstance(p, (list, tuple)) and len(p) == 3:
+                x, y, t = p
+            else:
+                raise DroidError("each point is {x, y, t_ms} (or [x, y, t_ms])")
+            if t is None:
+                raise DroidError("each point needs t_ms")
+            point = _point({**params, "x": x, "y": y})
+            try:
+                t = max(0, round(float(t)))
+            except (TypeError, ValueError):
+                raise DroidError("t_ms must be a number") from None
+            if t > MAX_GESTURE_MS:
+                raise DroidError(f"t_ms is at most {MAX_GESTURE_MS}")
+            if pts and t < pts[-1][0]:
+                raise DroidError("t_ms must not go back within a finger")
+            pts.append([t, int(point[0]), int(point[1])])
+        out.append(pts)
+    return out
+
+
+def _pinch_fingers(params: dict, center: tuple[int, int]) -> tuple[list, float, int]:
+    """Two fingers on a 45° line through center, moving apart (scale > 1) or together."""
+    raw = params.get("scale_factor", params.get("pinch_scale"))
+    try:
+        factor = float(raw) if raw is not None else 2.0
+    except (TypeError, ValueError):
+        raise DroidError("scale_factor must be a number") from None
+    factor = max(0.2, min(factor, 5.0))
+    ms = _int(params, "duration_ms", 500, 150, 5000)
+    screen = (droid.call("info").get("screen") or {})
+    width, height = int(screen.get("width") or 1080), int(screen.get("height") or 2340)
+    if params.get("distance") is not None:
+        try:
+            dist = float(params["distance"]) / float(params.get("scale") or 1)
+        except (TypeError, ValueError, ZeroDivisionError):
+            raise DroidError("distance must be a number") from None
+    else:
+        dist = width * (0.16 if factor >= 1 else 0.5)
+    # Half the distance along each axis of a 45° line.
+    start = max(20.0, dist / 2 / 2 ** 0.5)
+    end = max(20.0, start * factor)
+    room = min(center[0], width - 1 - center[0], center[1], height - 1 - center[1])
+    start, end = min(start, max(room, 20)), min(end, max(room, 20))
+
+    def finger(sign: int) -> list:
+        a = [round(center[0] + sign * start), round(center[1] + sign * start)]
+        b = [round(center[0] + sign * end), round(center[1] + sign * end)]
+        return [[0, *a], [60, *a], [60 + ms, *b], [60 + ms + 120, *b]]
+
+    return [finger(-1), finger(1)], factor, ms
+
+
 @inputlock.guarded("input.touch")
 def touch(params: dict) -> dict:
     action = params.get("action") or "tap"
     if action not in _TOUCH:
         raise DroidError(f"action must be one of {', '.join(_TOUCH)}")
+    if action == "multi":
+        fingers = _fingers(params)
+        seen = {}
+        if params.get("check_foreground", True) is not False or params.get("window"):
+            under = check_touch(fingers[0][0][1], fingers[0][0][2], params.get("window"))
+            if under:
+                seen["window"] = {"title": under["title"], "exe": under["exe"]}
+        answer = droid.call("fingers", fingers=fingers)
+        return {"action": action, **seen, **answer}
     start = _point(params)
     seen_ref = {}
     if params.get("ref") is not None:
@@ -613,6 +697,20 @@ def touch(params: dict) -> dict:
             seen_ref = {"ref": params["ref"], "snapshot": center["snapshot"]}
     if start is None:
         raise DroidError("give x/y or ref")
+    if action == "pinch":
+        fingers, factor, ms = _pinch_fingers(params, start)
+        seen = {}
+        if params.get("check_foreground", True) is not False or params.get("window"):
+            under = check_touch(start[0], start[1], params.get("window"))
+            if under:
+                seen["window"] = {"title": under["title"], "exe": under["exe"]}
+        answer = droid.call("fingers", fingers=fingers)
+        out = {"action": action, "x": start[0], "y": start[1], "pinched": factor,
+               "duration_ms": ms, **seen_ref, **seen, **answer}
+        if params.get("scale_factor", params.get("pinch_scale")) is None and params.get("scale") is not None:
+            out["note"] = ("scale here is screen.capture's scale (image pixels); the pinch used the "
+                           "default scale_factor 2. Pass scale_factor to zoom by another amount.")
+        return out
     defaults = {"tap": 50, "double": 50, "long": 800, "swipe": 300, "drag": 1500}
     duration = _int(params, "duration_ms", defaults[action], 1, MAX_GESTURE_MS)
     if action in ("swipe", "drag"):

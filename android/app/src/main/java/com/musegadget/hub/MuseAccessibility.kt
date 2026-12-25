@@ -171,6 +171,73 @@ class MuseAccessibility : AccessibilityService() {
         return JSONObject().put("done", true)
     }
 
+    /**
+     * Fingers drawn with their own timing: fingers = [[[t_ms, x, y], ...], ...],
+     * each finger down from its first point to its last, moving straight between
+     * points (a repeated point is a hold). The timeline is cut at every point of
+     * every finger; each slice is one gesture, and a finger still down at a cut
+     * carries on into the next slice (continueStroke), so it never lifts.
+     */
+    fun fingers(fingers: JSONArray): JSONObject {
+        if (Build.VERSION.SDK_INT < 26) throw BridgeError("timed multi-finger gestures need Android 8.0 or newer")
+        val n = fingers.length()
+        if (n == 0) throw BridgeError("no fingers")
+        if (n > GestureDescription.getMaxStrokeCount()) {
+            throw BridgeError("at most ${GestureDescription.getMaxStrokeCount()} fingers on this phone")
+        }
+        val tracks = (0 until n).map { i ->
+            val pts = fingers.getJSONArray(i)
+            if (pts.length() == 0) throw BridgeError("finger ${i + 1} has no points")
+            val list = (0 until pts.length()).map { j ->
+                val p = pts.getJSONArray(j)
+                Triple(p.getLong(0), p.getDouble(1).toFloat().coerceAtLeast(0f), p.getDouble(2).toFloat().coerceAtLeast(0f))
+            }.toMutableList()
+            // A single point is a short tap.
+            if (list.last().first == list.first().first) list.add(Triple(list.last().first + 50, list.last().second, list.last().third))
+            list
+        }
+        fun at(f: List<Triple<Long, Float, Float>>, t: Long): Pair<Float, Float> {
+            for (k in 1 until f.size) {
+                val (t1, x1, y1) = f[k]
+                if (t <= t1) {
+                    val (t0, x0, y0) = f[k - 1]
+                    val r = if (t1 > t0) (t - t0).toFloat() / (t1 - t0) else 1f
+                    return Pair(x0 + (x1 - x0) * r, y0 + (y1 - y0) * r)
+                }
+            }
+            return Pair(f.last().second, f.last().third)
+        }
+        val cuts = tracks.flatMap { f -> f.map { it.first } }.toSortedSet().toList()
+        val held = arrayOfNulls<GestureDescription.StrokeDescription>(n)
+        var slices = 0
+        for (w in 0 until cuts.size - 1) {
+            val a = cuts[w]
+            val b = cuts[w + 1]
+            val builder = GestureDescription.Builder()
+            var any = false
+            for (i in 0 until n) {
+                val f = tracks[i]
+                if (a < f.first().first || a >= f.last().first) continue
+                val (x0, y0) = at(f, a)
+                val (x1, y1) = at(f, b)
+                val path = Path().apply { moveTo(x0, y0); if (x1 != x0 || y1 != y0) lineTo(x1, y1) }
+                val more = b < f.last().first
+                val prev = held[i]
+                val stroke = prev?.continueStroke(path, 0, b - a, more)
+                    ?: GestureDescription.StrokeDescription(path, 0, b - a, more)
+                held[i] = if (more) stroke else null
+                builder.addStroke(stroke)
+                any = true
+            }
+            if (!any) { Thread.sleep(b - a); continue }
+            if (!dispatch(builder.build())) {
+                throw BridgeError("the gesture was cancelled at ${a - cuts.first()} ms (another touch or the screen changed)")
+            }
+            slices++
+        }
+        return JSONObject().put("done", true).put("fingers", n).put("slices", slices)
+    }
+
     private fun tap(x: Float, y: Float, ms: Long): Boolean {
         val path = Path().apply { moveTo(x, y) }
         return dispatch(GestureDescription.Builder()

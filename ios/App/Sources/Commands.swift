@@ -27,6 +27,7 @@ enum Commands {
             "optional": [
                 "action": ["type": "string", "description": "tap / double / long / swipe / drag / pinch / drag_collect / multi."],
                 "scale": ["type": "number", "description": "pinch: end distance / start distance. Default 2 (zoom in); 0.5 zooms out."],
+                "scale_factor": ["type": "number", "description": "pinch: same as scale (the name Android uses, where scale is screen.capture's)."],
                 "distance": ["type": "number", "description": "pinch: start distance between the fingers in pixels."],
                 "taps": ["type": "array", "description": "drag_collect: the other icons to add, [[x, y], ...]."],
                 "fingers": ["type": "array", "description": "multi: one list of points {x, y, t_ms} per finger; t_ms counts from the start; a finger touches from its first point to its last."],
@@ -371,7 +372,7 @@ enum Commands {
     /// Two fingers around (cx, cy) moving apart (scale > 1, zoom in) or together
     /// (scale < 1, zoom out).
     static func pinch(_ params: [String: Any], _ cx: Double, _ cy: Double) async -> [String: Any] {
-        let scale = max(0.2, min(number(params["scale"]) ?? 2, 5))
+        let scale = max(0.2, min(number(params["scale_factor"] ?? params["scale"]) ?? 2, 5))
         let ms = max(150, min(number(params["duration_ms"]) ?? 500, 5000))
         // Half the finger distance as a fraction of the screen width; the y offset
         // is scaled so the fingers sit on a 45° line in real pixels.

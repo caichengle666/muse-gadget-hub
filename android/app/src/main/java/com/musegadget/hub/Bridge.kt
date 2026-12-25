@@ -39,6 +39,7 @@ object Bridge {
                 a.optBoolean("stale_ok", false))
             "center" -> service().nodes.center(a.getInt("ref"), a.optBoolean("stale_ok", false))
             "gesture" -> service().gesture(a.getJSONArray("strokes"))
+            "fingers" -> service().fingers(a.getJSONArray("fingers"))
             "type" -> service().typeText(a.getString("text"))
             "key" -> service().key(a.getString("key"))
             "screenshot" -> screenshot(a)
