@@ -533,6 +533,7 @@ static BOOL sharedOpened = NO;
 static id freshSession = nil;
 static IMP originalShared = NULL, originalSharedIfInitiated = NULL;
 static int rebuilds = 0;
+static BOOL retiring = NO;   // a session was retired: its invalidation is ignored
 
 + (id)daemonSession {
     if (freshSession) return freshSession;
@@ -563,8 +564,8 @@ static void redirectShared(Class c) {
 }
 
 /// XCTest opens its shared daemon session only once per process. After the
-/// sessions were released (automation off), destroy the old one (invalidate
-/// its connection to testmanagerd) and start a new, unshared one with
+/// sessions were released (automation off), retire the old one and start a
+/// new, unshared one with
 /// +initiateSessionWithCompletion: for the session id now named by useSession:.
 + (NSString *)rebuildSession:(NSTimeInterval)timeout {
     guardAssertions();
@@ -573,11 +574,21 @@ static void redirectShared(Class c) {
         if (!c) return @"XCTRunnerDaemonSession not found";
         SEL initSel = NSSelectorFromString(@"initiateSessionWithCompletion:");
         if (![c respondsToSelector:initSel]) return @"this iOS has no initiateSessionWithCompletion:";
-        id old = [self daemonSession];
-        @try {
-            id conn = old ? call0(old, @"connection") : nil;
-            if (conn) call0(conn, @"invalidate");
-        } @catch (NSException *x) {}
+        // The old session was already ended on testmanagerd's side when the
+        // sessions were released. Invalidating its connection here most likely
+        // crashed the app on device (2026-12-25, tapping 开启 again): XCTest's
+        // invalidation handlers abort. So
+        // silence its invalidation report and just stop using it.
+        retiring = YES;
+        static IMP originalReport = NULL;
+        Method rm = class_getInstanceMethod(c, NSSelectorFromString(@"_reportInvalidation"));
+        if (rm && !originalReport) {
+            originalReport = method_getImplementation(rm);
+            method_setImplementation(rm, imp_implementationWithBlock(^(id me) {
+                if (retiring && me != freshSession) return;   // a retired session: ignore
+                ((void (*)(id, SEL))originalReport)(me, NSSelectorFromString(@"_reportInvalidation"));
+            }));
+        }
         __block id made = nil;
         NSString *e = waitFor(timeout, ^(void (^done)(NSString *)) {
             ((void (*)(id, SEL, void (^)(id)))objc_msgSend)(c, initSel, ^(id sessionOrError) {
