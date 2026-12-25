@@ -1444,11 +1444,11 @@ extension Commands {
             if url.scheme == "http" || url.scheme == "https" {
                 let r = await off { Bridge.appLaunch("com.apple.mobilesafari", restart: false) }
                 if let e = bridgeError(r) { return e }
-                var f = fail("this app is in the background, so iOS will not open links for it; Safari is open now: type the address there (input.keyboard)")
+                var f = fail("this app is in the background, so iOS will not open links for it (\(xctWhy)); Safari is open now: type the address there (input.keyboard)")
                 f["xctest"] = xctWhy
                 return f
             }
-            var r = fail("this app is in the background, so iOS will not open \(url.scheme ?? "") links for it")
+            var r = fail("this app is in the background, so iOS will not open \(url.scheme ?? "") links for it; \(xctWhy)")
             r["xctest"] = xctWhy
             return r
         }

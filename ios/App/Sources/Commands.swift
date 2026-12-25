@@ -478,17 +478,25 @@ enum Commands {
         }
         var tried: [String] = []
         var xct = ""
-        // 1. XCTest's own button press, 0.5 s (how WebDriverAgent locks iOS 27).
+        // 1. XCTest: XCUIDevice.pressLockButton (WebDriverAgent), then a 0.5 s
+        //    power-button device event.
         if let e = await XCTSession.shared.ready(.write) {
             xct = "not ready: \(e)"
-        } else if let e = await offText({ MGXCT.deviceEventPage(0x0C, usage: 0x30, duration: 0.5) }) {
-            xct = "refused: \(e)"
         } else {
-            tried.append("xctest")
-            let st = await waitLocked(1.5)
-            if st == 1 { return ok(["locked": true, "lock_via": "xctest"]) }
-            if st < 0 { return ok(["locked": NSNull(), "lock_via": "xctest", "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
-            xct = "sent, phone did not lock"
+            var notes: [String] = []
+            let ways: [(String, @Sendable () -> String?)] = [
+                ("xctest_lock", { MGXCT.pressLockButton() }),
+                ("xctest_event", { MGXCT.deviceEventPage(0x0C, usage: 0x30, duration: 0.5) }),
+            ]
+            for (name, way) in ways {
+                if let e = await offText(way) { notes.append("\(name) refused: \(e)"); continue }
+                tried.append(name)
+                let st = await waitLocked(1.5)
+                if st == 1 { return ok(["locked": true, "lock_via": name]) }
+                if st < 0 { return ok(["locked": NSNull(), "lock_via": name, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
+                notes.append("\(name) sent, phone did not lock")
+            }
+            xct = notes.joined(separator: "; ")
         }
         // 2. The same button over HID, 0.5 s.
         let r = await off { Bridge.button("lock") }
@@ -501,7 +509,7 @@ enum Commands {
         let st = await waitLocked(2)
         if st == 1 { return ok(["locked": true, "lock_via": "hid", "xctest": xct]) }
         if st < 0 { return ok(["locked": NSNull(), "lock_via": "hid", "xctest": xct, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
-        var f = fail("pressed the lock button (\(tried.joined(separator: " then "))) but the phone did not lock")
+        var f = fail("pressed the lock button (\(tried.joined(separator: " then "))) but the phone did not lock; XCTest: \(xct)")
         f["reason"] = "not_locked"
         f["lock_via"] = tried
         f["xctest"] = xct

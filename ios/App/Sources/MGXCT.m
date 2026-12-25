@@ -325,14 +325,35 @@ static pid_t pidOnScreen(id proxy) {
     NSURL *u = [NSURL URLWithString:url];
     if (!u) return [NSString stringWithFormat:@"not a link: %@", url];
     return onOwnThread(timeout, @"MGXCT.openURL", ^NSString *{
+        // 1. testmanagerd's own call (what XCUISystem.open uses underneath).
+        NSString *first = nil;
         id session = [MGXCT daemonSession];
         SEL s = NSSelectorFromString(@"openDefaultApplicationForURL:completion:");
-        if (![session respondsToSelector:s]) return @"this iOS cannot open links through XCTest (needs 16.4+, automation started)";
-        return waitFor(timeout, ^(void (^done)(NSString *)) {
-            ((void (*)(id, SEL, id, void (^)(bool, NSError *)))objc_msgSend)(session, s, u, ^(bool ok, NSError *e) {
-                done(e ? e.localizedDescription : (ok ? nil : @"no app opened it"));
+        if (!session) {
+            first = @"daemon session: none";
+        } else if (![session respondsToSelector:s]) {
+            first = @"daemon session has no openDefaultApplicationForURL:";
+        } else {
+            first = waitFor(timeout, ^(void (^done)(NSString *)) {
+                ((void (*)(id, SEL, id, void (^)(bool, NSError *)))objc_msgSend)(session, s, u, ^(bool ok, NSError *e) {
+                    done(e ? e.localizedDescription : (ok ? nil : @"no app opened it"));
+                });
             });
-        });
+            if (!first) return nil;
+        }
+        // 2. XCUIDevice.shared.system.open(url) (iOS 16.4+, as WebDriverAgent).
+        id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+        id system = [device respondsToSelector:NSSelectorFromString(@"system")] ? call0(device, @"system") : nil;
+        SEL o = NSSelectorFromString(@"openURL:");
+        if (!system || ![system respondsToSelector:o]) {
+            return [first stringByAppendingString:@"; XCUIDevice.system.openURL: not available"];
+        }
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(system, o, u);
+        } @catch (NSException *x) {
+            return [NSString stringWithFormat:@"%@; system.openURL: %@", first, describeException(x)];
+        }
+        return nil;
     });
 }
 
@@ -348,6 +369,21 @@ static pid_t pidOnScreen(id proxy) {
         NSError *e = nil;
         BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(device, p, ev, &e);
         return ok && !e ? nil : (e.localizedDescription ?: @"refused");
+    });
+}
+
++ (NSString *)pressLockButton {
+    return onOwnThread(6, @"MGXCT.pressLock", ^NSString *{
+        id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+        // WebDriverAgent's fb_lockScreen: XCUIDevice's private pressLockButton.
+        for (NSString *name in @[@"pressLockButton", @"_pressLockButton"]) {
+            SEL sel = NSSelectorFromString(name);
+            if ([device respondsToSelector:sel]) {
+                ((void (*)(id, SEL))objc_msgSend)(device, sel);
+                return nil;
+            }
+        }
+        return @"XCUIDevice has no pressLockButton";
     });
 }
 

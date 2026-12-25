@@ -43,6 +43,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// usage, held `duration` s), as WebDriverAgent locks iOS 27 (page 0x0C usage
 /// 0x30, 0.5 s). Needs automation started. nil = sent.
 + (nullable NSString *)deviceEventPage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration;
+/// XCUIDevice's private pressLockButton (WebDriverAgent's lock). nil = sent.
++ (nullable NSString *)pressLockButton;
 /// SpringBoard's lock state: 1 locked, 0 unlocked, -1 unknown. Works with no
 /// passcode set (WebDriverAgent reads the same notification).
 + (int)lockState;
