@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Muse Gadget Linux 菜单：配对、启动、开机自启、开关、日志、多账号、导入导出配对。
-# ./muse-gadget.sh <数字> 直接执行某一项。和官方一样以 root 运行。
+# Muse Gadget Linux 菜单：账号（配对、导入导出、主账号、备注、设备名）、运行（启动、守护进程、
+# 开机自启、日志、对话）、设置（网络、自定义命令）。编号和 Windows 菜单一致。
+# ./muse-gadget.sh <数字> 直接执行某一项（1-15）。和官方一样以 root 运行。
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE" || exit 1
@@ -80,7 +81,7 @@ pair() {
     ensure_deps || return
     echo ""
     echo "手机 Muse App - 添加设备 - 点 MuseGadget-XXXXXX。要求确认时在这里按回车。"
-    echo "需要代理就写进同目录 proxy.txt（http://地址:端口 或 socks5://用户名:密码@地址:端口，可多行）。"
+    echo "国内直连不通时，先选 14 填中转域名或代理，再来配对。"
     echo ""
     MUSEGADGET_STATE_DIR="$STATE" "$PY" "$HERE/winpair.py" --random-addr "$@"
 }
@@ -136,7 +137,7 @@ toggle_daemon() {
         nohup "$PY" "$DAEMON" --no-token-prompt >/dev/null 2>&1 &
         disown
     fi
-    echo "已在后台启动，几秒后上线。再选 5 停止，选 6 看日志。"
+    echo "已在后台启动，几秒后上线。再选 9 停止，选 12 看日志。"
 }
 
 set_primary() {
@@ -172,7 +173,7 @@ set_note() {
     while IFS=$'\t' read -r id label note; do
         [ -n "$id" ] && ids+=("$id") && labels+=("$label") && notes+=("$note")
     done < <(account_lines)
-    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号（或依赖没装好，先选 1）。"; return; fi
+    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号（先选 1 配对，或选 3 导入）。"; return; fi
     if [ "${#ids[@]}" -gt 1 ]; then
         for i in "${!ids[@]}"; do echo "  $((i + 1))  $(format_account "${ids[$i]}" "${labels[$i]}" "${notes[$i]}")"; done
         read -r -p "给哪个账号写备注？输入数字后回车：" n
@@ -265,12 +266,12 @@ except Exception: print("")' 2>/dev/null)"
         return
     fi
     echo "已导入到账号 $ACCOUNT。"
-    [ -f "$(account_state_dir "$ACCOUNT")/sdk_token" ] || echo "还缺 SDK token：再选一次导入，把 token 也粘进来。"
+    [ -f "$(account_state_dir "$ACCOUNT")/sdk_token" ] || echo "还缺 SDK token：再选一次 3，把 token 也粘进来。"
     echo "导入后请在原来的设备上停用这个账号（同一份配对只能一台设备在线）。"
     if running; then
         stop_daemon; toggle_daemon >/dev/null; echo "已重启守护进程，几秒后上线。"
     else
-        echo "选 5 后台启动，或选 3 安装开机自启。"
+        echo "选 9 后台启动，或选 10 安装开机自启。"
     fi
 }
 
@@ -293,29 +294,135 @@ export_pairing() {
     echo "里面是这个账号的登录凭据，像密码一样保管。在新设备导入后，记得在这台电脑停用它。"
 }
 
+restart_hint() {
+    if running; then echo "选 9 停止再选 9 开启后生效。"; else echo "下次启动生效。"; fi
+}
+
+# 只改 Muse 里显示的名字（状态目录的 device.json），不改系统主机名。和 Windows 菜单 7 一样。
+set_device_names() {
+    ensure_deps || return
+    local file="$STATE/device.json" now_name now_id now_model v_name v_id v_model
+    now_name="$(dev_field display_name)"; now_id="$(dev_field model_id)"; now_model="$(dev_field model_name)"
+    echo "只改 Muse 里显示的名字，不改系统主机名。直接回车 = 不变，输入 - = 恢复默认。"
+    read -r -p "显示名称（中文可以，最多 64 字），现在是 ${now_name:-$(hostname)（默认）}：" v_name
+    read -r -p "型号 ID（小写字母、数字、-），现在是 ${now_id:-muse-gadget-linux（默认）}：" v_id
+    read -r -p "型号名称（只能英文，不能有引号和反斜杠），现在是 ${now_model:-Linux PC（默认）}：" v_model
+    if MUSEGADGET_STATE_DIR="$STATE" V_NAME="$v_name" V_ID="$v_id" V_MODEL="$v_model" "$PY" -c '
+import os, re, sys
+from musegadget import config
+now = config.load_json(config.DEVICE_FILE) or {}
+now = {k: v for k, v in now.items() if k in config.DEVICE_KEYS and isinstance(v, str)}
+rules = {"display_name": r"[^\x00-\x1f]{1,64}", "model_id": r"[a-z0-9-]{1,64}",
+         "model_name": r"[ !#-\[\]-~]{1,128}"}
+for key, env in (("display_name", "V_NAME"), ("model_id", "V_ID"), ("model_name", "V_MODEL")):
+    value = os.environ.get(env, "").strip()
+    if value == "-":
+        now.pop(key, None)
+    elif value:
+        if not re.fullmatch(rules[key], value):
+            sys.exit(2)
+        now[key] = value
+try:
+    now = config.check_device(now)
+except ValueError:
+    sys.exit(2)
+config.save_json(config.DEVICE_FILE, now)
+'; then
+        echo "已保存。$(restart_hint)"
+    else
+        echo "格式不对，没保存。"
+    fi
+}
+
+dev_field() {
+    [ -f "$STATE/device.json" ] || return 0
+    "$PY" -c 'import json, sys
+try: print(json.load(open(sys.argv[1], encoding="utf-8-sig")).get(sys.argv[2], ""))
+except Exception: pass' "$STATE/device.json" "$1" 2>/dev/null
+}
+
+# 非注释的第一行（中转）或所有行（代理，用，连起来）。
+route_lines() {
+    [ -f "$1" ] || return 0
+    grep -v '^[[:space:]]*#' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | {
+        if [ "$2" = first ]; then head -n 1; else awk 'NR > 1 { printf "，" } { printf "%s", $0 } END { if (NR) print "" }'; fi
+    }
+}
+
+# 代理 / 中转域名：程序目录的 proxy.txt、relay.txt（winpair.py 和 windaemon.py 从这里读）。
+set_network_route() {
+    local proxy_file="$HERE/proxy.txt" relay_file="$HERE/relay.txt" proxy_now relay_now which text checked
+    proxy_now="$(route_lines "$proxy_file" all)"; relay_now="$(route_lines "$relay_file" first)"
+    echo "  代理：${proxy_now:-（没设）}"
+    echo "  中转：${relay_now:-（没设，直连官方）}"
+    echo ""
+    echo "  1  填中转域名（自备的 Cloudflare Worker，国内可代替代理）"
+    echo "  2  填代理"
+    read -r -p "选 1 或 2 后回车（直接回车 = 取消）：" which
+    if [ "$which" = "1" ]; then
+        ensure_deps || return
+        echo "只填域名，例如 relay.example.com（可带 :端口），不要 https://。部署代码在程序目录 relay-worker 文件夹。"
+        read -r -p "中转域名（直接回车 = 不变，输入 - = 删除、直连官方）：" text
+        text="$(printf '%s' "$text" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        [ -z "$text" ] && { echo "没有改。"; return; }
+        if [ "$text" = "-" ]; then
+            rm -f "$relay_file"
+            echo "已删除中转，改回直连官方。"
+        else
+            checked="$(printf '%s' "$text" | "$PY" -c 'import sys
+from musegadget import server_hosts as s
+try: print(s.normalize_relay(sys.stdin.read().strip()))
+except s.RelayError as e: print(e); sys.exit(2)')" || { echo "没保存：$checked"; return; }
+            if [ -z "$checked" ]; then echo "没保存：中转域名是空的。"; return; fi
+            printf '%s\n' "$checked" > "$relay_file"
+            echo "已保存中转：$checked"
+        fi
+    elif [ "$which" = "2" ]; then
+        echo "格式 http://地址:端口 或 socks5://用户名:密码@地址:端口。多条请直接编辑程序目录的 proxy.txt（一行一条，自动选最快）。"
+        read -r -p "代理（直接回车 = 不变，输入 - = 删除）：" text
+        text="$(printf '%s' "$text" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        [ -z "$text" ] && { echo "没有改。"; return; }
+        if [ "$text" = "-" ]; then
+            rm -f "$proxy_file"
+            echo "已删除代理。"
+        elif ! [[ "$text" =~ ^(http|https|socks5h?)://[^[:space:]]+$ ]]; then
+            echo "没保存：要以 http://、https:// 或 socks5:// 开头。"; return
+        else
+            printf '%s\n' "$text" > "$proxy_file"
+            chmod 600 "$proxy_file" 2>/dev/null
+            echo "已保存代理。"
+        fi
+    else
+        echo "已取消。"; return
+    fi
+    if running; then echo "选 9 停止再选 9 开启后生效。"; else echo "下次启动生效；配对（选 1 或 2）也会用它。"; fi
+}
+
 run_item() {
     case "$1" in
-        1) pair && echo "配对成功。接下来选 3 安装开机自启，或选 2 先手动启动。" ;;
-        2) ensure_deps || return; stop_daemon
-           echo "启动中，看到 registered with the Muse 即在线。Ctrl+C 停止。"
-           "$PY" "$DAEMON" ;;
-        3) install_autostart ;;
-        4) uninstall_autostart ;;
-        5) toggle_daemon ;;
-        6) if [ -f "$LOG" ]; then tail -n 30 "$LOG"; else echo "还没有日志（守护进程运行后才有）：$LOG"; fi ;;
-        7) mkdir -p "$COMMANDS"
-           echo "自定义命令文件夹：$COMMANDS"
-           echo "每个命令放一个 JSON 文件，文件名就是命令名，格式见 README。改完选 5 停止再选 5 开启才生效。" ;;
-        8) read -r -p "给这个账号起个名字（字母、数字、- 或 _，如 work）：" name
+        1) pair && echo "配对成功。接下来选 10 安装开机自启，或选 8 先手动启动。" ;;
+        2) read -r -p "给这个账号起个名字（字母、数字、- 或 _，如 work）：" name
            if ! [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || [ "$name" = "main" ]; then echo "名字不合规。"; return; fi
            echo "用另一个账号的手机 Muse App 添加设备，SDK token 填那个账号的。"
-           pair --account "$name" && echo "配对成功。选 5 停止再选 5 开启后所有账号一起在线。" ;;
-        9) set_primary ;;
-        10) set_note ;;
-        11) if [ -x "$PY" ]; then MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.chatview
-            else echo "还没装依赖：先选 2 或 3 启动一次。"; fi ;;
-        12) import_pairing ;;
-        13) export_pairing ;;
+           pair --account "$name" && echo "配对成功。选 9 停止再选 9 开启后所有账号一起在线。" ;;
+        3) import_pairing ;;
+        4) export_pairing ;;
+        5) set_primary ;;
+        6) set_note ;;
+        7) set_device_names ;;
+        8) ensure_deps || return; stop_daemon
+           echo "启动中，看到 registered with the Muse 即在线。Ctrl+C 停止。"
+           "$PY" "$DAEMON" ;;
+        9) toggle_daemon ;;
+        10) install_autostart ;;
+        11) uninstall_autostart ;;
+        12) if [ -f "$LOG" ]; then tail -n 30 "$LOG"; else echo "还没有日志（守护进程运行后才有）：$LOG"; fi ;;
+        13) ensure_deps || return
+            MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.chatview ;;
+        14) set_network_route ;;
+        15) mkdir -p "$COMMANDS"
+            echo "自定义命令文件夹：$COMMANDS"
+            echo "每个命令放一个 JSON 文件，文件名就是命令名，格式见 README。改完选 9 停止再选 9 开启才生效。" ;;
         *) echo "没有这个选项。" ;;
     esac
 }
@@ -332,19 +439,24 @@ while true; do
     echo "=========================================="
     show_status
     echo ""
+    echo "【账号】"
     echo "  1  配对设备（只做一次）"
-    echo "  2  启动（当前窗口，Ctrl+C 停止）"
-    echo "  3  安装开机自启（systemd 服务）"
-    echo "  4  卸载开机自启"
-    if running; then echo "  5  停止守护进程（开关）"; else echo "  5  后台启动守护进程（开关）"; fi
-    echo "  6  查看最近日志"
-    echo "  7  自定义命令文件夹"
-    echo "  8  再配对一个 Muse 账号（多账号控制这台电脑）"
-    echo "  9  设定主账号（多账号时，它随时能拿到控制权）"
-    echo " 10  给账号写备注（显示在账号名字旁边）"
-    echo " 11  对话（账号之间互发的消息，像群聊一样看）"
-    echo " 12  导入配对（别的电脑 / 手机导出的，可直接粘贴）"
-    echo " 13  导出配对（搬到别的设备，不用重新配对）"
+    echo "  2  再配对一个 Muse 账号（多账号控制这台电脑）"
+    echo "  3  导入配对（粘贴或文件）"
+    echo "  4  导出配对（搬到别的设备，不用重新配对）"
+    echo "  5  设定主账号（多账号时，它随时能拿到控制权）"
+    echo "  6  给账号写备注（显示在账号名字旁边）"
+    echo "  7  改设备名称（Muse 里显示的名字）"
+    echo "【运行】"
+    echo "  8  启动（当前窗口，Ctrl+C 停止）"
+    if running; then echo "  9  停止守护进程（开关）"; else echo "  9  后台启动守护进程（开关）"; fi
+    echo " 10  安装开机自启（systemd 服务）"
+    echo " 11  卸载开机自启"
+    echo " 12  查看最近日志"
+    echo " 13  对话（账号之间互发的消息）"
+    echo "【设置】"
+    echo " 14  网络：代理 / 中转域名"
+    echo " 15  自定义命令文件夹"
     echo "  0  退出"
     echo ""
     read -r -p "请输入数字后回车：" pick

@@ -144,10 +144,27 @@ def test_menu_sets_primary(tmp_path):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "pairing.json").write_text("{}")
     env = {**os.environ, "MUSEGADGET_STATE_DIR": str(tmp_path)}
-    done = subprocess.run(["bash", str(ROOT / "muse-gadget.sh"), "9"], input="2\n",
+    done = subprocess.run(["bash", str(ROOT / "muse-gadget.sh"), "5"], input="2\n",
                           capture_output=True, text=True, env=env, timeout=30)
     assert "work" in done.stdout
     assert (tmp_path / "primary.txt").read_text().strip() == "work"
+
+
+def test_menu_sets_proxy(tmp_path):
+    import shutil
+    shutil.copy(ROOT / "muse-gadget.sh", tmp_path / "muse-gadget.sh")
+    env = {**os.environ, "MUSEGADGET_STATE_DIR": str(tmp_path / "state")}
+    (tmp_path / "state").mkdir()
+    run = lambda text: subprocess.run(["bash", str(tmp_path / "muse-gadget.sh"), "14"], input=text,
+                                      capture_output=True, text=True, env=env, timeout=30)
+    assert "没保存" in run("2\nftp://x\n").stdout
+    assert not (tmp_path / "proxy.txt").exists()
+    run("2\nsocks5://u:p@1.2.3.4:1080\n")
+    assert (tmp_path / "proxy.txt").read_text() == "socks5://u:p@1.2.3.4:1080\n"
+    (tmp_path / "proxy.txt").write_text("http://a:1\n# off\nhttp://b:2\n")
+    assert "代理：http://a:1，http://b:2" in run("\n").stdout
+    run("2\n-\n")
+    assert not (tmp_path / "proxy.txt").exists()
 
 
 def test_update_keeps_scripts_runnable(tmp_path):

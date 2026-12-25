@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/
 3. 手机 Muse App > 添加设备，点 `MuseGadget-XXXXXX` 并确认；Wi-Fi 步骤填任意 SSID / 密码即可（电脑本身有网）。
 4. 看到 `pairing saved for gadget-xxxxxx` 即配对成功。
 
-国内网络直连 Muse 被重置时，先设好代理或自备中转再配对（控制中心「设置 › 编辑代理和中转」、数字菜单 15，或 `--proxy`），见[网络：代理与自备中转](#网络代理与自备中转)。顺序是先配对再启动，没配对直接启动会提示 `not paired`。
+国内网络直连 Muse 被重置时，先设好代理或自备中转再配对（控制中心「设置 › 编辑代理和中转」、数字菜单 14（Windows 和 Linux 相同），或 `--proxy`），见[网络：代理与自备中转](#网络代理与自备中转)。顺序是先配对再启动，没配对直接启动会提示 `not paired`。
 
 配对后日常运行不再需要蓝牙，可以恢复原驱动：控制中心「设置 › 恢复 Windows 蓝牙驱动」一键恢复；或在设备管理器卸载蓝牙设备、勾选删除驱动、重启。
 
@@ -97,25 +97,31 @@ curl -fsSL https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/
 
 托盘图标左键打开窗口，右键查看状态、启停、退出。
 
-**数字菜单**：`Muse-Gadget.bat menu`，或 `Muse-Gadget.bat 编号` 直接执行一项：
+**数字菜单**：`Muse-Gadget.bat menu`，或 `Muse-Gadget.bat 编号` 直接执行一项。Windows 和 Linux 菜单编号相同（1–15 两边一样，16、17 只有 Windows）：
 
 | 编号 | 功能 |
 |---|---|
+| **账号** | |
 | 1 | 配对设备（只做一次，需先用 Zadig 换驱动） |
-| 2 / 3 | 在当前窗口启动 / 以管理员启动（可控制管理员窗口），Ctrl+C 停止 |
-| 4 / 5 | 安装开机自启：普通权限 / 管理员（推荐：一次 UAC 确认，之后能操作管理员窗口） |
-| 6 | 卸载开机自启 |
-| 7 | 守护进程开关（在跑就停，没跑就后台启动） |
-| 8 | 查看最近日志 |
-| 9 | 断开远程桌面但保持桌面活动（需要管理员） |
-| 10 | 打开自定义命令文件夹 |
-| 11 | 再配对一个 Muse 账号 |
-| 12 | 设定主账号 |
-| 13 | 改 Muse 里显示的设备名称（不改系统机器名） |
-| 14 | 给账号写备注 |
-| 15 | 网络：代理 / 中转域名 |
-| 16 | 导入配对：粘贴 `pairing.json` 内容和 SDK token（可一起粘贴）、读取剪贴板，或输入文件路径；守护进程在运行会自动重启，让账号上线 |
-| 17 | 导出配对：存到状态目录的 `export\账号名\`，拿到别的设备导入 |
+| 2 | 再配对一个 Muse 账号 |
+| 3 | 导入配对：粘贴 `pairing.json` 内容和 SDK token（可一起粘贴）、读取剪贴板，或输入文件路径；导入后可直接让账号上线 |
+| 4 | 导出配对：存到状态目录的 `export\账号名\`，拿到别的设备导入 |
+| 5 | 设定主账号 |
+| 6 | 给账号写备注 |
+| 7 | 改设备名称（Muse 里显示的名字，不改系统机器名） |
+| **运行** | |
+| 8 | 启动（当前窗口，Ctrl+C 停止） |
+| 9 | 守护进程开关（在跑就停，没跑就后台启动） |
+| 10 | 安装开机自启：选普通权限或管理员（默认管理员，推荐：一次 UAC 确认，之后能操作管理员窗口） |
+| 11 | 卸载开机自启 |
+| 12 | 查看最近日志 |
+| 13 | 对话（账号之间互发的消息） |
+| **设置** | |
+| 14 | 网络：代理 / 中转域名 |
+| 15 | 自定义命令文件夹 |
+| **Windows 专用** | |
+| 16 | 以管理员启动（可控制管理员窗口），Ctrl+C 停止 |
+| 17 | 断开远程桌面但保持桌面活动（需要管理员） |
 
 **命令行**：
 
@@ -125,7 +131,7 @@ python .\windaemon.py            # 可加 --proxy、--name 设备名、--primary
 
 看到 `registered with the Muse` 即设备上线。
 
-**设备名和型号**：在状态目录（Windows `%LOCALAPPDATA%\MuseGadgetWin`，Linux `/var/lib/muse-gadget`）放 `device.json`，如 `{"display_name": "书房电脑", "model_id": "my-pc", "model_name": "Study PC"}`，重启生效。`display_name` 最多 64 字（`--name` 优先，默认电脑名）；`model_id` 只能小写字母、数字和 `-`；`model_name` 只能英文字符。控制中心「账号管理」和 Windows 菜单 13 可以直接改，安卓在 App 里改。
+**设备名和型号**：在状态目录（Windows `%LOCALAPPDATA%\MuseGadgetWin`，Linux `/var/lib/muse-gadget`）放 `device.json`，如 `{"display_name": "书房电脑", "model_id": "my-pc", "model_name": "Study PC"}`，重启生效。`display_name` 最多 64 字（`--name` 优先，默认电脑名）；`model_id` 只能小写字母、数字和 `-`；`model_name` 只能英文字符。控制中心「账号管理」和菜单 7（Windows / Linux）可以直接改，安卓在 App 里改。
 
 ## Linux
 
@@ -135,20 +141,27 @@ python .\windaemon.py            # 可加 --proxy、--name 设备名、--primary
 - 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、支持 BLE 的蓝牙。读界面树需要 AT-SPI（可选）：`sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`。剪贴板要 xclip、xsel 或 wl-clipboard 之一。
 - 运行菜单：`bash muse-gadget.sh`（会自动用 sudo 以 root 运行；第一次运行会自动装依赖）。
 
+  编号和 Windows 菜单相同（`bash muse-gadget.sh 编号` 直接执行一项）：
+
   | 编号 | 功能 |
   |---|---|
+  | **账号** | |
   | 1 | 配对设备（临时借用系统蓝牙，配完自动还回去，不用 Zadig） |
-  | 2 | 前台启动（Ctrl+C 停止） |
-  | 3 / 4 | 安装 / 卸载开机自启（开机不用登录就运行） |
-  | 5 | 守护进程开关 |
-  | 6 | 查看最近日志 |
-  | 7 | 自定义命令文件夹 |
-  | 8 | 再配对一个 Muse 账号 |
-  | 9 | 设定主账号 |
-  | 10 | 给账号写备注 |
-  | 11 | 对话（账号之间互发的消息；也可 `python -m musegadget.chatview`） |
-  | 12 | 导入配对：别的电脑、安卓或 iPhone 导出的 `pairing.json` 和 `sdk_token`，可以输入文件路径，也可以直接粘贴内容 |
-  | 13 | 导出配对：存到状态目录的 `export/账号名/`，拿到别的设备导入 |
+  | 2 | 再配对一个 Muse 账号 |
+  | 3 | 导入配对：别的电脑、安卓或 iPhone 导出的 `pairing.json` 和 `sdk_token`，可以输入文件路径，也可以直接粘贴内容 |
+  | 4 | 导出配对：存到状态目录的 `export/账号名/`，拿到别的设备导入 |
+  | 5 | 设定主账号 |
+  | 6 | 给账号写备注 |
+  | 7 | 改设备名称（Muse 里显示的名字，写进状态目录的 `device.json`，不改系统主机名） |
+  | **运行** | |
+  | 8 | 启动（当前终端，Ctrl+C 停止） |
+  | 9 | 守护进程开关 |
+  | 10 / 11 | 安装 / 卸载开机自启（systemd 服务，开机不用登录就运行） |
+  | 12 | 查看最近日志 |
+  | 13 | 对话（账号之间互发的消息；也可 `python -m musegadget.chatview`） |
+  | **设置** | |
+  | 14 | 网络：代理 / 中转域名（写程序目录的 `proxy.txt` / `relay.txt`） |
+  | 15 | 自定义命令文件夹 |
 
 - 状态目录 `/var/lib/muse-gadget`（`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。代理写进程序目录的 `proxy.txt`，中转写 `relay.txt`。
 - 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（有多块蓝牙时 `--hci 1` 指定第二块），再 `sudo .venv/bin/python windaemon.py`。
@@ -184,7 +197,7 @@ iPhone 不用电脑也能被 Muse 控制：需要 iOS 17.4+、开发者模式、
 ## VPS / 没蓝牙的机器
 
 - 推荐把 USB 蓝牙适配器透传到 VPS（如云电脑软件的 USB 重定向），在 VPS 里用 Zadig 换 WinUSB 后按上面直接配对。
-- 或者在别的电脑 / 安卓上配对，导出 `pairing.json` 和 `sdk_token`，在 VPS 的控制中心「导入配对」或「粘贴导入」、Windows 菜单 16、Linux 菜单 12 粘贴导入（或 `python -m musegadget.transfer --account main import pairing.json sdk_token`）。
+- 或者在别的电脑 / 安卓上配对，导出 `pairing.json` 和 `sdk_token`，在 VPS 的控制中心「导入配对」或「粘贴导入」、菜单 3（Windows / Linux）粘贴导入（或 `python -m musegadget.transfer --account main import pairing.json sdk_token`）。
 - **蓝牙中继（高级，一般不用）**：实在无法透传 USB 时，本地电脑运行 `python .\hcibridge.py --listen 0.0.0.0:19355 --token <口令>`，VPS 上运行 `python .\winpair.py --bridge <本地电脑IP>:19355 --bridge-token <口令>`，配对完成后关掉中继。中继端口不要暴露在公网（优先用 Tailscale/WireGuard 或 SSH 隧道），口令用长随机串。
 
 ---
@@ -363,7 +376,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 ## 自定义命令
 
-不改代码也能给 Muse 加命令。Windows 菜单 10 / Linux 菜单 7 打开自定义命令文件夹（Windows 默认 `%LOCALAPPDATA%\MuseGadgetWin\commands`；`MUSEGADGET_COMMANDS_DIR` 可改），每个命令一个 JSON 文件，文件名就是命令名，比如 `backup.photos.json`：
+不改代码也能给 Muse 加命令。菜单 15（Windows / Linux）打开自定义命令文件夹（Windows 默认 `%LOCALAPPDATA%\MuseGadgetWin\commands`；`MUSEGADGET_COMMANDS_DIR` 可改），每个命令一个 JSON 文件，文件名就是命令名，比如 `backup.photos.json`：
 
 ```json
 {
@@ -405,11 +418,11 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 几个 Muse 账号可以同时控制同一台设备。
 
-- **添加账号**：先正常配对主账号（`main`），再用控制中心「账号管理 › 添加账号」、Windows 菜单 11、Linux 菜单 8，或 `python .\winpair.py --random-addr --account work`（名字只能用字母、数字、`-`、`_`），用那个账号的手机和 SDK token 配对。安卓 / iPhone 在 App 里先填账号名再配对或导入。所有账号同时在线。
+- **添加账号**：先正常配对主账号（`main`），再用控制中心「账号管理 › 添加账号」、菜单 2（Windows / Linux），或 `python .\winpair.py --random-addr --account work`（名字只能用字母、数字、`-`、`_`），用那个账号的手机和 SDK token 配对。安卓 / iPhone 在 App 里先填账号名再配对或导入。所有账号同时在线。
 - **控制权**：同一时间只有一个账号能动鼠标键盘；用过的账号保持控制 60 秒，期间别的账号会被告知谁在控制、还要等几秒。截图、读界面、执行命令不受限。
-- **主账号**随时能直接拿到控制权：控制中心「设置主账号」、Windows 菜单 12、Linux 菜单 9，或启动时加 `--primary 名字`。只能在这台设备上设置。
-- **名字和备注**：账号显示为它在 Muse 里的名字；可以给每个账号写最多 32 字的备注（如「书房那台」）：控制中心「账号备注」、Windows 菜单 14、Linux 菜单 10、安卓 / iPhone 账号卡片，或 `python -m musegadget.transfer --account main note --text 书房那台`。
-- **导入 / 导出 / 删除**：`pairing.json` 和 `sdk_token` 在电脑、安卓、iPhone 之间通用，换设备不用重新配对：控制中心「导入配对」「粘贴导入」「导出配对」、Windows 菜单 16 / 17、Linux 菜单 12 / 13（菜单都可直接粘贴），或 `python -m musegadget.transfer --account 名字 <子命令>`：`import pairing.json sdk_token`（`--force` 覆盖）、`export --kind pairing|token --out 目录`、`forget`（删配对，留令牌）、`delete`（删账号）。同一份配对不能两台设备同时在线。删除账号后记得在 Muse App 里移除设备。
+- **主账号**随时能直接拿到控制权：控制中心「设置主账号」、菜单 5（Windows / Linux），或启动时加 `--primary 名字`。只能在这台设备上设置。
+- **名字和备注**：账号显示为它在 Muse 里的名字；可以给每个账号写最多 32 字的备注（如「书房那台」）：控制中心「账号备注」、菜单 6（Windows / Linux）、安卓 / iPhone 账号卡片，或 `python -m musegadget.transfer --account main note --text 书房那台`。
+- **导入 / 导出 / 删除**：`pairing.json` 和 `sdk_token` 在电脑、安卓、iPhone 之间通用，换设备不用重新配对：控制中心「导入配对」「粘贴导入」「导出配对」、菜单 3 / 4（Windows / Linux，都可直接粘贴），或 `python -m musegadget.transfer --account 名字 <子命令>`：`import pairing.json sdk_token`（`--force` 覆盖）、`export --kind pairing|token --out 目录`、`forget`（删配对，留令牌）、`delete`（删账号）。同一份配对不能两台设备同时在线。删除账号后记得在 Muse App 里移除设备。
 
 平台：Windows、Linux、安卓、iPhone ✓（iPhone 删掉 App 重装后账号自动恢复）。
 
@@ -417,17 +430,17 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 - `message.send {to_account, text, chat?}` 给本机另一个账号的 Muse 发一条聊天消息（`to_account` 填账号 ID 或显示名），同一对账号之间至少隔 5 秒、每小时最多 60 条；对方要在线。
 - `message.inbox`：每个账号设置自己默认收消息的会话。`message.inbox chat=<会话 id>` 设置，`clear=true` 恢复为主会话，不带参数列出所有账号的设置。
-- **对话页**：Windows 控制中心「对话」、安卓 App「对话」、iPhone App「对话」标签、Linux 菜单 11：像群聊一样查看账号之间的消息，可按账号筛选、可清空，保留最近 200 条。
+- **对话页**：Windows 控制中心「对话」、安卓 App「对话」、iPhone App「对话」标签、菜单 13（Windows / Linux）：像群聊一样查看账号之间的消息，可按账号筛选、可清空，保留最近 200 条。
 
 平台：Windows、Linux、安卓、iPhone ✓；iPhone 的触发器没有 `notify_account`。
 
 ## 网络：代理与自备中转
 
-**代理**：直连 Muse 受限时，把代理地址写进程序目录的 `proxy.txt`（控制中心「编辑代理和中转」、Windows 菜单 15），或加 `--proxy http://PROXY_HOST:PORT`。支持 HTTP 和 SOCKS5（`socks5://用户名:密码@地址:端口`，密码里的特殊字符用 % 编码，比如 @ 写成 %40）。可以写多行组成代理池，`direct` 表示直连，程序会自动选最快、能用的那个。代理只用于连接 Muse 和更新，不影响 `system.run` 启动的程序。安卓在账号卡片里填代理，没填时用系统代理。
+**代理**：直连 Muse 受限时，把代理地址写进程序目录的 `proxy.txt`（控制中心「编辑代理和中转」、菜单 14），或加 `--proxy http://PROXY_HOST:PORT`。支持 HTTP 和 SOCKS5（`socks5://用户名:密码@地址:端口`，密码里的特殊字符用 % 编码，比如 @ 写成 %40）。可以写多行组成代理池，`direct` 表示直连，程序会自动选最快、能用的那个。代理只用于连接 Muse 和更新，不影响 `system.run` 启动的程序。安卓在账号卡片里填代理，没填时用系统代理。
 
 **自备中转域名（可选）**：国内网络直连官方服务器会被重置时，可以填一个**你自己部署**的中转域名。默认为空，即直连官方。现成的 Cloudflare Worker 代码和部署步骤见 [`relay-worker/`](relay-worker/README.md)（控制中心和安卓 App 里也有部署说明，可直接复制代码）。
 
-- 在哪填：电脑写进程序目录的 `relay.txt`（第一行一个域名），或环境变量 `MUSEGADGET_RELAY`；控制中心「设置 › 编辑代理和中转」；Windows 菜单 15；安卓「中转域名（可选，自备）」；iPhone「Muse › 中转」。更新时会保留。
+- 在哪填：电脑写进程序目录的 `relay.txt`（第一行一个域名），或环境变量 `MUSEGADGET_RELAY`；控制中心「设置 › 编辑代理和中转」；菜单 14（Windows / Linux）；安卓「中转域名（可选，自备）」；iPhone「Muse › 中转」。更新时会保留。
 - 写法：只写域名（可带 `:端口`，默认 443），不要 `https://` 和路径。
 - 配对不受影响，照常进行。设了代理时会经代理连中转。
 - 注意：中转能看到设备的 API 令牌，所以必须是你自己部署的，不要用别人的。
@@ -441,11 +454,11 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - 设备令牌续期过程中断网或程序被关掉，也不会丢失配对。
 - 崩溃报告：程序异常退出时，下次连上会向 Muse 发送一份不含隐私的错误报告；`MUSEGADGET_ERROR_REPORT=0` 关闭。
 - 报告此设备：安卓「健康自检 › 报告此设备」，电脑上 `python windaemon.py --report`。生成的报告不含令牌、设备 ID、IP、账号、主机名，先给你看全文，再打开 GitHub [设备报告](https://github.com/caichengle666/muse-gadget-hub/issues/new?template=device_report.yml)。
-- 日志：电脑在状态目录的 `windaemon.log`（控制中心「设置 › 日志与文件」、Windows 菜单 8、Linux 菜单 6），配对日志 `winpair.log`；安卓「健康自检 › 导出日志」；iPhone「工具 › 运行记录」。
+- 日志：电脑在状态目录的 `windaemon.log`（控制中心「设置 › 日志与文件」、菜单 12），配对日志 `winpair.log`；安卓「健康自检 › 导出日志」；iPhone「工具 › 运行记录」。
 
 ## 后台保活与远程桌面
 
-- **Windows**：运行期间显示器保持常亮。屏幕须解锁；要操作管理员窗口需以管理员运行（菜单 3 / 5）。用远程桌面连的电脑，关掉远程窗口后桌面会停：要断开又让 Muse 继续用，选菜单 9 或控制中心「切换本机控制台」（需要管理员）。
+- **Windows**：运行期间显示器保持常亮。屏幕须解锁；要操作管理员窗口需以管理员运行（菜单 16，或菜单 10 选管理员自启）。用远程桌面连的电脑，关掉远程窗口后桌面会停：要断开又让 Muse 继续用，选菜单 17 或控制中心「切换本机控制台」（需要管理员）。
 - **Linux**：开机自启后不用登录就运行；屏幕控制需要有活动的 X11 桌面。
 - **安卓**：电池设为不受限制，部分国产系统还要允许自启动和后台运行；回到 App 时服务停了会自动恢复。
 - **iPhone**：上线时用粗略定位保持后台运行（不用 GPS，不存不传），下线就停；定位权限要选「始终允许」，锁屏才不会掉线。不占用声音和麦克风，通话不受影响。上划关掉 App 或重启手机后要重新打开一次 App。
@@ -460,8 +473,8 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - 找不到适配器：确认已用 Zadig 换成 WinUSB 并重启；还不行用 `--vid/--pid` 指定适配器。
 - 配对成功但 App 报网络错误：启动守护进程后设备会变成在线，之前的红色提示可以忽略。
 - 一直「正在连接」：运行 `device.diagnose` 或查看日志；国内网络被重置就设代理或自备中转。
-- 截图黑屏或输入无效（Windows）：检查屏幕是否锁定、远程桌面是否已断开（用菜单 9 切换本机控制台）。
-- 操作不了管理员窗口：用管理员启动（菜单 3）或装管理员自启（菜单 5）。
+- 截图黑屏或输入无效（Windows）：检查屏幕是否锁定、远程桌面是否已断开（用菜单 17 切换本机控制台）。
+- 操作不了管理员窗口：用管理员启动（菜单 16）或装管理员自启（菜单 10 选管理员）。
 - Linux `ui.tree` 读不到窗口：安装 AT-SPI，浏览器 / Electron 带 `--force-renderer-accessibility` 启动。
 - 安卓：无障碍显示「已启用但未连接」时，到系统设置里关掉再打开；启动被系统拦截时检查电池和厂商后台设置；32 位设备装 armv7 包。
 - Linux + iPhone 配对问题：见上面[Linux + iPhone 配对排查](#linux--iphone-配对排查)。iPhone App 的问题见 [ios/README.md](ios/README.md)。
@@ -484,8 +497,8 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 
 **Setup.** Python 3.10+, a Bluetooth adapter (verified: Intel 8087:0032, CSR8510 0a12:0001, TP-Link UB500, Realtek RTL8761B, Broadcom 05ac:828d; others usually auto-detected, or `--vid/--pid`), Muse app › Settings › Devices › Developer mode › Allow community devices, and an SDK token (48 chars, `mgst_`) from the same page or https://gadgets.muse.ai.
 
-- Windows: unzip `muse-gadget-windows.zip`, switch the adapter to WinUSB with Zadig and reboot, then double-click `Muse-Gadget.bat` (control center) and pair, or `Muse-Gadget.bat menu` item 1, or `python .\winpair.py --random-addr`. Tap `MuseGadget-XXXXXX` in the Muse app and confirm. Run from the control center, menu items 2–7 (autostart: 5), or `python .\windaemon.py`.
-- Linux: `muse-gadget-linux.zip`, `bash muse-gadget.sh` (1 pair, 2 run, 3 autostart, 8 another account, 11 chats). Optional AT-SPI for `ui.*`. X11 only for screen control.
+- Windows: unzip `muse-gadget-windows.zip`, switch the adapter to WinUSB with Zadig and reboot, then double-click `Muse-Gadget.bat` (control center) and pair, or `Muse-Gadget.bat menu` item 1, or `python .\winpair.py --random-addr`. Tap `MuseGadget-XXXXXX` in the Muse app and confirm. Run from the control center, menu items 8–11 (8 start, 9 background on/off, 10 autostart, 11 remove autostart; 16 start as admin), or `python .\windaemon.py`. The Windows and Linux number menus share the same numbering (1–15; 16–17 Windows only).
+- Linux: `muse-gadget-linux.zip`, `bash muse-gadget.sh` (same numbers as Windows: 1 pair, 2 another account, 3/4 import/export, 7 device name, 8 run, 9 background on/off, 10 autostart, 13 chats, 14 proxy/relay). Optional AT-SPI for `ui.*`. X11 only for screen control.
 - Android: install `muse-gadget-android.apk` (32-bit: `-armv7.apk`), enable the accessibility service, save the token, pair or import `pairing.json` + `sdk_token`, tap Start.
 - iPhone: see [ios/README.md](ios/README.md).
 - VPS without Bluetooth: USB passthrough, or import a pairing exported elsewhere.

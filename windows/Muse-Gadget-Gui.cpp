@@ -2172,7 +2172,7 @@ std::wstring ScriptCommand(const std::wstring& item, bool keepOpen) {
     if (!item.empty()) cmd += L" " + QuoteArg(item);
     return cmd;
 }
-// items: Muse-Gadget.ps1 arguments run one after another. console: show a console window.
+// items: Muse-Gadget.ps1 arguments (named actions, not menu numbers) run one after another. console: show a console window.
 bool RunScript(Action action, const std::vector<std::wstring>& items, bool console, bool keepOpen = false) {
     if (!Exists(g_psScript)) { SetNotice(L"找不到 Muse-Gadget.ps1，请确认它和本程序在同一目录。", NOTICE_ERROR); return false; }
     auto* job = new JobStart{action, {}, static_cast<DWORD>(console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW), !console};
@@ -3970,16 +3970,16 @@ void Dispatch(Action action) {
         case ACT_EXPORT_PAIRING: ExportPairing(); break;
         case ACT_DELETE_ACCOUNT: DeleteAccount(); break;
         case ACT_ACCOUNT_NOTE: EditAccountNote(); break;
-        case ACT_AUTOSTART: if (RunScript(action, {L"4"}, false)) AddPending(action, true); LayoutContent(); break;
-        case ACT_AUTOSTART_ADMIN: if (RunScript(action, {L"5"}, false)) AddPending(action, true); LayoutContent(); break;
+        case ACT_AUTOSTART: if (RunScript(action, {L"autostart"}, false)) AddPending(action, true); LayoutContent(); break;
+        case ACT_AUTOSTART_ADMIN: if (RunScript(action, {L"autostart-admin"}, false)) AddPending(action, true); LayoutContent(); break;
         case ACT_REMOVE_AUTOSTART:
             if (MessageBoxW(g_hwnd, L"卸载后，登录 Windows 时不再自动启动守护进程。\n\n确定卸载吗？", L"确认卸载登录自启", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES)
-                if (RunScript(action, {L"6"}, false)) { AddPending(action, false); LayoutContent(); }
+                if (RunScript(action, {L"autostart-remove"}, false)) { AddPending(action, false); LayoutContent(); }
             break;
         case ACT_START_FOREGROUND:
         case ACT_START_ADMIN:
             if (g_state.running) { SetNotice(L"守护进程已在运行。前台启动前请先停止它，避免两个实例争用同一身份。", NOTICE_WARNING); break; }
-            RunScript(action, {action == ACT_START_ADMIN ? L"3" : L"2"}, true, true);
+            RunScript(action, {action == ACT_START_ADMIN ? L"start-admin" : L"start"}, true, true);
             break;
         case ACT_LOGS: OpenTextFile(g_logFile, L"尚无守护进程日志。启动守护进程后，运行日志会追加到此文件。\r\n", L"运行日志"); break;
         case ACT_ACTION_LOG: OpenTextFile(g_actionLogFile, L"尚无操作记录。控制中心在后台执行的操作会记录到此文件。\r\n", L"操作日志"); break;

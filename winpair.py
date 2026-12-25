@@ -414,13 +414,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nPAIRED. node_id={ident.setup_node_id}")
             print(f"State saved in {state} (identity.json, pairing.json).")
             if os.name == "nt":
-                print("Next: Muse-Gadget.bat item 5 or 2 (or python windaemon.py"
+                print("Next: Muse-Gadget.bat 10 (autostart) or 8 (or python windaemon.py"
                       + (f" --state-dir \"{state}\"" if args.state_dir else "")
                       + ") to go online. Bluetooth is not needed any more: to get "
                       "Windows Bluetooth back, uninstall the adapter in Device "
                       "Manager with 'delete the driver' ticked, then reboot.")
             else:
-                print("Next: ./muse-gadget.sh, item 3 (autostart) or 2, to go online. "
+                print("Next: ./muse-gadget.sh, item 10 (autostart) or 8, to go online. "
                       "Bluetooth is back with BlueZ and not needed any more.")
             return 0
         print("\nSetup window closed without pairing. Check winpair.log; "

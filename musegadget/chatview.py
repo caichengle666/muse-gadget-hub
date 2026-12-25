@@ -1,4 +1,4 @@
-"""对话 in a terminal (the Linux menu): the AI 对话 log as a group chat.
+"""对话 in a terminal (menu item 13 on Linux and Windows): the AI 对话 log as a group chat.
 
 Same look as the Android and Windows 对话 pages, in text: a conversation list
 (全部 + one row per account pair, newest first, unread counts), then a thread
@@ -35,8 +35,30 @@ def color_of(account: str) -> int:
     return COLORS[(h & 0x7FFFFFFF) % len(COLORS)]
 
 
+_VT: list = []
+
+
+def _windows_vt() -> bool:
+    """Windows console: turn on ANSI colour handling once; False (plain text) if it will not."""
+    if not _VT:
+        ok = False
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            handle = kernel.GetStdHandle(-11)                   # STD_OUTPUT_HANDLE
+            mode = ctypes.c_uint32()
+            if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                ok = bool(mode.value & 0x0004) or bool(kernel.SetConsoleMode(handle, mode.value | 0x0004))
+        except Exception:
+            ok = False
+        _VT.append(ok)
+    return _VT[0]
+
+
 def _tty() -> bool:
-    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") is not None:
+        return False
+    return _windows_vt() if os.name == "nt" else True
 
 
 def paint(text: str, rgb: int, bold: bool = False, bg: bool = False) -> str:

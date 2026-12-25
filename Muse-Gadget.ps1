@@ -1,6 +1,6 @@
 ﻿<#
   Muse Gadget Windows：托盘状态、配对、启动、开机自启、日志、保持远程桌面活动。
-  Muse-Gadget.bat 默认开托盘，传 menu 打开数字菜单；Muse-Gadget.ps1 <1-17> 直达某项。
+  Muse-Gadget.bat 默认开控制中心，传 menu 打开数字菜单；Muse-Gadget.bat <1-17> 直达某项（编号和 Linux 菜单一致）。
   本文件须为 UTF-8 带 BOM（Windows PowerShell 5.1 才能正确读中文）。
 #>
 param([string]$Item = "")
@@ -620,7 +620,7 @@ function Stop-Daemon {
     else { Write-Host "守护进程已停止。" -ForegroundColor Green }
 }
 
-# Menu 7 keeps its legacy toggle behavior, while the GUI calls explicit start/stop actions.
+# Menu 9 is a toggle, while the GUI calls explicit start/stop actions.
 function Switch-Daemon {
     if (Test-Running) { Stop-Daemon } else { Start-Daemon }
 }
@@ -696,7 +696,7 @@ function Set-DeviceNames {
     }
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
     [IO.File]::WriteAllText($file, ($now | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
-    $hint = if (Test-Running) { "选 7 停止再选 7 开启后生效。" } else { "下次启动生效。" }
+    $hint = if (Test-Running) { "选 9 停止再选 9 开启后生效。" } else { "下次启动生效。" }
     Write-Host "已保存。$hint" -ForegroundColor Green
 }
 
@@ -739,7 +739,7 @@ function Set-NetworkRoute {
             Write-Host "已保存代理。" -ForegroundColor Green
         }
     } else { Write-Host "已取消。"; return }
-    $hint = if (Test-Running) { "选 7 停止再选 7 开启后生效。" } else { "下次启动生效；配对（选 1 或 11）也会用它。" }
+    $hint = if (Test-Running) { "选 9 停止再选 9 开启后生效。" } else { "下次启动生效；配对（选 1 或 2）也会用它。" }
     Write-Host $hint
 }
 
@@ -879,8 +879,8 @@ function Import-Pairing {
     if ($pairingDone) { Write-Host "已导入到账号 $account。" -ForegroundColor Green }
     else { Write-Host "已保存账号 $account 的 SDK token。" -ForegroundColor Green }
     $dir = if ($account -eq "main") { $StateDir } else { Join-Path (Join-Path $StateDir "accounts") $account }
-    if (-not (Test-Path (Join-Path $dir "sdk_token"))) { Write-Host "还缺 SDK token：再选一次 16，把 token 也粘进来。" }
-    if (-not (Test-Path (Join-Path $dir "pairing.json"))) { Write-Host "还缺 pairing.json：再选一次 16 把它粘进来，或重新配对，才能上线。"; return }
+    if (-not (Test-Path (Join-Path $dir "sdk_token"))) { Write-Host "还缺 SDK token：再选一次 3，把 token 也粘进来。" }
+    if (-not (Test-Path (Join-Path $dir "pairing.json"))) { Write-Host "还缺 pairing.json：再选一次 3 把它粘进来，或重新配对，才能上线。"; return }
     Write-Host "导入后请在原来的设备上停用这个账号（同一份配对只能一台设备在线）。"
     if (Test-Running) {
         Write-Host "正在重启守护进程，让账号上线..."
@@ -888,7 +888,7 @@ function Import-Pairing {
     } elseif ((Read-Host "现在在后台启动守护进程，让账号上线吗？[Y/n]").Trim() -notmatch '^[Nn]') {
         Start-Daemon
     } else {
-        Write-Host "之后选 7 后台启动，或选 5 安装开机自启。"
+        Write-Host "之后选 9 后台启动，或选 10 安装开机自启。"
     }
 }
 
@@ -925,61 +925,30 @@ function Invoke-Item([string]$Number) {
             Write-Host ""
             Write-Host "手机 Muse App - 添加设备 - 点 MuseGadget-XXXXXX。"
             Write-Host "要求确认时在这个窗口按回车；Wi-Fi 步骤随便填（电脑本身有网）。"
-            Write-Host "首次运行会隐藏输入 SDK token。国内直连不通时，先选 15 填中转域名（或代理），再来配对。"
+            Write-Host "首次运行会隐藏输入 SDK token。国内直连不通时，先选 14 填中转域名（或代理），再来配对。"
             Write-Host ""
             python winpair.py --random-addr
             if ($LASTEXITCODE -eq 0) {
-                Write-Host "`n配对成功。接下来选 5 安装开机自启，或选 2 先手动启动。" -ForegroundColor Green
+                Write-Host "`n配对成功。接下来选 10 安装开机自启，或选 8 先手动启动。" -ForegroundColor Green
             } else {
                 Write-Host "`n配对失败，把上面的输出或 winpair.log 发给我。" -ForegroundColor Red
             }
         }
-        { $_ -in "2", "3" } {
-            if ($Number -eq "3" -and -not (Request-Admin "3")) { exit }
-            if (Test-Running) { Write-Host "守护进程已经在运行；为避免冲突，不会再启动一个实例。" -ForegroundColor Yellow; return }
-            if (-not (Install-Deps)) { return }
-            Write-Host "启动中，看到 registered with the Muse 即在线。Ctrl+C 停止。"
-            python windaemon.py --no-token-prompt
-        }
-        "4" { Invoke-Autostart }
-        "5" { if (Request-Admin "5" -Hidden) { Invoke-Autostart -Admin } else { exit } }
-        "6" { & (Join-Path $Here "uninstall-autostart.ps1") }
-        "7" { Switch-Daemon }
-        "daemon-start" { Start-Daemon }
-        "daemon-stop" { Stop-Daemon }
-        "daemon-restart" { Restart-Daemon }
-        "rdp-confirmed" {
-            if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console -Confirmed; return }
-            if (Request-Admin "rdp-confirmed" -Hidden) { Connect-Console -Confirmed } else { exit }
-        }
-        "8" {
-            if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 -Encoding UTF8 }
-            else { Write-Host "还没有日志（守护进程运行后才有）：$LogFile" }
-        }
-        "9" {
-            if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console; return }
-            if (Request-Admin "9") { Connect-Console } else { exit }
-        }
-        "10" {
-            New-Item -ItemType Directory -Force -Path $CommandsDir | Out-Null
-            Write-Host "自定义命令文件夹：$CommandsDir"
-            Write-Host "每个命令放一个 JSON 文件，文件名就是命令名（如 backup.photos.json），格式见 README。"
-            Write-Host "改完要重启守护进程（选 7 停止再选 7 开启，或重启电脑）才会生效；写错的文件会被跳过，原因记在日志里。"
-            Start-Process explorer.exe $CommandsDir
-        }
-        "11" {
+        "2" {
             if (-not (Install-Deps)) { return }
             $name = (Read-Host "给这个账号起个名字（字母、数字、- 或 _，如 work）").Trim()
             if ($name -notmatch '^[A-Za-z0-9_-]{1,32}$' -or $name -eq "main") { Write-Host "名字不合规。"; return }
             Write-Host "用另一个账号的手机 Muse App 添加设备，SDK token 填那个账号的。"
             python winpair.py --random-addr --account $name
             if ($LASTEXITCODE -eq 0) {
-                Write-Host "`n配对成功。重启守护进程（选 7 停止再选 7 开启，或重启电脑）后所有账号一起在线。" -ForegroundColor Green
+                Write-Host "`n配对成功。重启守护进程（选 9 停止再选 9 开启，或重启电脑）后所有账号一起在线。" -ForegroundColor Green
             } else {
                 Write-Host "`n配对失败，把上面的输出发给我。" -ForegroundColor Red
             }
         }
-        "12" {
+        "3" { Import-Pairing }
+        "4" { Export-Pairing }
+        "5" {
             $views = @(Get-AccountView)
             $names = @($views | ForEach-Object { $_.name })
             if ($names.Count -lt 2) { Write-Host "只有一个账号，不用设主账号。"; return }
@@ -997,8 +966,7 @@ function Invoke-Item([string]$Number) {
             Set-Content -LiteralPath $file -Value $names[$n - 1] -Encoding UTF8
             Write-Host "主账号改成 $(Format-Account $views[$n - 1])，守护进程在运行的话几秒内生效，不用重启。" -ForegroundColor Green
         }
-        "13" { Set-DeviceNames }
-        "14" {
+        "6" {
             $views = @(Get-AccountView)
             if ($views.Count -eq 0) { Write-Host "还没有配对的账号。"; return }
             $pick = 0
@@ -1019,9 +987,55 @@ function Invoke-Item([string]$Number) {
             if ($LASTEXITCODE -eq 0) { Write-Host "已保存，守护进程在运行的话几秒内显示。" -ForegroundColor Green }
             else { Write-Host "没保存：$result" -ForegroundColor Red }
         }
-        "15" { Set-NetworkRoute }
-        "16" { Import-Pairing }
-        "17" { Export-Pairing }
+        "7" { Set-DeviceNames }
+        { $_ -in "8", "16", "start", "start-admin" } {
+            if (($Number -in @("16", "start-admin")) -and -not (Request-Admin $Number)) { exit }
+            if (Test-Running) { Write-Host "守护进程已经在运行；为避免冲突，不会再启动一个实例。" -ForegroundColor Yellow; return }
+            if (-not (Install-Deps)) { return }
+            Write-Host "启动中，看到 registered with the Muse 即在线。Ctrl+C 停止。"
+            python windaemon.py --no-token-prompt
+        }
+        "9" { Switch-Daemon }
+        "10" {
+            Write-Host "  1  普通权限"
+            Write-Host "  2  管理员（推荐，能操作管理员窗口）"
+            $how = (Read-Host "选哪种？直接回车 = 管理员").Trim()
+            if ($how -eq "1") { Invoke-Autostart }
+            elseif ($how -and $how -ne "2") { Write-Host "已取消。" }
+            elseif (Request-Admin "autostart-admin" -Hidden) { Invoke-Autostart -Admin }
+            else { Write-Host "已在管理员权限下安装开机自启，几秒后生效（第一行状态会变成已安装）。" -ForegroundColor Green }
+        }
+        "11" { & (Join-Path $Here "uninstall-autostart.ps1") }
+        "12" {
+            if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 -Encoding UTF8 }
+            else { Write-Host "还没有日志（守护进程运行后才有）：$LogFile" }
+        }
+        "13" {
+            if (-not (Install-Deps)) { return }
+            python -m musegadget.chatview
+        }
+        "14" { Set-NetworkRoute }
+        "15" {
+            New-Item -ItemType Directory -Force -Path $CommandsDir | Out-Null
+            Write-Host "自定义命令文件夹：$CommandsDir"
+            Write-Host "每个命令放一个 JSON 文件，文件名就是命令名（如 backup.photos.json），格式见 README。"
+            Write-Host "改完要重启守护进程（选 9 停止再选 9 开启，或重启电脑）才会生效；写错的文件会被跳过，原因记在日志里。"
+            Start-Process explorer.exe $CommandsDir
+        }
+        "17" {
+            if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console; return }
+            if (Request-Admin "17") { Connect-Console } else { exit }
+        }
+        "autostart" { Invoke-Autostart }
+        "autostart-admin" { if (Request-Admin "autostart-admin" -Hidden) { Invoke-Autostart -Admin } else { exit } }
+        "autostart-remove" { & (Join-Path $Here "uninstall-autostart.ps1") }
+        "daemon-start" { Start-Daemon }
+        "daemon-stop" { Stop-Daemon }
+        "daemon-restart" { Restart-Daemon }
+        "rdp-confirmed" {
+            if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console -Confirmed; return }
+            if (Request-Admin "rdp-confirmed" -Hidden) { Connect-Console -Confirmed } else { exit }
+        }
         default { Write-Host "没有这个选项。" }
     }
 }
@@ -1030,8 +1044,8 @@ if ($Item -eq "tray") { Start-Tray; exit }
 if ($Item -eq "menu") { $Item = "" }
 
 if ($Item) {
-    $interactiveItems = @("1", "8", "9", "11", "12", "13", "14", "15", "16", "17")
-    $headlessItems = @("4", "5", "6", "7", "10", "daemon-start", "daemon-stop", "daemon-restart", "rdp-confirmed")
+    $interactiveItems = @("1", "2", "3", "4", "5", "6", "7", "10", "12", "13", "14", "17")
+    $headlessItems = @("9", "11", "15", "autostart", "autostart-admin", "autostart-remove", "daemon-start", "daemon-stop", "daemon-restart", "rdp-confirmed")
     $transcriptStarted = $false
     if ($Item -in $headlessItems) {
         New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
@@ -1054,23 +1068,27 @@ while ($true) {
     Write-Host "=========================================="
     Show-Status
     Write-Host ""
+    Write-Host "【账号】"
     Write-Host "  1  配对设备（只做一次，需先用 Zadig 换驱动）"
-    Write-Host "  2  启动（当前窗口，Ctrl+C 停止）"
-    Write-Host "  3  以管理员启动（可控制管理员窗口）"
-    Write-Host "  4  安装开机自启（普通权限）"
-    Write-Host "  5  安装开机自启（管理员，推荐）"
-    Write-Host "  6  卸载开机自启"
-    Write-Host ("  7  " + $(if (Test-Running) { "停止守护进程" } else { "后台启动守护进程" }) + "（开关）")
-    Write-Host "  8  查看最近日志"
-    Write-Host "  9  断开远程桌面但保持桌面活动（系统远程桌面用）"
-    Write-Host " 10  打开自定义命令文件夹"
-    Write-Host " 11  再配对一个 Muse 账号（多账号控制这台电脑）"
-    Write-Host " 12  设定主账号（多账号时，它随时能拿到控制权）"
-    Write-Host " 13  改 Muse 里显示的设备名称（不改系统机器名）"
-    Write-Host " 14  给账号写备注（显示在账号名字旁边）"
-    Write-Host " 15  网络：代理 / 中转域名（国内直连被重置时用）"
-    Write-Host " 16  导入配对（粘贴 pairing.json / SDK token，或给文件路径）"
-    Write-Host " 17  导出配对（拿到另一台电脑或手机上导入）"
+    Write-Host "  2  再配对一个 Muse 账号（多账号控制这台电脑）"
+    Write-Host "  3  导入配对（粘贴或文件）"
+    Write-Host "  4  导出配对（拿到另一台电脑或手机上导入）"
+    Write-Host "  5  设定主账号（多账号时，它随时能拿到控制权）"
+    Write-Host "  6  给账号写备注（显示在账号名字旁边）"
+    Write-Host "  7  改设备名称（Muse 里显示的名字，不改系统机器名）"
+    Write-Host "【运行】"
+    Write-Host "  8  启动（当前窗口，Ctrl+C 停止）"
+    Write-Host ("  9  " + $(if (Test-Running) { "停止守护进程" } else { "后台启动守护进程" }) + "（开关）")
+    Write-Host " 10  安装开机自启（可选普通 / 管理员，推荐管理员）"
+    Write-Host " 11  卸载开机自启"
+    Write-Host " 12  查看最近日志"
+    Write-Host " 13  对话（账号之间互发的消息）"
+    Write-Host "【设置】"
+    Write-Host " 14  网络：代理 / 中转域名（国内直连被重置时用）"
+    Write-Host " 15  自定义命令文件夹"
+    Write-Host "【Windows 专用】"
+    Write-Host " 16  以管理员启动（可控制管理员窗口）"
+    Write-Host " 17  断开远程桌面但保持桌面活动（系统远程桌面用）"
     Write-Host "  0  退出"
     Write-Host ""
     $pick = (Read-Host "请输入数字后回车").Trim()
