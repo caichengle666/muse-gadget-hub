@@ -28,8 +28,19 @@ def test_ps1_has_bom_for_windows_powershell():
 
 def test_bundled_powershell_scripts_ascii_or_bom():
     for path in ROOT.glob("*.ps1"):
+        if path.name == "install.ps1":
+            continue
         data = path.read_bytes()
         try:
             data.decode("ascii")
         except UnicodeDecodeError:
             assert data.startswith(b"\xef\xbb\xbf"), path.name
+
+
+def test_installer_is_utf8_without_bom():
+    # "irm .../install.ps1 | iex" runs the text itself: a BOM would become part of the
+    # first command. raw.githubusercontent.com serves it as UTF-8, so no BOM is needed.
+    data = (ROOT / "install.ps1").read_bytes()
+    assert not data.startswith(b"\xef\xbb\xbf")
+    data.decode("utf-8")
+    assert b"\r" not in (ROOT / "install.sh").read_bytes()

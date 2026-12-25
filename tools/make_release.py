@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # Never shipped: sources of other artifacts and repo tooling.
 EXCLUDE_DIRS = ("android/", "windows/", ".github/", "tools/")
-EXCLUDE_FILES = {".gitignore"}
+EXCLUDE_FILES = {".gitignore", "install.ps1", "install.sh"}   # one-line installers, fetched from main
 WINDOWS_ONLY = re.compile(r"(\.ps1|\.bat|\.exe)$", re.I)
 LINUX_ONLY = {"muse-gadget.sh"}
 REQUIRED = ("windaemon.py", "musegadget/__init__.py", "musegadget/update_helper.py", "requirements.txt")

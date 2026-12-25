@@ -33,6 +33,29 @@ Linux 没有 X11 桌面（服务器、Wayland）时只有 `system.run`、`file.*
 
 # 快速开始
 
+## 一键安装
+
+**Windows**（PowerShell 里运行，不需要管理员）：
+
+```powershell
+irm https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.ps1 | iex
+```
+
+**Linux**：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.sh | bash
+```
+
+- 会先问装在哪里，直接回车用默认目录：Windows `%LOCALAPPDATA%\Programs\MuseGadget`，Linux `/opt/muse-gadget`；也可以输入别的目录或别的盘（如 `D:\MuseGadget`）。
+- 自动下载最新版；已经装过就原地更新，配对、账号和自定义命令都保留。
+- 缺 Python 时会提示安装（Windows 可用 winget 一键装，Linux 的 apt 系统可直接装 `python3 python3-venv`）。
+- 装完 Windows 会在开始菜单（可选桌面）添加 Muse Gadget 并打开控制中心；Linux 直接打开菜单，以后输入 `muse-gadget` 再打开。
+- Linux 不想回答问题：`curl -fsSL …/install.sh | bash -s -- -y`，目录用 `--dir 目录` 指定。
+- 手机不走这个：安卓仍下载 APK 安装，以后在 App 里更新；iPhone 的 IPA 需要用自己的签名工具安装（见下面 iPhone 一节）。
+
+接下来按下面对应平台的步骤配对。
+
 ## 要求（电脑）
 
 - Windows 10/11 或 Linux，Python 3.10+（Windows 菜单找不到 Python 时会提示去 python.org 安装，安装时勾选 Add python.exe to PATH）。
@@ -45,7 +68,7 @@ Linux 没有 X11 桌面（服务器、Wayland）时只有 `system.run`、`file.*
 
 ## Windows：配对（只做一次）
 
-下载 Release 里的 `muse-gadget-windows.zip` 并解压。
+用上面的一键安装，或下载 Release 里的 `muse-gadget-windows.zip` 并解压。
 
 1. **换驱动**：用 Zadig（压缩包里自带 zadig.exe，也可从 https://zadig.akeo.ie/ 下载）：Options > List All Devices，选你的蓝牙适配器，目标驱动选 WinUSB，点 Replace Driver，然后重启电脑。换驱动期间蓝牙键盘、耳机会断开，配对完可以恢复。用控制中心配对时会自动检查并提示这一步：需要时帮你打开（或一键下载）Zadig，告诉你选哪个设备，换好后自动继续。
 2. **配对**，三选一：
@@ -106,7 +129,7 @@ python .\windaemon.py            # 可加 --proxy、--name 设备名、--primary
 
 和 Windows 是同一个程序，启动时自动判断系统。
 
-- 下载：Release 里的 `muse-gadget-linux.zip`，解压。
+- 下载：用上面的一键安装，或下载 Release 里的 `muse-gadget-linux.zip` 解压。
 - 要求：Python 3.10+、`python3-venv`（Ubuntu/Debian：`sudo apt install python3 python3-venv`）、支持 BLE 的蓝牙。读界面树需要 AT-SPI（可选）：`sudo apt install python3-pyatspi at-spi2-core gir1.2-atspi-2.0`。剪贴板要 xclip、xsel 或 wl-clipboard 之一。
 - 运行菜单：`bash muse-gadget.sh`（会自动用 sudo 以 root 运行；第一次运行会自动装依赖）。
 
@@ -452,6 +475,8 @@ Apache-2.0，见 LICENSE。第三方许可见 NOTICE / ios/NOTICE。
 # English summary
 
 muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or an iPhone (experimental, iOS 17.4+) into a Muse community gadget: pair once over Bluetooth, then Muse runs commands, reads and writes files, sees the screen, taps and types on it over the network, like the official Linux musegadget.
+
+**One-line install.** Windows (PowerShell, no admin): `irm https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.ps1 | iex`; Linux: `curl -fsSL https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.sh | bash`. It asks for the folder (Enter = `%LOCALAPPDATA%\Programs\MuseGadget` / `/opt/muse-gadget`, or type another path or drive), updates an existing install in place, then opens the control center / menu. Phones: Android APK as before; iPhone IPA with your own signing tool.
 
 **Setup.** Python 3.10+, a Bluetooth adapter (verified: Intel 8087:0032, CSR8510 0a12:0001, TP-Link UB500, Realtek RTL8761B, Broadcom 05ac:828d; others usually auto-detected, or `--vid/--pid`), Muse app › Settings › Devices › Developer mode › Allow community devices, and an SDK token (48 chars, `mgst_`) from the same page or https://gadgets.muse.ai.
 
