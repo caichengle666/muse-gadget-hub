@@ -250,7 +250,7 @@ final class Accounts: ObservableObject {
             return Commands.fail(why)
         }
         return await AccountContext.$current.withValue(account) {
-            await Commands.run(command, params, link: link)
+            await Commands.runBounded(command, params, link: link)
         }
     }
 

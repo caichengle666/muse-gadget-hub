@@ -2,6 +2,7 @@
 // Disk Image (no WebDriverAgent). Everything is looked up at run time, and
 // every call catches Objective-C exceptions so a failure is an error string.
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -27,6 +28,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// sent with no answer in time (it may have been typed: never send it again);
 /// anything else = not typed.
 + (nullable NSString *)typeText:(NSString *)text speed:(NSInteger)speed;
+/// The same, giving up waiting after `timeout` s ("unknown: ..."). Refused at
+/// once ("busy: ...") while an earlier event is still on its way.
++ (nullable NSString *)typeText:(NSString *)text speed:(NSInteger)speed timeout:(NSTimeInterval)timeout NS_SWIFT_NAME(typeText(_:speed:timeout:));
+/// A tap at `point` (screen points) through XCTest, works while this app is in
+/// the background. Needs automation started. nil = sent.
++ (nullable NSString *)tapAt:(CGPoint)point NS_SWIFT_NAME(tap(at:));
+/// An earlier event record is still being synthesized (it timed out and XCTest
+/// has not let go of its thread).
++ (BOOL)synthesizing;
 /// How deep the next tree reads go (0 = XCTest's default, unlimited). The phone
 /// stops there, so a shallow read is also a faster one.
 + (void)setSnapshotDepth:(int)depth;

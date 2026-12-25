@@ -33,10 +33,10 @@ English summary at the end.
 
 ## Muse 能做什么
 
-- 截图（`screen.capture`，`skip_same=true` 画面没变时不传图）、文字识别（`screen.ocr`）、以图找图（`screen.find_image`）。
+- 截图（`screen.capture`，默认画坐标网格，标签就是 `input.touch` 要的坐标，`grid=off` 关掉，`grid=lines` 换成 A1 格子，`grid_*` 调间距、颜色、大小，和电脑 / 安卓版一样；`skip_same=true` 画面没变时不传图）、文字识别（`screen.ocr`）、以图找图（`screen.find_image`）。
 - 读界面控件并操作：`ui.tree` / `ui.find` / `ui.act` / `ui.wait` / `ui.windows`，以及读写系统弹窗的 `ui.alert`。
 - 点按和手势（`input.touch`）：点按、双击、长按、滑动、拖动、双指缩放、多指手势，以及桌面多选（`drag_collect`）。
-- 打字和按键（`input.keyboard`）：英文 / 数字随时可用；中文和 emoji 需要开启「中文打字」。`input.xctest` 可查看 / 开启 / 关闭中文打字，`idle_close_s` 设闲置自动关闭。
+- 打字和按键（`input.keyboard`）：英文 / 数字随时可用；中文和 emoji 需要开启「中文打字」。打字最多等几十秒：手机没回应时直接报错（`typing_timeout` / `busy`），连接不断，也不会重复打字。`cps` 调打字速度（默认每秒 12 字，丢字时调低），`slow=false` 不单独慢打第一个字；输入框打字时失去焦点（键盘收起）会报 `field_dropped_focus`，英文会改点屏幕键盘（`soft_keys=false` 关闭，从不按发送 / 回车）。`input.xctest` 可查看 / 开启 / 关闭中文打字，`idle_close_s` 设闲置自动关闭。
 - 动作串和触发器：`input.sequence`、`trigger.start` / `trigger.stop` / `trigger.list`。
 - App：`app.list` / `app.start`（也能打开链接和设置页）/ `app.stop` / `app.install` / `app.uninstall`。
 - 模拟定位：`location.set` / `location.clear`。
@@ -55,9 +55,33 @@ English summary at the end.
 - **对话**：「对话」标签像群聊一样查看账号之间的消息，可按账号筛选、可清空。
 - 运行记录在「工具 › 运行记录」。
 
-## 中转
+## 中转和代理
 
 国内网络直连 Muse 不通时，在「Muse › 中转」填你自己部署的中转域名（只写域名，可带 `:端口`，留空直连官方）。部署方法见 [relay-worker](../relay-worker/README.md)。中转能看到 API 令牌，必须是你自己的。
+
+也可以在「Muse › 网络代理」填代理，写法和电脑版 `proxy.txt` 一样：`http://主机:端口`、`https://...`、`socks5://主机:端口`（都可带 `用户:密码@`），或 `direct`；可写几行，用第一个。代理只给 Muse 的连接（API 和 Noise）用，可以和中转一起用。保存后立即重连。`device.health` 的 `proxy` 显示当前代理（不显示密码）。
+
+## 拦截规则
+
+「设置 › 拦截规则」里可以禁止 Muse 碰某些 App、链接和命令，保存后立即生效，只能在手机上改：
+
+- **禁止的 App**：填 Bundle ID（可从已安装的 App 里选，结尾写 `*` 匹配一组）。Muse 不能打开、安装、卸载这些 App；它们在前台时，点按、打字、`ui.act` 都会被拒绝（Home、锁屏、音量键仍可用，可以先回桌面）。适合支付、银行这类 App。
+- **禁止的链接**：以这些开头的链接不让打开（如 `alipay:`、`https://pay.example.com`；只写协议名表示这个协议的所有链接）。
+- **禁止的命令**：列出的命令一律拒绝（如 `app.install`、`app.uninstall`、`location.set`，`*` 表示全部）。
+- 「读不到前台 App 时也拒绝」：打开后，认不出前台 App 时也不让点按和打字。
+
+被拦截时 Muse 收到 `reason=guard` 和原因。规则存成和电脑版一样的 `guard.json`，可以在页面底部直接粘贴或复制 JSON：
+
+```json
+{
+  "block_apps": ["com.example.bank", "com.example.pay.*"],
+  "block_urls": ["alipay:", "https://pay.example.com"],
+  "commands": ["app.uninstall"],
+  "strict": false
+}
+```
+
+电脑版的 `exec`、`timeout_ms` 会保留但不用：iPhone 不能运行检查程序，`commands` 里列出的命令直接拒绝。它防的是误操作，不防故意绕过。
 
 ## 已知限制
 
@@ -65,10 +89,11 @@ English summary at the end.
 - **系统密码要自己输**：锁屏密码、Apple ID 密码这类系统密码框，Muse 不代输。
 - **剪贴板 / 粘贴**：iOS 只让前台 App 用剪贴板。Muse Gadget 在后台时 `clipboard.*` 会直接报错说明原因；英文 / 数字改为逐键输入（如果当前是中文输入法，会变成拼音候选，先切到英文键盘），中文请开启「中文打字」。
 - **没有选中输入框时不打字**：会返回 `reason=no_focus`，先点一下输入框。打完字后屏幕键盘可能有十几秒不弹出，属正常现象。
+- **打字没回应时**：返回 `typing_timeout` 或 `busy`，文字可能已经部分打进去，请截图确认后再补；一直这样就 `input.xctest action=stop` 再 `start`，或把 App 划掉重开。
 - **自动化提示**：开启中文打字后屏幕会一直显示「自动化正在运行」（系统强制，截图里看不到）。下线时会自动关闭；再上线后第一次打中文会自动重新开启。
 - **后台保活**：只用粗略定位（不用 GPS，不存不传），上线或配对时开，下线就停；「设置 › 后台 › 离线也常驻」默认关。不占用声音和麦克风，通话不受影响。上划关掉 App 或重启手机后要重新打开一次 App。
 - **配对入口消失是正常的**：配对后，「开发者模式」里不再出现「与 Muse Gadget 配对」，手机的配对设备列表里也可能看不到 Muse Gadget，不影响使用。本机配对丢了，到「工具 › 配对 › 重新配对（本机）」重新配。
-- **没有** `system.run`、文件操作、`routine.*`、触发器通知、自定义命令和拦截规则；不支持代理（可用中转）。
+- **没有** `system.run`、文件操作、`routine.*`、触发器通知、自定义命令；拦截规则不能运行检查程序（见上）。
 - **更新**：重新用 Sideloadly 侧载新版 ipa。
 
 ## 许可
@@ -84,9 +109,10 @@ Turns the iPhone into a Muse gadget that controls itself, no computer needed.
 - **Needs:** iOS 17.4+, Developer Mode, Wi-Fi, a loopback VPN for 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32", Loon 3.5.3+ IP Rewrite), Sideloadly, and an SDK token or a `pairing.json` exported by the PC or Android hub.
 - **Install:** download `MuseGadget-unsigned.ipa` from an `ios-v*` pre-release and sign it with Sideloadly.
 - **Setup (home screen steps):** pair on device (Settings › Privacy & Security › Developer Mode › "Pair with Muse Gadget", use the code the app shows), connect developer services, mount the DDI, add an account (import `pairing.json`, or save the token and pair over Bluetooth as MG-ios from the Muse app on another phone), go online. Optional: turn on Chinese typing (iOS 18–26: Settings › Developer › Enable UI Automation first; hold both volume buttons to stop). Set location permission to "Always" so it stays online when locked.
-- **Muse can:** take screenshots, read text and find images, read and act on UI controls and system alerts, tap and gesture (incl. pinch, multi-finger, home-screen multi-select), type (Chinese with Chinese typing on), run action sequences and triggers, list / open / stop / install / uninstall apps and open links, simulate location, read device info and logs, use the clipboard while in front, and message between accounts.
+- **Muse can:** take screenshots (with the same coordinate grid as the PC and Android hubs, labels in touch coordinates; `grid=off` turns it off), read text and find images, read and act on UI controls and system alerts, tap and gesture (incl. pinch, multi-finger, home-screen multi-select), type (Chinese with Chinese typing on; typing never hangs: no answer within seconds returns `typing_timeout` / `busy` and nothing is typed twice; `cps`, `slow`, `soft_keys`), run action sequences and triggers, list / open / stop / install / uninstall apps and open links, simulate location, read device info and logs, use the clipboard while in front, and message between accounts.
 - **Several Muse accounts**, a primary account and a 60 s control lock, notes, import / export through the Files app (same files as the PC and Android hubs), and a chat view.
-- **Relay:** Muse › 中转 takes your own relay domain (see `relay-worker/`).
-- **Known limits:** unlock the phone first; you type system passwords yourself; the clipboard works only while the app is in front; no shell, file commands, routines, custom commands or proxy; reopen the app after a swipe-kill or reboot; update by sideloading the new ipa.
+- **Relay and proxy:** Muse › 中转 takes your own relay domain (see `relay-worker/`); Muse › 网络代理 takes a proxy written like the PC's `proxy.txt` (`http://`, `https://`, `socks5://`, optional `user:pass@`, or `direct`) for the Muse connection.
+- **Interception rules (Settings › 拦截规则):** blocked apps (never opened, installed, uninstalled, touched or typed into while in front), blocked link prefixes and blocked commands, stored as a desktop-style `guard.json` (no checking program on iPhone: listed commands are refused).
+- **Known limits:** unlock the phone first; you type system passwords yourself; the clipboard works only while the app is in front; no shell, file commands, routines or custom commands; reopen the app after a swipe-kill or reboot; update by sideloading the new ipa.
 
 Third-party notices: [NOTICE](NOTICE).

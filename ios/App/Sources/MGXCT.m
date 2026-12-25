@@ -650,9 +650,15 @@ static void redirectShared(Class c) {
         // Only this call: XCTest's other set-up calls end automation mode again.
         SEL enable = NSSelectorFromString(@"enableAutomationModeWithError:");
         if (![session respondsToSelector:enable]) return @"automation mode: this iOS has no enableAutomationModeWithError:";
-        NSError *err = nil;
-        BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
-        if (!ok) return [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
+        // enableAutomationModeWithError: blocks until iOS answers, which can be
+        // never (a passcode prompt nobody sees): wait on a thread of its own.
+        NSString *r = onOwnThread(MAX(5.0, MIN(timeout, 45.0)), @"MGXCT.automation", ^NSString *{
+            NSError *err = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
+            if (!ok) return [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
+            return nil;
+        });
+        if (r) return r;
         [self noEventConfirmationDelay];
         return nil;
     } @catch (NSException *e) {
@@ -662,6 +668,13 @@ static void redirectShared(Class c) {
 
 /// Send a synthesized event record through XCTest; nil = delivered.
 static NSString *lastPath = @"";
+/// Event records still being synthesized on their own threads (one that timed
+/// out keeps its thread until XCTest lets go of it).
+static int inflight = 0;
+
++ (BOOL)synthesizing {
+    @synchronized ([MGXCT class]) { return inflight > 0; }
+}
 
 + (NSString *)lastPath { return lastPath; }
 
@@ -670,9 +683,12 @@ static NSString *lastPath = @"";
     //    no idle waits. Run on its own thread so a stuck call cannot hold us.
     SEL direct = NSSelectorFromString(@"synthesizeWithError:");
     if ([record respondsToSelector:direct]) {
+        @synchronized ([MGXCT class]) { inflight++; }
         NSString *r = onOwnThread(timeout, @"MGXCT.synthesize", ^NSString *{
             NSError *err = nil;
-            BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(record, direct, &err);
+            BOOL ok = NO;
+            @try { ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(record, direct, &err); }
+            @finally { @synchronized ([MGXCT class]) { inflight--; } }
             return ok && !err ? nil : [@"direct: " stringByAppendingString:err.localizedDescription ?: @"refused"];
         });
         if (!r) { lastPath = @"direct"; return nil; }
@@ -697,8 +713,37 @@ static NSString *lastPath = @"";
 }
 
 + (NSString *)typeText:(NSString *)text speed:(NSInteger)speed {
+    return [self typeText:text speed:speed timeout:10 + 1.5 * text.length / (double)MAX(speed, (NSInteger)1)];
+}
+
++ (NSString *)tapAt:(CGPoint)point {
+    guardAssertions();
+    if ([self synthesizing]) return @"busy: an earlier XCTest event has not returned yet";
+    @try {
+        Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
+        Class pathClass = NSClassFromString(@"XCPointerEventPath");
+        if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"tap", 1);
+        SEL initTouch = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        id path = [pathClass alloc];
+        if (!record || ![path respondsToSelector:initTouch]) return @"no XCPointerEventPath initForTouchAtPoint:offset:";
+        path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, point, 0.0);
+        SEL lift = NSSelectorFromString(@"liftUpAtOffset:");
+        if (![path respondsToSelector:lift]) return @"no XCPointerEventPath liftUpAtOffset:";
+        ((void (*)(id, SEL, double))objc_msgSend)(path, lift, 0.05);
+        ((void (*)(id, SEL, id))objc_msgSend)(record, NSSelectorFromString(@"addPointerEventPath:"), path);
+        return [self synthesize:record timeout:5];
+    } @catch (NSException *e) {
+        return describeException(e);
+    }
+}
+
++ (NSString *)typeText:(NSString *)text speed:(NSInteger)speed timeout:(NSTimeInterval)timeout {
     if (speed < 1) speed = 1;
     guardAssertions();
+    // An earlier type that timed out may still be going: sending more now
+    // would stack up behind it (and could double the text).
+    if ([self synthesizing]) return @"busy: the previous typing has not returned from XCTest yet";
     @try {
         Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
         Class pathClass = NSClassFromString(@"XCPointerEventPath");
@@ -709,7 +754,7 @@ static NSString *lastPath = @"";
         // typingSpeed in characters per second, as XCUIElement.typeText uses.
         ((void (*)(id, SEL, id, double, long, BOOL))objc_msgSend)(path, NSSelectorFromString(@"typeText:atOffset:typingSpeed:shouldRedact:"), text, 0.0, (long)speed, NO);
         ((void (*)(id, SEL, id))objc_msgSend)(record, NSSelectorFromString(@"addPointerEventPath:"), path);
-        return [self synthesize:record timeout:10 + 1.5 * text.length / (double)speed];
+        return [self synthesize:record timeout:timeout];
     } @catch (NSException *e) {
         return describeException(e);
     }

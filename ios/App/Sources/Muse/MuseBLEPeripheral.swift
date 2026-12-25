@@ -222,7 +222,7 @@ final class MuseBLEPeripheral: NSObject, ObservableObject {
         req.setValue(MuseLink.userAgent, forHTTPHeaderField: "User-Agent")
 
         let gen = connectionGeneration
-        let task = URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        let task = MuseProxy.session().dataTask(with: req) { [weak self] data, resp, err in
             Task { @MainActor [weak self] in
                 guard let self, self.connectionGeneration == gen, self.session?.currentState == .provisioning else { return }
                 self.activeVerifyTask = nil

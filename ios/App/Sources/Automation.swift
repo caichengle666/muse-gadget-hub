@@ -66,6 +66,8 @@ actor XCTSession {
     /// A type went through since automation was turned on: "ready" is proven, not assumed.
     private var typedOnce = false
     private var failure: (level: Level, at: Date, error: String)?
+    /// ready() is setting things up (it awaits, so others could come in).
+    private var starting = false
     private var lastUse = Date.distantPast
     private var idleWatch: Task<Void, Never>?
 
@@ -92,6 +94,23 @@ actor XCTSession {
         if !force, let f = failure, f.level.rawValue >= level.rawValue, Date().timeIntervalSince(f.at) < 15 {
             return f.error
         }
+        // One start at a time (XCTest opens its daemon session once per process):
+        // a second caller waits for the first, then uses what it set up.
+        var waited = 0
+        while starting && waited < 900 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 1
+        }
+        if starting { return "busy: XCTest is still starting for another request" }
+        if authorized, level == .read || automation {
+            lastUse = Date()
+            return nil
+        }
+        if waited > 0, !force, let f = failure, f.level.rawValue >= level.rawValue, Date().timeIntervalSince(f.at) < 15 {
+            return f.error
+        }
+        starting = true
+        defer { starting = false }
         await show(.starting, level == .write ? "正在开启自动化…（第一次最多 1 分钟）" : "正在连接 XCTest…", "")
 
         if let e = await Commands.offText({ DDI.ensureMounted() }) { return await fail(level, e) }
@@ -109,13 +128,13 @@ actor XCTSession {
             note("已授权，会话 \(session.prefix(8))")
         }
         if !loaded {
-            if let e = MGXCT.loadFrameworks() { return await fail(level, "load: \(e)") }
+            if let e = await Commands.offText({ MGXCT.loadFrameworks() }) { return await fail(level, "load: \(e)") }
             loaded = true
             MainWatch.start()
             note("XCTest 已加载（关掉 \(MGXCT.idleWaitsSkipped()) 处空闲等待）")
         }
         if !configured {
-            if let e = MGXCT.prepare() { return await fail(level, "prepare: \(e)") }
+            if let e = await Commands.offText({ MGXCT.prepare() }) { return await fail(level, "prepare: \(e)") }
             configured = true
         }
         if rebuild {
@@ -187,17 +206,61 @@ actor XCTSession {
     func typeInfo() -> [String: Any] { lastTypeInfo }
 
     /// Characters per second after the first one (60 dropped characters in some
-    /// apps; about 12 did not). UserDefaults type_cps changes it.
+    /// apps; about 12 did not). UserDefaults type_cps changes it; input.keyboard cps for one call.
     static var typingSpeed: Int { max(1, min(UserDefaults.standard.object(forKey: "type_cps") as? Int ?? 12, 60)) }
+
+    /// How one type() goes: cps after the first character, the first character
+    /// alone and slowly (slow), and whether a field that dropped its focus may
+    /// get ASCII through the on-screen keys (softKeys).
+    struct TypeOptions: Sendable {
+        var cps = XCTSession.typingSpeed
+        var slow = true
+        var softKeys = true
+    }
+
+    /// A type() still under way (one abandoned at its deadline may still be
+    /// waiting on XCTest): the next one is refused instead of stacking up.
+    private var typing = false
+    private var typingSince = Date.distantPast
+
+    /// Longest a type() may take once automation is on: reading the field,
+    /// the first character, the rest at `cps`, the read-back. Getting ready
+    /// (the first start) has its own limits inside ready().
+    static func typingBudget(_ text: String, _ opts: TypeOptions) -> Double {
+        let chars = Double(text.count)
+        // field check (front app + tree reads), first character and pause, the
+        // rest, read-back, margin
+        var t = 10 + 5 + chars / Double(max(1, opts.cps)) * 1.5 + 10 + 3
+        if opts.softKeys, softKeysFit(text) { t += 4 + chars * 0.8 }
+        return t
+    }
+
+    /// Short plain ASCII: what the on-screen keys may retype.
+    static func softKeysFit(_ text: String) -> Bool {
+        text.count <= 40 && text.unicodeScalars.allSatisfy { $0.isASCII && $0.value >= 32 && $0.value < 127 }
+    }
 
     /// Type into the focused field. A sent event that got no answer is never
     /// sent again (it may have been typed); one that was refused is retried
     /// once on a fresh session. The first character goes alone and slowly, then
     /// a 0.5 s pause (the field and its input method settle), then the rest.
-    func type(_ text: String) async -> Typed {
+    /// Every XCTest wait is short: a call that does not come back is reported
+    /// ("unknown:" / "busy:"), never waited on for minutes.
+    func type(_ text: String, _ opts: TypeOptions = TypeOptions()) async -> Typed {
+        if typing {
+            let s = Int(Date().timeIntervalSince(typingSince))
+            return .failed("busy: 上一次打字（\(s) 秒前开始）还没从 XCTest 返回，为免重复没有再发；稍后再试，或用 input.xctest action=stop 后重来")
+        }
+        if MGXCT.synthesizing() {
+            return .failed("busy: 上一次打字还没从 XCTest 返回，为免重复没有再发；稍后再试")
+        }
+        typing = true
+        typingSince = Date()
+        defer { typing = false }
         lastTypeInfo = [:]
         if let e = await ready(.write) { return .failed(e) }
         let before = await fieldState()
+        lastTypeInfo["cps"] = opts.cps
         if before == nil {
             // Could not see the screen's controls in time: type anyway, and say so.
             lastTypeInfo["field_check"] = "unread: \(lastFieldError)"
@@ -205,6 +268,9 @@ actor XCTSession {
         if let b = before {
             lastTypeInfo["keyboard_before"] = b.keyboard
             if let v = b.value { lastTypeInfo["field_before"] = v }
+            if let v = b.value, !v.isEmpty {
+                lastTypeInfo["append_warning"] = "输入框里原来已有文字，新文字接在后面（要替换先 keys=select_all,backspace）"
+            }
             lastTypeInfo["editable_fields"] = b.editable
             if !b.keyboard && !b.focused {
                 if b.editable == 0 {
@@ -216,19 +282,23 @@ actor XCTSession {
                 lastTypeInfo["field_check"] = "keyboard not seen in the tree; typed anyway (\(b.editable) field(s) on screen)"
             }
         }
-        let speed = Self.typingSpeed
+        let speed = max(1, min(opts.cps, 60))
+        let slow = opts.slow
         for attempt in 0..<2 {
             if let e = await ready(.write, force: attempt > 0) { return .failed(e) }
             let started = Date()
-            note("开始打字 \(text.count) 字（首字单发，其余 \(speed) 字/秒）")
+            note("开始打字 \(text.count) 字（\(slow ? "首字单发，其余 " : "")\(speed) 字/秒）")
             MainWatch.begin()
             let r = await Commands.offText {
+                if !slow {
+                    return MGXCT.typeText(text, speed: speed, timeout: 4 + 1.5 * Double(text.count) / Double(speed))
+                }
                 let first = String(text.prefix(1))
                 let rest = String(text.dropFirst())
-                if let e = MGXCT.typeText(first, speed: 6) { return e }
+                if let e = MGXCT.typeText(first, speed: 6, timeout: 4) { return e }
                 if rest.isEmpty { return nil }
                 Thread.sleep(forTimeInterval: 0.5)
-                if let e = MGXCT.typeText(rest, speed: speed) {
+                if let e = MGXCT.typeText(rest, speed: speed, timeout: 4 + 1.5 * Double(rest.count) / Double(speed)) {
                     return e.hasPrefix("unknown:") ? e : "partial: 第一个字已打出，其余失败：\(e)"
                 }
                 return nil
@@ -241,9 +311,29 @@ actor XCTSession {
                     typedOnce = true
                     await show(.ready, "已开启并实际打过字：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
                 }
-                return .typed(verified: await verifyAfter(text, before: before))
+                let (verified, after) = await verifyAfter(text, before: before)
+                let dropped = before?.keyboard == true && after != nil && after?.keyboard == false
+                if dropped && verified != true {
+                    lastTypeInfo["field_dropped_focus"] = true
+                    if opts.softKeys, Self.softKeysFit(text), let b = before, b.focusFrame.width > 0 {
+                        note("输入框失去焦点、键盘收起，改点屏幕键盘")
+                        let until = typingSince.addingTimeInterval(Self.typingBudget(text, opts) - 3)
+                        let soft = await SoftKeys.type(text, field: b.focusFrame, until: until)
+                        lastTypeInfo["soft_keys"] = soft ?? "typed"
+                        if soft == nil {
+                            let (v2, _) = await verifyAfter(text, before: nil)
+                            return .typed(verified: v2)
+                        }
+                    }
+                    var extra = ""
+                    if let sk = lastTypeInfo["soft_keys"] as? String { extra = "；屏幕键盘：" + sk }
+                    return .failed("field_dropped_focus: 打字时输入框失去焦点、键盘收起了（有的 App 把 XCTest 的虚拟硬件键盘当成结束编辑），文字可能没进去\(extra)。没有重打，请截图确认，点一下输入框再试；英文可用 method=keys")
+                }
+                return .typed(verified: verified)
             }
             if r.hasPrefix("unknown:") { return .unknown(r) }
+            // Nothing was sent: an earlier event is still on its way.
+            if r.hasPrefix("busy:") { return .failed(r) }
             // Part of it is in already: typing it all again would double it.
             if r.hasPrefix("partial:") { return .failed(r) }
             note("打字失败：\(r)")
@@ -256,24 +346,29 @@ actor XCTSession {
         return .failed("typing failed")
     }
 
-    struct FieldState { var keyboard = false; var focused = false; var value: String?; var editable = 0 }
+    struct FieldState {
+        var keyboard = false
+        var focused = false
+        var value: String?
+        var editable = 0
+        /// The focused field's frame in screen points (zero when unknown).
+        var focusFrame = CGRect.zero
+    }
 
     /// Why the last fieldState() could not read the tree.
     private var lastFieldError = ""
 
     /// The keyboard and the focused field of the app in front, nil when the
-    /// tree could not be read in time.
+    /// tree could not be read in time (at most 3 s, SpringBoard 2 s more).
     private func fieldState() async -> FieldState? {
         MainWatch.begin()
         defer { MainWatch.end() }
         let bundle = await Commands.frontmostBundle()
         let frontPid = await Commands.lastFrontPid
         let pid = Int32(frontPid)
-        let longest = await Commands.treeWait(bundle)
-        let wait = min(longest, 8)
         let read = await Commands.off {
             var err: NSString?
-            if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
+            if let root = MGXCT.tree(ofPid: pid, timeout: 3, error: &err) { return ["root": root] }
             return ["error": (err as String?) ?? "?"]
         }
         guard let root = read["root"] as? [String: Any] else {
@@ -285,22 +380,24 @@ actor XCTSession {
             let t = (d["type"] as? NSNumber)?.intValue ?? 0
             if t == 19 || t == 20 { st.keyboard = true }        // Keyboard, Key
             if own, [45, 49, 50, 52].contains(t) { st.editable += 1 }   // SearchField, TextField, SecureTextField, TextView
-            if own, !st.focused, (d["focused"] as? Bool) == true {
+            if own, !st.focused, t != 19, t != 20, (d["focused"] as? Bool) == true {
                 st.focused = true
-                st.value = d["value"] as? String
+                st.value = Self.realValue(d)
+                st.focusFrame = SoftKeys.rect(d["frame"])
             }
             for c in d["children"] as? [[String: Any]] ?? [] { walk(c, own) }
         }
         walk(root, true)
         if !st.focused, let f = root["keyboard_focus"] as? [String: Any] {
             st.focused = true
-            st.value = f["value"] as? String
+            st.value = Self.realValue(f)
+            st.focusFrame = SoftKeys.rect(f["frame"])
         }
         if !st.keyboard && !st.focused && pid > 0 {
             // The keyboard may be drawn by SpringBoard's side rather than the app.
             let sys = await Commands.off {
                 var err: NSString?
-                if let r = MGXCT.tree(ofPid: 0, timeout: 4, error: &err) { return ["root": r] }
+                if let r = MGXCT.tree(ofPid: 0, timeout: 2, error: &err) { return ["root": r] }
                 return [:]
             }
             if let r = sys["root"] as? [String: Any] { walk(r, false) }
@@ -308,14 +405,21 @@ actor XCTSession {
         return st
     }
 
+    /// A field's text, "" when it only shows its placeholder (iCTRL's check).
+    static func realValue(_ d: [String: Any]) -> String? {
+        guard let v = d["value"] as? String else { return nil }
+        if let p = d["placeholder"] as? String, !p.isEmpty, v == p { return "" }
+        return v
+    }
+
     /// Read the field back after typing: true = the text is in it, false = it is
     /// not, nil = cannot tell (no focused field, a secure field, a slow app).
     /// Also notes whether the keyboard went away while typing.
-    private func verifyAfter(_ text: String, before: FieldState?) async -> Bool? {
+    private func verifyAfter(_ text: String, before: FieldState?) async -> (Bool?, FieldState?) {
         try? await Task.sleep(nanoseconds: 400_000_000)
         guard let after = await fieldState() else {
             lastTypeInfo["field_check_after"] = "unread: \(lastFieldError)"
-            return nil
+            return (nil, nil)
         }
         lastTypeInfo["keyboard_after"] = after.keyboard
         if before?.keyboard == true && !after.keyboard {
@@ -323,8 +427,8 @@ actor XCTSession {
             note("打字后键盘收起了：有的聊天框会当成编辑结束")
         }
         if let v = after.value { lastTypeInfo["field_after"] = String(v.suffix(200)) }
-        guard let v = after.value, !v.isEmpty, !v.allSatisfy({ $0 == "•" || $0 == "●" }) else { return nil }
-        return v.contains(String(text.suffix(20)))
+        guard let v = after.value, !v.isEmpty, !v.allSatisfy({ $0 == "•" || $0 == "●" }) else { return (nil, after) }
+        return (v.contains(String(text.suffix(20))), after)
     }
 
     // MARK: report
@@ -335,6 +439,7 @@ actor XCTSession {
                                 "session_opened": MGXCT.sessionOpened(), "session_rebuilds": Int(MGXCT.rebuilds()), "idle_close_s": Self.idleClose,
                                 "event_path": MGXCT.lastPath(), "idle_waits_skipped": Int(MGXCT.idleWaitsSkipped()),
                                 "main_thread_failure": MGXCT.lastSwallowedFailure(),
+                                "type_cps": Self.typingSpeed, "typing_now": typing, "xctest_event_stuck": MGXCT.synthesizing(),
                                 "main_thread_stalls": MainWatch.report()]
         if !s.1.isEmpty { r["detail"] = s.1 }
         if !s.2.isEmpty { r["hint"] = s.2 }

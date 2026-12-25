@@ -426,6 +426,8 @@ final class Online: ObservableObject {
     @Published var on = false
     @Published var relayText = UserDefaults.standard.string(forKey: MuseServerHosts.relayKey) ?? ""
     @Published var relayNote = ""
+    @Published var proxyText = MuseProxy.text
+    @Published var proxyNote = ""
 
     init() {
         on = UserDefaults.standard.bool(forKey: "muse_online") && accounts.anyPaired
@@ -472,6 +474,22 @@ final class Online: ObservableObject {
             advertise(false); accounts.setOnline(false); KeepAlive.shared.stop()
             // Going offline ends automation mode and its "自动化正在运行" banner.
             Task { await XCTSession.shared.close("下线") }
+        }
+    }
+
+    /// Save the proxy (网络代理) and reconnect so it takes effect now.
+    func saveProxy() {
+        do {
+            let spec = try MuseProxy.parse(proxyText)
+            let value = proxyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(value, forKey: MuseProxy.key)
+            proxyText = value
+            proxyNote = spec.map { "已保存：API 和 Noise 经 \($0.shown) 连接" } ?? "已清空：直连"
+            if on { accounts.reconnectAll() }
+        } catch let e as MuseProxy.ParseError {
+            proxyNote = e.message
+        } catch {
+            proxyNote = "\(error)"
         }
     }
 
@@ -578,6 +596,18 @@ struct MuseSection: View {
                 Button("保存中转") { online.saveRelay() }
                 if !online.relayNote.isEmpty {
                     Text(online.relayNote).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            DisclosureGroup("网络代理（可选）") {
+                TextField("如 socks5://127.0.0.1:1080 或 http://user:pass@host:8080", text: $online.proxyText, axis: .vertical)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                Text("写法和电脑版 proxy.txt 一样：http://、https://、socks5://（可带 用户:密码@），或 direct；可写几行，用第一个。只给 Muse 的连接（API 和 Noise）用；留空直连。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("保存代理") { online.saveProxy() }
+                if !online.proxyNote.isEmpty {
+                    Text(online.proxyNote).font(.footnote).foregroundStyle(.secondary)
                 }
             }
         } header: {
@@ -719,6 +749,17 @@ struct ContentView: View {
 
             page("设置") {
                 backgroundSection
+                Section {
+                    NavigationLink {
+                        GuardRulesView()
+                            .scrollContentBackground(.hidden)
+                            .background(Palette.background(scheme).ignoresSafeArea())
+                    } label: {
+                        Label("拦截规则", systemImage: "hand.raised.fill")
+                    }
+                } footer: {
+                    Text("禁止 Muse 打开、操作的 App（如支付、银行）、链接和命令。")
+                }
                 Section("外观") { LookPicker() }
             }
             .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)

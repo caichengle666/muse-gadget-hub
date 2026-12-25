@@ -36,7 +36,7 @@ final class MuseLink: ObservableObject {
     private var refusedRefreshes = 0
     private var firstRefusal = Date.distantPast
     private(set) var activeSession: LinkSession?
-    static let userAgent = "musegadget-ios/0.1.6"
+    static let userAgent = "musegadget-ios/0.1.7"
     /// The version Muse shows for this device: the app's own (Info.plist).
     static let appVersion: String = {
         let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -44,15 +44,26 @@ final class MuseLink: ObservableObject {
     }()
     nonisolated static let displayName = "Muse Gadget iPhone"
 
-    private lazy var http: URLSession = {
+    /// API requests, through the owner's proxy when one is set (a new session
+    /// when the proxy setting changes).
+    private var httpSession: URLSession?
+    private var httpProxy = ""
+    private var http: URLSession {
+        let proxy = MuseProxy.text
+        if let s = httpSession, httpProxy == proxy { return s }
+        httpSession?.finishTasksAndInvalidate()
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 25
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
-        return URLSession(configuration: cfg)
-    }()
+        MuseProxy.apply(cfg)
+        let s = URLSession(configuration: cfg)
+        httpSession = s
+        httpProxy = proxy
+        return s
+    }
 
     private var dir: URL { Accounts.dir(account) }
     private var pairingFile: URL { dir.appendingPathComponent("pairing.json") }
@@ -540,6 +551,7 @@ final class LinkSession {
         req.setValue(MuseLink.userAgent, forHTTPHeaderField: "User-Agent")
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
+        MuseProxy.apply(cfg)
         let task = URLSession(configuration: cfg).webSocketTask(with: req)
         task.maximumMessageSize = 4 * 1024 * 1024
         ws = task

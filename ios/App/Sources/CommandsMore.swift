@@ -882,6 +882,7 @@ extension Commands {
     }
 
     static func uiAct(_ params: [String: Any]) async -> [String: Any] {
+        if let why = await MuseGuard.refuseFront("act") { return guardFail(why) }
         let action = (params["action"] as? String ?? "click").lowercased()
         let (found, err) = await target(params)
         guard let n = found else { return err ?? fail("no element") }
@@ -1424,6 +1425,7 @@ extension Commands {
 
     static func appStart(_ params: [String: Any]) async -> [String: Any] {
         if let uri = params["uri"] as? String, !uri.isEmpty {
+            if let why = MuseGuard.refuseURL(uri) { return guardFail(why) }
             guard let url = URL(string: uri) else { return fail("not a link: \(uri)") }
             if UIApplication.shared.applicationState == .active {
                 let opened = await UIApplication.shared.open(url)
@@ -1464,6 +1466,7 @@ extension Commands {
         }
         let (bundle, err) = await findApp(params)
         guard let bundle else { return err ?? fail("no app") }
+        if let why = MuseGuard.refuseApp(bundle, "opening") { return guardFail(why) }
         let restart = (params["restart"] as? Bool) ?? false
         let r = await off { Bridge.appLaunch(bundle, restart: restart) }
         return bridgeError(r) ?? ok(["package": bundle, "pid": r["pid"] ?? 0])
@@ -1496,6 +1499,21 @@ extension Commands {
             return fail("give url (https .ipa) or path (a file in this app's Documents folder)")
         }
         let path = file.path
+        if !MuseGuard.shared.rules.blockApps.isEmpty {
+            // Check the app inside against the rules before it goes on the phone.
+            let fileURL = file
+            let bundle = await Bridge.run { IPAInfo.bundleId(fileURL) }
+            var why: String?
+            if let bundle {
+                why = MuseGuard.refuseApp(bundle, "installing")
+            } else {
+                why = "blocked by the owner's rules (拦截规则): could not read the app's bundle id from the .ipa, and blocked apps are set"
+            }
+            if let why {
+                if params["url"] != nil { try? FileManager.default.removeItem(at: file) }
+                return guardFail(why)
+            }
+        }
         let r = await off { Bridge.install(path) }
         if params["url"] != nil { try? FileManager.default.removeItem(at: file) }
         return bridgeError(r) ?? ok(["installed": true])
@@ -1504,6 +1522,7 @@ extension Commands {
     static func appUninstall(_ params: [String: Any]) async -> [String: Any] {
         guard let bundle = params["package"] as? String, !bundle.isEmpty else { return fail("package (bundle id) is required") }
         if bundle == Bundle.main.bundleIdentifier { return fail("refusing to delete Muse Gadget itself") }
+        if let why = MuseGuard.refuseApp(bundle, "uninstalling") { return guardFail(why) }
         let r = await off { Bridge.appUninstall(bundle) }
         return bridgeError(r) ?? ok(["uninstalled": bundle])
     }

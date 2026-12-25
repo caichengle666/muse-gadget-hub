@@ -24,3 +24,19 @@ for the snapshot request parameters, the accessibility timeout, the active
 application lookup, opening URLs and the lock state. WebDriverAgent is
 Copyright (c) 2015-present, Facebook, Inc. and Appium contributors, licensed
 under the BSD 3-Clause License.
+
+App/Sources/SoftKeys.swift (typing ASCII on the on-screen keyboard when a field
+drops its focus) adapts the key reading, candidate-bar detection and the list
+of submit keys from iCTRL's SoftKeyboardTyper.swift
+(https://github.com/OpenMinis/iCTRL), Copyright OpenMinis, licensed under the
+Apache License, Version 2.0. The idea of reading a field's placeholder as empty
+also comes from iCTRL.
+
+The typing pace (the first character alone, then the rest at a lower rate) and
+the bounded waits follow observations published by Maestro
+(https://github.com/mobile-dev-inc/maestro, Apache License 2.0) and
+agent-device (https://github.com/callstack/agent-device); no code is
+copied from them.
+
+App/Sources/ShotGrid.swift draws the same screenshot grid as the hub's own
+musegadget/grid.py.

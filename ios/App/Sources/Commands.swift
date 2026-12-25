@@ -11,14 +11,14 @@ enum Commands {
 
     static let baseSpecs: [String: Any] = [
         "screen.capture": [
-            "description": "Screenshot of the whole iPhone screen as a JPEG. Returns width/height in image pixels; input.touch takes the same pixels. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
+            "description": "Screenshot of the whole iPhone screen as a JPEG, with a coordinate grid drawn on it by default (grid=off for a clean picture). Returns width/height in image pixels; input.touch takes the same pixels, and the grid labels are those pixels. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
             "required": [String: Any](),
-            "optional": [
+            "optional": ([
                 "max_width": ["type": "integer", "description": "Max image width in pixels. Default 720."],
                 "quality": ["type": "integer", "description": "JPEG quality 10-95. Default 60."],
                 "inline": ["type": "boolean", "description": "Include image_base64 in the reply (default true)."],
                 "skip_same": ["type": "boolean", "description": "When the screen is exactly the same as the last capture, reply unchanged=true with no image (for polling or a live preview). Default false."],
-            ],
+            ] as [String: Any]).merging(ShotGrid.specs) { a, _ in a },
             "timeout_ms": 30000,
         ],
         "input.touch": [
@@ -61,13 +61,19 @@ enum Commands {
             "timeout_ms": 15000,
         ],
         "input.keyboard": [
-            "description": "Type text into the focused field (any language; pasted when this app is in front, otherwise typed through this app's own XCTest automation, so the input method never changes it; the first time takes up to a minute and the phone shows Automation Running) or press keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
+            "description": "Type text into the focused field (any language) or press keys. Text is pasted when this app is in front; otherwise typed through this app's own XCTest automation, so the input method never changes it (the first time takes up to a minute and the phone shows Automation Running). Typing never waits long: when XCTest does not answer within seconds the call returns an error (reason typing_timeout / busy / partial / field_dropped_focus) instead of hanging, and nothing is typed a second time. Keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
-                "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste). iOS lets the app use the clipboard only while it is in front, so when another app is in front ASCII text goes key by key on its own and other text is typed by WebDriverAgent, started on demand when installed."],
+                "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key over the hardware keyboard, for fields that block paste; a Chinese input method turns letters into pinyin)."],
                 "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\"). Media keys: volume_up, volume_down, mute, play_pause, next_track, prev_track, media_stop."],
+                "cps": ["type": "integer", "description": "XCTest typing speed in characters per second after the first one (1-60). Default 12; lower it for apps that drop characters."],
+                "slow": ["type": "boolean", "description": "Type the first character alone and slowly, pause 0.5 s, then the rest (default true; some fields skip characters right after focusing)."],
+                "soft_keys": ["type": "boolean", "description": "When the field loses focus while typing ASCII (the keyboard went away), tap the on-screen keyboard's keys instead (default true). Never presses Return/Send."],
+                "via": ["type": "string", "description": "auto (default) or hid (hardware keys only, ASCII)."],
             ],
+            "timeout_ms": 90000,
+        ],
         "input.xctest": [
             "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). idle_close_s closes it after that many idle seconds (0 = never, the default). Answers state, detail and hint (what the owner should do).",
             "required": [String: Any](),
@@ -75,8 +81,6 @@ enum Commands {
                 "action": ["type": "string", "description": "status / start / stop."],
                 "idle_close_s": ["type": "integer", "description": "Close after this many idle seconds; 0 = never."],
             ],
-            "timeout_ms": 150000,
-        ],
             "timeout_ms": 150000,
         ],
         "clipboard.set": [
@@ -145,12 +149,47 @@ enum Commands {
 
     static func ok(_ payload: [String: Any] = [:]) -> [String: Any] { ["ok": true, "payload": payload] }
 
+    /// A refusal by the owner's rules (拦截规则).
+    static func guardFail(_ why: String) -> [String: Any] {
+        var r = fail(why)
+        r["reason"] = "guard"
+        return r
+    }
+
+    /// Keys that only leave or switch off the app in front: allowed into a blocked app.
+    static let escapeKeys: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute",
+                                          "play-pause", "next-track", "prev-track", "media-stop"]
+
     static func number(_ v: Any?) -> Double? {
         if let d = v as? Double { return d }
         if let i = v as? Int { return Double(i) }
         if let s = v as? String { return Double(s) }
         if let n = v as? NSNumber { return n.doubleValue }
         return nil
+    }
+
+    /// Run a command, answering before Muse's own timeout for it (timeout_ms in
+    /// its spec, less a few seconds) even when the work inside is stuck: a late
+    /// answer counts as a dead node and the link drops.
+    static func runBounded(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        if let why = MuseGuard.refuseCommand(command) {
+            var r = fail(why)
+            r["reason"] = "guard"
+            return r
+        }
+        let spec = specs[command] as? [String: Any]
+        guard let ms = number(spec?["timeout_ms"]), ms >= 8000 else {
+            return await run(command, params, link: link)
+        }
+        let limit = ms / 1000 - 4
+        let box = ParamBox(params)
+        let started = Date()
+        let r = await withDeadline(limit) { await Commands.run(command, box.params, link: link) }
+        if let r { return r }
+        EventLog.add("\(command) \(Int(limit)) 秒没做完，先回复 Muse（连接保持，命令可能仍在手机上完成）")
+        var f = fail("\(command) did not finish within \(Int(Date().timeIntervalSince(started))) s on the phone; answered early so the connection stays up (it may still complete: check with screen.capture)")
+        f["reason"] = "phone_timeout"
+        return f
     }
 
     static func run(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
@@ -202,6 +241,8 @@ enum Commands {
             if !lastError.isEmpty { p["last_error"] = lastError }
             p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")
             p["xctest"] = await XCTSession.shared.report()
+            p["guard"] = MuseGuard.shared.report()
+            p["proxy"] = MuseProxy.shown
             let hs = await off { Bridge.hidSurfaces() }
             p["hid"] = (hs["ok"] as? Bool) == true ? ["touchscreen": hs["touchscreen"] ?? NSNull(), "surfaces": hs["surfaces"] ?? []] as [String: Any] : ["error": hs["error"] ?? "unknown"]
             p["relay"] = MuseServerHosts.relay
@@ -256,14 +297,26 @@ enum Commands {
         let srcW = CGFloat(cg.width), srcH = CGFloat(cg.height)
         let scale = min(1, CGFloat(maxWidth) / srcW)
         let size = CGSize(width: (srcW * scale).rounded(), height: (srcH * scale).rounded())
+        // The overlay (grid, as on the other hubs): labels in this picture's pixels.
+        let gridOpts: ShotGrid.Options
+        do { gridOpts = try ShotGrid.options(params) } catch let e as ShotGrid.GridError { return fail(e.message) } catch { return fail("grid: \(error)") }
+        var plan: ShotGrid.Plan?
+        if gridOpts.mode == .points {
+            do { plan = try ShotGrid.planPoints(Double(size.width), Double(size.height), gridOpts) }
+            catch let e as ShotGrid.GridError { return fail(e.message) } catch { return fail("grid: \(error)") }
+        } else if gridOpts.mode == .lines {
+            plan = ShotGrid.planLines(Double(size.width), Double(size.height), screenScale: Double(scale * UIScreen.main.scale))
+        }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        let jpeg = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: CGFloat(quality) / 100) { _ in
+        let jpeg = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: CGFloat(quality) / 100) { rc in
             UIImage(cgImage: cg).draw(in: CGRect(origin: .zero, size: size))
+            if let plan { ShotGrid.draw(plan, gridOpts, in: rc.cgContext) }
         }
         imageSize = size
         var payload: [String: Any] = ["width": Int(size.width), "height": Int(size.height), "format": "jpeg",
                                       "screen_width": Int(srcW), "screen_height": Int(srcH), "bytes": jpeg.count]
+        if let plan { payload["grid"] = ShotGrid.describe(plan) }
         let path = "gadget-data/iphone-screen.jpg"
         if await link.uploadFile(path: path, data: jpeg, filename: "iphone-screen.jpg", mimeType: "image/jpeg") {
             payload["path"] = path
@@ -284,6 +337,7 @@ enum Commands {
     }
 
     static func touch(_ params: [String: Any]) async -> [String: Any] {
+        if let why = await MuseGuard.refuseFront("touch") { return guardFail(why) }
         let action = (params["action"] as? String ?? "tap").lowercased()
         let fraction = (params["unit"] as? String)?.lowercased() == "fraction"
         if action == "swipe", params["x"] == nil, let dir = (params["direction"] as? String)?.lowercased() {
@@ -560,10 +614,26 @@ enum Commands {
         }
     }
 
+    /// The key names of a keyboard call, as this bridge names them.
+    static func keyNames(_ params: [String: Any]) -> [String] {
+        var keys: [String] = []
+        if let k = params["keys"] as? String {
+            keys = k.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
+        } else if let list = params["keys"] as? [String] {
+            keys = list.map { $0.lowercased() }
+        }
+        return keys.map { key in key == "back" ? "esc" : (mediaAliases[key] ?? key) }
+    }
+
     static func keyboard(_ params: [String: Any]) async -> [String: Any] {
         var done: [String] = []
         var note = ""
         var extra: [String: Any] = [:]
+        let hasText = !((params["text"] as? String) ?? "").isEmpty
+        let names = keyNames(params)
+        if hasText || names.contains(where: { !escapeKeys.contains($0) }) {
+            if let why = await MuseGuard.refuseFront("type") { return guardFail(why) }
+        }
         if let text = params["text"] as? String, !text.isEmpty {
             if params["via"] as? String != "hid", let r = await wdaType(text) {
                 if (r["ok"] as? Bool) != true { return r }
@@ -592,10 +662,33 @@ enum Commands {
                 // type it without turning automation (and its banner) on.
                 var useXCT = false
                 if params["via"] as? String != "hid" {
-                    useXCT = ascii ? await XCTSession.shared.writing : true
+                    if ascii {
+                        let writing = await XCTSession.shared.writing
+                        useXCT = writing
+                    } else {
+                        useXCT = true
+                    }
                 }
                 if useXCT {
-                    switch await XCTSession.shared.type(text) {
+                    var opts = XCTSession.TypeOptions()
+                    if let c = number(params["cps"]) { opts.cps = max(1, min(Int(c), 60)) }
+                    if let b = params["slow"] as? Bool { opts.slow = b }
+                    if let b = params["soft_keys"] as? Bool { opts.softKeys = b }
+                    // Bounded: getting automation ready has its own limits; the typing
+                    // itself gets a budget for its length. Past it the call answers
+                    // (typing_timeout) and the link stays up; the XCTest call is left
+                    // to finish on its own and the next type is refused until it has.
+                    let writingNow = await XCTSession.shared.writing
+                    let limit = min(80, (writingNow ? 0 : 60) + XCTSession.typingBudget(text, opts))
+                    let started = Date()
+                    let outcome = await withDeadline(limit) { await XCTSession.shared.type(text, opts) }
+                    guard let outcome else {
+                        EventLog.add("XCTest：打字 \(Int(limit)) 秒内没有返回，已放弃等待（连接保持）")
+                        var r = fail("typing_timeout: XCTest 在 \(Int(Date().timeIntervalSince(started))) 秒内没有返回，已停止等待；文字可能已部分打进去，为免重复没有重发。请截图确认；若一直这样，用 input.xctest action=stop 再 start，或把 Muse Gadget 划掉重开")
+                        r["reason"] = "typing_timeout"
+                        return r
+                    }
+                    switch outcome {
                     case .typed(let verified):
                         done.append("typed_xctest")
                         handled = true
@@ -611,10 +704,15 @@ enum Commands {
                         return ok(["done": done + ["typed_xctest_unconfirmed"], "verified": NSNull(),
                                    "note": "已发出但手机没及时回应，可能已经打进去了；为免重复没有再发，请截图确认（\(e)）"])
                     case .failed(let e):
-                        // Nothing to type into, or part typed already: no other path should type it.
-                        if e.hasPrefix("no_focus") || e.hasPrefix("partial:") {
+                        // Nothing to type into, part typed already, the field dropped its
+                        // focus mid-way, or an earlier type still busy: no other path
+                        // should type it (HID keys would double or misplace it).
+                        let stops = ["no_focus", "partial:", "field_dropped_focus:", "busy:"]
+                        if let hit = stops.first(where: { e.hasPrefix($0) }) {
                             var r = fail(e)
-                            r["reason"] = e.hasPrefix("no_focus") ? "no_focus" : "partial"
+                            r["reason"] = hit.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+                            let info = await XCTSession.shared.typeInfo()
+                            for (k, v) in info { r[k] = v }
                             return r
                         }
                         why = e
@@ -641,14 +739,7 @@ enum Commands {
                 }
             }
         }
-        var keys: [String] = []
-        if let k = params["keys"] as? String {
-            keys = k.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
-        } else if let list = params["keys"] as? [String] {
-            keys = list.map { $0.lowercased() }
-        }
-        for key in keys {
-            let name = key == "back" ? "esc" : (mediaAliases[key] ?? key)
+        for name in names {
             if name == "lock" {
                 let r = await pressLock()
                 if (r["ok"] as? Bool) != true { return r }
