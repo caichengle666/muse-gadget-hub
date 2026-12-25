@@ -67,6 +67,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Whether XCTest's shared daemon session was opened in this process (it can
 /// be opened only once per process).
 + (BOOL)sessionOpened;
+/// Destroy the old daemon session and start a new one (after a release); nil = done.
++ (nullable NSString *)rebuildSession:(NSTimeInterval)timeout;
++ (int)rebuilds;
 @end
 
 NS_ASSUME_NONNULL_END

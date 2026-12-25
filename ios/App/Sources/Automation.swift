@@ -83,12 +83,7 @@ actor XCTSession {
             authorized = false
             automation = false
             typedOnce = false
-            if MGXCT.sessionOpened() {
-                // XCTest opens its daemon session once per process, so it cannot
-                // follow the new tunnel: only a fresh start of the app can.
-                return await fail(level, "session_dead: 隧道重连过，XCTest 会话每次启动只能开一次")
-            }
-            note("会话已失效（隧道重连过），重新打开")
+            note("会话已失效（隧道重连过），重建")
         }
         if authorized, level == .read || automation {
             lastUse = Date()
@@ -100,10 +95,9 @@ actor XCTSession {
         await show(.starting, level == .write ? "正在开启自动化…（第一次最多 1 分钟）" : "正在连接 XCTest…", "")
 
         if let e = await Commands.offText({ DDI.ensureMounted() }) { return await fail(level, e) }
-        if !authorized, MGXCT.sessionOpened() {
-            // Closed earlier in this run: XCTest cannot open its session again.
-            return await fail(level, "session_dead: 本次启动已关过一次自动化，要重开 App 才能再开")
-        }
+        // Closed earlier in this run (or the tunnel was reopened): XCTest opens its
+        // shared session only once, so destroy it and build a new one below.
+        let rebuild = !authorized && MGXCT.sessionOpened()
         if !authorized {
             let r = await Commands.off { Bridge.xctAuthorize(UInt64(getpid())) }
             guard (r["ok"] as? Bool) == true, let session = r["session"] as? String else {
@@ -123,6 +117,13 @@ actor XCTSession {
         if !configured {
             if let e = MGXCT.prepare() { return await fail(level, "prepare: \(e)") }
             configured = true
+        }
+        if rebuild {
+            if let e = await Commands.offText({ MGXCT.rebuildSession(30) }) {
+                return await fail(level, "session_dead: 重建 XCTest 会话失败（\(e)），要把 App 划掉重开")
+            }
+            automation = false
+            note("XCTest 会话已重建（第 \(MGXCT.rebuilds()) 次）")
         }
         if !MGXCT.sessionOpened() {
             // Reading needs the daemon session too (XCUIApplication used to open it
@@ -158,7 +159,7 @@ actor XCTSession {
         automation = false
         typedOnce = false
         note("已关闭自动化：\(why)")
-        await show(.off, "已关闭（\(why)）", MGXCT.sessionOpened() ? "要再打中文，把 Muse Gadget 从后台划掉重新打开" : "下次打中文会自动开启")
+        await show(.off, "已关闭（\(why)）", "下次打中文会自动重新开启")
     }
 
     private func watchIdle() {
@@ -331,7 +332,7 @@ actor XCTSession {
     func report() async -> [String: Any] {
         let s = await MainActor.run { (AutomationStatus.shared.phase.rawValue, AutomationStatus.shared.detail, AutomationStatus.shared.hint) }
         var r: [String: Any] = ["state": s.0, "automation": automation, "typing_confirmed": typedOnce,
-                                "session_opened": MGXCT.sessionOpened(), "idle_close_s": Self.idleClose,
+                                "session_opened": MGXCT.sessionOpened(), "session_rebuilds": Int(MGXCT.rebuilds()), "idle_close_s": Self.idleClose,
                                 "event_path": MGXCT.lastPath(), "idle_waits_skipped": Int(MGXCT.idleWaitsSkipped()),
                                 "main_thread_failure": MGXCT.lastSwallowedFailure(),
                                 "main_thread_stalls": MainWatch.report()]
@@ -371,7 +372,7 @@ actor XCTSession {
     static func explain(_ e: String) -> (String, String) {
         let l = e.lowercased()
         if l.hasPrefix("session_dead") || l.contains("more than once") {
-            return ("自动化会话断了", "把 Muse Gadget 从后台划掉重新打开（XCTest 每次启动只能开一次会话）")
+            return ("自动化会话断了", "重建会话也失败了：把 Muse Gadget 从后台划掉重新打开")
         }
         if l.hasPrefix("tunnel") || l.contains("lockdown") || l.contains("authorize timed out") {
             return ("开发者服务没连上", "首页第 2 步点「连接」；先确认回环 VPN 和 Wi-Fi 都开着")

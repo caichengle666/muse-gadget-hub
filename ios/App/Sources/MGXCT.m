@@ -519,14 +519,84 @@ static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(
     // have set them for a runner it launched).
     setenv("XCTestSessionIdentifier", sessionId.UTF8String, 1);
     setenv("XCTestManagerVariant", "DDI", 1);
+    @try {
+        id cfg = call0(NSClassFromString(@"XCTestConfiguration"), @"activeTestConfiguration");
+        SEL set = NSSelectorFromString(@"setSessionIdentifier:");
+        NSUUID *u = [[NSUUID alloc] initWithUUIDString:sessionId];
+        if (cfg && u && [cfg respondsToSelector:set]) ((void (*)(id, SEL, id))objc_msgSend)(cfg, set, u);
+    } @catch (NSException *x) {}
 }
 
+static BOOL sharedOpened = NO;
+
+/// A session made by rebuildSession: once set, XCTest's sharedSession returns it.
+static id freshSession = nil;
+static IMP originalShared = NULL, originalSharedIfInitiated = NULL;
+static int rebuilds = 0;
+
 + (id)daemonSession {
+    if (freshSession) return freshSession;
     Class c = NSClassFromString(@"XCTRunnerDaemonSession");
     return c ? call0(c, @"sharedSession") : nil;
 }
 
-static BOOL sharedOpened = NO;
++ (int)rebuilds { return rebuilds; }
+
+/// Point XCTest's own sharedSession / sharedSessionIfInitiated at freshSession,
+/// so everything inside XCTest (typing, device events, the accessibility client)
+/// uses the new session too.
+static void redirectShared(Class c) {
+    Method m = class_getClassMethod(c, NSSelectorFromString(@"sharedSession"));
+    if (m && !originalShared) {
+        originalShared = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^id(id me) {
+            return freshSession ?: ((id (*)(id, SEL))originalShared)(me, NSSelectorFromString(@"sharedSession"));
+        }));
+    }
+    Method i = class_getClassMethod(c, NSSelectorFromString(@"sharedSessionIfInitiated"));
+    if (i && !originalSharedIfInitiated) {
+        originalSharedIfInitiated = method_getImplementation(i);
+        method_setImplementation(i, imp_implementationWithBlock(^id(id me) {
+            return freshSession ?: ((id (*)(id, SEL))originalSharedIfInitiated)(me, NSSelectorFromString(@"sharedSessionIfInitiated"));
+        }));
+    }
+}
+
+/// XCTest opens its shared daemon session only once per process. After the
+/// sessions were released (automation off), destroy the old one (invalidate
+/// its connection to testmanagerd) and start a new, unshared one with
+/// +initiateSessionWithCompletion: for the session id now named by useSession:.
++ (NSString *)rebuildSession:(NSTimeInterval)timeout {
+    guardAssertions();
+    @try {
+        Class c = NSClassFromString(@"XCTRunnerDaemonSession");
+        if (!c) return @"XCTRunnerDaemonSession not found";
+        SEL initSel = NSSelectorFromString(@"initiateSessionWithCompletion:");
+        if (![c respondsToSelector:initSel]) return @"this iOS has no initiateSessionWithCompletion:";
+        id old = [self daemonSession];
+        @try {
+            id conn = old ? call0(old, @"connection") : nil;
+            if (conn) call0(conn, @"invalidate");
+        } @catch (NSException *x) {}
+        __block id made = nil;
+        NSString *e = waitFor(timeout, ^(void (^done)(NSString *)) {
+            ((void (*)(id, SEL, void (^)(id)))objc_msgSend)(c, initSel, ^(id sessionOrError) {
+                if ([sessionOrError isKindOfClass:[NSError class]]) { done([(NSError *)sessionOrError localizedDescription]); return; }
+                made = sessionOrError;
+                done(nil);
+            });
+        });
+        if (e) return [@"rebuild: " stringByAppendingString:e];
+        if (!made) return @"rebuild: no session";
+        freshSession = made;
+        redirectShared(c);
+        sharedOpened = YES;
+        rebuilds++;
+        return nil;
+    } @catch (NSException *e) {
+        return describeException(e);
+    }
+}
 
 + (BOOL)sessionOpened { return sharedOpened; }
 
