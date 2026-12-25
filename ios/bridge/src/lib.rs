@@ -1292,6 +1292,10 @@ const BUTTONS: &[(&str, u64, u64, u64)] = &[
     ("volume-down", 0x0C, 0xEA, 80),
     ("mute", 0x0C, 0xE2, 80),
     ("siri", 0x0C, 0xCF, 1200),
+    ("play-pause", 0x0C, 0xCD, 80),
+    ("next-track", 0x0C, 0xB5, 80),
+    ("prev-track", 0x0C, 0xB6, 80),
+    ("media-stop", 0x0C, 0xB7, 80),
 ];
 const KEY_LEFT_SHIFT: u64 = 0xE1;
 const KEY_LEFT_GUI: u64 = 0xE3;

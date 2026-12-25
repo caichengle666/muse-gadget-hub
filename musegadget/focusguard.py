@@ -163,5 +163,28 @@ def key_presses(value) -> list[str]:
     return presses
 
 
+# Media and volume keys act on the whole system, not on the window in front: no
+# typing check, and the app being worked on stays the same. Canonical names first.
+MEDIA_KEYS = ("volume_up", "volume_down", "mute", "play_pause", "next_track", "prev_track", "media_stop")
+MEDIA_ALIASES = {
+    "volume_up": "volume_up", "volumeup": "volume_up", "vol_up": "volume_up", "volup": "volume_up",
+    "volume_down": "volume_down", "volumedown": "volume_down", "vol_down": "volume_down", "voldown": "volume_down",
+    "mute": "mute", "volume_mute": "mute", "volumemute": "mute",
+    "play_pause": "play_pause", "playpause": "play_pause", "play": "play_pause", "media_play_pause": "play_pause",
+    "next_track": "next_track", "nexttrack": "next_track", "media_next": "next_track",
+    "prev_track": "prev_track", "prevtrack": "prev_track", "previous_track": "prev_track", "media_prev": "prev_track",
+    "media_stop": "media_stop", "stop_media": "media_stop",
+}
+
+
+def media_key(press: str) -> str:
+    """The canonical media key a press names ('' when it is not one alone)."""
+    return MEDIA_ALIASES.get(press.strip().lower().replace("-", "_"), "")
+
+
+def all_media(presses: list[str]) -> bool:
+    return bool(presses) and all(media_key(p) for p in presses)
+
+
 def any_switches(presses: list[str], phone: bool = False) -> bool:
     return any(switches_windows(p, phone) for p in presses)

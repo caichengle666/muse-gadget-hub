@@ -251,11 +251,15 @@ _VK = {
 }
 _VK.update({f"f{i}": 0x6F + i for i in range(1, 25)})
 _VK["plus"] = 0xBB  # "+" separates keys, so ctrl+plus names the =/+ key
+# Media and volume keys (focusguard.MEDIA_ALIASES names them).
+_MEDIA_VK = {"volume_up": 0xAF, "volume_down": 0xAE, "mute": 0xAD, "play_pause": 0xB3,
+             "next_track": 0xB0, "prev_track": 0xB1, "media_stop": 0xB2}
 # Keys SendInput must flag KEYEVENTF_EXTENDEDKEY: without it the arrows,
 # Home/End, PageUp/PageDown, Insert/Delete arrive as their numpad twins
 # (shift+arrow then fails to select) and the Windows key is ignored by some apps.
 EXTENDED_VKS = frozenset({0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
-                          0x2C, 0x2D, 0x2E, 0x5B, 0x5D, 0x6F})
+                          0x2C, 0x2D, 0x2E, 0x5B, 0x5D, 0x6F,
+                          0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3})
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
@@ -278,9 +282,16 @@ def parse_key_combo(combo: str) -> list[int]:
             vks.append(ord(part.upper()))
         elif part in _VK:
             vks.append(_VK[part])
+        elif _media(part):
+            vks.append(_MEDIA_VK[_media(part)])
         else:
             raise UiaError(f"unknown key name: {part!r}")
     return vks
+
+
+def _media(part: str) -> str:
+    from musegadget import focusguard
+    return focusguard.media_key(part)
 
 
 def unicode_events(text: str) -> list[tuple[int, bool]]:

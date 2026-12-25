@@ -66,7 +66,7 @@ enum Commands {
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
                 "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key, for fields that block paste). iOS lets the app use the clipboard only while it is in front, so when another app is in front ASCII text goes key by key on its own and other text is typed by WebDriverAgent, started on demand when installed."],
-                "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\")."],
+                "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\"). Media keys: volume_up, volume_down, mute, play_pause, next_track, prev_track, media_stop."],
             ],
         "input.xctest": [
             "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). idle_close_s closes it after that many idle seconds (0 = never, the default). Answers state, detail and hint (what the owner should do).",
@@ -517,7 +517,20 @@ enum Commands {
         return f
     }
 
-    static let buttons: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute", "siri"]
+    static let buttons: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute", "siri",
+                                       "play-pause", "next-track", "prev-track", "media-stop"]
+
+    /// The media key names every platform takes (focusguard.MEDIA_ALIASES) as
+    /// this bridge's button names.
+    static let mediaAliases: [String: String] = [
+        "volume_up": "volume-up", "volumeup": "volume-up", "vol_up": "volume-up", "volup": "volume-up",
+        "volume_down": "volume-down", "volumedown": "volume-down", "vol_down": "volume-down", "voldown": "volume-down",
+        "volume_mute": "mute", "volumemute": "mute",
+        "play_pause": "play-pause", "playpause": "play-pause", "play": "play-pause", "media_play_pause": "play-pause",
+        "next_track": "next-track", "nexttrack": "next-track", "media_next": "next-track",
+        "prev_track": "prev-track", "prevtrack": "prev-track", "previous_track": "prev-track", "media_prev": "prev-track",
+        "media_stop": "media-stop", "stop_media": "media-stop",
+    ]
 
     static let backgroundPasteboard = "Muse Gadget 在后台时 iOS 不让它读写剪贴板（系统限制）"
 
@@ -635,7 +648,7 @@ enum Commands {
             keys = list.map { $0.lowercased() }
         }
         for key in keys {
-            let name = key == "back" ? "esc" : key
+            let name = key == "back" ? "esc" : (mediaAliases[key] ?? key)
             if name == "lock" {
                 let r = await pressLock()
                 if (r["ok"] as? Bool) != true { return r }

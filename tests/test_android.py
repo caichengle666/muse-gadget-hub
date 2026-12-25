@@ -691,3 +691,17 @@ def test_android_multi_fingers_keep_their_timing(bridge):
     with pytest.raises(DroidError, match="at most 10"):
         droidcmds.touch({"action": "multi", "check_foreground": False,
                          "fingers": [[[0, 0, 0]]] * 11})
+
+
+def test_media_keys_on_every_platform(bridge):
+    from musegadget import focusguard, uia, xinput
+    assert focusguard.media_key("VolumeUp") == "volume_up" and focusguard.media_key("ctrl+s") == ""
+    assert focusguard.all_media(["mute", "play_pause"]) and not focusguard.all_media(["mute", "enter"])
+    assert uia.parse_key_combo("volume_up") == [0xAF] and uia.parse_key_combo("playpause") == [0xB3]
+    assert 0xAF in uia.EXTENDED_VKS
+    pytest.importorskip("Xlib")
+    assert xinput.key_keysym("mute") == xinput.key_keysym("XF86AudioMute") != 0
+    # Android: no typing check (no "windows" lookup needed), canonical name sent.
+    bridge.answers["key"] = {"done": True, "volume": 5, "volume_max": 15}
+    out = droidcmds.keyboard({"keys": "VolumeUp"})
+    assert bridge.calls[-1] == ("key", {"key": "volume_up"}) and out["volume"] == 5

@@ -23,7 +23,7 @@ _ACTIONS = ("click", "long_click", "set_text", "clear", "focus", "scroll_forward
             "scroll_backward", "check", "expand", "collapse", "dismiss", "select",
             "copy", "paste", "cut", "show_on_screen")
 _KEYS = ("back", "home", "recents", "notifications", "quick_settings", "enter",
-         "backspace", "delete", "lock", "screenshot", "power", "split_screen")
+         "backspace", "delete", "lock", "screenshot", "power", "split_screen") + focusguard.MEDIA_KEYS
 _TOUCH = ("tap", "double", "long", "swipe", "drag", "pinch", "multi")
 
 _SCALE = {
@@ -172,7 +172,7 @@ SPECS = {
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
-            "keys": {"type": "string", "description": "Key name; several in order with commas (\"back, home\") or as a list."},
+            "keys": {"type": "string", "description": "Key name; several in order with commas (\"back, home\") or as a list. volume_up/volume_down/mute/play_pause/next_track/prev_track/media_stop act on the whole phone (no foreground check)."},
             "window": {"type": "string", "description": "Type only if this app (package or title) is in front."},
             "check_foreground": {"type": "boolean", "description": (
                 "Default true: refuse typing when the app in front is not the one last touched or "
@@ -765,7 +765,7 @@ def keyboard(params: dict) -> dict:
     keys = []
     if key is not None:
         try:
-            keys = [k.lower() for k in focusguard.key_presses(key)]
+            keys = [focusguard.media_key(k) or k.lower() for k in focusguard.key_presses(key)]
         except focusguard.KeysError as exc:
             raise DroidError(f"{exc}; phone keys: {', '.join(_KEYS)}") from None
         bad = [k for k in keys if k not in _KEYS]
@@ -773,7 +773,9 @@ def keyboard(params: dict) -> dict:
             raise DroidError(f"keys must be one of {', '.join(_KEYS)} (got {bad[0]!r}); "
                              f"several in order: [\"back\", \"home\"]")
     switching = focusguard.any_switches(keys, phone=True)
-    if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
+    # Volume and media keys go to the whole phone, whatever app is in front.
+    media = focusguard.all_media(keys)
+    if (params.get("check_foreground", True) is not False and not switching and not media) or params.get("window"):
         check_typing(params.get("window"))
     if switching:
         TARGET.clear()          # the next touch or typing picks the new app

@@ -347,7 +347,9 @@ def keyboard(params: dict) -> dict:
     # Combos that switch or open windows on purpose (win+r, alt+tab) need no check;
     # the window they bring up becomes the one being worked on.
     switching = bool(presses) and not text and focusguard.any_switches(presses)
-    if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
+    # Volume and media keys go to the whole system, whatever window is in front.
+    media = bool(presses) and not text and focusguard.all_media(presses)
+    if (params.get("check_foreground", True) is not False and not switching and not media) or params.get("window"):
         from musegadget import winmgr
         try:
             front = winmgr.check_typing_target(params.get("window"))

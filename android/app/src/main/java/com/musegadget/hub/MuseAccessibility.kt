@@ -315,6 +315,30 @@ class MuseAccessibility : AccessibilityService() {
                 if (!n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
                     throw BridgeError("the field did not take enter")
             }
+            "volume_up", "volume_down", "mute" -> {
+                val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                val dir = when (key) {
+                    "volume_up" -> android.media.AudioManager.ADJUST_RAISE
+                    "volume_down" -> android.media.AudioManager.ADJUST_LOWER
+                    else -> if (Build.VERSION.SDK_INT >= 23) android.media.AudioManager.ADJUST_TOGGLE_MUTE else needs(23, key)
+                }
+                am.adjustSuggestedStreamVolume(dir, android.media.AudioManager.USE_DEFAULT_STREAM_TYPE,
+                    android.media.AudioManager.FLAG_SHOW_UI)
+                val music = android.media.AudioManager.STREAM_MUSIC
+                return JSONObject().put("done", true)
+                    .put("volume", am.getStreamVolume(music)).put("volume_max", am.getStreamMaxVolume(music))
+            }
+            "play_pause", "next_track", "prev_track", "media_stop" -> {
+                val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                val code = when (key) {
+                    "play_pause" -> android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    "next_track" -> android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+                    "prev_track" -> android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    else -> android.view.KeyEvent.KEYCODE_MEDIA_STOP
+                }
+                am.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, code))
+                am.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, code))
+            }
             "backspace" -> {
                 val n = focusedInput()
                 val old = currentText(n)

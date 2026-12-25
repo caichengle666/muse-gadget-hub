@@ -202,7 +202,7 @@ WINDOWS_SPECS = {
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
-            "keys": {"type": "string", "description": "Key combo, +-separated (ctrl+s, enter); several in order with commas (\"ctrl+a, delete\"). A list [\"ctrl+a\", \"delete\"] is taken too."},
+            "keys": {"type": "string", "description": "Key combo, +-separated (ctrl+s, enter); several in order with commas (\"ctrl+a, delete\"). A list [\"ctrl+a\", \"delete\"] is taken too. Media keys (system-wide, no foreground check): volume_up, volume_down, mute, play_pause, next_track, prev_track, media_stop."},
             "window": {"type": "string", "description": "Type only if this window (title, exe or hwnd) is in front."},
             "check_foreground": {"type": "boolean", "description": (
                 "Default true: refuse to type when the window in front is not the one last focused "

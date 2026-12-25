@@ -62,7 +62,7 @@ SPECS = {
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
-            "keys": {"type": "string", "description": "Key combo, +-separated (ctrl+s, enter); several in order with commas (\"ctrl+a, delete\"). A list [\"ctrl+a\", \"delete\"] is taken too."},
+            "keys": {"type": "string", "description": "Key combo, +-separated (ctrl+s, enter); several in order with commas (\"ctrl+a, delete\"). A list [\"ctrl+a\", \"delete\"] is taken too. Media keys (system-wide, no foreground check): volume_up, volume_down, mute, play_pause, next_track, prev_track, media_stop."},
             "window": {"type": "string", "description": "Type only if this window (title or id) is in front."},
             "check_foreground": {"type": "boolean", "description": "Default true. false: type anyway."},
         },
@@ -82,6 +82,10 @@ _KEY_NAMES = {
     "menu": "Menu", "apps": "Menu", "pause": "Pause", "numlock": "Num_Lock",
     "plus": "plus", "minus": "minus",
 }
+# Media and volume keys (focusguard.MEDIA_ALIASES names them).
+_MEDIA_KEYSYMS = {"volume_up": "XF86AudioRaiseVolume", "volume_down": "XF86AudioLowerVolume",
+                  "mute": "XF86AudioMute", "play_pause": "XF86AudioPlay", "next_track": "XF86AudioNext",
+                  "prev_track": "XF86AudioPrev", "media_stop": "XF86AudioStop"}
 _MODIFIERS = ("Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
               "Super_L", "Super_R", "Meta_L", "Meta_R", "ISO_Level3_Shift")
 
@@ -107,9 +111,11 @@ def key_keysym(name: str) -> int:
     lower = raw.lower()
     if lower in _KEY_NAMES:
         return XK.string_to_keysym(_KEY_NAMES[lower])
-    if len(lower) > 1 and lower[0] == "f" and lower[1:].isdigit() and 1 <= int(lower[1:]) <= 35:
+    if focusguard.media_key(lower):
+        raw = _MEDIA_KEYSYMS[focusguard.media_key(lower)]
+    elif len(lower) > 1 and lower[0] == "f" and lower[1:].isdigit() and 1 <= int(lower[1:]) <= 35:
         return XK.string_to_keysym(f"F{int(lower[1:])}")
-    if len(raw) == 1:
+    elif len(raw) == 1:
         return char_keysym(lower)
     keysym = XK.string_to_keysym(raw)
     if not keysym and raw.startswith("XF86"):
@@ -230,7 +236,9 @@ def keyboard(params: dict) -> dict:
         raise XError(f"{exc}; {focusguard.KEYS_EXAMPLE}") from None
     guard = {}
     switching = bool(presses) and not text and focusguard.any_switches(presses)
-    if (params.get("check_foreground", True) is not False and not switching) or params.get("window"):
+    # Volume and media keys go to the whole system, whatever window is in front.
+    media = bool(presses) and not text and focusguard.all_media(presses)
+    if (params.get("check_foreground", True) is not False and not switching and not media) or params.get("window"):
         try:
             front = xwindows.check_typing(params.get("window"))
         except XError as exc:
