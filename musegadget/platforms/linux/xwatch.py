@@ -16,8 +16,8 @@ import logging
 import os
 import select
 
-from musegadget import xsession, xwindows
-from musegadget.xsession import XError
+from musegadget.platforms.linux import xsession, xwindows
+from musegadget.platforms.linux.xsession import XError
 
 log = logging.getLogger(__name__)
 
@@ -122,7 +122,7 @@ class AreaReader:
 
 def grab_picture(rect: dict):
     """A Pillow picture of {x, y, width, height} (image templates cut now)."""
-    from musegadget import xscreen
+    from musegadget.platforms.linux import xscreen
     area = {"left": rect["x"], "top": rect["y"], "width": rect["width"], "height": rect["height"]}
 
     def grab(d):
@@ -131,7 +131,7 @@ def grab_picture(rect: dict):
 
 
 def screen_rect() -> dict:
-    from musegadget import xscreen
+    from musegadget.platforms.linux import xscreen
     return xsession.run(xscreen._whole)
 
 
@@ -179,8 +179,8 @@ class WindowFinder:
         self.link = XLink()
 
     def __call__(self, title: str) -> list[dict]:
-        from musegadget import winmgr
-        return [w for w in winmgr.match_windows(list_windows(self.link), title)]
+        from musegadget import winalias
+        return [w for w in winalias.match_windows(list_windows(self.link), title)]
 
     def close(self) -> None:
         self.link.close()

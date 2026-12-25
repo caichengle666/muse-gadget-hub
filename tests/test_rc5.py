@@ -8,7 +8,7 @@ from musegadget import clipboard, updater, update_helper
 
 
 def test_clipboard_specs_match_android():
-    from musegadget import droidcmds
+    from musegadget.platforms.android import droidcmds
     for name in ("clipboard.get", "clipboard.set"):
         assert clipboard.SPECS[name]["required"].keys() == droidcmds.SPECS[name]["required"].keys()
 

@@ -313,7 +313,7 @@ def grab_image(params: dict):
 
 def _grab_background(params: dict):
     """A window drawn into a bitmap (it may be covered), cut to x/y/width/height."""
-    from musegadget import background
+    from musegadget.platforms.windows import background
     if not params.get("window"):
         raise ScreenError("background needs window")
     area = None
@@ -487,7 +487,7 @@ def save_jpeg(path, jpeg: bytes) -> str:
 
 
 def _find_window(params: dict) -> dict:
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     try:
         return winmgr.find_window(params)
     except winmgr.WindowError as exc:

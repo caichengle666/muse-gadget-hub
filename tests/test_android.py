@@ -4,8 +4,9 @@ import json
 
 import pytest
 
-from musegadget import config, device_guide, droid, droidapp, droidcmds, executor, host
-from musegadget.droid import DroidError
+from musegadget import config, device_guide, executor, host
+from musegadget.platforms.android import droid, droidapp, droidcmds
+from musegadget.platforms.android.droid import DroidError
 from musegadget.executor import Executor
 
 TOKEN = "mgst_" + "A" * 43
@@ -694,7 +695,9 @@ def test_android_multi_fingers_keep_their_timing(bridge):
 
 
 def test_media_keys_on_every_platform(bridge):
-    from musegadget import focusguard, uia, xinput
+    from musegadget import focusguard
+    from musegadget.platforms.linux import xinput
+    from musegadget.platforms.windows import uia
     assert focusguard.media_key("VolumeUp") == "volume_up" and focusguard.media_key("ctrl+s") == ""
     assert focusguard.all_media(["mute", "play_pause"]) and not focusguard.all_media(["mute", "enter"])
     assert uia.parse_key_combo("volume_up") == [0xAF] and uia.parse_key_combo("playpause") == [0xB3]

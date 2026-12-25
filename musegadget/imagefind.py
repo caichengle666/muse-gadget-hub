@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 from musegadget import config, refs, screen
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 TEMPLATES_DIR = "templates"
 DEFAULT_THRESHOLD = 0.85
@@ -426,7 +426,7 @@ def _grab_area(params: dict):
 
 def x_grab(rect: dict):
     """template_rect on a Linux X11 desktop."""
-    from musegadget import xwatch
+    from musegadget.platforms.linux import xwatch
     try:
         return xwatch.grab_picture(rect)
     except (XError, screen.ScreenError) as exc:
@@ -435,7 +435,7 @@ def x_grab(rect: dict):
 
 def x_grab_area(params: dict):
     """The search area on a Linux X11 desktop (mss, else X GetImage)."""
-    from musegadget import xscreen
+    from musegadget.platforms.linux import xscreen
     try:
         return xscreen.grab_image(params)
     except (XError, screen.ScreenError) as exc:

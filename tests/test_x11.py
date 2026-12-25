@@ -3,8 +3,8 @@ import os
 
 import pytest
 
-from musegadget import xinput, xsession, xwindows
-from musegadget.xsession import XError
+from musegadget.platforms.linux import xinput, xsession, xwindows
+from musegadget.platforms.linux.xsession import XError
 
 pytest.importorskip("Xlib")
 
@@ -139,7 +139,7 @@ def test_window_rejects_unknown_action():
 @pytest.mark.skipif(not os.environ.get("MUSEGADGET_TEST_DISPLAY"),
                     reason="needs a real X display (MUSEGADGET_TEST_DISPLAY=:N)")
 def test_live_display(monkeypatch):
-    from musegadget import xscreen
+    from musegadget.platforms.linux import xscreen
     monkeypatch.setenv("MUSEGADGET_DISPLAY", os.environ["MUSEGADGET_TEST_DISPLAY"])
     xsession.drop()
     shot = xscreen.capture({"max_width": 320})

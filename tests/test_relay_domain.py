@@ -291,7 +291,7 @@ def test_health_shows_the_relay_domain_only():
 
 
 def test_android_setup_and_status(state):
-    from musegadget import droidapp
+    from musegadget.platforms.android import droidapp
     out = droidapp.setup(str(state), "", "Relay.Example.com")
     assert out.get("relay") == "relay.example.com" and server_hosts.relay() == "relay.example.com"
     assert droidapp.status()["relay"] == "relay.example.com"

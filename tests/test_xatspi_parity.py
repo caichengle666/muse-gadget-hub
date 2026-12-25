@@ -4,8 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from musegadget import marks, xatspi, xwindows
-from musegadget.xsession import XError
+from musegadget import marks
+from musegadget.platforms.linux import xatspi, xwindows
+from musegadget.platforms.linux.xsession import XError
 
 
 class States:
@@ -130,7 +131,7 @@ def api(monkeypatch):
 
 @pytest.fixture
 def x_input(monkeypatch):
-    from musegadget import xinput
+    from musegadget.platforms.linux import xinput
     sent = []
     monkeypatch.setattr(xatspi, "_x_input", lambda fn: fn("display"))
     monkeypatch.setattr(xinput, "_move", lambda d, x, y: sent.append(("move", x, y)))
@@ -371,7 +372,7 @@ def test_hover_reports_what_appeared(api, x_input, monkeypatch):
         x_input.append(("move", x, y))
         if tooltip not in app.children:
             app.children.append(tooltip)
-    from musegadget import xinput
+    from musegadget.platforms.linux import xinput
     monkeypatch.setattr(xinput, "_move", move)
     out = xatspi.act({"action": "hover", "name": "Tip", "hover_ms": 300})
     assert out["method"] == "mouse" and out["point"] == {"x": 30, "y": 30} and out["hover_ms"] == 300
@@ -394,7 +395,7 @@ def test_specs_carry_windows_names():
     for action in ("invoke", "toggle", "select", "expand", "collapse", "scroll_into_view",
                    "hover", "set_value"):
         assert action in xatspi.ACTIONS
-    from musegadget import uia
+    from musegadget.platforms.windows import uia
     assert xatspi.SPECS["ui.find"]["optional"]["inside_class"] == uia._ELEMENT["inside_class"]
     for key in ("name", "automation_id", "control_type", "class_name", "index", "raw"):
         assert key in xatspi.SPECS["ui.tree"]["optional"]
@@ -447,13 +448,13 @@ def test_marks_without_a_window_say_why(api):
 
 
 def test_linux_capture_spec_has_marks():
-    from musegadget import xscreen
+    from musegadget.platforms.linux import xscreen
     assert "marks" in xscreen.SPECS["screen.capture"]["optional"]
 
 
 def test_linux_capture_draws_marks(monkeypatch):
     from PIL import Image
-    from musegadget import xscreen
+    from musegadget.platforms.linux import xscreen
     rect = {"left": 0, "top": 0, "width": 200, "height": 100}
     monkeypatch.setattr(xscreen.xsession, "run",
                         lambda fn: (Image.new("RGB", (200, 100)), rect, 0, "mss", 1.0))

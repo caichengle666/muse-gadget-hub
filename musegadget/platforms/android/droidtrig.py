@@ -21,8 +21,9 @@ import base64
 import threading
 import time
 
-from musegadget import droid, droidcmds, inputlock, pixels, sequence, triggers
-from musegadget.droid import DroidError
+from musegadget import inputlock, pixels, sequence, triggers
+from musegadget.platforms.android import droid, droidcmds
+from musegadget.platforms.android.droid import DroidError
 from musegadget.raw_input import InputError
 from musegadget.triggers import TriggerError
 

@@ -4,8 +4,8 @@ ref/to_ref/stale_ok, ui.act top-level ref, find_text/ui.wait parameter edges,
 wait steps capped at the run limit, Windows wording."""
 import pytest
 
-from musegadget import xatspi
-from musegadget.xsession import XError
+from musegadget.platforms.linux import xatspi
+from musegadget.platforms.linux.xsession import XError
 
 from tests.test_b2_lin import Clock, FakeAtspi, Node, desktop_with, no_x  # noqa: F401
 
@@ -31,7 +31,7 @@ def test_window_chrome_does_not_pick_an_active_firefox(monkeypatch):
 
 
 def test_windows_like_keeps_only_plain_title_matches(monkeypatch):
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     monkeypatch.setattr(xwindows, "windows", lambda p: {"windows": [
         {"id": 1, "title": "Mozilla Firefox", "exe": "firefox", "foreground": True, "rect": None},
         {"id": 2, "title": "Chrome - Google Chrome", "exe": "chrome", "foreground": False, "rect": None}]})
@@ -55,7 +55,7 @@ def test_find_window_by_atspi_application_name(monkeypatch):
 
 
 def test_wait_window_by_program_name(monkeypatch):
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     monkeypatch.setattr(xwindows, "windows", lambda p: {"windows": [
         {"id": 4, "title": "report.pdf", "exe": "evince", "foreground": False, "state": "normal",
          "rect": {"left": 0, "top": 0, "width": 10, "height": 10}}]})
@@ -64,7 +64,7 @@ def test_wait_window_by_program_name(monkeypatch):
 
 
 def test_xwindows_pick_falls_back_to_the_program():
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     items = [{"id": 1, "title": "report.pdf", "exe": "evince", "foreground": False, "state": "normal"},
              {"id": 2, "title": "Terminal", "exe": "bash", "foreground": True, "state": "normal"}]
     assert xwindows.pick(items, {"title": "evince"})["id"] == 1
@@ -165,7 +165,7 @@ def test_find_text_two_exact_controls_is_still_ambiguous(monkeypatch, no_x):
 
 @pytest.fixture
 def mouse_env(monkeypatch):
-    from musegadget import xinput, xwindows
+    from musegadget.platforms.linux import xinput, xwindows
     sent = []
     monkeypatch.setattr(xinput.xsession, "run", lambda fn: fn("d"))
     monkeypatch.setattr(xinput, "_move", lambda d, x, y: sent.append(("move", x, y)))
@@ -180,7 +180,7 @@ def mouse_env(monkeypatch):
 
 
 def test_mouse_clicks_and_drags_by_ref(monkeypatch, mouse_env):
-    from musegadget import xinput
+    from musegadget.platforms.linux import xinput
     src = Node("push button", "Src", rect=(10, 10, 40, 20))
     dst = Node("push button", "Dst", rect=(100, 100, 40, 20))
     desktop, _frame = desktop_with(src, dst)
@@ -206,7 +206,7 @@ def test_mouse_clicks_and_drags_by_ref(monkeypatch, mouse_env):
 
 
 def test_steps_locate_ref_passes_stale_ok(monkeypatch):
-    from musegadget import xsteps
+    from musegadget.platforms.linux import xsteps
     from musegadget.raw_input import InputError
     ok = Node("push button", "OK", rect=(10, 10, 40, 20))
     desktop, _frame = desktop_with(ok)
@@ -249,7 +249,7 @@ def test_find_text_takes_control_type_and_empty_is_not_given(monkeypatch, no_x):
 
 
 def test_wait_ignores_an_area_without_ocr_text(monkeypatch):
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     monkeypatch.setattr(xwindows, "windows", lambda p: {"windows": [
         {"id": 3, "title": "Editor", "exe": "gedit", "foreground": True, "state": "normal", "rect": None}]})
     out = xatspi.wait({"window": "Editor", "x": 1, "y": 1, "width": 2, "height": 2},
@@ -277,7 +277,8 @@ def test_wait_ocr_area_in_screenshot_pixels(monkeypatch):
 # --- core-7. a wait step stops at the run limit ------------------------------------------
 
 def test_wait_step_is_capped_at_the_run_limit(monkeypatch):
-    from musegadget import sequence, xsteps
+    from musegadget import sequence
+    from musegadget.platforms.linux import xsteps
     from musegadget.raw_input import InputError
     waits = []
     runner = xsteps.XRunner(send_mouse_=lambda *a, **k: None, check_window_=lambda w: None,

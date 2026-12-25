@@ -241,3 +241,60 @@ def select(query: str, items: list[dict], title_key: str = "title",
         return found
     return [i for i in items
             if matches(query, i.get(title_key) or "", i.get(process_key) or "")]
+
+
+# -- picking windows by title, hwnd or program (Windows and the Linux desktop) --
+
+class WindowError(Exception):
+    """A ui.window command could not be carried out (no such window, a bad hwnd).
+
+    Shared by every desktop: winmgr (Windows) re-exports it, the Linux modules raise it
+    through match_windows."""
+
+
+def as_hwnd(value) -> int | None:
+    """An hwnd given as a number, or a title that is all digits; else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def exe_stem(exe: str) -> str:
+    name = (exe or "").strip().lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def match_windows(windows: list[dict], title=None, hwnd=None, exe=None) -> list[dict]:
+    """Windows matching an exact hwnd, else an exe name, else a title; foreground first.
+
+    A title that is all digits is taken as an hwnd, so callers can pass
+    the hwnd from ui.windows anywhere a title goes. A title no window title
+    contains matches the program's exe name next (Telegram's window is titled
+    after the chat, its exe is Telegram.exe), and only then an alias
+    (``winalias``): a specific name (msedge, Edge, Chrome, 微信) stands for its
+    own program only, a generic one (浏览器, Browser) for every browser.
+    """
+    if exe:
+        stem = exe_stem(str(exe))
+        found = [w for w in windows if exe_stem(w.get("exe", "")) == stem]
+        if title and isinstance(title, str) and title.strip():
+            found = select(title, found)
+        return sorted(found, key=lambda w: not w.get("foreground"))
+    hwnd = hwnd or as_hwnd(title)
+    if hwnd:
+        try:
+            hwnd = int(hwnd)
+        except (TypeError, ValueError):
+            raise WindowError("hwnd must be an integer") from None
+        return [w for w in windows if w["hwnd"] == hwnd]
+    if not isinstance(title, str) or not title.strip():
+        raise WindowError("give title or hwnd")
+    # title substring, else the exe name (msedge = msedge.exe), else an alias
+    # (记事本 = Notepad); a window whose program is known is matched by program,
+    # so "微信" never picks 企业微信 and "msedge" never picks Chrome in front.
+    found = select(title, windows)
+    return sorted(found, key=lambda w: not w.get("foreground"))

@@ -102,9 +102,10 @@ if __name__ == "__main__" and recover_interrupted_update(early_state_dir(sys.arg
     restart_process(own_argv(sys.argv[1:]))
 
 
-from musegadget import (__version__, autoupdate, capabilities, commands, config, control, crashreport,  # noqa: E402
-                        host, kept, guard, identity, msglog, network, server_hosts, session, triggers,
-                        updater)
+from musegadget import (__version__, autoupdate, capabilities, commands, config, control,  # noqa: E402
+                        crashreport, host, kept, guard, identity, msglog, network, server_hosts,
+                        triggers, updater)
+from musegadget.platforms.windows import session  # noqa: E402
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
 from musegadget.service import Service, log_loop_exceptions, log_uncaught, supervise  # noqa: E402

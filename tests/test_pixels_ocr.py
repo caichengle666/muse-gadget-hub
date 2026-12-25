@@ -192,7 +192,7 @@ def test_rapidocr_output_becomes_lines_with_scores():
 # ---------------------------------------------------------------------------
 
 def test_dxgi_local_box_and_rows():
-    from musegadget import dxgi
+    from musegadget.platforms.windows import dxgi
     assert dxgi.local_box((100, 50, 10, 5), (0, 0, 1790, 936)) == (100, 50, 110, 55)
     assert dxgi.local_box((1800, 10, 1, 1), (1790, 0, 3000, 900)) == (10, 10, 11, 11)
     assert dxgi.local_box((1785, 10, 10, 1), (0, 0, 1790, 936)) is None    # spans two screens
@@ -218,7 +218,7 @@ class FakeDup:
         self.area, self.reads, self.fail_after, self.closed = area, 0, fail_after, False
 
     def grab(self):
-        from musegadget.dxgi import DxgiError
+        from musegadget.platforms.windows.dxgi import DxgiError
         self.reads += 1
         if self.fail_after is not None and self.reads > self.fail_after:
             raise DxgiError("access denied")
@@ -239,7 +239,7 @@ def test_area_reader_prefers_dxgi(monkeypatch):
 
 
 def test_area_reader_falls_back_to_gdi(monkeypatch):
-    from musegadget.dxgi import DxgiError
+    from musegadget.platforms.windows.dxgi import DxgiError
     monkeypatch.delenv("MUSE_GADGET_CAPTURE", raising=False)
     monkeypatch.setattr(pixels, "Grabber", FakeGdi)
 
@@ -263,7 +263,7 @@ def test_area_reader_falls_back_to_gdi(monkeypatch):
 
 
 def test_area_reader_seeds_dxgi_from_gdi_on_static_screen(monkeypatch):
-    from musegadget.dxgi import NoImageYet
+    from musegadget.platforms.windows.dxgi import NoImageYet
     monkeypatch.delenv("MUSE_GADGET_CAPTURE", raising=False)
     monkeypatch.setattr(pixels, "Grabber", FakeGdi)
 
@@ -286,7 +286,7 @@ def test_area_reader_seeds_dxgi_from_gdi_on_static_screen(monkeypatch):
 
 
 def test_dxgi_refuses_off_windows():
-    from musegadget import dxgi
+    from musegadget.platforms.windows import dxgi
     if os.name == "nt":
         pytest.skip("Windows has DXGI")
     with pytest.raises(dxgi.DxgiError):

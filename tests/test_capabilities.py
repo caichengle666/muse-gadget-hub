@@ -6,7 +6,7 @@ from musegadget.link_client import DeviceDescription, LinkSession
 
 
 def test_read_off_windows_is_just_the_time(monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     monkeypatch.setattr(capabilities.os, "name", "posix")
     monkeypatch.setattr(xsession, "desktop", lambda *a, **k: None)   # headless, whatever the host has
     out = capabilities.read()
@@ -14,7 +14,7 @@ def test_read_off_windows_is_just_the_time(monkeypatch):
 
 
 def test_read_on_a_linux_desktop_reports_accessibility(monkeypatch):
-    from musegadget import xatspi, xsession
+    from musegadget.platforms.linux import xatspi, xsession
     monkeypatch.setattr(capabilities.os, "name", "posix")
     monkeypatch.setattr(xsession, "desktop", lambda *a, **k: object())
     monkeypatch.setattr(xatspi, "availability", lambda: {"available": False})

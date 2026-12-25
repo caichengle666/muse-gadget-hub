@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import pytest
 import os
 
-from musegadget import xatspi, xobserve
-from musegadget.xsession import XError
+from musegadget.platforms.linux import xatspi, xobserve
+from musegadget.platforms.linux.xsession import XError
 
 
 class FakeState:
@@ -176,7 +176,7 @@ def acting_tree(node):
 @pytest.fixture
 def x_input(monkeypatch):
     """Record what would go through XTEST instead of a real display."""
-    from musegadget import xinput, xsteps
+    from musegadget.platforms.linux import xinput, xsteps
     sent = []
     monkeypatch.setattr(xatspi, "_x_input", lambda fn: fn("display"))
     monkeypatch.setattr(xinput, "_move", lambda d, x, y: sent.append(("move", x, y)))
@@ -226,7 +226,8 @@ def test_set_text_without_editable_text_types_over_it(monkeypatch, x_input):
 
 
 def test_atspi_ref_is_clickable_in_steps(monkeypatch):
-    from musegadget import sequence, xsteps
+    from musegadget import sequence
+    from musegadget.platforms.linux import xsteps
     desktop = fake_tree()
     monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
     ref = xatspi.find({"window": "Main", "name": "Save"})["elements"][0]["ref"]
@@ -245,7 +246,7 @@ def test_atspi_ref_is_clickable_in_steps(monkeypatch):
 # --- window fallback, lock, availability ---------------------------------------------
 
 def test_unmatched_x_title_falls_back_to_the_active_frame(monkeypatch):
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     desktop = fake_tree()
     monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
     monkeypatch.setattr(xwindows, "windows", lambda _p: {"windows": [
@@ -292,7 +293,8 @@ def test_availability_reports_missing_bindings(monkeypatch):
 
 
 def test_capabilities_report_accessibility_on_a_linux_desktop(monkeypatch):
-    from musegadget import capabilities, host, xsession
+    from musegadget import capabilities, host
+    from musegadget.platforms.linux import xsession
     monkeypatch.setattr(host, "ANDROID", False)
     monkeypatch.setattr(capabilities.os, "name", "posix")
     monkeypatch.setattr(xsession, "desktop", lambda: True)
@@ -315,7 +317,7 @@ def test_session_bus_found_from_a_process_on_the_display(tmp_path):
     _proc(tmp_path, 2, {"DISPLAY": ":0.0", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
                         "XDG_RUNTIME_DIR": "/run/user/1000", "AT_SPI_BUS_ADDRESS": "unix:path=/a11y"}, 1000)
     _proc(tmp_path, 3, {"DISPLAY": ":1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/other"}, 1000)
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     found = xsession.find_session_bus(":0", proc=str(tmp_path / "proc"),
                                       uid_of=lambda path: uids[path.rsplit("/", 1)[1]])
     assert found == {"address": "unix:path=/run/user/1000/bus", "runtime_dir": "/run/user/1000",
@@ -323,7 +325,7 @@ def test_session_bus_found_from_a_process_on_the_display(tmp_path):
 
 
 def test_session_bus_falls_back_to_run_user(tmp_path, monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     (tmp_path / "proc").mkdir()
     bus = tmp_path / "run" / "1000" / "bus"
     bus.parent.mkdir(parents=True)
@@ -353,7 +355,7 @@ def test_atspi_tree_says_where_it_stopped_and_continues_by_ref(monkeypatch):
 
 
 def test_atspi_find_nothing_says_why(monkeypatch):
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     desktop = fake_tree()
     monkeypatch.setattr(xatspi, "_api", lambda: (FakeAtspi, desktop))
     front = {"title": "Telegram", "exe": "telegram-desktop", "foreground": True}
@@ -387,7 +389,7 @@ def test_name_reads_the_pyatspi_property():
 
 
 def test_desktop_uid_from_bus_socket_owner(monkeypatch, tmp_path):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     sock = tmp_path / "bus"
     sock.write_text("")
     monkeypatch.delenv("MUSEGADGET_DESKTOP_UID", raising=False)
@@ -398,7 +400,7 @@ def test_desktop_uid_from_bus_socket_owner(monkeypatch, tmp_path):
 
 
 def test_as_desktop_user_is_a_no_op_unless_root(monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     monkeypatch.setattr(xsession.os, "geteuid", lambda: 1000)
     with xsession.as_desktop_user() as switched:
         assert getattr(switched, "uid", None) is None
@@ -412,7 +414,7 @@ def test_as_desktop_user_is_a_no_op_unless_root(monkeypatch):
 
 
 def test_spawn_desktop_runs_as_desktop_user(monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     seen = {}
 
     class P:

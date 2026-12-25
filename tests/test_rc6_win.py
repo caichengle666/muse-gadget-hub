@@ -6,8 +6,9 @@ import time
 
 import pytest
 
-from musegadget import marks, ocr, uia, uia_actions, winalias, winmgr
-from musegadget.uia import UiaError
+from musegadget import marks, ocr, winalias
+from musegadget.platforms.windows import uia, uia_actions, winmgr
+from musegadget.platforms.windows.uia import UiaError
 
 
 def win(hwnd, title, exe="", foreground=False):

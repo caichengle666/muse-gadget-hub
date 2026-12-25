@@ -14,8 +14,9 @@ import uuid
 
 import pytest
 
-from musegadget import (apps, background, browser, clipboard, coderun, executor, fileops,
-                        imagefind, ocr, routines, sequence, uia, uia_actions)
+from musegadget import (apps, browser, clipboard, coderun, executor, fileops, imagefind, ocr,
+                        routines, sequence)
+from musegadget.platforms.windows import background, uia, uia_actions
 from musegadget.raw_input import InputError
 from musegadget.sequence import Runner, parse_steps
 
@@ -317,7 +318,7 @@ def _xclip(monkeypatch, run):
 
 
 def test_linux_clipboard_finds_the_desktop_first(monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     order = []
     monkeypatch.setattr(xsession, "connect", lambda: order.append("connect"))
 
@@ -328,7 +329,7 @@ def test_linux_clipboard_finds_the_desktop_first(monkeypatch):
 
 
 def test_linux_clipboard_timeout_and_picture_only(monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     monkeypatch.setattr(xsession, "connect", lambda: None)
 
     def hang(argv, **k):

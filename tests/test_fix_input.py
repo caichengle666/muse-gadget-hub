@@ -6,8 +6,10 @@ import time
 
 import pytest
 
-from musegadget import (background, coderun, deadline, droidtrig, executor, inputlock, ocr,
-                        raw_input, sequence, triggers, uia, uia_actions, xsteps)
+from musegadget import coderun, deadline, executor, inputlock, ocr, raw_input, sequence, triggers
+from musegadget.platforms.android import droidtrig
+from musegadget.platforms.linux import xsteps
+from musegadget.platforms.windows import background, uia, uia_actions
 from musegadget.raw_input import InputError
 from musegadget.sequence import Runner, parse_steps
 
@@ -394,7 +396,8 @@ def test_executor_serializes_input_commands(monkeypatch):
 
 
 def test_platform_handlers_hold_the_input_lock():
-    from musegadget import droidcmds, xinput
+    from musegadget.platforms.android import droidcmds
+    from musegadget.platforms.linux import xinput
     for handler in (raw_input.mouse, raw_input.keyboard, xinput.mouse, xinput.keyboard,
                     droidcmds.touch, droidcmds.keyboard):
         assert getattr(handler, "input_command", "").startswith("input.")

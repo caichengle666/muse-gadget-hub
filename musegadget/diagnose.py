@@ -219,7 +219,7 @@ def _stuck(add) -> None:
 
 def _platform(add) -> None:
     if host.ANDROID:
-        from musegadget import droid, droidapp
+        from musegadget.platforms.android import droid, droidapp
         try:
             state = droid.call("state")
         except Exception as exc:
@@ -234,7 +234,7 @@ def _platform(add) -> None:
             add(row.get("key") or "phone", level, f"{row.get('name')}: {row.get('detail')}",
                 row.get("hint") or "")
     elif host.WINDOWS:
-        from musegadget import session
+        from musegadget.platforms.windows import session
         facts = session.facts() or {}
         sess = facts.get("session") or {}
         if sess.get("note"):

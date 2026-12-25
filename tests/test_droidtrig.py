@@ -4,7 +4,8 @@ import threading
 
 import pytest
 
-from musegadget import droid, droidtrig, host, triggers
+from musegadget import host, triggers
+from musegadget.platforms.android import droid, droidtrig
 from musegadget.triggers import TriggerError
 
 

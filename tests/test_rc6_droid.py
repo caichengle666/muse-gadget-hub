@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from musegadget import config, control, droid, droidapp, droidcmds, linkstatus
-from musegadget.droid import DroidError
+from musegadget import config, control, linkstatus
+from musegadget.platforms.android import droid, droidapp, droidcmds
+from musegadget.platforms.android.droid import DroidError
 
 HUB = Path(__file__).resolve().parents[1] / "android/app/src/main/java/com/musegadget/hub"
 TOKEN = "mgst_" + "A" * 43

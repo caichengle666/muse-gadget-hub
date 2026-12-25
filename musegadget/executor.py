@@ -34,10 +34,13 @@ import socket
 import subprocess
 import time
 
-from musegadget import (__version__, activity, apps, autoupdate, clipboard, background, host, browser, coderun, control, deadline, device_guide, droid, droidcmds, droidtrig, fileops, grid, imagefind, inputlock,
-                        network, ocr, pixels, raw_input, routines, screen, sequence, session, triggers, uia,
-                        uia_actions, updater, winmgr, xinput, xscreen, xsession, xsteps,
-                        xwindows)
+from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
+                        control, deadline, device_guide, fileops, grid, imagefind, inputlock,
+                        network, ocr, pixels, raw_input, routines, screen, sequence, triggers,
+                        updater)
+from musegadget.platforms.android import droid, droidcmds, droidtrig
+from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
+from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
 from musegadget.guard import Guard
 from musegadget.link_client import (
@@ -218,7 +221,7 @@ _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routi
                     imagefind, triggers, background, browser, apps, clipboard)
 _COMMON_MODULES = (updater, autoupdate, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
-from musegadget import xapps, xatspi
+from musegadget.platforms.linux import xapps, xatspi
 
 # routines is platform-neutral: its steps run through input.sequence (xsteps here).
 _X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps, browser)

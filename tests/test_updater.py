@@ -886,7 +886,7 @@ def test_prerelease_offered_when_asked_for_by_version(state_dir, monkeypatch):
 
 
 def test_android_apk_check_skips_prerelease(tmp_path, monkeypatch):
-    from musegadget import droidapp
+    from musegadget.platforms.android import droidapp
     monkeypatch.setattr(droidapp, "__version__", "0.2.0")
     get = fake_get(b"apk", tag="v0.3.0RC1", asset=droidapp.APK_ASSET)
     out = droidapp.apk_update(str(tmp_path), download=True, get=get)

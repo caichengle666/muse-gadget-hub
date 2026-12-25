@@ -18,8 +18,9 @@ from pathlib import Path
 
 import pytest
 
-from musegadget import (config, control, crashreport, diagnose, devicereport, droidapp,
-                        link_client, linkstatus, muse_api, service as service_mod, tls)
+from musegadget import (config, control, crashreport, diagnose, devicereport, link_client,
+                        linkstatus, muse_api, service as service_mod, tls)
+from musegadget.platforms.android import droidapp
 from musegadget.identity import Identity
 from musegadget.link_client import InvokeCache, Outcome
 from musegadget.service import Backoff, Rotation, Service

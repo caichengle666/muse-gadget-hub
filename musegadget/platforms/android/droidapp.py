@@ -26,8 +26,9 @@ import threading
 import time
 from pathlib import Path
 
-from musegadget import (__version__, capabilities, config, control, droid, identity, msglog,
-                        network, provision, server_hosts, transfer)
+from musegadget import (__version__, capabilities, config, control, identity, msglog, network,
+                        provision, server_hosts, transfer)
+from musegadget.platforms.android import droid
 from musegadget.ble_setup import SetupController
 from musegadget.pairing import POLICY_BUTTON, PairingSession
 

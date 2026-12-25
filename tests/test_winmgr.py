@@ -1,7 +1,7 @@
 import pytest
 
-from musegadget import winmgr
-from musegadget.winmgr import WindowError
+from musegadget.platforms.windows import winmgr
+from musegadget.platforms.windows.winmgr import WindowError
 
 WINDOWS = [
     {"hwnd": 10, "title": "报表.xlsx - Excel", "foreground": False, "state": "normal",

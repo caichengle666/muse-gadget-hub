@@ -1,6 +1,6 @@
 """Popups, self-drawn windows and pruning in ui.tree / ui.find."""
 
-from musegadget import prune, surfaces, uia
+from musegadget.platforms.windows import prune, surfaces, uia
 
 
 def props(name="", ctype=50033, hwnd=0, actions=None, rid=None, **extra):

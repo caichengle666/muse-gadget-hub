@@ -26,7 +26,7 @@ def read() -> dict:
     out: dict = {"local_time": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
     from musegadget import host
     if host.ANDROID:
-        from musegadget import droid
+        from musegadget.platforms.android import droid
         try:
             out.update(droid.call("state"))     # screen on/locked, app in front, permissions
         except Exception as exc:
@@ -34,16 +34,17 @@ def read() -> dict:
         return out
     if os.name != "nt":
         try:
-            from musegadget import xsession
+            from musegadget.platforms.linux import xsession
             if xsession.desktop():
-                from musegadget import xatspi
+                from musegadget.platforms.linux import xatspi
                 out["accessibility"] = xatspi.availability()    # ui.* through AT-SPI
                 from musegadget import ocr
                 out["ocr"] = ocr.status()
         except Exception as exc:
             log.debug("capabilities.accessibility: %s", exc)
         return out
-    from musegadget import executor, ocr, session, triggers
+    from musegadget import executor, ocr, triggers
+    from musegadget.platforms.windows import session
     parts = {
         "elevated": executor.is_elevated,
         "session": _session,
@@ -66,7 +67,7 @@ def read() -> dict:
 
 
 def _session() -> dict:
-    from musegadget import session
+    from musegadget.platforms.windows import session
     facts = session.session_facts()
     return {k: facts[k] for k in ("kind", "state", "locked", "note") if k in facts}
 
@@ -74,7 +75,7 @@ def _session() -> dict:
 def _displays() -> dict:
     import ctypes
     from ctypes import wintypes
-    from musegadget import session
+    from musegadget.platforms.windows import session
     user32 = ctypes.windll.user32
     virtual = {"x": user32.GetSystemMetrics(76), "y": user32.GetSystemMetrics(77),
                "width": user32.GetSystemMetrics(78), "height": user32.GetSystemMetrics(79)}
@@ -104,7 +105,7 @@ def _displays() -> dict:
 
 
 def _foreground() -> dict | None:
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     import ctypes
     user32 = ctypes.WinDLL("user32")
     user32.GetForegroundWindow.restype = ctypes.c_void_p

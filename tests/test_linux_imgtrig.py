@@ -6,10 +6,11 @@ import numpy as np
 import pytest
 from PIL import Image as Picture, ImageDraw
 
-from musegadget import executor, host, imagefind, ocr, refs, sequence, triggers, xatspi, xscreen, xsteps, xwatch
+from musegadget import executor, host, imagefind, ocr, refs, sequence, triggers
+from musegadget.platforms.linux import xatspi, xscreen, xsteps, xwatch
 from musegadget.imagefind import ImageError
 from musegadget.triggers import TriggerError
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Linux only")
 

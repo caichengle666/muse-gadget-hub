@@ -275,7 +275,7 @@ def desktop_user() -> tuple[int, int, Path] | None:
     if not LINUX or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return None         # only root can start the browser as someone else
     try:
-        from musegadget import xsession
+        from musegadget.platforms.linux import xsession
         uid = xsession.desktop_uid()
     except Exception:
         uid = None
@@ -1081,7 +1081,7 @@ def start(params: dict, spawn=None, sleep=time.sleep) -> dict:
 def _spawn(args: list[str]):
     if LINUX:
         # on the desktop, as its user, with DISPLAY/XAUTHORITY/session bus
-        from musegadget import xsession
+        from musegadget.platforms.linux import xsession
         try:
             return xsession.spawn_desktop(args)
         except xsession.XError as exc:

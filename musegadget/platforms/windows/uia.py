@@ -33,7 +33,8 @@ import threading
 import time
 from collections import OrderedDict
 
-from musegadget import prune, refs, surfaces
+from musegadget import refs, ui_params
+from musegadget.platforms.windows import prune, surfaces
 
 log = logging.getLogger(__name__)
 
@@ -83,15 +84,7 @@ _IS_AVAILABLE = {  # UIA_Is<Pattern>PatternAvailablePropertyId
     PATTERN_RANGE_VALUE: 30033,
 }
 
-_ELEMENT = {
-    "name": {"type": "string", "description": "Name substring (case-insensitive)."},
-    "automation_id": {"type": "string", "description": "Exact automation id."},
-    "control_type": {"type": "string", "description": "e.g. Button, Edit, CheckBox, ListItem."},
-    "class_name": {"type": "string", "description": "Class substring (case-insensitive); on web pages the HTML class."},
-    "window": {"type": "string", "description": "Window title substring or hwnd. Default: foreground."},
-    "inside_class": {"type": "string", "description": "Only elements whose own class or an ancestor's contains this."},
-    "not_inside_class": {"type": "string", "description": "Skip elements whose own class or an ancestor's contains this."},
-}
+_ELEMENT = ui_params.ELEMENT     # the same params on the Linux desktop (xatspi)
 
 SPECS = {
     "ui.tree": {
@@ -438,7 +431,7 @@ def read(element, cached: bool = False) -> dict:
     hwnd = attr("NativeWindowHandle") or 0
     box = {"left": rect.left, "top": rect.top, "right": rect.right, "bottom": rect.bottom}
     if hwnd:    # a top-level window: its visible frame, same as ui.windows
-        from musegadget import winmgr
+        from musegadget.platforms.windows import winmgr
         box = winmgr.visible_rect(hwnd) or box
     props = {
         "name": attr("Name") or "",
@@ -514,7 +507,7 @@ def _window_hwnd(params: dict) -> int:
     """The named window's hwnd, else the foreground window's (0: none)."""
     title = params.get("window")
     if title:
-        from musegadget import winmgr
+        from musegadget.platforms.windows import winmgr
         try:
             return winmgr.find_window({"title": str(title)})["hwnd"]
         except winmgr.WindowError as exc:
@@ -718,7 +711,7 @@ def _background_note(params: dict) -> str | None:
     if not params.get("window"):
         return None
     import ctypes
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     try:
         hwnd = winmgr.find_window({"title": str(params["window"])})["hwnd"]
     except winmgr.WindowError:
@@ -812,7 +805,7 @@ def _all_under(root, request):
 
 def census(window: int) -> dict:
     """What is on screen now: the window's element ids and the top-level windows."""
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     automation, _ = _load_uia()
     request = _id_request()
     ids = set()
@@ -860,7 +853,7 @@ def _new_under(root, before_ids: set, include_root: bool):
 def appeared(before: dict, window: int) -> tuple[list[dict], int]:
     """Elements shown since ``before`` (census): new ones in the window, then
     everything in windows that opened since (menus, popups); (entries, total)."""
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     automation, _ = _load_uia()
     roots = [(window, False)] + [(hwnd, True) for hwnd in
                                  sorted(winmgr.visible_top_levels() - before["windows"])]
@@ -1083,7 +1076,7 @@ def resolve(ref: int):
         if attempt:
             time.sleep(RESOLVE_GAP_S)
         if window:
-            from musegadget import winmgr
+            from musegadget.platforms.windows import winmgr
             if not winmgr.is_window(window):
                 raise stale(ref, "its window has closed")
             root = automation.ElementFromHandle(window)
@@ -1601,7 +1594,7 @@ def _why_nothing(params: dict) -> dict:
         return {}
     info: dict = {}
     try:
-        from musegadget import winmgr
+        from musegadget.platforms.windows import winmgr
         window = winmgr.describe(winmgr.root_window(hwnd)) if hwnd else None
         if window:
             info["window"] = {"title": window["title"], "exe": window.get("exe", "")}

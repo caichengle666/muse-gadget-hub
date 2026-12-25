@@ -9,8 +9,9 @@ import time
 import pytest
 from PIL import Image
 
-from musegadget import background, events, triggers
-from musegadget.background import BackgroundError
+from musegadget import events, triggers
+from musegadget.platforms.windows import background
+from musegadget.platforms.windows.background import BackgroundError
 
 
 # --- background window input ---------------------------------------------------

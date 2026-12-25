@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import time
 
-from musegadget import sequence, xinput, xsession, xwatch
+from musegadget import sequence
+from musegadget.platforms.linux import xinput, xsession, xwatch
 from musegadget.raw_input import InputError
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 _BUTTONS = {"left": 1, "middle": 2, "right": 3}
 TYPE_CHECK_EVERY = 16       # characters typed between checks for a stop
@@ -80,7 +81,7 @@ def check_window(window: str) -> None:
 def _locate_ref(ref, stale_ok: bool = False) -> tuple[int, int]:
     """Center of an AT-SPI (or observed text) ref: its nodes carry screen rectangles.
     A gone or changed element is refused (unless ``stale_ok``)."""
-    from musegadget import xatspi
+    from musegadget.platforms.linux import xatspi
     try:
         return xatspi.ref_point(ref, stale_ok)
     except XError as exc:

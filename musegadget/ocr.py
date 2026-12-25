@@ -1080,7 +1080,7 @@ def grab(area: dict):
         except screen.ScreenError as exc:
             raise OcrError(str(exc)) from None
         return image, rect
-    from musegadget import xscreen, xsession
+    from musegadget.platforms.linux import xscreen, xsession
     try:
         return xscreen.grab_image(area)
     except (xsession.XError, screen.ScreenError) as exc:

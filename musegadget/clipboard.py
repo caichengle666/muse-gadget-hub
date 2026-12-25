@@ -153,7 +153,7 @@ def _tool(kind: str) -> list[str]:
 def _desktop() -> str:
     """Find the desktop first (xsession sets DISPLAY/XAUTHORITY): the daemon runs
     from systemd with none. '' when found, else why not (for the tool's error)."""
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     try:
         xsession.connect()
         return ""

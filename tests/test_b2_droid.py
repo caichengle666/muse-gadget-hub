@@ -2,8 +2,8 @@
 ui.find include_offscreen, ui.act find_text."""
 import pytest
 
-from musegadget import droid, droidcmds
-from musegadget.droid import DroidError
+from musegadget.platforms.android import droid, droidcmds
+from musegadget.platforms.android.droid import DroidError
 from musegadget.executor import Executor
 
 
@@ -208,7 +208,7 @@ def test_wait_package_with_selector_still_filters_nodes(bridge):
 
 
 def test_find_text_button_and_its_text_view_are_one_match(monkeypatch):
-    from musegadget import droidcmds
+    from musegadget.platforms.android import droidcmds
     nodes = [{"ref": 1, "class": "LinearLayout", "desc": "打开", "can": "click", "bounds": [0, 0, 300, 60]},
              {"ref": 2, "class": "TextView", "text": "打开", "bounds": [20, 10, 80, 50]},
              {"ref": 3, "class": "TextView", "text": "保存", "bounds": [0, 70, 300, 120]}]
@@ -217,7 +217,7 @@ def test_find_text_button_and_its_text_view_are_one_match(monkeypatch):
 
 
 def test_find_text_prefers_the_clickable_one(monkeypatch):
-    from musegadget import droidcmds
+    from musegadget.platforms.android import droidcmds
     nodes = [{"ref": 1, "class": "TextView", "text": "登录", "bounds": [0, 0, 60, 20]},
              {"ref": 2, "class": "Button", "text": "登录", "can": "click", "bounds": [0, 300, 300, 360]}]
     monkeypatch.setattr(droidcmds.droid, "call", lambda op, **k: {"nodes": nodes})

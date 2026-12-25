@@ -13,15 +13,11 @@ from __future__ import annotations
 import threading
 import time
 
-from musegadget import deadline, ocr, raw_input, uia, winmgr
-from musegadget.uia import UiaError
+from musegadget import deadline, ocr, raw_input, winalias
+from musegadget.platforms.windows import uia, winmgr
+from musegadget.platforms.windows.uia import UiaError
 
-try:
-    from musegadget import winalias
-    match_window = winalias.matches
-except ImportError:         # until winalias lands: a plain title substring
-    def match_window(query: str, title: str, process: str = "") -> bool:
-        return query.lower() in title.lower()
+match_window = winalias.matches
 
 ACTIONS = ("click", "invoke", "type", "get_text", "set_value", "toggle", "select",
            "expand", "collapse", "scroll_into_view", "focus", "hover")

@@ -2,8 +2,9 @@
 
 import pytest
 
-from musegadget import refs, uia, uia_actions, winmgr
-from musegadget.uia import UiaError
+from musegadget import refs
+from musegadget.platforms.windows import uia, uia_actions, winmgr
+from musegadget.platforms.windows.uia import UiaError
 
 FIELDS = {"Name": "name", "ControlType": "ctype", "AutomationId": "aid", "ClassName": "cls",
           "BoundingRectangle": "rect", "IsEnabled": "enabled", "IsOffscreen": "offscreen",
@@ -338,7 +339,7 @@ def test_cache_request_brings_every_shown_property(monkeypatch):
 
 def test_find_nothing_says_whether_the_window_has_a_tree(monkeypatch, table):
     """ui.find returned only [] for Telegram (2026-12-18): say no_tree vs not_found."""
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     root = El("Telegram", (9, 1), ctype=50032)
     root.children = [El("", (9, 2))]
     monkeypatch.setattr(uia, "_root_for", lambda params: (root, 77))

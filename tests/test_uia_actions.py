@@ -1,7 +1,7 @@
 import pytest
 
-from musegadget import uia, uia_actions
-from musegadget.uia import UiaError
+from musegadget.platforms.windows import uia, uia_actions
+from musegadget.platforms.windows.uia import UiaError
 
 PROPS = {"name": "自动保存", "control_type": 50002, "automation_id": "autosave",
          "class_name": "", "rect": {"left": 0, "top": 0, "right": 10, "bottom": 10},
@@ -248,7 +248,7 @@ def test_candidates_fall_back_to_walking(monkeypatch):
 
 
 def test_win32_button_click_is_posted_so_a_modal_dialog_cannot_hang_it(monkeypatch):
-    from musegadget import uia_actions
+    from musegadget.platforms.windows import uia_actions
     posted, invoked = [], []
 
     class Invoke:
@@ -265,7 +265,7 @@ def test_win32_button_click_is_posted_so_a_modal_dialog_cannot_hang_it(monkeypat
 
 
 def test_slider_reports_its_range_and_set_value_sets_the_number(monkeypatch):
-    from musegadget import uia_actions
+    from musegadget.platforms.windows import uia_actions
     props = {30033: True, uia.PROP_RANGE_VALUE: 100.0, uia.PROP_RANGE_MIN: 0.0,
              uia.PROP_RANGE_MAX: 100.0}
     state = uia.pattern_state(lambda prop: props.get(prop, False))

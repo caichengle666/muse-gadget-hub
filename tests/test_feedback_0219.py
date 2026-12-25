@@ -29,7 +29,8 @@ def test_keys_take_a_string_a_comma_list_or_a_list():
 
 
 def test_windows_keyboard_presses_each_combo_and_errors_show_the_format(monkeypatch):
-    from musegadget import raw_input, uia
+    from musegadget import raw_input
+    from musegadget.platforms.windows import uia
     monkeypatch.setattr(raw_input, "_require_windows", lambda: None)
     pressed = []
     monkeypatch.setattr(uia, "_press_keys", pressed.append)

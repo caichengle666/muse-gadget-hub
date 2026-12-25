@@ -2,9 +2,11 @@
 
 import pytest
 
-from musegadget import droid, droidcmds, focusguard, xwindows
-from musegadget.droid import DroidError
-from musegadget.xsession import XError
+from musegadget import focusguard
+from musegadget.platforms.android import droid, droidcmds
+from musegadget.platforms.linux import xwindows
+from musegadget.platforms.android.droid import DroidError
+from musegadget.platforms.linux.xsession import XError
 
 HARK = {"id": 1, "title": "Hark", "exe": "chrome", "owner": 1,
         "rect": {"left": 0, "top": 0, "width": 1200, "height": 900}}
@@ -91,7 +93,7 @@ def test_android_app_start_makes_the_app_the_target(phone, monkeypatch):
 
 def test_android_target_hidden_by_the_shade_is_still_the_target(phone):
     """Shade pulled down over 红果: its window leaves the list, a tap on the shade is refused."""
-    from musegadget import droid as d
+    from musegadget.platforms.android import droid as d
     shade = {"windows": [{"id": 11, "type": "system", "layer": 9, "active": True,
                           "package": "com.android.systemui", "title": "通知栏", "bounds": [0, 0, 1080, 2400]}]}
     droidcmds.TARGET.remember({"id": 7, "title": "红果", "exe": "com.hongguo", "owner": "com.hongguo"})

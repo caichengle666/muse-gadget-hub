@@ -3,7 +3,8 @@ import os
 
 import pytest
 
-from musegadget import apps, executor, routines, xapps, xwindows
+from musegadget import apps, executor, routines
+from musegadget.platforms.linux import xapps, xwindows
 from musegadget.apps import AppError
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Linux only")
@@ -45,7 +46,8 @@ def test_routine_save_and_run_on_linux_parse_keysyms(monkeypatch, tmp_path):
 
 
 def test_routine_run_through_executor_uses_x_runner(monkeypatch, tmp_path):
-    from musegadget import host, sequence, xsteps
+    from musegadget import host, sequence
+    from musegadget.platforms.linux import xsteps
     monkeypatch.setattr(host, "WINDOWS", False)
     monkeypatch.setattr(routines.config, "state_dir", lambda: tmp_path)
     ex = executor.Executor(windows=False, desktop=True)

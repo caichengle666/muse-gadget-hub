@@ -4,9 +4,11 @@ import json
 
 import pytest
 
-from musegadget import config, control, executor, notify, triggers, winalias, winmgr, xwindows
+from musegadget import config, control, executor, notify, triggers, winalias
+from musegadget.platforms.linux import xwindows
+from musegadget.platforms.windows import winmgr
 from musegadget.triggers import TriggerError
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 from tests.test_notify_account import capture, run
 from tests.test_triggers import Script

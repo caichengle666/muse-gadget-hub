@@ -2,8 +2,9 @@
 
 import pytest
 
-from musegadget import raw_input, winmgr
-from musegadget.winmgr import WindowError
+from musegadget import raw_input
+from musegadget.platforms.windows import winmgr
+from musegadget.platforms.windows.winmgr import WindowError
 
 TG = {"hwnd": 40, "title": "龙王群", "exe": "Telegram.exe", "foreground": False}
 NOTE = {"hwnd": 30, "title": "笔记.txt - 记事本", "exe": "notepad.exe", "foreground": True}

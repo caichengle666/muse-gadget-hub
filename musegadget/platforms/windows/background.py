@@ -20,7 +20,8 @@ import os
 import threading
 import time
 
-from musegadget import deadline, raw_input, uia
+from musegadget import deadline, raw_input
+from musegadget.platforms.windows import uia
 
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0201, 0x0202, 0x0203
@@ -232,7 +233,7 @@ def _api():
 
 
 def _window(params: dict) -> dict:
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     try:
         return winmgr.find_window({"title": params.get("window")})
     except winmgr.WindowError as exc:
@@ -241,7 +242,7 @@ def _window(params: dict) -> dict:
 
 def print_window(hwnd: int):
     """(Pillow image of the window's visible frame, its screen rect, note)."""
-    from musegadget import winmgr
+    from musegadget.platforms.windows import winmgr
     ctypes, wintypes, user32, gdi32 = _api()
     if not user32.IsWindow(hwnd):
         raise BackgroundError("that window is gone")

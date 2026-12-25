@@ -88,7 +88,7 @@ def mark(image, rect: dict, params: dict, source=None) -> tuple[list[dict], str]
 
 def uia_source(params: dict):
     """Windows: ui.find's search of the window (UI Automation)."""
-    from musegadget import uia
+    from musegadget.platforms.windows import uia
     query = {"window": params["window"]} if params.get("window") else {}
     notes: list = []
     try:

@@ -8,9 +8,10 @@ from __future__ import annotations
 import base64
 import time
 
-from musegadget import observe, screen, xsession, xwindows, xscreen
+from musegadget import observe, screen
+from musegadget.platforms.linux import xsession, xwindows, xscreen
 from musegadget.raw_input import InputError, to_screen_point
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 _KEYS = {"x", "y", "width", "height", "window", "settle_ms", "timeout_ms",
          "image", "text", "language", "max_width", "full"}
@@ -127,7 +128,7 @@ class Observer:
         try:
             if self.text_reader is not None:
                 return self.text_reader(self.area)
-            from musegadget import xatspi
+            from musegadget.platforms.linux import xatspi
             return xatspi.text_snapshot(self.area)
         except Exception:
             return None

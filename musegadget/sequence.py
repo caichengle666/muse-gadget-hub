@@ -36,7 +36,8 @@ from __future__ import annotations
 import threading
 import time
 
-from musegadget import host, inputlock, raw_input, refs, uia, winmgr
+from musegadget import host, inputlock, raw_input, refs
+from musegadget.platforms.windows import uia, winmgr
 from musegadget.raw_input import InputError
 
 MAX_STEPS = 100
@@ -234,8 +235,8 @@ def close_steps(steps: list[dict] | None) -> None:
 def uia_keys(combo, where: str) -> list[int]:
     """Virtual-key codes on Windows, keysyms on Linux, in press order."""
     if not host.WINDOWS:
-        from musegadget import xinput
-        from musegadget.xsession import XError
+        from musegadget.platforms.linux import xinput
+        from musegadget.platforms.linux.xsession import XError
         try:
             return xinput.parse_combo(combo)
         except XError as exc:
@@ -517,7 +518,7 @@ def make_runner() -> Runner:
     """The runner for this computer: SendInput on Windows, XTEST on Linux."""
     if host.WINDOWS:
         return Runner()
-    from musegadget import xsteps
+    from musegadget.platforms.linux import xsteps
     return xsteps.XRunner()
 
 
@@ -530,7 +531,7 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
     scale, ox, oy = params.get("scale"), params.get("origin_x") or 0, params.get("origin_y") or 0
     observe_module = observe
     if params.get("observe") and not host.WINDOWS:
-        from musegadget import xsession, xobserve
+        from musegadget.platforms.linux import xsession, xobserve
         if not xsession.desktop():
             raise InputError("observe needs a Linux X11 desktop; use screen.capture after the steps")
         observe_module = xobserve

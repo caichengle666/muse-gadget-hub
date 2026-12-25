@@ -159,7 +159,7 @@ def default_guide() -> str:
         return check(WINDOWS_GUIDE)
     if host.ANDROID:
         return check(ANDROID_GUIDE)
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     return check(LINUX_DESKTOP_GUIDE if xsession.desktop() else LINUX_GUIDE)
 
 

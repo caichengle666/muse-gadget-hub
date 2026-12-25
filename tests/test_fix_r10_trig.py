@@ -78,7 +78,7 @@ def test_key_down_partial_layout_presses_nothing(monkeypatch):
     pytest.importorskip("Xlib")
     from Xlib.ext import xtest
 
-    from musegadget import xsteps
+    from musegadget.platforms.linux import xsteps
     from musegadget.raw_input import InputError
     pressed = []
 
@@ -102,7 +102,7 @@ def test_describe_closed_window_keeps_the_link(monkeypatch):
     pytest.importorskip("Xlib")
     from Xlib import error as xerror
 
-    from musegadget import xwatch, xwindows
+    from musegadget.platforms.linux import xwatch, xwindows
 
     class D:
         closed = False

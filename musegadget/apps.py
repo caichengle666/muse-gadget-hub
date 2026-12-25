@@ -16,7 +16,7 @@ import os
 import time
 from pathlib import PureWindowsPath
 
-from musegadget import winmgr
+from musegadget.platforms.windows import winmgr
 
 DEFAULT_WAIT_MS = 8_000
 MAX_WAIT_MS = 30_000

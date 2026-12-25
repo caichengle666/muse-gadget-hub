@@ -49,9 +49,10 @@ import os
 import threading
 import time
 
-from musegadget import config, control, host, inputlock, kept, notify, pixels, raw_input, sequence, uia, winmgr
+from musegadget import config, control, host, inputlock, kept, notify, pixels, raw_input, sequence
+from musegadget.platforms.windows import uia, winmgr
 from musegadget.raw_input import InputError
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 log = logging.getLogger(__name__)
 
@@ -294,7 +295,7 @@ def area_of(params: dict, find_window=None) -> dict | None:
 def _find_window(params: dict) -> dict:
     if host.WINDOWS:
         return winmgr.find_window(params)
-    from musegadget import xwatch
+    from musegadget.platforms.linux import xwatch
     return xwatch.find_window(params)
 
 
@@ -302,7 +303,7 @@ def _area_reader(left: int, top: int, width: int, height: int):
     """Reads one screen area as BGRA: DXGI/GDI on Windows, X11 on Linux."""
     if host.WINDOWS:
         return pixels.AreaReader(left, top, width, height)
-    from musegadget import xwatch
+    from musegadget.platforms.linux import xwatch
     return xwatch.AreaReader(left, top, width, height)
 
 
@@ -468,7 +469,7 @@ class Element:
             raise TriggerError("element needs name, control_type/role, automation_id or class_name")
         self.gone = bool(params.get("gone"))
         if find is None:
-            from musegadget import xatspi
+            from musegadget.platforms.linux import xatspi
             state = xatspi.availability()
             if not state.get("available"):
                 raise TriggerError(f"element needs AT-SPI: {state.get('reason')}")
@@ -498,7 +499,7 @@ class AtspiFinder:
         self.params = dict(criteria)
 
     def __call__(self):
-        from musegadget import xatspi
+        from musegadget.platforms.linux import xatspi
         with xatspi._LOCK:          # pyatspi is not thread-safe; held per check only
             try:
                 _pyatspi, found, _more = xatspi._matches(self.params, 1)
@@ -524,7 +525,7 @@ class Window:
         self.title = str(params["window"])
         self.gone = bool(params.get("gone"))
         if find is None and not host.WINDOWS:
-            from musegadget import xwatch
+            from musegadget.platforms.linux import xwatch
             find = xwatch.WindowFinder()
             self.close = find.close
         self.find = find or winmgr.find_windows
@@ -623,7 +624,7 @@ class Image:
     @staticmethod
     def _screen() -> dict:
         if not host.WINDOWS:
-            from musegadget import xwatch
+            from musegadget.platforms.linux import xwatch
             return xwatch.screen_rect()
         rect = raw_input._virtual_rect()
         return {"left": rect["left"], "top": rect["top"],
@@ -664,7 +665,7 @@ def _picture_grab():
     """How image cuts template_rect from the screen (None: imagefind's own)."""
     if host.WINDOWS:
         return None
-    from musegadget import xwatch
+    from musegadget.platforms.linux import xwatch
     return xwatch.grab_picture
 
 
@@ -794,7 +795,7 @@ class Clipboard(_Event):
         self.needle = params.get("text") or None
         try:
             if watch is None and not host.WINDOWS:
-                from musegadget import xwatch
+                from musegadget.platforms.linux import xwatch
                 watch = xwatch.ClipboardWatch()
                 self.close = watch.close
             self.watch = watch or events.ClipboardWatch()
@@ -822,7 +823,7 @@ class WindowEvent(_Event):
         self.exe = params.get("exe") or None
         self.class_name = params.get("class_name") or None
         if hub is None and not host.WINDOWS:
-            from musegadget import xwatch
+            from musegadget.platforms.linux import xwatch
             hub = xwatch.WindowEvents()
             describe = describe or hub.describe
         self.describe = describe or winmgr.describe
@@ -881,7 +882,7 @@ def texts(lines: list[dict]) -> list[str]:
 
 def make_condition(params: dict):
     if host.ANDROID:
-        from musegadget import droidtrig
+        from musegadget.platforms.android import droidtrig
         return droidtrig.make_condition(params)
     when = str(params.get("when") or "").lower()
     if when not in CONDITIONS:
@@ -1219,7 +1220,7 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
     when = str(params.get("when") or "").lower()
     defaults, lowest = DEFAULT_INTERVAL_MS, MIN_INTERVAL_MS
     if host.ANDROID:
-        from musegadget import droidtrig
+        from musegadget.platforms.android import droidtrig
         defaults, lowest = droidtrig.DEFAULT_INTERVAL_MS, droidtrig.MIN_INTERVAL_MS
     fire = str(params.get("fire") or "edge").lower()
     if fire not in ("edge", "level"):
@@ -1279,7 +1280,7 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
     try:
         condition = condition or make_condition(params)
         if host.ANDROID:
-            from musegadget import droidtrig
+            from musegadget.platforms.android import droidtrig
             runner = droidtrig.Runner()
             if has_steps:
                 steps = droidtrig.parse_steps(params["steps"], params.get("scale"),
@@ -1360,7 +1361,7 @@ def _device_name() -> str:
 
 
 def _x_desktop() -> bool:
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     return xsession.desktop()
 
 

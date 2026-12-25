@@ -7,8 +7,9 @@ from __future__ import annotations
 import logging
 import os
 
-from musegadget import grid, screen, xsession, xwindows
-from musegadget.xsession import XError
+from musegadget import grid, screen
+from musegadget.platforms.linux import xsession, xwindows
+from musegadget.platforms.linux.xsession import XError
 
 log = logging.getLogger(__name__)
 
@@ -164,7 +165,8 @@ def capture(params: dict) -> dict:
     image, rect, monitor, backend, ui = xsession.run(grab)
     legend, marks_note = None, ""
     if params.get("marks"):
-        from musegadget import marks, xatspi
+        from musegadget import marks
+        from musegadget.platforms.linux import xatspi
         legend, marks_note = marks.mark(image, rect, params, source=xatspi.mark_source)
     plan, pre = None, 1.0
     if grid_opts["mode"] != "off":

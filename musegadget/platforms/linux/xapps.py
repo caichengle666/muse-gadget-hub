@@ -19,7 +19,8 @@ import shutil
 import time
 from pathlib import Path
 
-from musegadget import apps, xsession, xwindows
+from musegadget import apps
+from musegadget.platforms.linux import xsession, xwindows
 from musegadget.apps import AppError
 
 SPECS = {

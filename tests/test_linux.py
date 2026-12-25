@@ -68,7 +68,7 @@ def test_linux_desktop_registers_x_commands():
 
 
 def test_guide_follows_platform(monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     monkeypatch.setattr(host, "WINDOWS", False)
     monkeypatch.setattr(xsession, "_desktop", [False])
     guide = device_guide.default_guide()
@@ -81,7 +81,7 @@ def test_guide_follows_platform(monkeypatch):
 
 
 def test_default_executor_follows_host(monkeypatch):
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     monkeypatch.setattr(host, "WINDOWS", False)
     monkeypatch.setattr(xsession, "_desktop", [True])
     specs = Executor().specs()

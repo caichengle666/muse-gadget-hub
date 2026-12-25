@@ -1,6 +1,6 @@
 import pytest
 
-from musegadget import session
+from musegadget.platforms.windows import session
 
 
 @pytest.mark.parametrize("args, kind", [

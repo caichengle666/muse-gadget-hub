@@ -30,7 +30,8 @@ import logging
 import os
 import time
 
-from musegadget import inputlock, uia
+from musegadget import inputlock
+from musegadget.platforms.windows import uia
 
 log = logging.getLogger(__name__)
 
@@ -252,7 +253,7 @@ def mouse(params: dict) -> dict:
     result_extra = {}
     guarded = action in CLICKS + ("drag", "down") and x is not None
     if guarded and (params.get("check_foreground", True) is not False or params.get("window")):
-        from musegadget import winmgr
+        from musegadget.platforms.windows import winmgr
         window = params.get("window")
         if not window and ref is not None:
             # A ref names its own window: click it only if that window is at the point.
@@ -273,7 +274,7 @@ def mouse(params: dict) -> dict:
     result = {"action": action, "x": x, "y": y, **result_extra}
     if action in CLICKS + ("down",) and x is not None:
         try:
-            from musegadget import winmgr
+            from musegadget.platforms.windows import winmgr
             winmgr.remember_target(winmgr.window_at(x, y))
         except Exception:
             pass
@@ -350,7 +351,7 @@ def keyboard(params: dict) -> dict:
     # Volume and media keys go to the whole system, whatever window is in front.
     media = bool(presses) and not text and focusguard.all_media(presses)
     if (params.get("check_foreground", True) is not False and not switching and not media) or params.get("window"):
-        from musegadget import winmgr
+        from musegadget.platforms.windows import winmgr
         try:
             front = winmgr.check_typing_target(params.get("window"))
         except winmgr.WindowError as exc:
@@ -375,7 +376,7 @@ def keyboard(params: dict) -> dict:
     if switching:
         time.sleep(0.4)
         try:
-            from musegadget import winmgr
+            from musegadget.platforms.windows import winmgr
             front = winmgr.foreground_info()
             if front:
                 winmgr.remember_target(front["hwnd"])
@@ -392,7 +393,7 @@ def keyboard(params: dict) -> dict:
 def _add_foreground(result: dict) -> None:
     """The window in front after acting (its title names the document being typed into)."""
     try:
-        from musegadget import winmgr
+        from musegadget.platforms.windows import winmgr
         front = winmgr.foreground_info()
     except Exception:
         return
@@ -401,7 +402,6 @@ def _add_foreground(result: dict) -> None:
 
 
 def _switches_windows(combo: str) -> bool:
-    keys = {k.strip().lower() for k in str(combo).split("+")}
     from musegadget import focusguard
     return focusguard.switches_windows(combo)
 

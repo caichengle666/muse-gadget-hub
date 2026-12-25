@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from musegadget import browser, executor, xsession
+from musegadget import browser, executor
+from musegadget.platforms.linux import xsession
 from musegadget.browser import BrowserError
 
 

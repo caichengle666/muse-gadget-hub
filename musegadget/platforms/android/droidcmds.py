@@ -10,8 +10,9 @@ from __future__ import annotations
 import base64
 import time
 
-from musegadget import droid, focusguard, grid, inputlock, raw_input, screen
-from musegadget.droid import DroidError
+from musegadget import focusguard, grid, inputlock, raw_input, screen
+from musegadget.platforms.android import droid
+from musegadget.platforms.android.droid import DroidError
 
 MAX_NODES = 2000
 DEFAULT_TREE_NODES = 300
@@ -376,7 +377,7 @@ def _wait_check(params: dict):
     package = params.get("package")
     window = params.get("window")
     if not selector and package not in (None, ""):
-        from musegadget.droidtrig import _has        # droidtrig imports this module
+        from musegadget.platforms.android.droidtrig import _has  # droidtrig imports this module
 
         def front_app():
             front = _front(guard_windows())

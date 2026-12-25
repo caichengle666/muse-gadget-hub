@@ -11,7 +11,10 @@ import functools
 import os
 import time
 
-from musegadget import focusguard, winalias
+from musegadget import focusguard
+# Matching windows by name is plain Python, shared with the Linux desktop (winalias).
+from musegadget.winalias import WindowError, as_hwnd, match_windows  # noqa: F401
+from musegadget.winalias import exe_stem as _exe_stem
 
 STATES = {"minimize": 6, "maximize": 3, "restore": 9}   # SW_* for ShowWindow
 ACTIONS = ("focus", "minimize", "maximize", "restore", "close", "move", "topmost", "untopmost")
@@ -52,60 +55,8 @@ SPECS = {
 }
 
 
-class WindowError(Exception):
-    """A ui.window command could not be carried out."""
-
-
 # Shell surfaces that are windows but not apps: taskbar, desktop.
 SHELL_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"})
-
-
-def as_hwnd(value) -> int | None:
-    """An hwnd given as a number, or a title that is all digits; else None."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
-
-
-def _exe_stem(exe: str) -> str:
-    name = (exe or "").strip().lower()
-    return name[:-4] if name.endswith(".exe") else name
-
-
-def match_windows(windows: list[dict], title=None, hwnd=None, exe=None) -> list[dict]:
-    """Windows matching an exact hwnd, else an exe name, else a title; foreground first.
-
-    A title that is all digits is taken as an hwnd, so callers can pass
-    the hwnd from ui.windows anywhere a title goes. A title no window title
-    contains matches the program's exe name next (Telegram's window is titled
-    after the chat, its exe is Telegram.exe), and only then an alias
-    (``winalias``): a specific name (msedge, Edge, Chrome, 微信) stands for its
-    own program only, a generic one (浏览器, Browser) for every browser.
-    """
-    if exe:
-        stem = _exe_stem(str(exe))
-        found = [w for w in windows if _exe_stem(w.get("exe", "")) == stem]
-        if title and isinstance(title, str) and title.strip():
-            found = winalias.select(title, found)
-        return sorted(found, key=lambda w: not w.get("foreground"))
-    hwnd = hwnd or as_hwnd(title)
-    if hwnd:
-        try:
-            hwnd = int(hwnd)
-        except (TypeError, ValueError):
-            raise WindowError("hwnd must be an integer") from None
-        return [w for w in windows if w["hwnd"] == hwnd]
-    if not isinstance(title, str) or not title.strip():
-        raise WindowError("give title or hwnd")
-    # title substring, else the exe name (msedge = msedge.exe), else an alias
-    # (记事本 = Notepad); a window whose program is known is matched by program,
-    # so "微信" never picks 企业微信 and "msedge" never picks Chrome in front.
-    found = winalias.select(title, windows)
-    return sorted(found, key=lambda w: not w.get("foreground"))
 
 
 def visible_to_outer(x: int, y: int, width: int, height: int,

@@ -4,7 +4,7 @@ import android.os.Build
 import org.json.JSONObject
 
 /**
- * What Python's musegadget.droid calls: one operation by name, JSON in and
+ * What Python's musegadget.platforms.android.droid calls: one operation by name, JSON in and
  * out. Any failure comes back as {"error": "..."} for the command's result.
  */
 object Bridge {

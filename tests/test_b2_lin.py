@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from musegadget import xatspi
-from musegadget.xsession import XError
+from musegadget.platforms.linux import xatspi
+from musegadget.platforms.linux.xsession import XError
 
 
 class FakeState:
@@ -102,7 +102,7 @@ def desktop_with(*nodes):
 @pytest.fixture
 def no_x(monkeypatch):
     sent = []
-    from musegadget import xinput
+    from musegadget.platforms.linux import xinput
     monkeypatch.setattr(xatspi, "_x_input", lambda fn: fn("d"))
     monkeypatch.setattr(xinput, "_move", lambda d, x, y: sent.append(("move", x, y)))
     monkeypatch.setattr(xinput, "_click", lambda d, b, c: sent.append(("click", b)))
@@ -202,7 +202,8 @@ def test_read_only_uses_of_a_changed_ref_do_not_refuse(monkeypatch):
 
 
 def test_steps_ref_is_checked_for_staleness(monkeypatch):
-    from musegadget import sequence, xsteps
+    from musegadget import sequence
+    from musegadget.platforms.linux import xsteps
     from musegadget.raw_input import InputError
     ok = Node("push button", "OK", rect=(10, 10, 40, 20))
     desktop, _frame = desktop_with(ok)
@@ -306,7 +307,7 @@ class Clock:
 
 
 def test_wait_for_a_window_and_for_it_to_go(monkeypatch):
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     shown = []
     monkeypatch.setattr(xwindows, "windows", lambda p: {"windows": list(shown)})
     clock = Clock()
@@ -330,7 +331,7 @@ def test_wait_for_a_window_and_for_it_to_go(monkeypatch):
 
 
 def test_wait_window_uses_winalias_when_present(monkeypatch):
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     monkeypatch.setattr(xwindows, "windows", lambda p: {"windows": [
         {"id": 1, "title": "Untitled - Notepad", "exe": "notepad", "foreground": False, "rect": None}]})
     out = xatspi.wait({"window": "记事本"}, clock=Clock(), sleep=lambda s: None)

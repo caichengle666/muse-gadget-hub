@@ -297,7 +297,7 @@ def test_device_health_has_recent_messages():
 
 
 def test_android_ai_chat_reads_and_clears_the_state_dir_file(tmp_path):
-    from musegadget import droidapp
+    from musegadget.platforms.android import droidapp
     msglog.forget()
     try:
         assert droidapp.ai_chat() == {"messages": [], "cap": msglog.CAP, "accounts": []}  # uses MUSEGADGET_STATE_DIR
@@ -343,7 +343,7 @@ def test_seq_only_grows_even_after_clear(monkeypatch):
 
 
 def test_chat_names_prefer_the_account_as_it_is_now():
-    from musegadget import droidapp
+    from musegadget.platforms.android import droidapp
     entry = {"from_account": "main", "from_label": "旧名", "to_account": "dev9", "to_label": "已删除",
              "to_role": "辅助账号", "text": "x"}
     people = {"main": {"name": "main", "label": "龙王", "note": "老大", "role": "主账号"}}

@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import time
 
-from musegadget import focusguard, inputlock, xsession, xwindows
+from musegadget import focusguard, inputlock
+from musegadget.platforms.linux import xsession, xwindows
 from musegadget.raw_input import CLICKS, MAX_CLICKS, MAX_SCROLL_NOTCHES, to_screen_point
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 MAX_TEXT_CHARS = 20000
 DRAG_STEPS = 20
@@ -346,7 +347,7 @@ def _ref(params: dict, key: str) -> int | None:
 
 def _ref_point(ref: int, stale_ok: bool = False) -> tuple[int, int]:
     """Where a ref is right now (gone or changed: refused unless ``stale_ok``)."""
-    from musegadget import xatspi
+    from musegadget.platforms.linux import xatspi
     return xatspi.ref_point(ref, stale_ok)
 
 

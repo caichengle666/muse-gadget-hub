@@ -21,7 +21,7 @@ def test_default_guides_fit_hard_limit():
 
 
 def test_windows_guide_points_to_ui_tree_for_hidden_trees():
-    from musegadget import uia
+    from musegadget.platforms.windows import uia
     assert "jabswitch" not in device_guide.WINDOWS_GUIDE
     assert "`ui.tree`" in device_guide.WINDOWS_GUIDE
     tree = uia.SPECS["ui.tree"]["description"]

@@ -2,9 +2,10 @@
 
 import pytest
 
-from musegadget import raw_input, refs, triggers, uia, uia_actions, winmgr
+from musegadget import raw_input, refs, triggers
+from musegadget.platforms.windows import uia, uia_actions, winmgr
 from musegadget.raw_input import InputError
-from musegadget.uia import UiaError
+from musegadget.platforms.windows.uia import UiaError
 
 FIELDS = {"Name": "name", "ControlType": "ctype", "AutomationId": "aid", "ClassName": "cls",
           "BoundingRectangle": "rect", "IsEnabled": "enabled", "IsOffscreen": "offscreen",

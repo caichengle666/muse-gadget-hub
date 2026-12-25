@@ -91,7 +91,7 @@ def _platform_line(phone: dict | None) -> str:
         info = phone or {}
         if not info.get("model"):
             try:
-                from musegadget import droid
+                from musegadget.platforms.android import droid
                 info = {**droid.call("info"), **info}
             except Exception:
                 pass
@@ -115,5 +115,5 @@ _IDS = re.compile(r"\b[a-z]+-[0-9a-f]{6}\b|mgst_\S+|\b[0-9a-f]{2}(?::[0-9a-f]{2}
 
 def _scrub(body: str) -> str:
     """Belt and braces: drop anything that still looks like an address or an id."""
-    from musegadget.droidapp import redact
+    from musegadget.platforms.android.droidapp import redact
     return _IDS.sub("***", _IP.sub("***", redact(body)))

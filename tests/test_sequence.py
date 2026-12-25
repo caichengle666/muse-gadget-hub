@@ -1,6 +1,7 @@
 import pytest
 
-from musegadget import sequence, uia
+from musegadget import sequence
+from musegadget.platforms.windows import uia
 from musegadget.raw_input import InputError
 from musegadget.sequence import Runner, parse_steps
 
@@ -106,7 +107,7 @@ def test_stop_event_ends_between_actions():
 def test_runner_per_platform(monkeypatch):
     assert type(sequence.make_runner()) is sequence.Runner
     monkeypatch.setattr(sequence.host, "WINDOWS", False)
-    from musegadget import xsteps
+    from musegadget.platforms.linux import xsteps
     monkeypatch.setattr(xsteps.xsession, "desktop", lambda: False)
     assert isinstance(sequence.make_runner(), xsteps.XRunner)
     with pytest.raises(InputError, match="observe needs a Linux X11 desktop"):

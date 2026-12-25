@@ -3,7 +3,7 @@ package com.musegadget.hub
 import android.content.Context
 import org.json.JSONObject
 
-/** One AI 对话 entry (musegadget.droidapp.ai_chat): who sent what to whom, as shown now. */
+/** One AI 对话 entry (musegadget.platforms.android.droidapp.ai_chat): who sent what to whom, as shown now. */
 class ChatMsg(
     val seq: Long, val from: String, val to: String,
     val fromName: String, val toName: String, val fromNote: String, val toNote: String,

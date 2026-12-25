@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict
 
 from musegadget import raw_input, refs
-from musegadget.xsession import XError
+from musegadget.platforms.linux.xsession import XError
 
 MAX_DEPTH = 30
 MAX_TREE_NODES = 1000
@@ -90,7 +90,7 @@ def _select_windows(query: str, items: list[dict]) -> list[dict]:
     """Windows (dicts with title/exe/foreground/hwnd) ``query`` names, as on Windows:
     a title substring, else an alias (winalias.select), else the program name.
     An all-digit query that is no window id is taken as a title."""
-    from musegadget import winmgr
+    from musegadget import winalias
     query = str(query or "").strip()
     if not query:
         return []
@@ -98,15 +98,14 @@ def _select_windows(query: str, items: list[dict]) -> list[dict]:
         by_id = [i for i in items if str(i.get("hwnd")) == query]
         if by_id:
             return by_id
-        from musegadget import winalias
         return winalias.select(query, items)
-    return winmgr.match_windows(items, query)
+    return winalias.match_windows(items, query)
 
 
 def _ui_specs():
-    """Windows' descriptions for the params whose meaning is the same here."""
-    from musegadget import uia
-    return uia._ELEMENT
+    """The element params every desktop shares (ui_params, as on Windows)."""
+    from musegadget import ui_params
+    return ui_params.ELEMENT
 
 
 _W = _ui_specs()
@@ -256,7 +255,7 @@ SPECS = {
 
 
 def _api():
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     xsession.ensure_session_bus()   # root/systemd: the desktop user's session, before connecting
     if importlib.util.find_spec("pyatspi") is None:
         raise XError("Linux accessibility needs AT-SPI bindings; on Debian/Ubuntu install: "
@@ -624,7 +623,7 @@ def _check_fresh(ref: int, live: dict, compare_text: bool = True) -> dict | None
 def _x_title(window_id: str) -> str:
     """The title of the X window with this id ("" when there is none)."""
     try:
-        from musegadget import xwindows
+        from musegadget.platforms.linux import xwindows
         return next((w.get("title") or "" for w in xwindows.windows({})["windows"]
                      if str(w.get("id")) == window_id), "")
     except Exception:
@@ -640,7 +639,7 @@ def _window_root(params: dict, pyatspi, desktop):
     explicit = bool(wanted)
     if not wanted:
         try:
-            from musegadget import xwindows
+            from musegadget.platforms.linux import xwindows
             active = next((w for w in xwindows.windows({})["windows"] if w.get("foreground")), None)
             wanted = active.get("title", "") if active else ""
         except Exception:
@@ -927,7 +926,7 @@ def _why_nothing(params: dict, pyatspi) -> dict:
     front = None
     if not params.get("window"):
         try:
-            from musegadget import xwindows
+            from musegadget.platforms.linux import xwindows
             front = next((w for w in xwindows.windows({})["windows"] if w.get("foreground")), None)
         except Exception:
             front = None
@@ -1405,7 +1404,7 @@ def _hover(node, props: dict, params: dict, pyatspi, desktop) -> dict:
         raise XError("the element has no screen position to hover")
     before = _census(pyatspi, desktop)
     x, y = props["center"]["x"], props["center"]["y"]
-    from musegadget import xinput
+    from musegadget.platforms.linux import xinput
 
     def go(d):      # two real moves: hover menus open on movement, not on a jump alone
         xinput._move(d, x - 2, y - 2)
@@ -1427,13 +1426,13 @@ def _hover(node, props: dict, params: dict, pyatspi, desktop) -> dict:
 
 
 def _xsteps():
-    from musegadget import xsteps
+    from musegadget.platforms.linux import xsteps
     return xsteps
 
 
 def _x_input(fn) -> None:
     """fn(display) through X input (XTEST)."""
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     xsession.run(fn)
 
 
@@ -1442,7 +1441,7 @@ def _click_center(props: dict, button: int = 1, clicks: int = 1) -> str:
     if rect["width"] <= 0 or rect["height"] <= 0:
         raise XError("the element has no action to click and no screen position")
     x, y = props["center"]["x"], props["center"]["y"]
-    from musegadget import xinput
+    from musegadget.platforms.linux import xinput
 
     def go(d):
         xinput._move(d, x, y)
@@ -1540,7 +1539,7 @@ def availability() -> dict:
     if importlib.util.find_spec("pyatspi") is None:
         return {"available": False,
                 "reason": "AT-SPI bindings missing (apt install python3-pyatspi at-spi2-core)"}
-    from musegadget import xsession
+    from musegadget.platforms.linux import xsession
     if not xsession.ensure_session_bus():
         return {"available": False, "reason": "no desktop D-Bus session found"}
     return {"available": True}
@@ -1549,7 +1548,7 @@ def availability() -> dict:
 def _windows_like(query: str) -> list[dict]:
     """Top-level X11 windows whose title (or program) matches, front-most first,
     in the Windows shape (hwnd; rect with right/bottom; None when minimized)."""
-    from musegadget import xwindows
+    from musegadget.platforms.linux import xwindows
     items = [dict(i, hwnd=i.get("id"), foreground=bool(i.get("foreground")))
              for i in xwindows.windows({})["windows"]]
     found = sorted(_select_windows(query, items), key=lambda i: not i.get("foreground"))

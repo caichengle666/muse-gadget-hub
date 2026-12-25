@@ -66,9 +66,9 @@ class App : Application() {
     }
 }
 
-/** Calls into musegadget.droidapp; answers come back as JSON. */
+/** Calls into musegadget.platforms.android.droidapp; answers come back as JSON. */
 object Py {
-    private val module: PyObject by lazy { Python.getInstance().getModule("musegadget.droidapp") }
+    private val module: PyObject by lazy { Python.getInstance().getModule("musegadget.platforms.android.droidapp") }
     private val json: PyObject by lazy { Python.getInstance().getModule("json") }
 
     fun raw(name: String, vararg args: Any?): PyObject? = module.callAttr(name, *args)

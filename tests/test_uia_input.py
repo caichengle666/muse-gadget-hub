@@ -1,8 +1,9 @@
 import pytest
 
-from musegadget import raw_input, uia
+from musegadget import raw_input
+from musegadget.platforms.windows import uia
 from musegadget.raw_input import InputError, mouse_events, normalize_absolute, to_screen_point
-from musegadget.uia import UiaError
+from musegadget.platforms.windows.uia import UiaError
 
 
 def test_parse_key_combo():
@@ -103,7 +104,7 @@ def test_move_by_is_relative():
 
 
 def test_inside_class_fragment_matches_own_class():
-    from musegadget import uia
+    from musegadget.platforms.windows import uia
     assert uia.fragment_in("bili-video-card__info--owner", "bili-video-card")
     assert not uia.fragment_in("", "bili-video-card") and not uia.fragment_in(None, "x")
 

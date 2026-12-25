@@ -213,7 +213,7 @@ class AreaReader:
         if self.backend is None:
             self._start()
         if self._dxgi is not None:
-            from musegadget.dxgi import DxgiError, NoImageYet
+            from musegadget.platforms.windows.dxgi import DxgiError, NoImageYet
             try:
                 return self._dxgi.grab()
             except NoImageYet:
@@ -240,7 +240,7 @@ class AreaReader:
             return
         try:
             if self._duplicate is None:
-                from musegadget.dxgi import Duplicator as make
+                from musegadget.platforms.windows.dxgi import Duplicator as make
             else:
                 make = self._duplicate
             self._dxgi = make(*self.area)

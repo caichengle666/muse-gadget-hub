@@ -7,8 +7,9 @@ from __future__ import annotations
 import os
 import time
 
-from musegadget import focusguard, winalias, xsession
-from musegadget.xsession import XError
+from musegadget import focusguard, winalias
+from musegadget.platforms.linux import xsession
+from musegadget.platforms.linux.xsession import XError
 
 TARGET = focusguard.Target()     # the window being worked on (input.* checks it)
 
