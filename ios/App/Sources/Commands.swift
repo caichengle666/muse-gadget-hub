@@ -206,8 +206,8 @@ enum Commands {
             p["hid"] = (hs["ok"] as? Bool) == true ? ["touchscreen": hs["touchscreen"] ?? NSNull(), "surfaces": hs["surfaces"] ?? []] as [String: Any] : ["error": hs["error"] ?? "unknown"]
             p["relay"] = MuseServerHosts.relay
             p["keep_alive"] = KeepAlive.shared.alive
-            p["keep_alive_sound"] = KeepAlive.shared.running
-            p["location_keepalive"] = KeepAlive.shared.locationKeep
+            p["location_keepalive"] = KeepAlive.shared.running
+            p["location_permission"] = KeepAlive.shared.locationStatus
             p["background_events"] = Array(KeepAlive.shared.events.suffix(12))
             if let account = AccountContext.current { p["account"] = account }
             if let accounts = Accounts.shared.health() { p["accounts"] = accounts }

@@ -16,7 +16,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         NSAppTransportSecurity: {NSAllowsLocalNetworking: true}
-        UIBackgroundModes: [audio, bluetooth-peripheral, location]
+        UIBackgroundModes: [bluetooth-peripheral, location]
         NSLocationWhenInUseUsageDescription: 定位保活：让 Muse Gadget 锁屏后也保持在线（位置不保存、不上传）
         NSLocationAlwaysAndWhenInUseUsageDescription: 定位保活：让 Muse Gadget 锁屏后也保持在线（位置不保存、不上传）
         NSBluetoothAlwaysUsageDescription: 用蓝牙和 Muse App 配对这台设备

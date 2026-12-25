@@ -734,19 +734,13 @@ struct ContentView: View {
 
     private var backgroundSection: some View {
         Section("后台") {
-            Toggle("后台常驻（静音保活）", isOn: Binding(get: { keep.resident }, set: { keep.resident = $0 }))
             HStack {
                 Circle().fill(keep.alive ? Palette.ok : Palette.warn).frame(width: 9, height: 9)
-                Text(keep.alive ? (keep.running ? "常驻中（静音）：切到别的 App 也会继续等 Muse 命令" : "常驻中（定位）：不占用声音和麦克风") : "没在常驻").font(.subheadline)
+                Text(keep.alive ? "定位保活中：切到别的 App、锁屏也会继续等 Muse 命令" : (keep.running ? "定位保活已开，但权限不是「始终」，锁屏会失效" : "没在保活（上线或配对时自动开启）")).font(.subheadline)
             }
-            if !keep.note.isEmpty {
-                Text(keep.note).font(.footnote).foregroundStyle(.secondary)
-            }
-            Text("上划关掉 App、重启手机后要重新打开一次").font(.footnote).foregroundStyle(.secondary)
-            Toggle("定位保活（锁屏更稳）", isOn: Binding(get: { keep.locationKeep }, set: { keep.locationKeep = $0 }))
-            if keep.locationKeep {
-                Text("定位权限：\(keep.locationStatus)").font(.footnote).foregroundStyle(.secondary)
-            }
+            Text("定位权限：\(keep.locationStatus)").font(.footnote).foregroundStyle(.secondary)
+            Toggle("离线也常驻", isOn: Binding(get: { keep.resident }, set: { keep.resident = $0 }))
+            Text("默认只在上线、配对时保活，下线就停，省电。只用粗略定位，不存不传，不占声音和麦克风。上划关掉 App、重启手机后要重新打开一次。").font(.footnote).foregroundStyle(.secondary)
         }
     }
 
