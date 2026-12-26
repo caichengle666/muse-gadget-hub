@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -31,7 +32,20 @@ WINDOWS_ONLY = re.compile(r"(\.ps1|\.bat|\.exe)$", re.I)
 LINUX_ONLY = {"muse-gadget.sh"}
 REQUIRED = ("windaemon.py", "musegadget/__init__.py", "musegadget/update_helper.py", "requirements.txt")
 ZADIG_SHA256 = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"   # zadig-2.9.exe
-FIXED_TIME = (2020, 1, 1, 0, 0, 0)          # reproducible zips
+
+
+def build_time() -> tuple:
+    """File time stamped on every zip entry: the release commit's time (UTC+8, the users'
+    clock; zip times carry no zone), so a rebuild of the same commit gives the same zip."""
+    import datetime
+    try:
+        out = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, check=True,
+                             capture_output=True).stdout.decode().strip()
+        stamp = int(out)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        stamp = int(time.time())
+    when = datetime.datetime.fromtimestamp(stamp, datetime.timezone(datetime.timedelta(hours=8)))
+    return max(when.timetuple()[:6], (1980, 1, 1, 0, 0, 0))
 
 
 def tracked() -> list[str]:
@@ -91,9 +105,10 @@ def build_info() -> bytes:
 
 
 def write_zip(target: Path, files: list[tuple[str, "Path | bytes"]]) -> None:
+    stamp = build_time()
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name, path in sorted(files, key=lambda item: item[0]):
-            info = zipfile.ZipInfo(name, FIXED_TIME)
+            info = zipfile.ZipInfo(name, stamp)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = (0o755 if name.endswith((".sh", ".exe")) else 0o644) << 16
             z.writestr(info, path if isinstance(path, bytes) else path.read_bytes())
