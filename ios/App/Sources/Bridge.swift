@@ -111,6 +111,8 @@ enum Bridge {
     /// VPN-free probe (bridge probe.rs): rows per route and port, verdict, best_route (saved).
     static func probeDirect() -> [String: Any] { call { mg_probe_direct() } }
     static func setRoute(_ name: String) -> [String: Any] { call { mg_set_route(name) } }
+    /// Experimental: lockdownd Pair over a VPN-free route (up to 60 s per route).
+    static func lockdownPair() -> [String: Any] { call { mg_lockdown_pair() } }
     static func hostPairBegin(_ name: String) -> [String: Any] { call { mg_host_pair_begin(name) } }
     static func hostAdvert(_ name: String) -> [String: Any] { call { mg_host_advert(name) } }
     static func connect() -> [String: Any] { tunnel(repeatable: true) { mg_connect() } }

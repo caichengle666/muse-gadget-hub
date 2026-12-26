@@ -436,6 +436,19 @@ final class Lab: ObservableObject {
 
     /// Try vpn / ff00 / own:<if> on lockdownd and RemotePairing; the best route
     /// with a whole tunnel is saved and tried first from now on.
+    /// Experimental: ask lockdownd to pair over own:<if> / ff00; watch for 「信任此电脑」.
+    func lockdownPair() {
+        run("免 VPN lockdown 配对（有「信任」弹窗就点信任，最多等 60 秒）", { Bridge.lockdownPair() }) { r in
+            for t in (r["tries"] as? [[String: Any]]) ?? [] {
+                let name = t["route"] as? String ?? "?"
+                let what = (t["paired"] as? Bool) == true ? "配对成功"
+                    : ((t["connect"] as? Bool) == true ? "连上了，" : "连不上，") + (t["error"] as? String ?? "")
+                self.say("  \(name)：\(what)")
+            }
+            self.say((r["paired"] as? Bool) == true ? "结论：lockdown 配对记录已保存" : "结论：lockdown 配对没成功")
+        }
+    }
+
     func probeDirect() {
         run("探测免 VPN 路线", { Bridge.refreshPort(); return Bridge.probeDirect() }) { r in
             self.say("  RemotePairing 端口 \(r["rp_port"] as? Int ?? 0)")
@@ -867,6 +880,7 @@ struct ContentView: View {
             Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
             Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
             Button("探测免 VPN 路线") { lab.probeDirect() }.disabled(lab.busy)
+            Button("试验：免 VPN lockdown 配对") { lab.lockdownPair() }.disabled(lab.busy)
         }
         Section {
             Picker("连接路线", selection: $lab.routeForce) {

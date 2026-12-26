@@ -13,6 +13,8 @@ char *mg_set_rp_port(unsigned short port);
 char *mg_probe_direct(void);
 // Route by hand: "auto", "vpn", "ff00" or "own"; only that route is tried.
 char *mg_set_route(const char *name);
+// Experimental: lockdownd Pair over a VPN-free route (saves lockdown_pair.plist).
+char *mg_lockdown_pair(void);
 char *mg_host_pair_begin(const char *name);
 char *mg_host_advert(const char *name);
 char *mg_connect(void);

@@ -401,3 +401,44 @@ pub extern "C" fn mg_probe_direct() -> *mut std::ffi::c_char {
         }))
     })
 }
+
+const LOCKDOWN_PAIR_FILE: &str = "lockdown_pair.plist";
+
+/// Experimental (branch feat/direct-connect): ask lockdownd itself to pair
+/// over a VPN-free route (own:<if> first, then ff00). Normally its "Trust this
+/// computer" dialog only shows for USB hosts; this finds out what iOS says.
+/// On success the classic pair record is saved as lockdown_pair.plist.
+#[no_mangle]
+pub extern "C" fn mg_lockdown_pair() -> *mut std::ffi::c_char {
+    guarded(async {
+        let mut routes: Vec<Route> = all_routes().into_iter().filter(|r| matches!(r, Route::Own { .. })).collect();
+        routes.push(Route::Ff00);
+        let mut tries = Vec::new();
+        for r in routes {
+            let s = match connect(&r, LOCKDOWN_PORT).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tries.push(json!({"route": r.name(), "connect": false, "error": e}));
+                    continue;
+                }
+            };
+            let dev = idevice::Idevice::new(Box::new(s), "MuseGadget");
+            let mut ld = idevice::lockdown::LockdownClient::new(dev);
+            let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+            let buid = uuid::Uuid::new_v4().to_string().to_uppercase();
+            // Up to a minute: lockdownd answers "dialog pending" while it waits for 信任.
+            match tokio::time::timeout(Duration::from_secs(60), ld.pair(host_id, buid, Some(HOST_NAME))).await {
+                Err(_) => tries.push(json!({"route": r.name(), "connect": true, "error": "no answer in 60 s (dialog never answered?)"})),
+                Ok(Err(e)) => tries.push(json!({"route": r.name(), "connect": true, "error": format!("{e:?}")})),
+                Ok(Ok(p)) => {
+                    let bytes = p.serialize().map_err(|e| format!("serialize: {e:?}"))?;
+                    let path = dir()?.join(LOCKDOWN_PAIR_FILE);
+                    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                    tries.push(json!({"route": r.name(), "connect": true, "paired": true}));
+                    return Ok(json!({"paired": true, "route": r.name(), "tries": tries}));
+                }
+            }
+        }
+        Ok(json!({"paired": false, "tries": tries}))
+    })
+}
