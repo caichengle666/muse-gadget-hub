@@ -133,39 +133,31 @@ enum Commands {
     static let guide = """
     # Muse Gadget iPhone
 
-    This is the user's own iPhone, controlled through its developer services (no board, no computer).
+    The user's own iPhone, controlled through its developer services (no board, no computer).
 
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
     2. Act: `input.touch` with x/y in those pixels (tap, double, long, swipe), or `direction` to scroll.
-       Go home with `input.keyboard keys=home`. Open an app: home, swipe down on the Home Screen
-       (`input.touch action=swipe direction=down` from the middle) to open search, type its name, then tap it.
-    3. Type: `input.keyboard text=...` into the focused field (tap the field first). Chinese and emoji are pasted.
-    4. Check: `screen.capture` again after each step; screens change.
-
-    5. Find things: `ui.find text=...` / `ui.tree` (accessibility elements with bounds and center, through
-       WebDriverAgent), then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait` waits for one. Text the app
-       draws itself: `screen.ocr text=...`. Pictures: `screen.find_image`.
+       Home: `input.keyboard keys=home`. Open an app: home, swipe down from the middle to search, type its
+       name, tap it.
+    3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji are pasted.
+    4. Check: `screen.capture` again after each step.
+    5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`.
+       Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
-    7. Several steps in one go: `input.sequence`; react later: `trigger.start`.
+    7. Steps in one go: `input.sequence`; react later: `trigger.start`.
     8. Also: `location.set` / `location.clear`, `device.log`, `device.info`.
-    9. Several Muse accounts can be paired on this iPhone. Only one controls touch and keys at a time: an
-       account that touches or types holds control until 60 s after its last action (the primary account
-       takes it at once); the others are refused with the holder and the seconds left (`device.health` shows
-       them). `message.send to_account=... text=...` sends a chat message to another account's Muse here
-       (marked with who sent it; at most one every 5 s and 60 an hour to one account); `message.inbox` shows
-       or sets the chat they land in (only your own may be set).
+    9. Several Muse accounts may be paired. One controls touch/keys at a time, until 60 s after its last
+       action (the primary takes it at once); others are refused with the holder (`device.health`).
+       `message.send to_account=... text=...` chats to another account's Muse; `message.inbox`.
+    10. Actions answer `outcome`: done (reason confirmed when checked, else sent), not_sent (nothing
+       happened: guard, busy, ref_stale, human_interference), unknown (may have happened: capture
+       before retrying; never repeated by itself). input.sequence gives each step's and stops at the
+       first not done.
+    11. Someone using the iPhone (touching or opening Muse Gadget, unlocking; other touches are not
+       seen) refuses actions for 3 s with human_interference. Wait; `force=true` only if the user asks.
 
-    10. Every action (input.touch, input.keyboard, input.sequence, ui.act, app.*) answers `outcome`:
-       done (sent; reason confirmed when checked, else sent), not_sent (nothing happened: guard, busy,
-       ref_stale, human_interference...), unknown (may have happened: screen.capture before retrying;
-       never repeated by itself). input.sequence gives each step's outcome and stops at the first
-       that is not done.
-    11. When someone uses the iPhone (touches Muse Gadget, opens it, unlocks the phone; iOS shows no
-       other touches) actions are refused for 3 s: not_sent + human_interference. Wait and retry;
-       `force=true` only when the user asks. `device.health` human_input shows it.
-
-    Notes: each touch or key takes about a second (the phone opens a short screen session for input).
-    The app must stay running in the background and the loopback VPN on. No passcode entry or unlock.
+    Each touch or key takes about a second. The app must stay running with the loopback VPN on.
+    No passcode entry or unlock.
     """
 
     /// The last screenshot's size in image pixels (what x/y refer to).
