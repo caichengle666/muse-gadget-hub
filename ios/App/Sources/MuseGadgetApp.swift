@@ -316,8 +316,13 @@ final class Lab: ObservableObject {
             guard let self else { return }
             self.finder = nil
             let mine = list.filter { $0.own }
+            let seen = list.map { "\($0.type.replacingOccurrences(of: "._tcp.", with: ""))=\($0.port)\($0.own ? "（本机）" : "")" }
             if let pick = mine.first(where: { $0.type.hasPrefix("_remotepairing._tcp") }) ?? mine.first {
                 _ = Bridge.setRpPort(UInt16(pick.port))
+                self.say("RemotePairing 端口：用 \(pick.port)；Bonjour 看到 \(seen.joined(separator: "，"))")
+            } else {
+                let kept = Bridge.setRpPort(0)["port"] as? Int ?? 0
+                self.say("RemotePairing 端口：Bonjour 没找到本机的，沿用 \(kept)\(seen.isEmpty ? "" : "；看到 " + seen.joined(separator: "，"))")
             }
             self.connectNow()
         }
@@ -432,7 +437,8 @@ final class Lab: ObservableObject {
     /// Try vpn / ff00 / own:<if> on lockdownd and RemotePairing; the best route
     /// with a whole tunnel is saved and tried first from now on.
     func probeDirect() {
-        run("探测免 VPN 路线", { Bridge.probeDirect() }) { r in
+        run("探测免 VPN 路线", { Bridge.refreshPort(); return Bridge.probeDirect() }) { r in
+            self.say("  RemotePairing 端口 \(r["rp_port"] as? Int ?? 0)")
             for row in (r["results"] as? [[String: Any]]) ?? [] {
                 let name = row["route"] as? String ?? "?"
                 let port = row["port"] as? Int ?? 0
