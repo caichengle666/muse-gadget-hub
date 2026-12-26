@@ -136,8 +136,8 @@ enum Commands {
     The user's own iPhone, controlled through its developer services (no board, no computer).
 
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
-    2. Act: `input.touch` with x/y in those pixels (tap, double, long, swipe, drag, pinch; drag_collect
-       picks several icons with a second finger; multi = up to 5 fingers), or `direction` to scroll.
+    2. Act: `input.touch` x/y in those pixels: tap, double, long, swipe, drag, pinch, drag_collect
+       (multi-select icons), multi (5 fingers); `direction` scrolls.
        Home: `input.keyboard keys=home`. Open an app: home, swipe down from the middle to search, type its
        name, tap it.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji go through
@@ -158,8 +158,7 @@ enum Commands {
     11. Someone using the iPhone (touching or opening Muse Gadget, unlocking; other touches are not
        seen) refuses actions for 3 s with human_interference. Wait; `force=true` only if the user asks.
 
-    Each touch or key takes about a second. The app must stay running with the loopback VPN on.
-    No passcode entry or unlock.
+    Each touch or key takes about a second. Keep the app running, loopback VPN on. No unlock.
     """
 
     /// The last screenshot's size in image pixels (what x/y refer to).
