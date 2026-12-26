@@ -97,7 +97,8 @@ final class Lab: ObservableObject {
                 self.vpn = now
                 self.say("VPN：\(LoopbackVPN.hint(now))")
                 if now == .on || (was == .off && now == .otherVPN) { self.recheck() }
-                if now == .off { self.connected = false; self.ddiMounted = false }
+                // VPN off: the tunnel may still come up on a VPN-free route (探测免 VPN 路线).
+                if now == .off { self.recheck() }
             }
         }
     }
@@ -421,6 +422,24 @@ final class Lab: ObservableObject {
     }
 
     /// Wait a few seconds so the user can switch to the Home Screen first.
+    /// Try vpn / ff00 / own:<if> on lockdownd and RemotePairing; the best route
+    /// with a whole tunnel is saved and tried first from now on.
+    func probeDirect() {
+        run("探测免 VPN 路线", { Bridge.probeDirect() }) { r in
+            for row in (r["results"] as? [[String: Any]]) ?? [] {
+                let name = row["route"] as? String ?? "?"
+                let port = row["port"] as? Int ?? 0
+                var parts = [(row["connect"] as? Bool) == true ? "连上" : "连不上"]
+                if let t = row["query_type"] as? String { parts.append(t) }
+                if (row["pair_verify"] as? Bool) == true { parts.append("配对验证通过") }
+                if (row["tunnel"] as? Bool) == true { parts.append("隧道通，\(row["rsd_services"] as? Int ?? 0) 个服务") }
+                if let e = row["error"] as? String { parts.append(e) }
+                self.say("  \(name):\(port) \(parts.joined(separator: "，"))")
+            }
+            if let v = r["verdict"] as? String { self.say("结论：\(v)；最优路线 \(r["best_route"] as? String ?? "无")") }
+        }
+    }
+
     func delayed(_ title: String, _ work: @escaping @Sendable () -> [String: Any]) {
         run(title + "（3 秒后，先切到桌面）", {
             Thread.sleep(forTimeInterval: 3)
@@ -834,6 +853,7 @@ struct ContentView: View {
             Button("按 Home") { lab.delayed("按 Home") { Bridge.button("home") } }.disabled(lab.busy)
             Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
             Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
+            Button("探测免 VPN 路线") { lab.probeDirect() }.disabled(lab.busy)
         }
         if let shot = lab.shot {
             Section {

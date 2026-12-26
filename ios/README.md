@@ -9,6 +9,7 @@ English summary at the end.
 - iOS 17.4 或更新，已开启开发者模式（设置 › 隐私与安全性 › 开发者模式）。
 - Wi-Fi。
 - 一个回环 VPN，让 10.7.0.1 指回本机：LocalDevVPN，或 Shadowrocket（「Include Route 10.7.0.1/32」）、Loon 3.5.3+（IP Rewrite 插件）等。
+  - 试验中：免 VPN 路线。「手动测试 › 探测免 VPN 路线」（或指令 device.probe_direct）分别走 VPN、fe80:ff00::1%lo0、本机 IPv4（::ffff:地址，绑 lo0）去连 lockdownd 和 RemotePairing，能建完整隧道的最优路线会记住，之后先走它，不通再退回其它路线。
 - Sideloadly（用你的 Apple ID 签名安装）。
 - Muse App 的 SDK 令牌（Muse App 设置 › 设备 › 开发者模式），或电脑 / 安卓版导出的 `pairing.json`。
 
@@ -108,7 +109,7 @@ English summary at the end.
 
 Turns the iPhone into a Muse gadget that controls itself, no computer needed.
 
-- **Needs:** iOS 17.4+, Developer Mode, Wi-Fi, a loopback VPN for 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32", Loon 3.5.3+ IP Rewrite), Sideloadly, and an SDK token or a `pairing.json` exported by the PC or Android hub.
+- **Needs:** iOS 17.4+, Developer Mode, Wi-Fi, a loopback VPN for 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32", Loon 3.5.3+ IP Rewrite; experimental VPN-free routes: device.probe_direct tries fe80:ff00::1%lo0 and the phone's own IPv4 via lo0, and remembers the best one that gives a whole tunnel), Sideloadly, and an SDK token or a `pairing.json` exported by the PC or Android hub.
 - **Install:** download `MuseGadget-unsigned.ipa` from an `ios-v*` pre-release and sign it with Sideloadly.
 - **Setup (home screen steps):** pair on device (Settings › Privacy & Security › Developer Mode › "Pair with Muse Gadget", use the code the app shows), connect developer services, mount the DDI, add an account (import `pairing.json`, or save the token and pair over Bluetooth as MG-ios from the Muse app on another phone), go online. Optional: turn on Chinese typing (iOS 18–26: Settings › Developer › Enable UI Automation first; hold both volume buttons to stop). Set location permission to "Always" so it stays online when locked.
 - **Muse can:** take screenshots (with the same coordinate grid as the PC and Android hubs, labels in touch coordinates; `grid=off` turns it off), read text and find images, read and act on UI controls and system alerts, tap and gesture (incl. pinch, multi-finger, home-screen multi-select), type (Chinese with Chinese typing on; typing never hangs: no answer within seconds returns `typing_timeout` / `busy` and nothing is typed twice; `cps`, `slow`, `soft_keys`), run action sequences and triggers, list / open / stop / install / uninstall apps and open links, simulate location, read device info and logs, use the clipboard while in front, and message between accounts.

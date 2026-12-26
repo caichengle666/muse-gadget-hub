@@ -122,6 +122,12 @@ enum Commands {
             "optional": [String: Any](),
             "timeout_ms": 15000,
         ],
+        "device.probe_direct": [
+            "description": "Diagnostic: which routes reach this iPhone's own developer services without the loopback VPN. Tries vpn (10.7.0.1), ff00 (fe80:ff00::1%lo0) and own:<interface> (::ffff:<own IPv4> via lo0) on lockdownd 62078 (QueryType) and RemotePairing (pair-verify, then the whole tunnel). Returns results (one row per route and port), lockdown_direct, tunnel_direct, verdict, best_route; the best route with a tunnel is saved and tried first from then on. Takes up to a minute.",
+            "required": [String: Any](),
+            "optional": [String: Any](),
+            "timeout_ms": 90000,
+        ],
         "device.guide": [
             "description": "How to operate this iPhone.",
             "required": [String: Any](),
@@ -265,6 +271,7 @@ enum Commands {
                                     "ddi_mounted": (r["ddi_mounted"] as? Bool) == true,
                                     "missing_services": r["missing"] ?? [],
                                     "tunnel_reopened": r["reopened"] ?? false,
+                                    "route": r["route"] ?? NSNull(),
                                     "locked": lockedNow(passcodeLocked: r["locked"]),
                                     "hid_stream": r["hid_stream"] ?? false,
                                     // The services answering is proof the loopback route works, whatever the
@@ -293,6 +300,9 @@ enum Commands {
             p["recent_messages"] = ChatLog.shared.recent(ChatLog.healthCount, text: false)
             p["human_input"] = HumanInput.shared.health()
             return ok(p)
+        case "device.probe_direct":
+            let r = await off { Bridge.probeDirect() }
+            return bridgeError(r) ?? ok(r.filter { $0.key != "ok" })
         case "message.send": return await Messages.send(params)
         case "message.inbox": return Messages.inboxCommand(params)
         default:

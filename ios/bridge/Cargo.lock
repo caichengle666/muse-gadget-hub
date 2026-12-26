@@ -793,10 +793,12 @@ name = "musebridge"
 version = "0.1.0"
 dependencies = [
  "idevice",
+ "libc",
  "once_cell",
  "plist",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "uuid",
 ]

@@ -39,12 +39,12 @@ use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, Mutex};
 
 mod more;
+mod probe;
 
 const HOST_NAME: &str = "Muse Gadget";
 /// A real Mac model, so the phone shows a computer icon (an unknown model such
 /// as idevice's default "computer-model" may be left out of the list).
 const HOST_MODEL: &str = "Mac17,7";
-const DEVICE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1));
 const PAIRING_PORT: u16 = 49152;
 const PAIRING_FILE: &str = "rp_pairing.plist";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -140,14 +140,13 @@ fn dir() -> Result<PathBuf, String> {
     DIR.lock().unwrap().clone().ok_or_else(|| "mg_init was not called".to_string())
 }
 
+/// A connection to the phone's own service on `port`: the saved route first,
+/// then the loopback VPN (10.7.0.1) and the VPN-free ones (probe.rs).
 async fn tcp(port: u16) -> Result<tokio::net::TcpStream, String> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(SocketAddr::new(DEVICE, port))).await {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(e)) => Err(format!(
-            "cannot reach 10.7.0.1:{port} ({e}); is the loopback VPN (LocalDevVPN / Shadowrocket / Loon) on?"
-        )),
-        Err(_) => Err(format!("10.7.0.1:{port} timed out; is the loopback VPN on and Wi-Fi connected?")),
-    }
+    tokio::time::timeout(CONNECT_TIMEOUT * 3, probe::tcp_any(port))
+        .await
+        .map_err(|_| format!("10.7.0.1:{port} timed out; is the loopback VPN on and Wi-Fi connected?"))?
+        .map(|(s, _)| s)
 }
 
 #[no_mangle]
@@ -481,7 +480,9 @@ async fn open_tunnel() -> Result<Conn, String> {
     let mut file = RpPairingFile::read_from_file(&path)
         .await
         .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
-    let stream = tcp(rp_port()).await?;
+    let (stream, route) = tokio::time::timeout(CONNECT_TIMEOUT * 3, probe::tcp_any(rp_port()))
+        .await
+        .map_err(|_| format!("10.7.0.1:{} timed out; is the loopback VPN on and Wi-Fi connected?", rp_port()))??;
     let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
     rpc.connect(&mut file, || async { String::new() })
         .await
@@ -490,7 +491,8 @@ async fn open_tunnel() -> Result<Conn, String> {
         .create_tcp_listener()
         .await
         .map_err(|e| format!("tunnel listener: {e:?}"))?;
-    let raw = tcp(port).await?;
+    // The tunnel port on the route RemotePairing answered on.
+    let raw = probe::connect_on(&route, port).await?;
     let tunnel = connect_tls_psk_tunnel_native(raw, rpc.encryption_key())
         .await
         .map_err(|e| format!("TLS-PSK tunnel: {e:?}"))?;
@@ -501,6 +503,7 @@ async fn open_tunnel() -> Result<Conn, String> {
     let mut adapter = adapter.to_async_handle();
     let rsd = adapter.connect(rsd_port).await.map_err(|e| format!("RSD connect: {e:?}"))?;
     let handshake = RsdHandshake::new(rsd).await.map_err(|e| format!("RSD handshake: {e:?}"))?;
+    probe::tunnel_up_on(&route);
     Ok(Conn { adapter, handshake })
 }
 
@@ -547,6 +550,7 @@ fn service_summary(c: &Conn) -> Value {
         "ddi_mounted": (has("instruments") || has("dtuhid")) && missing.is_empty(),
         "missing": missing,
         "names": names,
+        "route": probe::CURRENT.lock().unwrap().clone(),
     })
 }
 

@@ -40,3 +40,11 @@ copied from them.
 
 App/Sources/ShotGrid.swift draws the same screenshot grid as the hub's own
 musegadget/grid.py.
+
+bridge/src/probe.rs (VPN-free routes to this iPhone's own lockdownd and
+RemotePairing) is our own code. The socket techniques it tries were described
+publicly: a dual-stack IPv6 socket bound to lo0 (IPV6_BOUND_IF) with an
+IPv4-mapped destination of the phone's own address, in zhosix/ldprobe
+(https://github.com/zhosix/ldprobe, research note); and fe80:ff00::1 scoped to
+lo0, as used by Reynard (https://github.com/minh-ton/reynard-browser). No code
+is copied from either.
