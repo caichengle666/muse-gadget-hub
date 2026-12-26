@@ -36,7 +36,7 @@ final class MuseLink: ObservableObject {
     private var refusedRefreshes = 0
     private var firstRefusal = Date.distantPast
     private(set) var activeSession: LinkSession?
-    static let userAgent = "musegadget-ios/0.1.7"
+    static let userAgent = "musegadget-ios/0.1.8"
     /// The version Muse shows for this device: the app's own (Info.plist).
     static let appVersion: String = {
         let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -766,6 +766,23 @@ final class LinkSession {
             return
         case .new:
             break
+        }
+        // An action this app already started under this id in an earlier run (the app
+        // restarted before its result got through): it may have happened, so it is
+        // answered unknown and never run a second time.
+        if Accounts.actions.contains(command) {
+            if ActionLedger.seen(invokeId) {
+                EventLog.add("Muse 重发了动作 \(command)，上次可能已执行，不再重放")
+                var r = ActionOutcome.stamp(["ok": false, "reason": "replay_refused",
+                                       "error": "\(command) with this id was already started before the app restarted; it may have happened, so it is not run again: check with screen.capture"], sent: true)
+                r["method"] = "link.result"
+                r["id"] = invokeId
+                let reply = r
+                invokeCache.finish(invokeId, command: command, result: reply)
+                Task { try? await sendControl(reply) }
+                return
+            }
+            ActionLedger.record(invokeId)
         }
         let cache = invokeCache
         let onInvoke = self.onInvoke

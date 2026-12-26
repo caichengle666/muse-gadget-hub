@@ -134,6 +134,12 @@ enum Commands {
        (marked with who sent it; at most one every 5 s and 60 an hour to one account); `message.inbox` shows
        or sets the chat they land in (only your own may be set).
 
+    10. Every action (input.touch, input.keyboard, input.sequence, ui.act, app.*) answers `outcome`:
+       done (sent; reason confirmed when checked, else sent), not_sent (nothing happened: guard, busy,
+       ref_stale, human_interference...), unknown (may have happened: screen.capture before retrying;
+       never repeated by itself). input.sequence gives each step's outcome and stops at the first
+       that is not done.
+
     Notes: each touch or key takes about a second (the phone opens a short screen session for input).
     The app must stay running in the background and the loopback VPN on. No passcode entry or unlock.
     """
@@ -212,7 +218,8 @@ enum Commands {
             guard let text = params["text"] as? String else { return fail("text is required") }
             if !(await inFront()) { return fail(backgroundPasteboard) }
             guard await writePasteboard(text) else { return fail("the clipboard did not take the text") }
-            return ok(["set": true])
+            // writePasteboard already checked the change count and the text read back.
+            return ok(["set": true, "outcome": ActionOutcome.done, "outcome_reason": "confirmed"])
         case "clipboard.get":
             if !(await inFront()) { return fail(backgroundPasteboard) }
             return ok(["text": await MainActor.run { UIPasteboard.general.string } ?? ""])
@@ -546,6 +553,7 @@ enum Commands {
             for (name, way) in ways {
                 if let e = await offText(way) { notes.append("\(name) refused: \(e)"); continue }
                 tried.append(name)
+                ActionTrace.mark()
                 let st = await waitLocked(1.5)
                 if st == 1 { return ok(["locked": true, "lock_via": name]) }
                 if st < 0 { return ok(["locked": NSNull(), "lock_via": name, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
@@ -702,7 +710,9 @@ enum Commands {
                     case .unknown(let e):
                         // Sent and unanswered: it may be in already, so nothing else types it again.
                         return ok(["done": done + ["typed_xctest_unconfirmed"], "verified": NSNull(),
-                                   "note": "已发出但手机没及时回应，可能已经打进去了；为免重复没有再发，请截图确认（\(e)）"])
+                                   "note": "已发出但手机没及时回应，可能已经打进去了；为免重复没有再发，请截图确认（\(e)）",
+                                   "outcome": ActionOutcome.unknown, "outcome_reason": "confirm_timeout",
+                                   "outcome_detail": "typed through XCTest but the phone did not answer in time; not typed again"])
                     case .failed(let e):
                         // Nothing to type into, part typed already, the field dropped its
                         // focus mid-way, or an earlier type still busy: no other path

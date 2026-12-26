@@ -35,6 +35,14 @@ enum Bridge {
         return again
     }
 
+    /// An input call (never repeated after it may have gone out, as tunnel(repeatable: false)),
+    /// noted on the running action's trace: sent, possibly sent, or certainly not.
+    static func action(appCall: Bool = false, _ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
+        let r = tunnel(repeatable: false, body)
+        ActionTrace.noteBridge(r, appCall: appCall)
+        return r
+    }
+
     /// The phone's RemotePairing port can change (Bonjour, dynamic): find it again.
     /// Blocks up to ~5 s; never called on the main thread.
     static func refreshPort() {
@@ -64,8 +72,17 @@ enum Bridge {
     static let workQueue = DispatchQueue(label: "MuseGadget.work", qos: .userInitiated, attributes: .concurrent)
 
     static func run<T>(_ work: @escaping @Sendable () -> T) async -> T {
-        await withCheckedContinuation { (c: CheckedContinuation<T, Never>) in
-            workQueue.async { c.resume(returning: work()) }
+        // The running action's trace goes with the work to its thread, so the input
+        // calls below can mark it (task-local values do not cross into GCD).
+        let trace = ActionTrace.current
+        return await withCheckedContinuation { (c: CheckedContinuation<T, Never>) in
+            workQueue.async {
+                let dict = Thread.current.threadDictionary
+                if let trace { dict[ActionTrace.threadKey] = trace }
+                let value = work()
+                if trace != nil { dict.removeObject(forKey: ActionTrace.threadKey) }
+                c.resume(returning: value)
+            }
         }
     }
 
@@ -101,28 +118,28 @@ enum Bridge {
     }
     static func screenshot(to url: URL) -> [String: Any] { tunnel(repeatable: true) { mg_screenshot(url.path) } }
     /// x, y as fractions of the screen (0...1).
-    static func tap(_ x: Double, _ y: Double) -> [String: Any] { tunnel(repeatable: false) { mg_tap(unit(x), unit(y)) } }
+    static func tap(_ x: Double, _ y: Double) -> [String: Any] { action() { mg_tap(unit(x), unit(y)) } }
     static func drag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, ms: UInt32 = 400) -> [String: Any] {
-        tunnel(repeatable: false) { mg_drag(unit(x1), unit(y1), unit(x2), unit(y2), ms) }
+        action() { mg_drag(unit(x1), unit(y1), unit(x2), unit(y2), ms) }
     }
     static func holdDrag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, moveMs: UInt32, holdMs: UInt32, endMs: UInt32) -> [String: Any] {
-        tunnel(repeatable: false) { mg_hold_drag(unit(x1), unit(y1), unit(x2), unit(y2), moveMs, holdMs, endMs) }
+        action() { mg_hold_drag(unit(x1), unit(y1), unit(x2), unit(y2), moveMs, holdMs, endMs) }
     }
     static func doubleTap(_ x: Double, _ y: Double, gapMs: UInt32 = 80) -> [String: Any] {
-        tunnel(repeatable: false) { mg_double_tap(unit(x), unit(y), gapMs) }
+        action() { mg_double_tap(unit(x), unit(y), gapMs) }
     }
     /// Several fingers: each stroke is [(t_ms, x 0-1, y 0-1)], one finger each.
     static func strokes(_ strokes: [[(Double, Double, Double)]]) -> [String: Any] {
         let list = strokes.map { $0.map { [Int($0.0.rounded()), Int(unit($0.1)), Int(unit($0.2))] } }
         let data = (try? JSONSerialization.data(withJSONObject: ["strokes": list])) ?? Data()
         let json = String(decoding: data, as: UTF8.self)
-        return tunnel(repeatable: false) { mg_touch_strokes(json) }
+        return action() { mg_touch_strokes(json) }
     }
     static func hidConfig(_ json: String) -> [String: Any] { call { mg_hid_config(json) } }
     static func hidSurfaces() -> [String: Any] { tunnel(repeatable: true) { mg_hid_surfaces() } }
-    static func button(_ name: String) -> [String: Any] { tunnel(repeatable: false) { mg_button(name) } }
-    static func type(_ text: String) -> [String: Any] { tunnel(repeatable: false) { mg_type(text) } }
-    static func key(_ name: String) -> [String: Any] { tunnel(repeatable: false) { mg_key(name) } }
+    static func button(_ name: String) -> [String: Any] { action() { mg_button(name) } }
+    static func type(_ text: String) -> [String: Any] { action() { mg_type(text) } }
+    static func key(_ name: String) -> [String: Any] { action() { mg_key(name) } }
 
     static func apps(all: Bool) -> [String: Any] { tunnel(repeatable: true) { mg_apps(all ? 1 : 0) } }
     static func appNames() -> [String: Any] { tunnel(repeatable: true) { mg_app_names() } }
@@ -130,11 +147,11 @@ enum Bridge {
     static func xctState() -> [String: Any] { call { mg_xct_state() } }
     static func xctRelease() -> [String: Any] { call { mg_xct_release() } }
     static func processes() -> [String: Any] { tunnel(repeatable: true) { mg_processes() } }
-    static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { tunnel(repeatable: false) { mg_app_launch(bundle, restart ? 1 : 0) } }
-    static func appKill(_ bundle: String) -> [String: Any] { tunnel(repeatable: false) { mg_app_kill(bundle) } }
+    static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { action(appCall: true) { mg_app_launch(bundle, restart ? 1 : 0) } }
+    static func appKill(_ bundle: String) -> [String: Any] { action(appCall: true) { mg_app_kill(bundle) } }
     static func appState(_ bundle: String) -> [String: Any] { tunnel(repeatable: true) { mg_app_state(bundle) } }
-    static func appUninstall(_ bundle: String) -> [String: Any] { tunnel(repeatable: false) { mg_app_uninstall(bundle) } }
-    static func install(_ path: String) -> [String: Any] { tunnel(repeatable: false) { mg_install(path) } }
+    static func appUninstall(_ bundle: String) -> [String: Any] { action(appCall: true) { mg_app_uninstall(bundle) } }
+    static func install(_ path: String) -> [String: Any] { action(appCall: true) { mg_install(path) } }
     static func locationSet(_ lat: Double, _ lon: Double) -> [String: Any] { tunnel(repeatable: true) { mg_location_set(lat, lon) } }
     static func locationClear() -> [String: Any] { tunnel(repeatable: true) { mg_location_clear() } }
     static func syslog(seconds: Int, filter: String, max: Int) -> [String: Any] {

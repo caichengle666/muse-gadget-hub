@@ -103,7 +103,7 @@ extension Commands {
             "timeout_ms": 45000,
         ] as [String: Any]
         d["input.sequence"] = [
-            "description": "Run many steps back to back in one call. steps is an array of objects with do = tap/double/long/swipe/drag (x, y, end_x, end_y, duration_ms, unit), key (keys as for input.keyboard), type (text) or wait (ms); any step may add repeat, gap_ms and expect ({text} by OCR, {element: {text/desc/id/class_name}}, {image: template name}, gone, timeout_ms; checked before the step; a pointer step without x/y acts where it matched). A run that stops returns completed=false, stopped_at and error.",
+            "description": "Run many steps back to back in one call. steps is an array of objects with do = tap/double/long/swipe/drag (x, y, end_x, end_y, duration_ms, unit), key (keys as for input.keyboard), type (text) or wait (ms); any step may add repeat, gap_ms and expect ({text} by OCR, {element: {text/desc/id/class_name}}, {image: template name}, gone, timeout_ms; checked before the step; a pointer step without x/y acts where it matched). A run that stops returns completed=false, stopped_at and error. steps lists each step's outcome; the whole outcome is unknown when a step is unknown, not_sent when one stopped it (later steps not run), else done.",
             "required": ["steps": ["type": "array", "description": "Step objects, run in order."]],
             "optional": [String: Any](),
             "timeout_ms": 300000,
@@ -315,6 +315,7 @@ extension Commands {
         }
         let finger: [String: Any] = ["type": "pointer", "id": "finger1", "parameters": ["pointerType": "touch"], "actions": steps]
         let body: [String: Any] = ["actions": [finger]]
+        ActionTrace.mark()
         if let e = wdaOK(await http("POST", "/session/\(sid)/actions", body: body)) { wdaSession = nil; return fail("WebDriverAgent touch: \(e)") }
         return ok(["via": "wda"])
     }
@@ -322,6 +323,7 @@ extension Commands {
     /// Type through WDA (any script, no pasteboard). nil when WDA is not running.
     static func wdaType(_ text: String) async -> [String: Any]? {
         guard await wdaAlive(), let sid = await wdaSessionId() else { return nil }
+        ActionTrace.mark()
         if let e = wdaOK(await http("POST", "/session/\(sid)/wda/keys", body: ["value": text.map { String($0) }])) { wdaSession = nil; return fail("WebDriverAgent typing: \(e)") }
         return ok(["via": "wda"])
     }
@@ -1296,29 +1298,73 @@ extension Commands {
         }
     }
 
-    static func runSteps(_ steps: [[String: Any]], matched: CGPoint? = nil) async -> [String: Any] {
+    /// Run the steps in order, each with its own outcome (one trace per run of a step);
+    /// stop at the first that is not done. The whole: unknown when any step is unknown,
+    /// else not_sent when one stopped it (steps after it did not run), else done.
+    static func runSteps(_ steps: [[String: Any]], matched: CGPoint? = nil, force: Bool = false) async -> [String: Any] {
         var done = 0
+        var results: [[String: Any]] = []
+
+        func stopped(_ i: Int, _ outcome: String, _ reason: String, _ error: Any) -> [String: Any] {
+            let restReason = reason == "human_interference" ? reason : "not_run"
+            if i + 1 < steps.count {
+                for j in (i + 1)..<steps.count {
+                    let what = (steps[j]["do"] as? String) ?? ""
+                    results.append(["index": j, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": restReason])
+                }
+            }
+            let whole = outcome == ActionOutcome.unknown ? ActionOutcome.unknown : ActionOutcome.notSent
+            let detail = "stopped at step \(i) (\(reason)); \(steps.count - i - 1) later step(s) not run"
+            var payload: [String: Any] = ["completed": false, "stopped_at": i, "steps_done": done, "error": error]
+            payload["steps"] = results
+            payload["outcome"] = whole
+            payload["outcome_reason"] = reason
+            payload["outcome_detail"] = detail
+            return ["ok": true, "payload": payload, "outcome": whole, "outcome_reason": reason, "outcome_detail": detail]
+        }
+
         for (i, step) in steps.enumerated() {
+            let what = (step["do"] as? String ?? "").lowercased()
             let repeats = max(1, min(Int(number(step["repeat"]) ?? 1), 100))
             let gap = max(0, min(Int(number(step["gap_ms"]) ?? 0), 60000))
             var at = matched
             if let cond = step["expect"] as? [String: Any] {
                 let (p, err) = await expect(cond)
-                if let err { return ["ok": true, "payload": ["completed": false, "stopped_at": i, "steps_done": done, "error": err]] }
+                if let err {
+                    results.append(["index": i, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": "expect_not_met"])
+                    return stopped(i, ActionOutcome.notSent, "expect_not_met", err)
+                }
                 if let p { at = p }
             }
+            let here = at
+            var stepReason = "sent"
             for k in 0..<repeats {
-                let r = await runStep(step, at: at)
-                if (r["ok"] as? Bool) != true {
-                    return ["ok": true, "payload": ["completed": false, "stopped_at": i, "steps_done": done, "error": r["error"] ?? "failed"]]
+                let trace = ActionTrace()
+                let raw = await ActionTrace.$current.withValue(trace) {
+                    await runStep(step, at: here)
                 }
+                let r = ActionOutcome.stamp(raw, sent: trace.sent)
+                let o = (r["outcome"] as? String) ?? ActionOutcome.unknown
+                let reason = (r["outcome_reason"] as? String) ?? ""
+                if o != ActionOutcome.done {
+                    var entry: [String: Any] = ["index": i, "do": what, "outcome": o, "outcome_reason": reason, "repeats_done": k]
+                    if let d = r["outcome_detail"] { entry["outcome_detail"] = d }
+                    results.append(entry)
+                    return stopped(i, o, reason, r["error"] ?? "failed")
+                }
+                if reason == "confirmed" { stepReason = reason }
                 if gap > 0 && (k < repeats - 1 || i < steps.count - 1) {
                     try? await Task.sleep(nanoseconds: UInt64(gap) * 1_000_000)
                 }
             }
+            results.append(["index": i, "do": what, "outcome": ActionOutcome.done, "outcome_reason": what == "wait" ? "ok" : stepReason])
             done += 1
         }
-        return ok(["completed": true, "steps_done": done])
+        var payload: [String: Any] = ["completed": true, "steps_done": done]
+        payload["steps"] = results
+        payload["outcome"] = ActionOutcome.done
+        payload["outcome_reason"] = "sent"
+        return ["ok": true, "payload": payload, "outcome": ActionOutcome.done, "outcome_reason": "sent"]
     }
 
     static func sequence(_ params: [String: Any]) async -> [String: Any] {
@@ -1444,6 +1490,8 @@ extension Commands {
                 if low.hasPrefix("prefs:") { tries.append("App-prefs:" + uri.dropFirst(6)) }
                 if low.hasPrefix("app-prefs:") { tries.append("prefs:" + uri.dropFirst(10)) }
                 var why: [String] = []
+                // XCTest may open it even when it answers with an error.
+                ActionTrace.mark()
                 for u in tries {
                     let e = await offText { MGXCT.openURL(u, timeout: 10) }
                     if e == nil { return ok(["opened": u, "via": "xctest"]) }

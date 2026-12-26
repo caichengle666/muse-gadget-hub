@@ -245,12 +245,23 @@ final class Accounts: ObservableObject {
 
     /// Run one command for `account`: refused when another account holds control of
     /// touch and keys, otherwise run with the account in AccountContext.
+    /// Action commands go through ActionOutcome.wrap, the one place their replies get
+    /// outcome / outcome_reason / outcome_detail.
     func run(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
-        if Self.actions.contains(command), let why = claim(account) {
-            return Commands.fail(why)
+        guard Self.actions.contains(command) else {
+            return await AccountContext.$current.withValue(account) {
+                await Commands.runBounded(command, params, link: link)
+            }
         }
-        return await AccountContext.$current.withValue(account) {
-            await Commands.runBounded(command, params, link: link)
+        return await ActionOutcome.wrap(command, params, account: account) {
+            if let why = self.claim(account) {
+                var r = Commands.fail(why)
+                r["reason"] = "control_held"
+                return r
+            }
+            return await AccountContext.$current.withValue(account) {
+                await Commands.runBounded(command, params, link: link)
+            }
         }
     }
 
