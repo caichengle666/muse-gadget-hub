@@ -12,6 +12,8 @@ char *mg_pair_state(void);
 char *mg_set_rp_port(unsigned short port);
 // VPN-free probe: lockdownd / RemotePairing over fe80:ff00::1%lo0 and ::ffff:<own IPv4> via lo0 (JSON rows + verdict).
 char *mg_probe_direct(void);
+// Route by hand: "auto", "vpn", "ff00" or "own"; only that route is tried.
+char *mg_set_route(const char *name);
 char *mg_host_pair_begin(const char *name);
 char *mg_host_advert(const char *name);
 char *mg_connect(void);

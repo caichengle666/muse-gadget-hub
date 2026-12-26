@@ -422,6 +422,13 @@ final class Lab: ObservableObject {
     }
 
     /// Wait a few seconds so the user can switch to the Home Screen first.
+    @Published var routeForce = UserDefaults.standard.string(forKey: "route_force") ?? "auto"
+
+    func setRoute(_ name: String) {
+        UserDefaults.standard.set(name, forKey: "route_force")
+        run("连接路线：\(name)", { _ = Bridge.once { mg_disconnect() }; return Bridge.setRoute(name) })
+    }
+
     /// Try vpn / ff00 / own:<if> on lockdownd and RemotePairing; the best route
     /// with a whole tunnel is saved and tried first from now on.
     func probeDirect() {
@@ -854,6 +861,18 @@ struct ContentView: View {
             Button("输入 hello") { lab.delayed("输入 hello") { Bridge.type("hello") } }.disabled(lab.busy)
             Button("旧方式配对（iOS 17–26）") { lab.pair() }.disabled(lab.busy)
             Button("探测免 VPN 路线") { lab.probeDirect() }.disabled(lab.busy)
+        }
+        Section {
+            Picker("连接路线", selection: $lab.routeForce) {
+                Text("自动").tag("auto")
+                Text("只走 VPN").tag("vpn")
+                Text("只走 ff00").tag("ff00")
+                Text("只走本机 IPv4").tag("own")
+            }
+            .disabled(lab.busy)
+            .onChange(of: lab.routeForce) { _, v in lab.setRoute(v) }
+        } footer: {
+            Text("选好后点上面的「连接」或「重连」，只走这一条路，报错就是这条路的真实错误。平时用「自动」。")
         }
         if let shot = lab.shot {
             Section {

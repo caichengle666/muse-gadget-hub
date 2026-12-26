@@ -110,6 +110,7 @@ enum Bridge {
     static func setRpPort(_ port: UInt16) -> [String: Any] { call { mg_set_rp_port(port) } }
     /// VPN-free probe (bridge probe.rs): rows per route and port, verdict, best_route (saved).
     static func probeDirect() -> [String: Any] { call { mg_probe_direct() } }
+    static func setRoute(_ name: String) -> [String: Any] { call { mg_set_route(name) } }
     static func hostPairBegin(_ name: String) -> [String: Any] { call { mg_host_pair_begin(name) } }
     static func hostAdvert(_ name: String) -> [String: Any] { call { mg_host_advert(name) } }
     static func connect() -> [String: Any] { tunnel(repeatable: true) { mg_connect() } }

@@ -113,7 +113,34 @@ fn all_routes() -> Vec<Route> {
 
 /// Order to try: the saved route first (own:<if> follows the interface's
 /// current address), then vpn, ff00, own:*.
+const FORCE_FILE: &str = "route_force";
+
+/// A route chosen by hand (设置 › 连接路线): only it is tried. "auto" or none = all.
+fn forced_route() -> Option<String> {
+    dir().ok()
+        .and_then(|d| std::fs::read_to_string(d.join(FORCE_FILE)).ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && t != "auto")
+}
+
+/// Set the route by hand: "auto", "vpn", "ff00" or "own" (every own:<if>).
+#[no_mangle]
+pub extern "C" fn mg_set_route(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    let name = crate::arg(name);
+    guarded(async move {
+        let d = dir()?;
+        if !["auto", "vpn", "ff00", "own"].contains(&name.as_str()) {
+            return Err(format!("unknown route {name}: auto, vpn, ff00 or own"));
+        }
+        std::fs::write(d.join(FORCE_FILE), &name).map_err(|e| e.to_string())?;
+        Ok(json!({"route_force": name}))
+    })
+}
+
 pub(crate) fn ordered_routes() -> Vec<Route> {
+    if let Some(f) = forced_route() {
+        return all_routes().into_iter().filter(|r| r.name() == f || (f == "own" && r.name().starts_with("own:"))).collect();
+    }
     let mut all = all_routes();
     if let Some(name) = saved_route() {
         if let Some(i) = all.iter().position(|r| r.name() == name) {
