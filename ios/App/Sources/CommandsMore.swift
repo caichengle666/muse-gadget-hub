@@ -855,7 +855,11 @@ extension Commands {
             return (nil, r)
         }
         guard let ref = number(params["ref"]).map({ Int($0) }) else { return (nil, fail("give ref or find_text")) }
-        guard let old = lastNodes[ref] else { return (nil, fail("unknown ref \(ref): call ui.tree or ui.find first")) }
+        guard let old = lastNodes[ref] else {
+            var r = fail("unknown ref \(ref): call ui.tree or ui.find first")
+            r["reason"] = "stale"
+            return (nil, r)
+        }
         let staleOK = (params["stale_ok"] as? Bool) ?? false
         let same = nodes.filter { $0.cls == old.cls && $0.label == old.label && $0.name == old.name }
         let best = same.min { a, b in dist(a.rect, old.rect) < dist(b.rect, old.rect) }

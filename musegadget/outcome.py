@@ -139,7 +139,8 @@ def was_sent() -> bool:
 
 _REASONS = (
     (REF_STALE, ("is stale", "ref is gone", "is gone: its element", "changed since",
-                 "no longer exists", "its window has closed", "controls look like it")),
+                 "no longer exists", "its window has closed", "controls look like it",
+                 "unknown ref", "no longer resolves", "no node with ref")),
     (FOCUS_CHANGED, ("the window in front is", "you were working in", "is not in front",
                      "nothing typed:", "nothing clicked:", "not the window", "came to the front")),
     (HUMAN_INTERFERENCE, ("person is using",)),

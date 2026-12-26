@@ -452,3 +452,15 @@ def test_every_action_path_carries_an_outcome(label, kwargs, command, monkeypatc
     assert ex.command_specs(kwargs.get("windows", False), kwargs.get("desktop", False),
                             kwargs.get("android", False))[command]["optional"].get("force") \
         or not outcome.human_checked(command)
+
+
+def test_unknown_or_unresolvable_ref_is_ref_stale():
+    from musegadget import outcome as o
+    for text in (
+        "unknown ref 5; refs come from ui.find, ui.tree, ui.element_at or observe",
+        "ref 7 no longer resolves (element gone); find it again with ui.find",
+        "no node with ref 3; run ui.tree or ui.find again",
+        "ref 2 is stale (snapshot 4): name changed; run ui.find again",
+    ):
+        assert o.reason_for(text) == o.REF_STALE, text
+    assert o.reason_for("ref must be a number from ui.find, ui.tree or screen.ocr") == o.INVALID_PARAMS
