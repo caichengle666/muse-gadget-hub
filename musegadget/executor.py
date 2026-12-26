@@ -19,7 +19,7 @@ Same command names and result shapes as the upstream Linux SDK. On Windows
 ``screen.*``, ``input.*``, ``trigger.*``, ``routine.*``, ``browser.*``)
 are registered; on Linux ``system.run`` is bash and only the families that
 need no desktop are, plus (with an X11 desktop) ``ui.*``, ``screen.*``,
-``input.*``, ``routine.*`` and ``app.start``. Everything runs as the user running the daemon.
+``input.*``, ``routine.*`` and ``app.start`` (X11 or Wayland). Everything runs as the user running the daemon.
 """
 
 from __future__ import annotations
@@ -221,10 +221,12 @@ _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routi
                     imagefind, triggers, background, browser, apps, clipboard)
 _COMMON_MODULES = (updater, autoupdate, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
-from musegadget.platforms.linux import xapps, xatspi
+from musegadget.platforms.linux import xapps, xatspi, xpost
 
 # routines is platform-neutral: its steps run through input.sequence (xsteps here).
-_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps, browser)
+# The same modules serve a Wayland session (platforms/linux/wayland); what it
+# cannot do is left out of link.register (Executor.current_builtins).
+_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps, browser, xpost)
 
 LINUX_SPECS = {
     "system.run": {
@@ -345,7 +347,7 @@ def _release_keys() -> list[str]:
         if not xsession.facts():
             return []
         try:
-            return xsession.run(xinput.release_modifiers)
+            return xsession.run_input(xinput.release_modifiers)
         except Exception:
             return []
     try:
@@ -432,12 +434,23 @@ class Executor:
         # A timed-out code.run still inside a call keeps the device busy (auto-update).
         activity.set_probe("code.run", self.code.stuck)
 
+    def current_builtins(self) -> dict:
+        """The built-ins this session can run now: a Linux Wayland session drops the
+        desktop commands its desktop cannot serve (decided again at each register)."""
+        if self.desktop and not self.windows and not self.android:
+            try:
+                from musegadget.platforms.linux import wayland
+                return wayland.advertised(self.builtins)
+            except Exception as exc:        # never fails registration
+                log.warning("desktop features unknown: %s", exc)
+        return self.builtins
+
     def specs(self, *, node_id: str = "", display_name: str = "",
               version: str = __version__, model_id: str = DEFAULT_MODEL_ID,
               model_name: str = DEFAULT_MODEL_NAME,
               guide: str | None = None) -> dict:
         """Built-ins, then whole drop-ins in name order while link.register still fits."""
-        specs = dict(self.builtins)
+        specs = dict(self.current_builtins())
         device = DeviceDescription(node_id, display_name, version, specs,
                                    model_id, model_name, guide)
 

@@ -78,8 +78,8 @@ only if started in the background with its output in a file.
 
 LINUX_DESKTOP_GUIDE = """# Linux computer gadget
 
-A Linux computer with an X11 desktop, driven as root. How to get a task
-done is up to you.
+A Linux computer with an X11 or Wayland desktop (GNOME, KDE, sway,
+Hyprland...), driven as root. How to do a task is up to you.
 
 - `system.run` is bash: anything without its own command (packages,
   services, network, scripts). Programs it starts open on the desktop.
@@ -100,17 +100,18 @@ done is up to you.
   file and returns the window in front: check its title before typing.
 - `code.run` runs Python in the daemon that can `call` any command,
   with loops and waits on the computer itself.
-- `device.health`: version, uptime, memory, disk, root, the X
-  display in use, `recent_messages`; this guide's `capabilities` is the computer's state now.
+- `device.health`: version, uptime, memory, disk, root, the desktop
+  and what it allows, `recent_messages`; this guide's `capabilities` is the computer's state now.
 - `device.update` installs the newest GitHub release and restarts
   (offline ~30 s; rolls back if the new one fails).
 - Commands outside these families are the owner's own.
 - Results carry `duration_ms`.
 
-Limits: desktop commands need someone's X session (a local login, xrdp
-or VNC) to be running, and do not work on Wayland; the owner's guard may
-refuse a command, with its reason; work longer than a call runs only if
-started in the background with its output in a file.
+Limits: desktop commands need a running desktop session (local, xrdp,
+VNC); `input.post` (back window) is X11 only; Wayland offers what its
+desktop allows; the owner's guard may refuse a command, with its reason;
+work longer than a call runs only if started in the background with its
+output in a file.
 """
 
 

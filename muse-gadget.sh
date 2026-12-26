@@ -36,6 +36,42 @@ ensure_deps() {
             return 1
         }
     fi
+    desktop_hints
+}
+
+# What the desktop in use needs for screen control, when something is missing (a hint only).
+desktop_hints() {
+    local kind="" need="" note="" p
+    if ls /run/user/*/wayland-[0-9]* >/dev/null 2>&1 || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        if pgrep -x gnome-shell >/dev/null 2>&1; then kind="GNOME (Wayland)"
+            command -v /usr/bin/python3 >/dev/null 2>&1 && /usr/bin/python3 -c "import gi" 2>/dev/null || need="$need python3-gi"
+            command -v wl-copy >/dev/null 2>&1 || need="$need wl-clipboard"
+            if ! ls -d /home/*/.local/share/gnome-shell/extensions/window-calls@domandoman.xyz \
+                    /usr/share/gnome-shell/extensions/window-calls@domandoman.xyz >/dev/null 2>&1; then
+                note="列出和切换窗口：在 GNOME「扩展」里安装并启用 Window Calls（window-calls@domandoman.xyz）。"
+            fi
+        elif pgrep -x kwin_wayland >/dev/null 2>&1; then kind="KDE Plasma (Wayland)"
+            command -v spectacle >/dev/null 2>&1 || need="$need kde-spectacle"
+            command -v wl-copy >/dev/null 2>&1 || need="$need wl-clipboard"
+            /usr/bin/python3 -c "import gi" 2>/dev/null || need="$need python3-gi"
+        else
+            for p in sway Hyprland river wayfire labwc niri; do
+                pgrep -x "$p" >/dev/null 2>&1 && kind="$p (Wayland)" && break
+            done
+            if [ -n "$kind" ]; then
+                command -v grim >/dev/null 2>&1 || need="$need grim"
+                command -v wl-copy >/dev/null 2>&1 || need="$need wl-clipboard"
+                command -v wtype >/dev/null 2>&1 || need="$need wtype"
+            fi
+        fi
+        [ -e /dev/uinput ] || modprobe uinput 2>/dev/null || true
+    fi
+    [ -n "$kind" ] || return 0
+    if [ -n "$need" ]; then
+        echo "桌面：$kind。屏幕控制还需要：sudo apt install$need"
+    fi
+    [ -n "$note" ] && echo "$note"
+    return 0
 }
 
 running() { pgrep -u "$(id -u)" -f "$DAEMON" >/dev/null 2>&1; }

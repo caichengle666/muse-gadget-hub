@@ -9,6 +9,10 @@ the desktop as its user (xsession.spawn_desktop). Then its window is
 picked among the windows now listed (its pid, a child of it, its program
 or WM class, new since the start), brought to the front and made the
 typing target input.keyboard checks.
+
+On Wayland the program starts with the session's WAYLAND_DISPLAY (and
+Xwayland DISPLAY) as its user, and its window is found through the
+compositor (wayland/compositor.py) where the desktop allows.
 """
 
 from __future__ import annotations
@@ -316,13 +320,26 @@ def matcher(stems: set, pid: int, parent=None):
     return ours
 
 
+def _wayland():
+    from musegadget.platforms.linux import wayland
+    return wayland if wayland.active() else None
+
+
 def _listed() -> tuple[list[dict], int]:
-    items = xsession.run(xwindows._list)
+    wl = _wayland()
+    if wl is not None:
+        items = wl.windows() if wl.can_list_windows() else []
+    else:
+        items = xsession.run(xwindows._list)
     front = next((w["id"] for w in items if w.get("foreground")), 0)
     return items, front
 
 
 def _focus(window: dict) -> None:
+    wl = _wayland()
+    if wl is not None:
+        wl.act(window, "focus", {})
+        return
     xsession.run(lambda d: xwindows.act(d, window, "focus", {}))
 
 
@@ -335,6 +352,11 @@ def _spawn(argv: list[str], cwd: str | None) -> int:
         raise AppError(f"could not start {argv[0]!r}: access denied") from None
     except OSError as exc:
         raise AppError(f"could not start {argv[0]!r}: {exc.strerror or exc}") from None
+
+
+def _no_window_list() -> bool:
+    wl = _wayland()
+    return wl is not None and not wl.can_list_windows()
 
 
 def _brief(w: dict) -> dict:
@@ -353,9 +375,16 @@ def app_start(params: dict, launch=None, listed=None, focus=None, dirs=None,
     plan = resolve(name, args, dirs, which)
     listed = listed or _listed
     focus = focus or _focus
+    blind = listed is _listed and _no_window_list()
     windows, front_before = listed()
     before = {w["id"] for w in windows}
     pid = (launch or _spawn)(plan["argv"], plan["cwd"])
+    if blind:
+        # GNOME on Wayland without a window list: nothing to wait for or focus.
+        sleep(min(wait, apps.SETTLE_S * 4))
+        return {"started": name, "pid": (pid or None) if not plan["opener"] else None,
+                "note": ("started; this desktop does not list windows (GNOME on Wayland), so "
+                         "the window it opened is not known: check with screen.capture")}
     if plan["opener"]:
         pid = 0                         # xdg-open hands off and exits
     stems = plan["stems"]

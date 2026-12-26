@@ -1,4 +1,4 @@
-"""input.sequence and trigger steps on a Linux X11 desktop (XTEST).
+"""input.sequence and trigger steps on a Linux desktop (XTEST on X11, uinput on Wayland).
 
 The parser is sequence.parse_steps; on Linux it turns keys into keysyms.
 This runner sends them the way xinput does, and lets go of every key or
@@ -38,9 +38,9 @@ OPERATIONS = {"input.sequence": sequence.run_sequence}
 
 
 def _x(fn):
-    """fn(display) on the desktop; X trouble becomes the step's error."""
+    """fn(display) on the desktop (the uinput seat on Wayland); trouble becomes the step's error."""
     try:
-        return xsession.run(fn)
+        return xsession.run_input(fn)
     except XError as exc:
         raise InputError(str(exc)) from None
 
@@ -137,12 +137,18 @@ class XRunner(sequence.Runner):
 
 
 def _name(keysym: int) -> str:
-    from Xlib import XK
+    try:
+        from Xlib import XK
+    except ImportError:
+        return f"0x{keysym:X}"
     return XK.keysym_to_string(keysym) or f"0x{keysym:X}"
 
 
 def _type(d, text: str) -> None:
     from musegadget import inputlock
+    if xsession.is_seat(d):
+        d.type_text(text, stop=inputlock.stop_requested)
+        return
     kb = xinput._Keyboard(d)
     try:
         for count, ch in enumerate(text.replace("\r\n", "\n")):
@@ -158,7 +164,7 @@ def _type(d, text: str) -> None:
 
 
 def _combo(d, keysyms: list[int]) -> None:
-    kb = xinput._Keyboard(d)
+    kb = xinput.keyboard_for(d)
     try:
         kb.combo(keysyms)
     finally:
@@ -168,6 +174,9 @@ def _combo(d, keysyms: list[int]) -> None:
 def _keys(d, keysyms, down: bool) -> None:
     """Press or let go of keys, held across steps: only keys the layout has
     (a borrowed keycode could be remapped before the key is let go)."""
+    if xsession.is_seat(d):
+        d.keys(keysyms, down)
+        return
     from Xlib import X
     from Xlib.ext import xtest
     keycodes = []

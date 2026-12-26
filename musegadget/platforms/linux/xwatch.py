@@ -124,13 +124,24 @@ def grab_picture(rect: dict):
     """A Pillow picture of {x, y, width, height} (image templates cut now)."""
     from musegadget.platforms.linux import xscreen
     area = {"left": rect["x"], "top": rect["y"], "width": rect["width"], "height": rect["height"]}
+    wl = _wayland()
+    if wl is not None:
+        return wl.grab_rect(area)[0]
 
     def grab(d):
         return xscreen._grab_mss(area) or xscreen._grab_xlib(d, area)
     return xsession.run(grab)
 
 
+def _wayland():
+    from musegadget.platforms.linux import wayland
+    return wayland if wayland.active() else None
+
+
 def screen_rect() -> dict:
+    wl = _wayland()
+    if wl is not None:
+        return wl.desktop_rect()
     from musegadget.platforms.linux import xscreen
     return xsession.run(xscreen._whole)
 
@@ -156,19 +167,28 @@ def list_windows(link: XLink | None = None) -> list[dict]:
 
 def find_window(params: dict) -> dict:
     """For a trigger's window area: the window (front-most title match)."""
+    wl = _wayland()
+    if wl is not None:
+        return shaped(xwindows.pick(wl.windows(), {"title": str(params.get("title") or
+                                                             params.get("window") or "")}))
     return shaped(xsession.run(lambda d: xwindows.pick(
         xwindows._list(d), {"title": str(params.get("title") or params.get("window") or "")})))
 
 
 def check_in_front(title: str) -> None:
     """XError unless the window named by title/id is the one in front."""
+    wl = _wayland()
+
     def go(d):
-        items = xwindows._list(d)
+        items = wl.windows() if wl is not None else xwindows._list(d)
         wanted = xwindows.pick(items, {"title": str(title)})
         if not wanted["foreground"]:
             front = next((i for i in items if i["foreground"]), None)
             shown = f" (in front: {front['title']!r})" if front else ""
             raise XError(f"window {wanted['title']!r} is not in front{shown}")
+    if wl is not None:
+        go(None)
+        return
     xsession.run(go)
 
 

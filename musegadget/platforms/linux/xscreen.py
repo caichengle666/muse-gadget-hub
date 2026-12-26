@@ -1,6 +1,9 @@
 """screen.capture on a Linux X11 desktop: mss (XShm, fast) when it can
 open the display, else a plain X GetImage. Same result shape as on
-Windows, so scale + origin feed input.mouse unchanged."""
+Windows, so scale + origin feed input.mouse unchanged.
+
+On Wayland the picture comes from the desktop's own screenshot route
+(wayland/capture.py) and is cropped here the same way."""
 
 from __future__ import annotations
 
@@ -132,8 +135,57 @@ def target(d, params: dict) -> tuple[dict, int]:
         raise XError(str(exc)) from None
 
 
+def _wayland():
+    from musegadget.platforms.linux import wayland
+    return wayland if wayland.active() else None
+
+
+def wayland_target(wl, params: dict, whole: dict) -> tuple[dict, int]:
+    """target() for a Wayland desktop: monitors and windows from the compositor."""
+    monitor, *_ = screen.clamp_params(params)
+    bounds = whole
+    if monitor:
+        monitors = wl.monitor_rects()
+        if not 1 <= monitor <= max(len(monitors), 1):
+            raise XError(f"monitor {monitor} does not exist ({len(monitors) or 1} found)")
+        if monitors:
+            m = monitors[monitor - 1]
+            bounds = {k: m[k] for k in ("left", "top", "width", "height")}
+    rect = None
+    if params.get("window") not in (None, ""):
+        item = xwindows.pick(wl.windows(), {"title": str(params["window"])})
+        if item["rect"] is None:
+            raise XError(f"window {item['title']!r} is minimized or on another workspace")
+        rect = item["rect"]
+    elif any(params.get(k) is not None for k in ("x", "y", "width", "height")):
+        try:
+            rect = {"left": int(params.get("x") or 0), "top": int(params.get("y") or 0),
+                    "width": int(params["width"]), "height": int(params["height"])}
+        except (KeyError, TypeError, ValueError):
+            raise XError("an area needs x, y, width and height") from None
+    if rect is None:
+        return bounds, monitor
+    try:
+        return screen.clip_rect(rect, bounds), monitor
+    except screen.ScreenError as exc:
+        raise XError(str(exc)) from None
+
+
+def _wayland_grab(wl, params: dict):
+    """(picture of the area params name, its rect, monitor, route) on Wayland."""
+    from musegadget.platforms.linux.wayland import capture as wcapture
+    image, whole, route = wl.grab_desktop()
+    rect, monitor = wayland_target(wl, params, whole)
+    return wcapture.crop(image, whole, rect), rect, monitor, route
+
+
 def grab_image(params: dict):
     """(Pillow image, screen rect) for the area params name, bare pixels (no grid)."""
+    wl = _wayland()
+    if wl is not None:
+        image, rect, _monitor, _route = _wayland_grab(wl, params)
+        return image, rect
+
     def grab(d):
         rect, _monitor = target(d, params)
         image = _grab_mss(rect)
@@ -162,7 +214,12 @@ def capture(params: dict) -> dict:
             image, backend = _grab_xlib(d, rect), "xgetimage"
         return image, rect, monitor, backend, ui_scale(d)
 
-    image, rect, monitor, backend, ui = xsession.run(grab)
+    wl = _wayland()
+    if wl is not None:
+        image, rect, monitor, backend = _wayland_grab(wl, params)
+        ui = 1.0                    # logical pixels: the desktop's scaling is already applied
+    else:
+        image, rect, monitor, backend, ui = xsession.run(grab)
     legend, marks_note = None, ""
     if params.get("marks"):
         from musegadget import marks

@@ -11,13 +11,13 @@ English summary: see [the end of this file](#english-summary).
 | 配对方式 | 电脑蓝牙（先用 Zadig 换驱动） | 电脑蓝牙（免换驱动） | App 用手机蓝牙；或导入电脑的配对文件 | App 蓝牙配对；或导入配对文件 |
 | 执行命令 `system.run` | PowerShell | bash（root） | sh（免 root） | ✗ |
 | 文件 `file.*`、`code.run` | ✓ | ✓ | ✓ | ✗ |
-| 截图 / 坐标网格 | ✓ / ✓ | X11 ✓ / ✓ | 11+ ✓ / ✓ | ✓ / ✓ |
-| 文字识别 / 以图找图 | ✓（可选组件） | X11 ✓（可选组件） | 11+ ✓ / ✓（内置，离线） | ✓ / ✓ |
+| 截图 / 坐标网格 | ✓ / ✓ | ✓ / ✓ | 11+ ✓ / ✓ | ✓ / ✓ |
+| 文字识别 / 以图找图 | ✓（可选组件） | ✓（可选组件） | 11+ ✓ / ✓（内置，离线） | ✓ / ✓ |
 | 界面树 `ui.*` | ✓ | ✓（需装 AT-SPI） | ✓（需开无障碍） | ✓ |
-| 点按与手势 | 鼠标 | 鼠标（X11） | 触摸，含双指缩放、多指 | 触摸，含双指缩放、多指、桌面多选 |
-| 键盘打字（含中文） | ✓ | ✓（X11） | ✓ | ✓（中文需开启「中文打字」） |
+| 点按与手势 | 鼠标 | 鼠标 | 触摸，含双指缩放、多指 | 触摸，含双指缩放、多指、桌面多选 |
+| 键盘打字（含中文） | ✓ | ✓ | ✓ | ✓（中文需开启「中文打字」） |
 | 媒体键 | ✓ | ✓ | ✓ | ✓ |
-| 后台输入 `input.post` | ✓ | ✗ | ✗ | ✗ |
+| 后台输入 `input.post` | ✓ | X11 ✓ | ✗ | ✗ |
 | 动作串 / 流程 / 触发器 | ✓ / ✓ / ✓ | ✓ / ✓ / ✓ | ✓ / ✓ / ✓ | ✓ / ✗ / ✓ |
 | 浏览器 `browser.*` | ✓ | ✓ | ✗ | ✗ |
 | App 启动 | `app.start` | `app.start` | `app.list`、`app.start` | `app.list/start/stop/install/uninstall` |
@@ -27,7 +27,7 @@ English summary: see [the end of this file](#english-summary).
 | 代理 / 自备中转 | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
 | 自动更新 | ✓ | ✓ | App 内「更新」卡片 | 重新侧载 |
 
-Linux 没有 X11 桌面（服务器、Wayland）时只有 `system.run`、`file.*`、`code.run`、`device.*`、`message.*` 和进程 / 文件触发器。
+Linux 桌面支持 X11 和 Wayland（Ubuntu/Fedora 的 GNOME、KDE Plasma、sway、Hyprland 等）。Wayland 上：列出和切换窗口在 sway、Hyprland、KDE 直接可用，GNOME 要装 Window Calls 扩展；后台输入和截图 / 窗口 / 剪贴板触发器只在 X11 上有。没有桌面（服务器）时只有 `system.run`、`file.*`、`code.run`、`device.*`、`message.*` 和进程 / 文件触发器。
 
 ---
 
@@ -165,7 +165,8 @@ python .\windaemon.py            # 可加 --proxy、--name 设备名、--primary
 
 - 状态目录 `/var/lib/muse-gadget`（`MUSEGADGET_STATE_DIR` 可改），日志 `windaemon.log` 在里面。代理写进程序目录的 `proxy.txt`，中转写 `relay.txt`。
 - 不用菜单：`sudo .venv/bin/python winpair.py --random-addr`（有多块蓝牙时 `--hci 1` 指定第二块），再 `sudo .venv/bin/python windaemon.py`。
-- 桌面：自动找到正在使用的 X11 桌面；要指定时设 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`。Wayland 桌面不支持屏幕控制。
+- 桌面：自动找到正在使用的 X11 或 Wayland 桌面；要指定时设 `MUSEGADGET_DISPLAY`（如 `:10`）和 `MUSEGADGET_XAUTHORITY`，或 `MUSEGADGET_SESSION=x11` / `wayland`。
+- Wayland 按桌面安装：GNOME `sudo apt install python3-gi wl-clipboard`（列出窗口再装 GNOME 扩展 Window Calls）；KDE Plasma `sudo apt install kde-spectacle wl-clipboard python3-gi`；sway、Hyprland 等 `sudo apt install grim wl-clipboard wtype`。菜单启动时会提示缺什么。
 
 ### Linux + iPhone 配对排查
 
@@ -237,7 +238,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `marks=true` 把窗口里能操作的控件框出来并编号，编号可直接给 `ui.act` 用。
 - `background=true`（配 `window`，仅 Windows）截被别的窗口挡住的窗口（最小化的不行）。
 
-平台：Windows 全部 ✓。Linux（X11）✓，没有 `background`。安卓 11+ ✓（整屏或区域，有网格，没有 `monitor`/`window`/`marks`/`background`）。iPhone：整屏截图（`max_width`、`quality`、`inline`、`skip_same=true` 画面没变时不传图），有网格（标签是截图上的像素，直接给 `input.touch` 用）。
+平台：Windows 全部 ✓。Linux（X11、Wayland）✓，没有 `background`。安卓 11+ ✓（整屏或区域，有网格，没有 `monitor`/`window`/`marks`/`background`）。iPhone：整屏截图（`max_width`、`quality`、`inline`、`skip_same=true` 画面没变时不传图），有网格（标签是截图上的像素，直接给 `input.touch` 用）。
 
 ## 文字识别与以图找图
 
@@ -283,7 +284,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `ui.window {action, title | exe | hwnd}`：focus、minimize、maximize、restore、close、move（`x/y/width/height`）、topmost、untopmost。
 - **中文窗口名**：Windows 和 Linux 上所有 `window=` / `title=` 参数都认常用中文名，比如 `window=记事本` 能找到英文版 "Notepad" 和中文版「记事本」，也可以用程序名（`window=msedge`）。不会选错相近的程序（`微信` 不会选到企业微信，`记事本` 不会选到 Notepad++）。内置：记事本、计算器、画图、文件资源管理器、任务管理器、命令提示符、终端、设置、控制面板、浏览器、微信、QQ、企业微信、钉钉、记事本++、写字板、截图工具；Linux：文本编辑器、终端、文件。自定义别名写在状态目录的 `window-aliases.json`：`{"我的编辑器": ["Visual Studio Code", "Code.exe"]}`。
 
-平台：Windows ✓、Linux 桌面 ✓、安卓和 iPhone 只有 `ui.windows`。
+平台：Windows ✓、Linux 桌面 ✓（Wayland 上 GNOME 要装 Window Calls 扩展）、安卓和 iPhone 只有 `ui.windows`。
 
 ## 点按与手势
 
@@ -298,7 +299,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - drag：先按住再移动，拖到别的图标上停一下可以合成文件夹（`hold_ms`、`end_hold_ms` 可调）。
 - drag_collect：按住一个图标，再依次点 `taps` 里的图标把它们叠上来，一起拖到终点（桌面多选）。
 
-平台：Windows、Linux（X11）用鼠标；安卓、iPhone 用触摸。drag_collect 仅 iPhone。
+平台：Windows、Linux（X11、Wayland）用鼠标；安卓、iPhone 用触摸。drag_collect 仅 iPhone。
 
 ## 键盘与打字
 
@@ -313,13 +314,13 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - 安卓键名：back、home、recents、notifications、quick_settings、enter、backspace、delete、lock、screenshot、power、split_screen 和媒体键。
 - iPhone 键名：home、enter、backspace、delete、tab、space、esc、上下左右、paste、select_all、lock、音量键和媒体键。中文和 emoji 要先在 App 首页「中文打字」点「开启」（iOS 18–26 先打开「设置 › 开发者 › 启用 UI 自动化」），开启后屏幕会显示「自动化正在运行」，同时按住两个音量键可停止。`input.xctest {action: status|start|stop, idle_close_s?}` 可查看 / 开启 / 关闭。没有选中输入框时不会打字（返回 `reason=no_focus`）。详见 [ios/README.md](ios/README.md)。
 
-## 后台输入（Windows）
+## 后台输入（Windows、Linux X11）
 
 `input.post {action, window?, x?, y? | ref?, text?, keys?, notches?, verify?}` 在不把窗口调到前台、不动真实鼠标键盘的情况下点按和输入，你同时用电脑也不冲突。支持 click/double/right/middle/move/down/up/scroll 和 text/keys。多数游戏和部分自绘界面不支持这种方式，组合键很多程序不认。
 
 截图、文字识别、以图找图的 `background=true` 见上。
 
-平台：仅 Windows。
+平台：Windows ✓；Linux 仅 X11（不少 GTK、Qt 程序和浏览器不接受这种输入，结果里 `window_changed` 会说明窗口有没有变化）；Wayland、安卓、iPhone ✗。
 
 ## 动作串、流程与触发器
 
@@ -338,7 +339,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `trigger.list {id?}` 查看运行情况，`trigger.stop {id? | all}` 停止；最多同时 8 个。
 
 平台：
-- Windows、Linux 桌面：全部 ✓。Linux 没有桌面时只有 `process`、`file` 触发器。
+- Windows、Linux 桌面：全部 ✓（Linux Wayland 上没有截图、窗口、剪贴板触发器）。Linux 没有桌面时只有 `process`、`file` 触发器。
 - 安卓：`input.sequence` 步骤有 tap/double/long/swipe/drag（坐标或 `ref`）、key、type、wait、`launch`（打开 App 或链接）、`act`（按文字或编号点控件、填文字）；每步可带 `repeat`、`gap_ms`、`window`、`expect`（控件、窗口、文字、图片、像素），没给坐标的点按会点在 `expect` 找到的地方，例如 `{"do": "tap", "expect": {"when": "text", "text": "登录"}}`；没有 `observe`。`routine.*` ✓，存在手机上。触发条件有 `element`、`window`、`pixel`、`change`、`text`（出现某段文字）、`image`（出现某个图片）（后四个需 Android 11+ 或截图备用）、`foreground`、`notification`（通知或 toast）、`file`；步骤同 `input.sequence`。`ui.wait` 也能等 `ocr_text`。
 - iPhone：`input.sequence` 步骤是 tap/double/long/swipe/drag/key/type/wait，`expect` 支持文字、控件、图片；`trigger.start` 条件为 `text`、`element`、`image`、`foreground`，`trigger.stop {trigger_id?}`；没有 `routine.*`、`notify`、`keep`。
 
@@ -500,7 +501,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 ## 后台保活与远程桌面
 
 - **Windows**：运行期间显示器保持常亮。屏幕须解锁；要操作管理员窗口需以管理员运行（菜单 16，或菜单 10 选管理员自启）。用远程桌面连的电脑，关掉远程窗口后桌面会停：要断开又让 Muse 继续用，选菜单 17 或控制中心「切换本机控制台」（需要管理员）。
-- **Linux**：开机自启后不用登录就运行；屏幕控制需要有活动的 X11 桌面。
+- **Linux**：开机自启后不用登录就运行；屏幕控制需要有人登录的桌面（X11 或 Wayland），屏幕须解锁。
 - **安卓**：电池设为不受限制，部分国产系统还要允许自启动和后台运行；回到 App 时服务停了会自动恢复。
 - **iPhone**：上线时用粗略定位保持后台运行（不用 GPS，不存不传），下线就停；定位权限要选「始终允许」，锁屏才不会掉线。不占用声音和麦克风，通话不受影响。上划关掉 App 或重启手机后要重新打开一次 App。
 
@@ -516,6 +517,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - 一直「正在连接」：运行 `device.diagnose` 或查看日志；国内网络被重置就设代理或自备中转。
 - 截图黑屏或输入无效（Windows）：检查屏幕是否锁定、远程桌面是否已断开（用菜单 17 切换本机控制台）。
 - 操作不了管理员窗口：用管理员启动（菜单 16）或装管理员自启（菜单 10 选管理员）。
+- Linux Wayland 截图失败、列不出窗口或中文打不进去：运行 `device.health` 看 `desktop.features` 里缺什么，按上面「Wayland 按桌面安装」补装；打字和点按要以 root 运行（开机自启就是）。
 - Linux `ui.tree` 读不到窗口：安装 AT-SPI，浏览器 / Electron 带 `--force-renderer-accessibility` 启动。
 - 安卓：无障碍显示「已启用但未连接」时，到系统设置里关掉再打开；启动被系统拦截时检查电池和厂商后台设置；32 位设备装 armv7 包。
 - Linux + iPhone 配对问题：见上面[Linux + iPhone 配对排查](#linux--iphone-配对排查)。iPhone App 的问题见 [ios/README.md](ios/README.md)。
@@ -539,12 +541,12 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 **Setup.** Python 3.10+, a Bluetooth adapter (verified: Intel 8087:0032, CSR8510 0a12:0001, TP-Link UB500, Realtek RTL8761B, Broadcom 05ac:828d; others usually auto-detected, or `--vid/--pid`), Muse app › Settings › Devices › Developer mode › Allow community devices, and an SDK token (48 chars, `mgst_`) from the same page or https://gadgets.muse.ai.
 
 - Windows: unzip `muse-gadget-windows.zip`, switch the adapter to WinUSB with Zadig and reboot, then double-click `Muse-Gadget.bat` (control center) and pair, or `Muse-Gadget.bat menu` item 1, or `python .\winpair.py --random-addr`. Tap `MuseGadget-XXXXXX` in the Muse app and confirm. Run from the control center, menu items 8–11 (8 start, 9 background on/off, 10 autostart, 11 remove autostart; 16 start as admin), or `python .\windaemon.py`. The Windows and Linux number menus share the same numbering (1–15; 16–17 Windows only).
-- Linux: `muse-gadget-linux.zip`, `bash muse-gadget.sh` (same numbers as Windows: 1 pair, 2 another account, 3/4 import/export, 7 device name, 8 run, 9 background on/off, 10 autostart, 13 chats, 14 proxy/relay). Optional AT-SPI for `ui.*`. X11 only for screen control.
+- Linux: `muse-gadget-linux.zip`, `bash muse-gadget.sh` (same numbers as Windows: 1 pair, 2 another account, 3/4 import/export, 7 device name, 8 run, 9 background on/off, 10 autostart, 13 chats, 14 proxy/relay). Optional AT-SPI for `ui.*`. Screen control on X11 or Wayland (GNOME, KDE Plasma, sway, Hyprland...); on Wayland install `python3-gi wl-clipboard` (GNOME, plus the Window Calls extension for window lists), `kde-spectacle wl-clipboard python3-gi` (KDE) or `grim wl-clipboard wtype` (wlroots). Background input and screen/window/clipboard triggers are X11 only.
 - Android: install `muse-gadget-android.apk` (32-bit: `-armv7.apk`), enable the accessibility service, save the token, pair or import `pairing.json` + `sdk_token`, tap Start. The phone also has offline Chinese/English `screen.ocr`, `screen.find_image`, `input.sequence`, `routine.*`, text/image triggers, and blocked apps, rules and custom commands managed in the app.
 - iPhone: see [ios/README.md](ios/README.md).
 - VPS without Bluetooth: USB passthrough, or import a pairing exported elsewhere.
 
-**Features** (details above, in Chinese): shell commands, files and Python snippets; clipboard; screenshots with a labelled coordinate grid; text recognition and image search; UI trees with short refs (`ui.tree/find/act/wait`); windows with Chinese names; mouse and touch gestures; keyboard incl. Chinese and media keys; background input (Windows); action sequences, saved routines and on-device triggers; app launch; browser control; health, guide and diagnose; self-update; custom commands; a guard hook; several Muse accounts with a control lock; messages between accounts; proxy pool and a self-hosted relay ([relay-worker/](relay-worker/README.md)).
+**Features** (details above, in Chinese): shell commands, files and Python snippets; clipboard; screenshots with a labelled coordinate grid; text recognition and image search; UI trees with short refs (`ui.tree/find/act/wait`); windows with Chinese names; mouse and touch gestures; keyboard incl. Chinese and media keys; background input (Windows, Linux X11); action sequences, saved routines and on-device triggers; app launch; browser control; health, guide and diagnose; self-update; custom commands; a guard hook; several Muse accounts with a control lock; messages between accounts; proxy pool and a self-hosted relay ([relay-worker/](relay-worker/README.md)).
 
 **Security.** Pairing gives your Muse full command execution as the signed-in user (root on Linux). Pair only your own account and keep the SDK token, exported pairings and the state folder private. A relay sees API tokens, so it must be your own. Community device, not verified by Meta; use at your own risk.
 

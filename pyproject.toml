@@ -21,4 +21,5 @@ ocr = ["rapidocr", "onnxruntime"]
 [tool.setuptools]
 py-modules = ["winpair", "windaemon", "hcibridge", "gatt", "hci_transport", "hci_linux", "token_wizard"]
 packages = ["musegadget", "musegadget.noise", "musegadget.platforms", "musegadget.platforms.windows",
-            "musegadget.platforms.linux", "musegadget.platforms.android"]
+            "musegadget.platforms.linux", "musegadget.platforms.linux.wayland",
+            "musegadget.platforms.android"]

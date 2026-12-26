@@ -43,9 +43,9 @@ def parse(raw, scale=None, origin_x=0, origin_y=0) -> dict | None:
         raise InputError(f"observe does not take {', '.join(sorted(unknown))}")
 
     def select(d):
-        whole = xscreen._whole(d)
+        whole = _desktop_rect(d)
         if raw.get("window"):
-            item = xwindows.pick(xwindows._list(d), {"title": str(raw["window"])})
+            item = xwindows.pick(_windows(d), {"title": str(raw["window"])})
             if not item["rect"]:
                 raise XError(f"window {item['title']!r} is minimized")
             area = dict(item["rect"])
@@ -68,7 +68,8 @@ def parse(raw, scale=None, origin_x=0, origin_y=0) -> dict | None:
             raise InputError(f"observe: {exc}") from None
 
     try:
-        area = xsession.run(select)
+        from musegadget.platforms.linux import wayland
+        area = select(_WaylandDesktop()) if wayland.active() else xsession.run(select)
     except XError as exc:
         raise InputError(str(exc)) from None
     if area["width"] <= 0 or area["height"] <= 0 or area["width"] * area["height"] > MAX_AREA:
@@ -86,7 +87,33 @@ def parse(raw, scale=None, origin_x=0, origin_y=0) -> dict | None:
     }
 
 
+class _WaylandDesktop:
+    """What select() reads, on Wayland: the desktop rect and the windows."""
+    wayland = True
+
+
+def _desktop_rect(d) -> dict:
+    if getattr(d, "wayland", False):
+        from musegadget.platforms.linux import wayland
+        return wayland.desktop_rect()
+    return xscreen._whole(d)
+
+
+def _windows(d) -> list:
+    if getattr(d, "wayland", False):
+        from musegadget.platforms.linux import wayland
+        return wayland.windows()
+    return xwindows._list(d)
+
+
 def _capture(left, top, width, height):
+    from musegadget.platforms.linux import wayland
+    if wayland.active():
+        try:
+            return wayland.grab_rect({"left": left, "top": top, "width": width, "height": height})[0]
+        except XError as exc:
+            raise InputError(str(exc)) from None
+
     def grab(d):
         rect = {"left": left, "top": top, "width": width, "height": height}
         image = xscreen._grab_mss(rect)

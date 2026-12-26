@@ -29,3 +29,12 @@ def no_relay(monkeypatch):
     from musegadget import server_hosts
     monkeypatch.delenv(server_hosts.RELAY_ENV, raising=False)
     monkeypatch.setattr(server_hosts, "_relay", "")
+
+
+@pytest.fixture(autouse=True)
+def no_wayland_session():
+    """Tests never drive the machine's own graphical session: no Wayland unless a test sets one."""
+    from musegadget.platforms.linux.wayland import session as wsession
+    wsession.set_for_tests(wsession.Session())
+    yield
+    wsession.forget()

@@ -84,7 +84,7 @@ def test_moved_modules_live_only_in_their_platform_folder():
 def test_platform_folders_never_import_each_other():
     for platform in MOVED:
         others = [f"musegadget.platforms.{p}" for p in MOVED if p != platform]
-        for path in (PKG / "platforms" / platform).glob("*.py"):
+        for path in (PKG / "platforms" / platform).rglob("*.py"):
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 names = ([node.module or ""] if isinstance(node, ast.ImportFrom)
                          else [a.name for a in node.names] if isinstance(node, ast.Import) else [])
@@ -152,3 +152,35 @@ def test_flat_files_left_by_a_manual_unzip_over_the_folder_are_never_loaded(tmp_
     _add_flat_0_2_16(program)
     done = _import_everything(program)
     assert done.returncode == 0, done.stderr[-2000:]
+
+
+# Added after 0.2.16: new modules, never flat, shipped in both release zips.
+NEW_LINUX = ("xpost", "wayland/__init__", "wayland/session", "wayland/keymap", "wayland/uinput",
+             "wayland/seat", "wayland/clip", "wayland/dbus_helper", "wayland/compositor",
+             "wayland/capture")
+
+
+def test_new_linux_modules_live_in_the_linux_folder_and_import_anywhere():
+    for rel in NEW_LINUX:
+        assert (PKG / "platforms" / "linux" / f"{rel}.py").is_file(), rel
+        name = "musegadget.platforms.linux." + rel.replace("/", ".").replace(".__init__", "")
+        importlib.import_module(name)        # no Linux-only library at import time
+    assert "xpost.py" in {p.name for p in (PKG / "platforms" / "linux").glob("*.py")}
+
+
+def test_wayland_subfolder_is_a_listed_package_and_in_the_program_files():
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"musegadget.platforms.linux.wayland"' in text
+    names = _program_files()
+    for rel in NEW_LINUX:
+        assert f"musegadget/platforms/linux/{rel}.py" in names
+
+
+def test_dbus_helper_imports_without_pygobject_and_does_not_exit():
+    """It is run by the system python3, but the updater and the layout checks import it."""
+    code = ("import sys; sys.modules['gi'] = None\n"
+            "import musegadget.platforms.linux.wayland.dbus_helper as h\n"
+            "print('alive', h.Gio is None)\n")
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 0 and "alive True" in done.stdout, done.stderr[-1000:]

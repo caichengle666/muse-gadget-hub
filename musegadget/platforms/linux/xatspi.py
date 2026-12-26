@@ -1431,9 +1431,9 @@ def _xsteps():
 
 
 def _x_input(fn) -> None:
-    """fn(display) through X input (XTEST)."""
+    """fn(display) through X input (XTEST), or the uinput seat on Wayland."""
     from musegadget.platforms.linux import xsession
-    xsession.run(fn)
+    xsession.run_input(fn)
 
 
 def _click_center(props: dict, button: int = 1, clicks: int = 1) -> str:

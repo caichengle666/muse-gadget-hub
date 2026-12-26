@@ -1,5 +1,9 @@
 """The X11 desktop a Linux daemon drives: which display, which cookie.
 
+(A Wayland session is found by platforms/linux/wayland/session.py; the
+functions here that start programs, name the desktop user or hand out input
+ask it first, so their callers work on both.)
+
 The daemon runs as root from systemd, so it has no DISPLAY of its own. It
 finds the desktop the way an admin would: the X sockets in /tmp/.X11-unix,
 the DISPLAY and XAUTHORITY of processes already on them, and the -auth
@@ -146,10 +150,33 @@ def connect():
         raise XError("could not open the X desktop: " + "; ".join(errors)[:400])
 
 
+def _wayland():
+    """The Wayland session desktop commands act on, or None (X11 or none)."""
+    from musegadget.platforms.linux import wayland
+    return wayland.current()
+
+
+def is_seat(d) -> bool:
+    """``d`` is the Wayland input seat run_input hands out, not an X display."""
+    return bool(getattr(d, "wayland", False))
+
+
+def run_input(fn):
+    """fn(display) for mouse/keyboard input: the X display (XTEST) on X11, the
+    uinput seat on Wayland (same methods xinput's helpers use)."""
+    if _wayland() is not None:
+        from musegadget.platforms.linux import wayland
+        return wayland.run_input(fn)
+    return run(fn)
+
+
 def open_private():
     """A connection of the caller's own, to the same desktop: a trigger
     checks every few ms, and must neither wait behind a command nor make
     one wait. The caller closes it."""
+    if _wayland() is not None:
+        raise XError("screen, window and clipboard triggers need an X11 desktop; this is a "
+                     "Wayland session (use process/file triggers, or screen.capture/ui.wait)")
     with _lock:
         connect()
         display = _where["display"]
@@ -205,6 +232,12 @@ def available() -> bool:
 
     True when a display is up or an X server is installed: xrdp and VNC
     start their display only when someone connects, after the daemon."""
+    try:
+        from musegadget.platforms.linux import wayland
+        if wayland.installed():
+            return True             # GNOME / KDE / wlroots Wayland (served by platforms/linux/wayland)
+    except Exception as exc:
+        log.debug("wayland check failed: %s", exc)
     if not _has_xlib():
         return False
     if os.environ.get("MUSEGADGET_DISPLAY") or candidates():
@@ -298,6 +331,16 @@ def ensure_session_bus(**where) -> bool:
     MUSEGADGET_DBUS_ADDRESS overrides the search. True when an address is set."""
     if os.environ.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("AT_SPI_BUS_ADDRESS"):
         return True
+    wl = None if os.environ.get("MUSEGADGET_DBUS_ADDRESS") else _wayland()
+    if wl is not None and wl.bus:
+        # Wayland: the session logind/its processes name (no DISPLAY to search by).
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = wl.bus
+        if wl.runtime_dir and not os.environ.get("XDG_RUNTIME_DIR"):
+            os.environ["XDG_RUNTIME_DIR"] = wl.runtime_dir
+        if wl.env.get("AT_SPI_BUS_ADDRESS"):
+            os.environ["AT_SPI_BUS_ADDRESS"] = wl.env["AT_SPI_BUS_ADDRESS"]
+        log.info("accessibility: Wayland session bus %s (uid %s)", wl.bus, wl.uid)
+        return True
     wanted = os.environ.get("MUSEGADGET_DBUS_ADDRESS")
     found = {"address": wanted} if wanted else find_session_bus(
         where.pop("display", None) or _where.get("display") or os.environ.get("DISPLAY"), **where)
@@ -313,7 +356,15 @@ def ensure_session_bus(**where) -> bool:
 
 
 def facts() -> dict:
-    """For device.health: the display in use, if any was opened."""
+    """For device.health: the Wayland session and what it can do, else the X
+    display in use, if any was opened."""
+    try:
+        from musegadget.platforms.linux import wayland
+        desktop = wayland.facts()
+    except Exception as exc:
+        desktop = {"error": str(exc)[:200]}
+    if desktop:
+        return {"desktop": desktop}
     with _lock:
         return {"display": dict(_where)} if _where else {}
 
@@ -342,6 +393,9 @@ def desktop_uid(proc: str = "/proc") -> int | None:
     wanted = os.environ.get("MUSEGADGET_DESKTOP_UID", "").strip()
     if wanted.isdigit():
         return int(wanted)
+    wl = _wayland()
+    if wl is not None and wl.uid is not None:
+        return wl.uid
     address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
     for part in address.split(";"):
         m = re.search(r"(?:^|[:,])path=([^,;]+)", part)
@@ -418,6 +472,10 @@ def as_desktop_user():
 def desktop_env(uid: int | None = None) -> dict:
     """The environment a program started for the desktop user needs: the display,
     its cookie, the session bus, the runtime dir and the user's own HOME/USER."""
+    wl = _wayland()
+    if wl is not None:
+        from musegadget.platforms.linux.wayland import session as wsession
+        return wsession.user_env(wl)
     env = dict(os.environ)
     if _where.get("display"):
         env["DISPLAY"] = _where["display"]
@@ -444,6 +502,10 @@ def spawn_desktop(argv: list[str], env_extra: dict | None = None, cwd: str | Non
     daemon is root and the desktop belongs to someone else (a browser started as
     root would use root's profile and refuse to run sandboxed). Returns the Popen."""
     import subprocess
+    wl = _wayland()
+    if wl is not None:
+        from musegadget.platforms.linux.wayland import session as wsession
+        return wsession.popen(wl, argv, cwd=cwd, extra_env=env_extra)
     uid = None
     kwargs: dict = {}
     if hasattr(os, "geteuid") and os.geteuid() == 0:

@@ -1,6 +1,11 @@
 """input.mouse / input.keyboard on a Linux X11 desktop (XTEST: the X
 server sees them as real devices). Text in any language is typed through
-a spare keycode mapped for the moment to the character, as xdotool does."""
+a spare keycode mapped for the moment to the character, as xdotool does.
+
+On Wayland the same code runs against the uinput seat
+(xsession.run_input hands it out instead of the X display; the small
+helpers below check which they got): kernel virtual devices, with text
+outside the US layout pasted (wayland/seat.py)."""
 
 from __future__ import annotations
 
@@ -105,7 +110,10 @@ def char_keysym(ch: str) -> int:
 
 def key_keysym(name: str) -> int:
     """A combo part (ctrl, f5, a, Return...) as a keysym; XError if unknown."""
-    from Xlib import XK
+    try:
+        from Xlib import XK
+    except ImportError:             # Wayland without python-xlib: the names xinput uses
+        return _keysym_without_xlib(name)
     raw = name.strip()
     if not raw:
         raise XError("empty key in combo")
@@ -125,6 +133,25 @@ def key_keysym(name: str) -> int:
     if not keysym:
         raise XError(f"unknown key {name!r}")
     return keysym
+
+
+def _keysym_without_xlib(name: str) -> int:
+    from musegadget.platforms.linux.wayland import keymap
+    raw = name.strip()
+    lower = raw.lower()
+    if not raw:
+        raise XError("empty key in combo")
+    if lower in _KEY_NAMES:
+        return keymap.NAME_TO_KEYSYM[_KEY_NAMES[lower]]
+    if focusguard.media_key(lower):
+        return keymap.NAME_TO_KEYSYM[_MEDIA_KEYSYMS[focusguard.media_key(lower)]]
+    if len(lower) > 1 and lower[0] == "f" and lower[1:].isdigit() and 1 <= int(lower[1:]) <= 24:
+        return keymap.NAME_TO_KEYSYM[f"F{int(lower[1:])}"]
+    if len(raw) == 1:
+        return char_keysym(lower)
+    if raw in keymap.NAME_TO_KEYSYM:
+        return keymap.NAME_TO_KEYSYM[raw]
+    raise XError(f"unknown key {name!r}")
 
 
 def parse_combo(combo: str) -> list[int]:
@@ -203,8 +230,15 @@ class _Keyboard:
             self.borrowed.clear()
 
 
+def keyboard_for(d):
+    """What types on ``d``: the X keyboard helper, or the Wayland seat itself."""
+    return d.keyboard() if xsession.is_seat(d) else _Keyboard(d)
+
+
 def release_modifiers(d) -> list[str]:
     """Modifier keys left down (by a person or an earlier command), let go."""
+    if xsession.is_seat(d):
+        return d.release_modifiers()
     from Xlib import X, XK
     from Xlib.ext import xtest
     pressed = d.query_keymap()
@@ -252,9 +286,11 @@ def keyboard(params: dict) -> dict:
         released = release_modifiers(d)
         if released:
             result["released_modifiers"] = released
-        kb = _Keyboard(d)
+        kb = keyboard_for(d)
         try:
-            if text:
+            if text and xsession.is_seat(d):
+                result.update(d.type_text(text))
+            elif text:
                 for ch in text.replace("\r\n", "\n"):
                     if ch != "\r":
                         kb.tap(char_keysym(ch))
@@ -267,7 +303,7 @@ def keyboard(params: dict) -> dict:
             kb.restore()
         return result
 
-    result = xsession.run(go)
+    result = xsession.run_input(go)
     if switching:
         time.sleep(0.4)
         front = xwindows.remember_front()
@@ -281,16 +317,23 @@ def keyboard(params: dict) -> dict:
 # --- mouse --------------------------------------------------------------------
 
 def _screen(d) -> dict:
+    if xsession.is_seat(d):
+        return d.screen_rect()
     s = d.screen()
     return {"left": 0, "top": 0, "width": s.width_in_pixels, "height": s.height_in_pixels}
 
 
 def _cursor(d) -> dict:
+    if xsession.is_seat(d):
+        return d.cursor()
     p = d.screen().root.query_pointer()
     return {"x": p.root_x, "y": p.root_y}
 
 
 def _move(d, x: int, y: int) -> None:
+    if xsession.is_seat(d):
+        d.move(x, y)
+        return
     from Xlib import X
     from Xlib.ext import xtest
     xtest.fake_input(d, X.MotionNotify, x=int(x), y=int(y))
@@ -298,6 +341,9 @@ def _move(d, x: int, y: int) -> None:
 
 
 def _button(d, button: int, down: bool) -> None:
+    if xsession.is_seat(d):
+        d.button(button, down)
+        return
     from Xlib import X
     from Xlib.ext import xtest
     xtest.fake_input(d, X.ButtonPress if down else X.ButtonRelease, button)
@@ -435,7 +481,7 @@ def mouse(params: dict) -> dict:
         result["screen"] = _screen(d)
         return result
 
-    result = xsession.run(go)
+    result = xsession.run_input(go)
     if action in CLICKS + ("down",) and x is not None:
         xwindows.remember_at(x, y)
     return result

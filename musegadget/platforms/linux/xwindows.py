@@ -1,6 +1,7 @@
 """ui.windows / ui.window on a Linux X11 desktop (EWMH, as every common
 window manager speaks it; a bare X server without one still lists and
-moves windows)."""
+moves windows). On Wayland the compositor's own interface lists and
+arranges them (wayland/compositor.py); picking and guarding stay here."""
 
 from __future__ import annotations
 
@@ -231,7 +232,15 @@ def _list(d) -> list[dict]:
     return out
 
 
+def _wayland():
+    from musegadget.platforms.linux import wayland
+    return wayland if wayland.active() else None
+
+
 def windows(params: dict) -> dict:
+    wl = _wayland()
+    if wl is not None:
+        return {"windows": wl.windows()}
     return {"windows": xsession.run(_list)}
 
 
@@ -273,6 +282,18 @@ def guard_list(d) -> tuple[list[dict], dict | None]:
 def guard_state(x: int | None = None, y: int | None = None, window=None) -> dict:
     """What input.*'s check needs, read in one X round: the window in front, the window
     at (x, y), the target as it is now, and the window ``window`` names."""
+    wl = _wayland()
+    if wl is not None:
+        items = [dict(i, owner=i["id"]) for i in wl.windows()]      # front-most first
+        front = next((i for i in items if i["foreground"]), None)
+        target_id = TARGET.get().get("id")
+        state = {"front": front,
+                 "target": next((i for i in items if i["id"] == target_id), None),
+                 "under": focusguard.window_at(items, x, y) if x is not None else None}
+        if window:
+            state["wanted"] = pick(items, {"title": window})
+        return state
+
     def go(d):
         items, front = guard_list(d)
         target_id = TARGET.get().get("id")
@@ -306,6 +327,11 @@ def check_click(x: int, y: int, window=None) -> dict | None:
 def check_typing(window=None) -> dict | None:
     """focusguard's typing rule: XError unless the window in front is the target
     (or ``window``); the window in front."""
+    wl = _wayland()
+    if wl is not None and not wl.can_list_windows():
+        if window:
+            raise XError(f"window={window!r} cannot be checked: {wl.backend().unavailable()}")
+        return None                 # GNOME without a window list: nothing to check against
     state = guard_state(window=window)
     front = state["front"]
     if window:
@@ -382,6 +408,9 @@ def pick(items: list[dict], params: dict) -> dict:
 
 def find_window(params: dict) -> dict:
     """For screen.capture window=: the window's description."""
+    wl = _wayland()
+    if wl is not None:
+        return pick(wl.windows(), params)
     return xsession.run(lambda d: pick(_list(d), params))
 
 
@@ -478,6 +507,11 @@ def window(params: dict) -> dict:
     action = str(params.get("action") or "").lower()
     if action not in ACTIONS:
         raise XError(f"action must be one of: {', '.join(ACTIONS)}")
+    wl = _wayland()
+    if wl is not None:
+        item = pick(wl.windows(), params)
+        wl.act(item, action, params)
+        return _after(item, action)
 
     def go(d):
         item = pick(_list(d), params)
@@ -485,6 +519,11 @@ def window(params: dict) -> dict:
         return item
 
     item = xsession.run(go)
+    return _after(item, action)
+
+
+def _after(item: dict, action: str) -> dict:
+    """ui.window's reply: the window as it is once the window manager acted."""
     if action in ("focus", "restore", "maximize"):
         TARGET.remember(item)
     time.sleep(_SETTLE_S)

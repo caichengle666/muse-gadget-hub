@@ -164,7 +164,37 @@ def _desktop() -> str:
 _EMPTY = ("no selection", "nothing is copied", "no suitable", "not available")
 
 
+def _wayland_session():
+    """The Wayland session (wl-clipboard / Xwayland as its user), or None."""
+    from musegadget.platforms.linux import wayland
+    return wayland.current()
+
+
+def _wl_get(session) -> dict:
+    from musegadget.platforms.linux.wayland import clip
+    try:
+        text = clip.get_text(session)
+    except clip.ClipError as exc:
+        raise ClipboardError(str(exc)) from None
+    out = {"text": text[:MAX_TEXT]}
+    if len(text) > MAX_TEXT:
+        out["text_length"] = len(text)
+    return out
+
+
+def _wl_set(session, text: str) -> dict:
+    from musegadget.platforms.linux.wayland import clip
+    try:
+        clip.set_text(session, text)
+    except clip.ClipError as exc:
+        raise ClipboardError(str(exc)) from None
+    return {"set": len(text)}
+
+
 def _x_get() -> dict:
+    session = _wayland_session()
+    if session is not None:
+        return _wl_get(session)
     argv = _tool("get")
     where = _desktop()
     try:
@@ -186,6 +216,9 @@ def _x_get() -> dict:
 
 
 def _x_set(text: str) -> dict:
+    session = _wayland_session()
+    if session is not None:
+        return _wl_set(session, text)
     argv = _tool("set")
     where = _desktop()
     # xclip/xsel/wl-copy keep serving the selection in the background after we return.
