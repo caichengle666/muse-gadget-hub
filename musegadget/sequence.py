@@ -36,7 +36,7 @@ from __future__ import annotations
 import threading
 import time
 
-from musegadget import host, inputlock, raw_input, refs
+from musegadget import host, inputlock, outcome, raw_input, refs
 from musegadget.platforms.windows import uia, winmgr
 from musegadget.raw_input import InputError
 
@@ -348,6 +348,7 @@ class Runner:
         self.released: list[str] = []   # everything release() let go of
         self.timeline: list[dict] = []   # last run: when each step started and ended
         self.sent = 0                    # last run: actions sent, even when it failed
+        self.outcomes: list = []         # last run: each step's outcome
         self._sleep = sleep
 
     def run(self, steps: list[dict], match=None, stop: threading.Event | None = None) -> int:
@@ -355,13 +356,18 @@ class Runner:
 
         The run stops at ``stop`` and past RUN_LIMIT_S; typing checks both
         between its chunks (inputlock.stop_requested), so a long type step
-        stops too, not only the gaps between steps."""
+        stops too, not only the gaps between steps. Inside an action command
+        a person's input stops it before the next step (humaninput). Each
+        step's outcome is in ``self.outcomes`` afterwards."""
         stop = stop or threading.Event()
         wait = self._sleep or (lambda seconds: _precise_wait(stop, seconds))
         sent, began = 0, time.perf_counter()
         self.timeline, self.sent = [], 0
+        self.outcomes = [None] * len(steps)
         limit = time.monotonic() + RUN_LIMIT_S
         self._until = limit
+        watch = False
+        cause = [outcome.STOPPED, "not run: the sequence stopped before it"]
 
         def ms() -> float:
             return round((time.perf_counter() - began) * 1000, 1)
@@ -370,32 +376,69 @@ class Runner:
                 for index, step in enumerate(steps):
                     entry = {"step": index, "do": step["do"], "start_ms": ms()}
                     self.timeline.append(entry)
-                    for turn in range(step["repeat"]):
-                        if stop.is_set():
-                            return sent
-                        if turn and step["gap_ms"]:
-                            wait(self._capped(step["gap_ms"] / 1000))
+                    with outcome.tracking() as tracker:
+                        for turn in range(step["repeat"]):
                             if stop.is_set():
+                                self._mark(index, step, tracker, turn, outcome.STOPPED, "stopped")
                                 return sent
-                        try:
-                            if time.monotonic() >= limit:
-                                raise InputError(f"stopped: the sequence ran past {RUN_LIMIT_S:g} s")
-                            if turn == 0:
-                                target = self._prepare(step, match, stop, entry)
-                            self._one(step, target, wait)
-                        except InputError as exc:
-                            if stop.is_set():
-                                return sent         # typing cut short by trigger.stop
-                            entry.update(failed=True, error=str(exc), end_ms=ms())
-                            raise InputError(f"step {index} ({step['do']}): {exc}") from None
-                        sent += 1
-                        self.sent = sent
-                        if step["repeat"] > 1 and len(entry.setdefault("at_ms", [])) < MAX_TIMES:
-                            entry["at_ms"].append(ms())
+                            if turn and step["gap_ms"]:
+                                wait(self._capped(step["gap_ms"] / 1000))
+                                if stop.is_set():
+                                    self._mark(index, step, tracker, turn, outcome.STOPPED, "stopped")
+                                    return sent
+                            try:
+                                if time.monotonic() >= limit:
+                                    raise InputError(f"stopped: the sequence ran past {RUN_LIMIT_S:g} s")
+                                if watch:
+                                    self._check_person(turn)
+                                if turn == 0:
+                                    target = self._prepare(step, match, stop, entry)
+                                    if watch and step.get("expect"):
+                                        self._check_person(turn)     # the expect may have waited long
+                                self._one(step, target, wait)
+                            except InputError as exc:
+                                reason = outcome.reason_for(exc)
+                                if stop.is_set():       # typing cut short by trigger.stop
+                                    self._mark(index, step, tracker, turn, outcome.STOPPED, str(exc))
+                                    return sent
+                                entry.update(failed=True, error=str(exc), end_ms=ms())
+                                self._mark(index, step, tracker, turn, reason, str(exc))
+                                if reason == outcome.HUMAN_INTERFERENCE:
+                                    cause[:] = [reason, "not run: a person is using the device"]
+                                else:
+                                    cause[:] = ["not_run", f"not run: the sequence stopped at step {index}"]
+                                raise InputError(f"step {index} ({step['do']}): {exc}") from None
+                            sent += 1
+                            self.sent = sent
+                            if step["repeat"] > 1 and len(entry.setdefault("at_ms", [])) < MAX_TIMES:
+                                entry["at_ms"].append(ms())
+                        self.outcomes[index] = {
+                            "step": index, "do": step["do"],
+                            **outcome.make(outcome.DONE, outcome.SENT if tracker.sent else outcome.OK)}
                     entry["end_ms"] = ms()
         finally:
+            for index, step in enumerate(steps):
+                if self.outcomes[index] is None:
+                    self.outcomes[index] = {"step": index, "do": step["do"],
+                                            **outcome.make(outcome.NOT_SENT, *cause)}
             self.release()
         return sent
+
+    def _check_person(self, turn: int) -> None:
+        pass
+
+    def _mark(self, index: int, step: dict, tracker, turn: int, reason: str, detail: str) -> None:
+        """The outcome of step ``index``, which stopped during its ``turn``-th repeat."""
+        if tracker.sent:
+            state = outcome.UNKNOWN
+            if reason not in (outcome.HUMAN_INTERFERENCE, outcome.STOPPED):
+                reason = outcome.ERROR_AFTER_SEND
+            if step["repeat"] > 1:
+                detail = f"{turn} of {step['repeat']} repeats sent, then: {detail}"
+        else:
+            state = outcome.NOT_SENT
+        self.outcomes[index] = {"step": index, "do": step["do"],
+                                **outcome.make(state, reason, detail)}
 
     _until: float | None = None     # time.monotonic() the current run must stop by
 
@@ -560,6 +603,25 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
     result["timeline"] = runner.timeline
     if runner.released:
         result["released"] = runner.released
+    return add_outcome(result, runner)
+
+
+def add_outcome(result: dict, runner: Runner) -> dict:
+    """Each step's outcome (step_outcomes) and the whole run's: the worst step;
+    observe seeing no change makes a sent run unknown."""
+    steps = [s for s in getattr(runner, "outcomes", None) or () if s]
+    if not steps:
+        return result
+    result["step_outcomes"] = steps
+    whole = outcome.sequence_outcome(steps, result.get("stopped_at"))
+    observed = result.get("observed")
+    if whole["outcome"] == outcome.DONE and isinstance(observed, dict):
+        if observed.get("changed") is False and whole["outcome_reason"] == outcome.SENT:
+            whole = outcome.make(outcome.UNKNOWN, outcome.NO_CHANGE,
+                                 "the steps were sent, but observe saw nothing change on screen")
+        elif observed.get("changed"):
+            whole = outcome.make(outcome.DONE, outcome.OBSERVED)
+    result.update(whole)
     return result
 
 

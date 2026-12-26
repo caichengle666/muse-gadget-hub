@@ -13,7 +13,12 @@ from __future__ import annotations
 import json
 import threading
 
+from musegadget import outcome
+
 BRIDGE_CLASS = "com.musegadget.hub.Bridge"
+# Bridge operations that act on the phone (HumanInput.ACTION_OPS in the app): the
+# app's answer to one that failed says acted=false when it failed before acting.
+ACTION_OPS = frozenset({"launch", "clipboard_set", "act", "gesture", "fingers", "type", "key"})
 
 
 class DroidError(Exception):
@@ -50,7 +55,16 @@ def call(op: str, **args) -> dict:
             except ImportError:
                 raise DroidError("not running inside the Android app") from None
         impl = _impl
-    answer = impl(op, {k: v for k, v in args.items() if v is not None})
+    acting = op in ACTION_OPS
+    try:
+        answer = impl(op, {k: v for k, v in args.items() if v is not None})
+    except BaseException:
+        if acting:
+            outcome.sending()       # it may have acted before failing
+        raise
+    if acting and not (isinstance(answer, dict) and answer.get("error")
+                       and answer.get("acted") is False):
+        outcome.sending()           # acted, or cannot tell (no "acted": an older app)
     if not isinstance(answer, dict):
         raise DroidError(f"{op}: the app gave no answer")
     if answer.get("error"):

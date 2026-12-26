@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from musegadget import config
+from musegadget import config, outcome
 
 LINUX = os.name != "nt"
 
@@ -494,6 +494,8 @@ class Connection:
         message = {"id": my_id, "method": method, "params": params or {}}
         if session:
             message["sessionId"] = session
+        if method.startswith(_CHANGES_PREFIX) or method in _CHANGES:
+            outcome.sending()
         try:
             self.ws.send(json.dumps(message))
         except Exception as exc:
@@ -1078,7 +1080,15 @@ def start(params: dict, spawn=None, sleep=time.sleep) -> dict:
     return result
 
 
+# DevTools methods that act on the page or the browser (outcome: sent from here on).
+_CHANGES_PREFIX = "Input."
+_CHANGES = frozenset({"Page.navigate", "Page.reload", "Page.navigateToHistoryEntry",
+                      "Page.handleJavaScriptDialog", "Target.createTarget", "Target.closeTarget",
+                      "Target.activateTarget", "Page.bringToFront"})
+
+
 def _spawn(args: list[str]):
+    outcome.sending()       # a browser process starts
     if LINUX:
         # on the desktop, as its user, with DISPLAY/XAUTHORITY/session bus
         from musegadget.platforms.linux import xsession
@@ -1131,6 +1141,7 @@ def eval_js(params: dict) -> dict:
         raise BrowserError("expression is required")
     timeout = timeout_param(params.get("timeout_ms"))
     page, target = open_page(params)
+    outcome.sending()       # the page's script may change anything
     value = page.evaluate(expression, timeout)
     value, cut = clip(value)
     result = {"value": value, "tab": target.get("id")}

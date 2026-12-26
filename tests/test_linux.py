@@ -29,7 +29,9 @@ def test_linux_registers_no_desktop_commands():
 
 def test_linux_has_no_desktop_handlers():
     result = Executor(windows=False, desktop=False).run("input.mouse", {"action": "move", "x": 1, "y": 1})
-    assert result == {"ok": False, "error": "unsupported command: input.mouse"}
+    assert result["ok"] is False
+    assert result["error"].startswith("unsupported command: input.mouse")
+    assert (result["outcome"], result["outcome_reason"]) == ("not_sent", "unsupported")
 
 
 def test_system_run_uses_bash(tmp_path):

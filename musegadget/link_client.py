@@ -50,7 +50,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Sequence
 from urllib.parse import quote
 
-from musegadget import device_guide, host, network, server_hosts, tls
+from musegadget import device_guide, host, network, outcome, server_hosts, tls
 from musegadget.muse_api import MAX_REDIRECTS, same_origin, user_agent
 from musegadget.noise import Header, NoiseTransport, NoiseXXInitiator
 from musegadget.streaming import MAX_BUFFER_BYTES, MAX_BUFFER_CHUNKS, StreamingRequest
@@ -88,6 +88,10 @@ _shared_command_pool: concurrent.futures.ThreadPoolExecutor | None = None
 # repeat never runs a command (input.*, app.start, system.run) twice.
 INVOKE_CACHE_SIZE = 64
 INVOKE_CACHE_TTL_S = 600.0
+# Ids of action commands (outcome.ACTION_COMMANDS) that ran, kept far longer than
+# their results: a repeat after its result is gone is answered unknown, never run.
+ACTION_IDS_SIZE = 4096
+ACTION_IDS_TTL_S = 24 * 3600.0
 
 
 class InvokeCache:
@@ -101,6 +105,7 @@ class InvokeCache:
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._size, self._ttl, self._clock = size, ttl, clock
         self._entries: collections.OrderedDict = collections.OrderedDict()
+        self._actions: collections.OrderedDict = collections.OrderedDict()    # id -> (at, command)
 
     def _prune(self) -> None:
         now = self._clock()
@@ -119,15 +124,30 @@ class InvokeCache:
         self._entries.move_to_end(invoke_id)
         return entry[2]
 
-    def start(self, invoke_id: str, command: str, future: asyncio.Future) -> None:
+    def start(self, invoke_id: str, command: str, future: asyncio.Future,
+              action: bool = False) -> None:
         self._entries[invoke_id] = (self._clock(), command, future)
         self._entries.move_to_end(invoke_id)
+        if action:
+            self._actions[invoke_id] = (self._clock(), command)
+            self._actions.move_to_end(invoke_id)
+            now = self._clock()
+            while self._actions and (len(self._actions) > ACTION_IDS_SIZE or
+                                     now - next(iter(self._actions.values()))[0] > ACTION_IDS_TTL_S):
+                self._actions.popitem(last=False)
         self._prune()
+
+    def ran_action(self, invoke_id: str, command: str) -> bool:
+        """True when this id already ran this action command (its result may be gone)."""
+        entry = self._actions.get(invoke_id)
+        return entry is not None and entry[1] == command and \
+            self._clock() - entry[0] <= ACTION_IDS_TTL_S
 
     def finish(self, invoke_id: str, command: str, result: dict | None) -> None:
         """Keep ``result`` for repeats; None forgets the id (it did not run)."""
         if result is None:
             self._entries.pop(invoke_id, None)
+            self._actions.pop(invoke_id, None)
             return
         self._entries[invoke_id] = (self._clock(), command, result)
         self._prune()
@@ -1156,6 +1176,17 @@ class LinkSession:
             return
         cache = self._invoke_cache
         earlier = cache.get(invoke_id, command)
+        action = outcome.is_action(command, params)
+        if earlier is None and action and cache.ran_action(invoke_id, command):
+            # Ran before, its result is gone: never run an action twice.
+            log.info("invoke %s repeated after its result expired; not running it again", shown)
+            result = {"ok": False, "error": "this request already ran on the device and its result "
+                      "is no longer kept; it was not run again: check the screen before acting "
+                      "[outcome unknown: replay_refused]",
+                      **outcome.make(outcome.UNKNOWN, outcome.REPLAY_REFUSED,
+                                     "it ran before; whether it took effect is unknown")}
+            await self.send({"method": "link.result", "id": invoke_id, **result})
+            return
         if earlier is not None:
             if isinstance(earlier, asyncio.Future):
                 log.info("invoke %s repeated while it runs; waiting for that run", shown)
@@ -1168,14 +1199,21 @@ class LinkSession:
             await self.send({"method": "link.result", "id": invoke_id, **result})
             return
         pending: asyncio.Future = asyncio.get_running_loop().create_future()
-        cache.start(invoke_id, command, pending)
+        cache.start(invoke_id, command, pending, action=action)
         # The run is a task of its own: when this session ends (and cancels what
         # waits here) the command still finishes, and its result stays in the
         # cache for the repeat Muse sends on the next session.
         run = asyncio.ensure_future(self._run_invoke(invoke_id, command, params, timeout_ms, shown))
 
         def settle(task: asyncio.Future) -> None:
-            result = None if task.cancelled() or task.exception() is not None else task.result()
+            failed = task.cancelled() or task.exception() is not None
+            result = None if failed else task.result()
+            if failed and action:
+                # It may have acted: a repeat gets "unknown", never a second run.
+                result = {"ok": False, "error": "the command was interrupted on the device; "
+                          "it was not run again [outcome unknown: connection_lost]",
+                          **outcome.make(outcome.UNKNOWN, outcome.CONNECTION_LOST,
+                                         "interrupted after it may have acted")}
             cache.finish(invoke_id, command, result)
             if not pending.done():
                 pending.set_result(result)
@@ -1228,6 +1266,8 @@ class LinkSession:
             # Cancellation and other BaseExceptions still propagate, and
             # transport failures remain outside this boundary.
             result = {"ok": False, "error": "command failed"}
+            if outcome.is_action(command, params):
+                result = outcome.apply(result, True)    # it ran: whether it acted is unknown
             summary = f"failed ({printable(type(exc).__name__)})"
         log.info("%s %s in %d ms", shown, summary,
                  (time.monotonic() - started) * 1000)

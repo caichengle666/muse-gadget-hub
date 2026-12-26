@@ -16,6 +16,7 @@ import os
 import time
 from pathlib import PureWindowsPath
 
+from musegadget import outcome
 from musegadget.platforms.windows import winmgr
 
 DEFAULT_WAIT_MS = 8_000
@@ -199,7 +200,9 @@ def shell_execute(name: str, args: str) -> int:
     if not ok:
         why = {2: "not found", 3: "path not found", 5: "access denied",
                1155: "no program is set to open this kind of file"}.get(code, f"Windows error {code}")
-        raise AppError(f"could not start {name!r}: {why}")
+        error = AppError(f"could not start {name!r}: {why}")
+        error.outcome_state = outcome.NOT_SENT      # ShellExecuteEx started nothing
+        raise error
     pid = 0
     if info.hProcess:
         kernel32.GetProcessId.argtypes = [wintypes.HANDLE]
@@ -226,6 +229,7 @@ def app_start(params: dict, launch=None, clock=time.monotonic, sleep=time.sleep)
     stem = exe_stem(name)
     before = {w["hwnd"] for w in winmgr.list_windows()}
     front_before = _front()
+    outcome.sending()
     pid = (launch or shell_execute)(name, args)
     deadline = clock() + wait
     window, new_window = None, False
@@ -250,6 +254,8 @@ def app_start(params: dict, launch=None, clock=time.monotonic, sleep=time.sleep)
     result["window"] = {"hwnd": shown["hwnd"], "title": shown["title"], "exe": shown.get("exe", ""),
                         "new_window": new_window}
     result["foreground"] = {"title": front["title"], "exe": front.get("exe", ""), "hwnd": front["hwnd"]}
+    # Its window was seen (the wait app.start always does): confirmed.
+    result.update(outcome.make(outcome.DONE, outcome.CONFIRMED))
     if front["hwnd"] != shown["hwnd"]:
         result["note"] = behind_note(shown["title"], front["title"])
     else:

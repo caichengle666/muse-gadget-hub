@@ -1240,17 +1240,18 @@ def _pattern(element, pattern_id, interface_name):
 
 def _send_input(events: list) -> None:
     import ctypes
+    from musegadget import outcome
 
     class _MouseInput(ctypes.Structure):
         _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
                     ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
                     ("time", ctypes.c_ulong),
-                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+                    ("dwExtraInfo", ctypes.c_size_t)]       # ULONG_PTR
 
     class _KeyInput(ctypes.Structure):
         _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort),
                     ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong),
-                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+                    ("dwExtraInfo", ctypes.c_size_t)]
 
     class _Input(ctypes.Structure):
         class _Union(ctypes.Union):
@@ -1265,6 +1266,7 @@ def _send_input(events: list) -> None:
         target = array[i].mi if kind == "mouse" else array[i].ki
         for key, value in fields.items():
             setattr(target, key, value)
+    outcome.sending()
     sent = ctypes.windll.user32.SendInput(
         len(events), ctypes.byref(array), ctypes.sizeof(_Input))
     if sent != len(events):
@@ -1323,8 +1325,10 @@ def _mouse_click(x: int, y: int, double: bool = False,
                  button: str = "left") -> None:
     """Put the cursor on (x, y), check it got there, then click, paced."""
     import ctypes
+    from musegadget import outcome
     user32 = ctypes.windll.user32
     x, y = int(x), int(y)
+    outcome.sending()
     for _ in range(3):
         user32.SetCursorPos(x, y)
         time.sleep(0.02)

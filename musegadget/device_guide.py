@@ -32,18 +32,17 @@ _LEADING_COMMENT = re.compile(r"\A<!--.*?-->\n*", re.S)
 
 WINDOWS_GUIDE = """# Windows PC gadget
 
-Runs as the signed-in user. Choose the best route for the task.
-
-Route priority: commands (`system.run`, `file.*`) > accessibility
-(`ui.*`, web: `browser.*`) > screen, OCR and coordinates.
+Runs as the signed-in user. Route priority: commands (`system.run`, `file.*`) >
+accessibility (`ui.*`, web: `browser.*`) > screen, OCR and coordinates.
 
 - `system.run` uses PowerShell. `ui.*`, OCR and image matches return `ref`s accepted by target commands.
 - `input.sequence` and `trigger.*` run locally; triggers wait for process, file, clipboard or window changes. `expect` checks the screen; `observe` reports settled changes.
 - `routine.*` replays saved steps; `code.run` runs Python calling commands; `input.post`/`background=true` act on a back window.
 - `app.start` opens a program or file and returns the window in front: check its title before typing.
-- `screen.capture` dots are labelled with screen x,y: click those numbers as is; ticks are 1/4 step. E.g. grid_step=100, grid_cols=8, grid="lines"/"off", grid_label_format="{x}:{y}".
-- Start `browser.*` with `browser.start`. `attach=true` controls your Chrome/Edge via remote debugging (Chrome 144+); click Allow after each reconnect.
-- `device.health`: capabilities, `recent_messages` (no text); `device.diagnose`: what to fix. `device.update` installs the latest release, restarts, rolls back if startup fails.
+- `screen.capture` dots are labelled with screen x,y: click those numbers as is (grid_step=100, grid="lines"/"off").
+- Start `browser.*` with `browser.start`; `attach=true` takes over your Chrome/Edge (click Allow).
+- Actions return `outcome`: done (`sent` = unconfirmed), not_sent (fix, retry), unknown (check screen, don't repeat).
+- `device.health`: capabilities; `device.diagnose`: what to fix; `device.update`: latest release.
 - Owner commands also exist; results include `duration_ms`.
 
 Limits: the owner's guard may refuse commands; interactive prompts need a person. Run long work in the background with output in a file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
@@ -81,9 +80,8 @@ LINUX_DESKTOP_GUIDE = """# Linux computer gadget
 A Linux computer with an X11 or Wayland desktop (GNOME, KDE, sway,
 Hyprland...), driven as root. How to do a task is up to you.
 
-- `system.run` is bash: anything without its own command (packages,
-  services, network, scripts). Programs it starts open on the desktop.
-- `file.*` reads, writes and lists files in place.
+- `system.run` is bash (programs it starts open on the desktop);
+  `file.*` reads, writes and lists files.
 - Desktop: `ui.windows` / `ui.window` list and arrange windows;
   `screen.capture` sees the screen, `screen.ocr` reads its text,
   `screen.find_image` finds a picture on it; `input.mouse` /
@@ -98,14 +96,12 @@ Hyprland...), driven as root. How to do a task is up to you.
   clipboard, process and file changes.
 - `routine.*` replays saved steps; `app.start` opens a program or
   file and returns the window in front: check its title before typing.
-- `code.run` runs Python in the daemon that can `call` any command,
-  with loops and waits on the computer itself.
-- `device.health`: version, uptime, memory, disk, root, the desktop
-  and what it allows, `recent_messages`; this guide's `capabilities` is the computer's state now.
-- `device.update` installs the newest GitHub release and restarts
-  (offline ~30 s; rolls back if the new one fails).
-- Commands outside these families are the owner's own.
-- Results carry `duration_ms`.
+- `code.run` runs Python that can `call` any command.
+- Actions return `outcome`: done (`sent` = unconfirmed), not_sent
+  (fix, retry), unknown (check screen, don't repeat).
+- `device.health`: the desktop, root, `recent_messages`; `capabilities`
+  here is the state now. `device.update` installs the newest release.
+- Other commands are the owner's own. Results carry `duration_ms`.
 
 Limits: desktop commands need a running desktop session (local, xrdp,
 VNC); `input.post` (back window) is X11 only; Wayland offers what its
@@ -118,8 +114,7 @@ output in a file.
 ANDROID_GUIDE = """# Android phone gadget
 
 An Android phone, driven through its accessibility service. Prefer
-commands, then accessibility nodes, then the screen. Screenshots can
-also use a separately authorized MediaProjection session.
+commands, then accessibility nodes, then the screen.
 
 - `app.list` / `app.start` find and open apps, links and intents.
 - `ui.windows`, `ui.tree`, `ui.find`, `ui.wait` read the screen as
@@ -130,20 +125,19 @@ also use a separately authorized MediaProjection session.
   `input.keyboard` types text (any language) or presses back, home,
   recents, enter and other keys.
 - `screen.ocr` reads text (Chinese, English) with centers to tap;
-  `screen.find_image` finds a picture (save_as keeps it). For apps that
-  draw their own UI (games, Flutter).
-- `input.sequence` runs many steps in one call (tap, swipe, key, type,
-  wait, launch, act), each may `expect` an element, window, OCR text or
-  image first and tap where it matched; `routine.save`/`routine.run`
-  keep and replay steps on the phone.
+  `screen.find_image` finds a picture: for apps drawing their own UI.
+- `input.sequence` runs steps in one call (tap, swipe, key, type, wait,
+  launch, act), each may `expect` an element, window, text or image and
+  tap where it matched; `routine.*` keeps and replays steps.
 - `trigger.*` watches the phone (node, window, pixel, area, OCR text,
   image, app in front, notification, file) and runs the same steps.
 - `clipboard.get` / `clipboard.set`.
-- `system.run` is the app's own shell (no root); `file.*` reads, writes
-  and lists files the app can reach; `code.run` runs Python that can
-  `call` any command, with loops and waits.
-- `device.health` (battery, screen, permissions, recent_messages);
+- `system.run` is the app's shell (no root); `file.*` files the app can
+  reach; `code.run` runs Python that can `call` any command.
+- `device.health` (battery, permissions, recent_messages);
   `device.diagnose` says what to fix.
+- Actions return `outcome`: done (`sent` = unconfirmed), not_sent
+  (fix, retry), unknown (check screen, don't repeat).
 - Other commands are the owner's own. Results carry `duration_ms`.
 
 Limits: UI, touch and keyboard need the accessibility service on.

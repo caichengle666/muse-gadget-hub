@@ -172,6 +172,8 @@ def _key_event(d, down: bool, window, keycode: int, state: int):
 
 
 def _send(window, ev, mask: int) -> None:
+    from musegadget import outcome
+    outcome.sending()
     window.send_event(ev, event_mask=mask, propagate=True)
 
 

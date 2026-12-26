@@ -11,7 +11,7 @@ import functools
 import os
 import time
 
-from musegadget import focusguard
+from musegadget import focusguard, outcome
 # Matching windows by name is plain Python, shared with the Linux desktop (winalias).
 from musegadget.winalias import WindowError, as_hwnd, match_windows  # noqa: F401
 from musegadget.winalias import exe_stem as _exe_stem
@@ -307,6 +307,7 @@ def focus(window: dict) -> dict:
     description, with ``foreground`` saying whether it really came forward."""
     ctypes, wintypes, user32 = _user32()
     hwnd = window["hwnd"]
+    outcome.sending()
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, STATES["restore"])
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -488,6 +489,9 @@ def ui_window(params: dict) -> dict:
     window = find_window(params)
     ctypes, wintypes, user32 = _user32()
     hwnd = window["hwnd"]
+    if action == "move":
+        move_args(window["rect"], params)       # bad x/y/size refused before anything changes
+    outcome.sending()
     if action == "focus":
         result = focus(window)
         if result.get("foreground"):

@@ -245,6 +245,8 @@ def clipboard_set(params: dict) -> dict:
     text = params.get("text")
     if not isinstance(text, str):
         raise ClipboardError("text must be a string")
+    from musegadget import outcome
+    outcome.sending()
     return _win_set(text) if os.name == "nt" else _x_set(text)
 
 

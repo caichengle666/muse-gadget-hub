@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 
-from musegadget import focusguard, inputlock
+from musegadget import focusguard, inputlock, outcome
 from musegadget.platforms.linux import xsession, xwindows
 from musegadget.raw_input import CLICKS, MAX_CLICKS, MAX_SCROLL_NOTCHES, to_screen_point
 from musegadget.platforms.linux.xsession import XError
@@ -181,6 +181,7 @@ class _Keyboard:
     def _fake(self, keycode: int, down: bool) -> None:
         from Xlib import X
         from Xlib.ext import xtest
+        outcome.sending()
         xtest.fake_input(self.d, X.KeyPress if down else X.KeyRelease, keycode)
 
     def locate(self, keysym: int) -> tuple[int, bool]:
@@ -246,6 +247,7 @@ def release_modifiers(d) -> list[str]:
     for name in _MODIFIERS:
         keycode = d.keysym_to_keycode(XK.string_to_keysym(name))
         if keycode and pressed[keycode // 8] & (1 << (keycode % 8)):
+            outcome.sending()
             xtest.fake_input(d, X.KeyRelease, keycode)
             released.append(name)
     if released:
@@ -336,6 +338,7 @@ def _move(d, x: int, y: int) -> None:
         return
     from Xlib import X
     from Xlib.ext import xtest
+    outcome.sending()
     xtest.fake_input(d, X.MotionNotify, x=int(x), y=int(y))
     d.sync()
 
@@ -346,6 +349,7 @@ def _button(d, button: int, down: bool) -> None:
         return
     from Xlib import X
     from Xlib.ext import xtest
+    outcome.sending()
     xtest.fake_input(d, X.ButtonPress if down else X.ButtonRelease, button)
     d.sync()
 

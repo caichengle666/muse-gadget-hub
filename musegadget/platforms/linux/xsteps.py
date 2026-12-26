@@ -186,6 +186,8 @@ def _keys(d, keysyms, down: bool) -> None:
             raise InputError(f"key {_name(keysym)} is not on this keyboard layout; "
                              "use key (press and release) instead")
         keycodes.append(keycode)
+    from musegadget import outcome
+    outcome.sending()
     for keycode in keycodes:
         xtest.fake_input(d, X.KeyPress if down else X.KeyRelease, keycode)
     d.sync()

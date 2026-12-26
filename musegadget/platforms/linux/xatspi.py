@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from musegadget import raw_input, refs
+from musegadget import outcome, raw_input, refs
 from musegadget.platforms.linux.xsession import XError
 
 MAX_DEPTH = 30
@@ -1137,10 +1137,13 @@ def _do(action: str, node, path, props: dict, params: dict, pyatspi, desktop, ou
     if action == "get_text":
         value = props["text"] or props["name"]
         out.update(text=value[:MAX_TEXT_CHARS], source="atspi" if props["text"] else "name")
-    elif action == "click":
-        button = str(params.get("button") or "left").lower()
+        return
+    button = str(params.get("button") or "left").lower()
+    if action == "click" and (params.get("double") or button != "left"):
+        _offscreen_check(props)
+    outcome.sending()       # from here the element (or the desktop) may be acted on
+    if action == "click":
         if params.get("double") or button != "left":
-            _offscreen_check(props)
             out["method"] = _click_center(props, _BUTTONS[button], 2 if params.get("double") else 1)
         else:
             out["method"] = _click(node, props)

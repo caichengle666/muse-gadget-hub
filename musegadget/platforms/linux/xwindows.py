@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import time
 
-from musegadget import focusguard, winalias
+from musegadget import focusguard, outcome, winalias
 from musegadget.platforms.linux import xsession
 from musegadget.platforms.linux.xsession import XError
 
@@ -479,8 +479,10 @@ _NEEDS_WM = ("minimize", "maximize", "restore", "topmost", "untopmost")
 
 def act(d, item: dict, action: str, params: dict) -> None:
     if action in _NEEDS_WM and _prop(d, d.screen().root, "_NET_SUPPORTED") is None:
-        raise XError(f"no window manager is running, so {action} has no effect; "
-                     "focus, move and close still work")
+        error = XError(f"no window manager is running, so {action} has no effect; "
+                       "focus, move and close still work")
+        error.outcome_state = outcome.NOT_SENT      # nothing was asked of the desktop
+        raise error
     window = d.create_resource_object("window", item["id"])
     if action == "focus":
         _focus(d, window)
@@ -510,11 +512,13 @@ def window(params: dict) -> dict:
     wl = _wayland()
     if wl is not None:
         item = pick(wl.windows(), params)
+        outcome.sending()
         wl.act(item, action, params)
         return _after(item, action)
 
     def go(d):
         item = pick(_list(d), params)
+        outcome.sending()
         act(d, item, action, params)
         return item
 

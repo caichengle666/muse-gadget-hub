@@ -22,6 +22,7 @@ import shutil
 import threading
 import time
 
+from musegadget import outcome
 from musegadget.platforms.linux.wayland import capture, clip, keymap, uinput
 from musegadget.platforms.linux.wayland import session as wsession
 from musegadget.platforms.linux.wayland.session import Session, SessionError
@@ -100,6 +101,7 @@ class Seat:
         (self.buttons.add if down else self.buttons.discard)(code)
 
     def _emit_ptr(self, events) -> None:
+        outcome.sending()
         try:
             self.ptr.emit(events)
         except uinput.UinputError as exc:
@@ -107,6 +109,7 @@ class Seat:
 
     # --- keyboard -----------------------------------------------------------------
     def _emit_key(self, code: int, down: bool) -> None:
+        outcome.sending()
         try:
             self.kbd.emit([(uinput.EV_KEY, code, 1 if down else 0)])
         except uinput.UinputError as exc:
@@ -250,6 +253,7 @@ class Seat:
                 if not saved_taken:
                     saved, saved_taken = clip.save(s), True
                 try:
+                    outcome.sending()      # the clipboard is changed for the paste
                     clip.set_text(s, run)
                 except clip.ClipError as exc:
                     raise SeatError(f"typed {typed + pasted} of {len(text)} characters, then: {exc}") from None

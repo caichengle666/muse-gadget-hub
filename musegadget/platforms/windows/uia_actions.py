@@ -13,7 +13,7 @@ from __future__ import annotations
 import threading
 import time
 
-from musegadget import deadline, ocr, raw_input, winalias
+from musegadget import deadline, ocr, outcome, raw_input, winalias
 from musegadget.platforms.windows import uia, winmgr
 from musegadget.platforms.windows.uia import UiaError
 
@@ -301,6 +301,10 @@ def _by_text(text, params: dict):
 
 def _do(action: str, element, props: dict, params: dict, ref, result: dict) -> None:
     entry = result["element"]
+    # Checked before anything is sent (a refusal must leave nothing half done).
+    text = _text_param(params) if action == "type" else None
+    if action == "set_value" and not isinstance(params.get("value"), str):
+        raise UiaError("value is required for set_value")
     if action in ("click", "type", "set_value"):
         _unstick(result)
         center = entry.get("center") or {}
@@ -314,7 +318,7 @@ def _do(action: str, element, props: dict, params: dict, ref, result: dict) -> N
     elif action == "invoke":
         result["method"] = _invoke(element, props, window=_found_in(ref, params))
     elif action == "type":
-        result.update(_type_into(element, props, _text_param(params)))
+        result.update(_type_into(element, props, text))
     elif action == "get_text":
         result["text"], result["source"] = _text(element, props)
         if result["source"] == "name" and not result["text"].strip():
@@ -329,6 +333,7 @@ def _do(action: str, element, props: dict, params: dict, ref, result: dict) -> N
     elif action == "toggle":
         pattern = _need(element, uia.PATTERN_TOGGLE, "IUIAutomationTogglePattern", action)
         wanted = toggle_target(params.get("state"))
+        outcome.sending()
         if wanted is None:
             pattern.Toggle()
         else:
@@ -338,15 +343,19 @@ def _do(action: str, element, props: dict, params: dict, ref, result: dict) -> N
                 pattern.Toggle()
         result["state"] = uia.TOGGLE_NAMES.get(pattern.CurrentToggleState, "unknown")
     elif action == "select":
-        _need(element, uia.PATTERN_SELECTION_ITEM,
-              "IUIAutomationSelectionItemPattern", action).Select()
+        pattern = _need(element, uia.PATTERN_SELECTION_ITEM,
+                        "IUIAutomationSelectionItemPattern", action)
+        outcome.sending()
+        pattern.Select()
     elif action in ("expand", "collapse"):
         pattern = _need(element, uia.PATTERN_EXPAND_COLLAPSE,
                         "IUIAutomationExpandCollapsePattern", action)
+        outcome.sending()
         pattern.Expand() if action == "expand" else pattern.Collapse()
     elif action == "scroll_into_view":
-        _need(element, uia.PATTERN_SCROLL_ITEM, "IUIAutomationScrollItemPattern",
-              action).ScrollIntoView()
+        pattern = _need(element, uia.PATTERN_SCROLL_ITEM, "IUIAutomationScrollItemPattern", action)
+        outcome.sending()
+        pattern.ScrollIntoView()
     else:
         _focus(element)
 
@@ -441,6 +450,7 @@ def _set_range(element, props: dict, value: str):
         raise UiaError(f"value must be {low:g}..{high:g}")
     if pattern.CurrentIsReadOnly:
         raise UiaError("element is read-only")
+    outcome.sending()
     pattern.SetValue(number)
     got = _settle(lambda: pattern.CurrentValue, lambda v: abs(v - number) < 1e-6)
     out = {"method": "range", "value": got, "range": {"min": low, "max": high},
@@ -463,6 +473,7 @@ def _set_value(element, props: dict, value: str) -> dict:
         if pattern.CurrentIsReadOnly:
             raise UiaError("element is read-only")
         before = _read_value(element, props)
+        outcome.sending()
         pattern.SetValue(value)
         got = _settle(lambda: _read_value(element, props), lambda v: same_text(v, value))
         if got is None or same_text(got, value) or not same_text(got, before):
@@ -588,6 +599,7 @@ def _hover(props: dict, params: dict) -> dict:
 
 
 def _focus(element) -> None:
+    outcome.sending()
     try:
         element.SetFocus()
     except Exception as exc:
@@ -642,6 +654,7 @@ def _invoke(element, props: dict, post=None, window: int = 0, real_class=None) -
     if hwnd and is_button_class(props.get("class_name") or "",
                                 (real_class or _real_class)(hwnd)):
         post = post or _post_message
+        outcome.sending()
         if post(hwnd, BM_CLICK):
             return "invoke (posted)"
     pattern = _need(element, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke")
@@ -670,6 +683,7 @@ def _invoke(element, props: dict, post=None, window: int = 0, real_class=None) -
         else:
             _need(found, uia.PATTERN_INVOKE, "IUIAutomationInvokePattern", "invoke").Invoke()
     limit = INVOKE_TIMEOUT_S + (REFIND_TIMEOUT_S if windows else 0)
+    outcome.sending()       # the helper may invoke; "NOT clicked" below says when it did not
     try:
         deadline.call(fresh, limit, "UIA Invoke", setup=uia.com_thread_setup)
     except deadline.Stuck:
@@ -678,9 +692,12 @@ def _invoke(element, props: dict, post=None, window: int = 0, real_class=None) -
             if not looked_up:
                 cancelled.set()
         if not looked_up:
-            raise UiaError(f"could not find the element again within {REFIND_TIMEOUT_S:g} s "
-                           "(the app is not answering UI Automation); it was NOT clicked; "
-                           "check the screen (screen.capture) and try again") from None
+            error = UiaError(f"could not find the element again within {REFIND_TIMEOUT_S:g} s "
+                             "(the app is not answering UI Automation); it was NOT clicked; "
+                             "check the screen (screen.capture) and try again")
+            error.outcome_state = outcome.NOT_SENT
+            error.outcome_reason = "app_not_answering"
+            raise error from None
         raise UiaError(f"invoke did not return within {INVOKE_TIMEOUT_S:g} s: the app is busy or "
                        "showing a modal dialog it opened, so the click most likely happened; "
                        "check the screen (ui.find, screen.capture) before invoking again") from None
@@ -723,6 +740,7 @@ def _click(element, props: dict, params: dict, window: int = 0) -> str:
                 (uia.PATTERN_TOGGLE, "IUIAutomationTogglePattern", "Toggle", "toggle")):
             pattern = uia._pattern(element, pattern_id, interface)
             if pattern is not None:
+                outcome.sending()
                 getattr(pattern, method)()
                 return name
     entry = uia.serialize_element(props)

@@ -35,9 +35,9 @@ import subprocess
 import time
 
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
-                        control, deadline, device_guide, fileops, grid, imagefind, inputlock,
-                        network, ocr, pixels, raw_input, routines, screen, sequence, triggers,
-                        updater)
+                        control, deadline, device_guide, fileops, grid, imagefind,
+                        inputlock, network, ocr, outcome, pixels, raw_input, routines, screen,
+                        sequence, triggers, updater)
 from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
@@ -308,6 +308,7 @@ ANDROID_SPECS = {
 _ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers)
 
 
+
 def command_specs(windows: bool, desktop: bool = False, android: bool = False) -> dict:
     """The built-in commands this platform registers."""
     if windows:
@@ -354,6 +355,19 @@ def _release_keys() -> list[str]:
         return uia.release_modifiers()
     except Exception:
         return []
+
+
+def _refused(result: dict, tracker, reason: str) -> dict:
+    """A refusal before anything was sent: not_sent for an action command."""
+    if tracker is None:
+        return result
+    return outcome.refused(result, reason)
+
+
+def _payload_outcome(result: dict) -> tuple[str, str, str]:
+    payload = result.get("payload") or {}
+    return (payload.get("outcome", outcome.DONE), payload.get("outcome_reason", outcome.SENT),
+            "the result was too large to send back")
 
 
 def ok(payload: dict) -> dict:
@@ -490,16 +504,26 @@ class Executor:
 
     def _run_command(self, command: str, params: dict,
                      timeout_ms: int | None = None) -> dict:
+        """Run one command; an action's result always carries its outcome."""
+        if not outcome.is_action(command, params):
+            return self._run_one(command, params, timeout_ms, None)
+        with outcome.tracking() as tracker:
+            result = self._run_one(command, params, timeout_ms, tracker)
+        return outcome.apply(result, tracker.sent)
+
+    def _run_one(self, command: str, params: dict, timeout_ms: int | None,
+                 tracker: "outcome.Tracker | None") -> dict:
+        """``tracker`` is set for an action command: refusals before it is sent say not_sent."""
         started = time.monotonic()
         try:
             refused = control.check(command)
             if refused:
                 log.info("%s %s", command, refused)
-                return error(refused)
+                return _refused(error(refused), tracker, outcome.REFUSED)
             refused = self.check_guard(command, params)
             if refused:
                 log.info("%s refused by the guard: %s", command, refused)
-                return error(refused)
+                return _refused(error(refused), tracker, outcome.GUARD_REFUSED)
             if command == "system.run":
                 result = self.system_run(params, timeout_ms)
             elif command in _FILE_OPS:
@@ -528,15 +552,29 @@ class Executor:
                         result = ok(self._handlers[command](dict(params)))
                 except _USER_ERRORS as exc:
                     result = error(str(exc))
+                    if tracker is not None:
+                        result = outcome.apply(result, tracker.sent, exc)
             else:
                 return error(f"unsupported command: {command}")
             elapsed = int((time.monotonic() - started) * 1000)
             if result.get("ok") and isinstance(result.get("payload"), dict):
                 result["payload"]["duration_ms"] = elapsed
-            result = fit_result(result)
+            if tracker is not None:
+                result = outcome.apply(result, tracker.sent)
+            fitted = fit_result(result)
+            if fitted is not result and tracker is not None and result.get("ok"):
+                # Too large to send back, but it was done: keep its outcome.
+                fitted.update(outcome.make(*_payload_outcome(result)))
+            result = fitted
         except Exception as exc:
             log.exception("%s failed", command)
-            return error(f"{type(exc).__name__}: {exc}")
+            result = error(f"{type(exc).__name__}: {exc}")
+            if tracker is not None:
+                if tracker.sent:
+                    result = outcome.apply(result, True)
+                else:
+                    result = _refused(result, tracker, "internal_error")
+            return result
         if result.get("ok"):
             log.info("%s ok in %d ms", command, elapsed)
         else:

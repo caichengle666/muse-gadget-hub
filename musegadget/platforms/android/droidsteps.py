@@ -342,7 +342,7 @@ def run_sequence(params: dict, runner: Runner | None = None) -> dict:
         sequence.close_steps(steps)
     result["actions"] = runner.sent
     result["timeline"] = runner.timeline
-    return result
+    return sequence.add_outcome(result, runner)
 
 
 def _check(steps) -> None:

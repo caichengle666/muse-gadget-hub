@@ -20,7 +20,7 @@ import os
 import threading
 import time
 
-from musegadget import deadline, raw_input
+from musegadget import deadline, outcome, raw_input
 from musegadget.platforms.windows import uia
 
 WM_MOUSEMOVE = 0x0200
@@ -386,6 +386,7 @@ def post_failed(error: int, after: str = "") -> BackgroundError:
 
 def _post(target: int, messages: list[tuple[int, int, int]], gap: float = 0.0) -> None:
     ctypes, _wintypes, user32, _gdi = _api()
+    outcome.sending()
     for message, wparam, lparam in messages:
         if not user32.PostMessageW(target, message, wparam, lparam):
             raise post_failed(ctypes.get_last_error())
@@ -427,6 +428,7 @@ def post_text(target: int, messages: list[tuple[int, int, int]], post=None, drai
         post = post or (lambda m, w, l: bool(user32.PostMessageW(target, m, w, l)))
         last_error = last_error or ctypes.get_last_error
     drain = drain or (lambda: _drain(target))
+    outcome.sending()
     for start in range(0, len(messages), TEXT_CHUNK):
         if start:
             if not drain():

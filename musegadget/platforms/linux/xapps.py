@@ -378,6 +378,8 @@ def app_start(params: dict, launch=None, listed=None, focus=None, dirs=None,
     blind = listed is _listed and _no_window_list()
     windows, front_before = listed()
     before = {w["id"] for w in windows}
+    from musegadget import outcome
+    outcome.sending()
     pid = (launch or _spawn)(plan["argv"], plan["cwd"])
     if blind:
         # GNOME on Wayland without a window list: nothing to wait for or focus.
