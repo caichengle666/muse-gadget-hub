@@ -333,8 +333,9 @@ def _plain(ctypes, user32, hwnd) -> None:
 def _after_alt(ctypes, user32, hwnd) -> None:
     # Foreground lock: the process that last got input may take the
     # foreground, so send input (an Alt tap) and try again.
-    user32.keybd_event(0x12, 0, 0, 0)
-    user32.keybd_event(0x12, 0, 2, 0)
+    from musegadget.platforms.windows import uia
+    user32.keybd_event(0x12, 0, 0, uia.MUSE_INPUT_MAGIC)     # marked: not a person's key
+    user32.keybd_event(0x12, 0, 2, uia.MUSE_INPUT_MAGIC)
     user32.SetForegroundWindow(hwnd)
 
 

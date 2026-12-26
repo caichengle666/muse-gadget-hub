@@ -1238,6 +1238,11 @@ def _pattern(element, pattern_id, interface_name):
 # SendInput (mouse / keyboard)
 # ---------------------------------------------------------------------------
 
+# dwExtraInfo of every input Muse sends: the human-input hook (humanhook) knows
+# its own events by it ("MUSE"), so they never count as a person's.
+MUSE_INPUT_MAGIC = 0x4D555345
+
+
 def _send_input(events: list) -> None:
     import ctypes
     from musegadget import outcome
@@ -1266,6 +1271,7 @@ def _send_input(events: list) -> None:
         target = array[i].mi if kind == "mouse" else array[i].ki
         for key, value in fields.items():
             setattr(target, key, value)
+        target.dwExtraInfo = MUSE_INPUT_MAGIC
     outcome.sending()
     sent = ctypes.windll.user32.SendInput(
         len(events), ctypes.byref(array), ctypes.sizeof(_Input))
@@ -1325,12 +1331,13 @@ def _mouse_click(x: int, y: int, double: bool = False,
                  button: str = "left") -> None:
     """Put the cursor on (x, y), check it got there, then click, paced."""
     import ctypes
-    from musegadget import outcome
+    from musegadget import humaninput, outcome
     user32 = ctypes.windll.user32
     x, y = int(x), int(y)
     outcome.sending()
     for _ in range(3):
-        user32.SetCursorPos(x, y)
+        with humaninput.injecting():        # SetCursorPos carries no mark of ours
+            user32.SetCursorPos(x, y)
         time.sleep(0.02)
         at = _cursor_at(user32)
         if abs(at[0] - x) <= 1 and abs(at[1] - y) <= 1:

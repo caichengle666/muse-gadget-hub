@@ -237,6 +237,11 @@ def main(argv: list[str] | None = None) -> int:
              "PowerShell" if host.WINDOWS else "bash")
     executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
                         guard=guard.load(state))
+    try:        # a person at the mouse/keyboard: Muse's actions wait (own thread, never fails startup)
+        from musegadget import humaninput
+        humaninput.start(windows=executor.windows, desktop=executor.desktop)
+    except Exception:
+        log.exception("human input watching did not start")
     device_names = config.device_names(state)
     if args.name:
         device_names["display_name"] = args.name

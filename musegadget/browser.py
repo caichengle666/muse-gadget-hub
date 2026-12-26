@@ -140,7 +140,7 @@ SPECS = {
             "keys": {"type": "string", "description": "keys: combo such as enter, ctrl+a, shift+tab."},
             "dx": {"type": "number", "description": "scroll: CSS pixels right."},
             "dy": {"type": "number", "description": "scroll: CSS pixels down."},
-            "force": {"type": "boolean", "description": "Act even if another element covers the target."},
+            "force": {"type": "boolean", "description": "Act even if another element covers the target, or while a person is using the device."},
             "tab": _TAB, "timeout_ms": _TIMEOUT,
         },
         "timeout_ms": MAX_TIMEOUT_MS + _RECONNECT_MS,

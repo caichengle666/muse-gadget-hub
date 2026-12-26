@@ -41,7 +41,7 @@ accessibility (`ui.*`, web: `browser.*`) > screen, OCR and coordinates.
 - `app.start` opens a program or file and returns the window in front: check its title before typing.
 - `screen.capture` dots are labelled with screen x,y: click those numbers as is (grid_step=100, grid="lines"/"off").
 - Start `browser.*` with `browser.start`; `attach=true` takes over your Chrome/Edge (click Allow).
-- Actions return `outcome`: done (`sent` = unconfirmed), not_sent (fix, retry), unknown (check screen, don't repeat).
+- Actions return `outcome`: done (`sent` = unconfirmed), not_sent (fix, retry), unknown (check screen, don't repeat). Person using the PC (`device.health` human_input): not_sent `human_interference`; wait 3 s; `force=true` only if asked.
 - `device.health`: capabilities; `device.diagnose`: what to fix; `device.update`: latest release.
 - Owner commands also exist; results include `duration_ms`.
 
@@ -98,7 +98,9 @@ Hyprland...), driven as root. How to do a task is up to you.
   file and returns the window in front: check its title before typing.
 - `code.run` runs Python that can `call` any command.
 - Actions return `outcome`: done (`sent` = unconfirmed), not_sent
-  (fix, retry), unknown (check screen, don't repeat).
+  (fix, retry), unknown (check screen, don't repeat). Person at the
+  desktop (`device.health` human_input): not_sent `human_interference`;
+  wait 3 s; `force=true` only if asked.
 - `device.health`: the desktop, root, `recent_messages`; `capabilities`
   here is the state now. `device.update` installs the newest release.
 - Other commands are the owner's own. Results carry `duration_ms`.
@@ -134,10 +136,12 @@ commands, then accessibility nodes, then the screen.
 - `clipboard.get` / `clipboard.set`.
 - `system.run` is the app's shell (no root); `file.*` files the app can
   reach; `code.run` runs Python that can `call` any command.
-- `device.health` (battery, permissions, recent_messages);
+- `device.health` (battery, permissions, human_input);
   `device.diagnose` says what to fix.
 - Actions return `outcome`: done (`sent` = unconfirmed), not_sent
-  (fix, retry), unknown (check screen, don't repeat).
+  (fix, retry), unknown (check screen, don't repeat). Person touching
+  the phone: not_sent `human_interference`; wait 3 s; `force=true` only
+  if asked.
 - Other commands are the owner's own. Results carry `duration_ms`.
 
 Limits: UI, touch and keyboard need the accessibility service on.

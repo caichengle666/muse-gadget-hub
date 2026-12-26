@@ -12,13 +12,19 @@ object Bridge {
     @JvmStatic
     fun call(op: String, json: String): String {
         val args = try { JSONObject(json) } catch (e: Exception) { JSONObject() }
+        val action = op in HumanInput.ACTION_OPS
+        if (action) HumanInput.begin()
         val answer = try {
             dispatch(op, args)
         } catch (e: BridgeError) {
             JSONObject().put("error", e.message)
         } catch (e: Exception) {
             JSONObject().put("error", "$op: ${e.javaClass.simpleName}: ${e.message}")
+        } finally {
+            if (action) HumanInput.end()
         }
+        // An action's failure says whether the screen was touched before it (outcome).
+        if (action && answer.has("error")) answer.put("acted", HumanInput.actedHere())
         return answer.toString()
     }
 
@@ -49,6 +55,7 @@ object Bridge {
             "find_image" -> Vision.findImage(a, ::frame)
             "image_size" -> Vision.imageSize(a)
             "events" -> Events.since(a.optLong("after", -1))
+            "human" -> HumanInput.state()
             "ble_notify" -> GadgetBle.notify(a.getJSONArray("packets"))
             "ble_disconnect" -> GadgetBle.disconnect(a.optLong("delay_ms", 0))
             else -> throw BridgeError("unknown operation $op")

@@ -42,6 +42,7 @@ class MuseAccessibility : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
+        HumanInput.onEvent(event, packageName)
         val kind = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window"
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> "notification"
@@ -95,6 +96,7 @@ class MuseAccessibility : AccessibilityService() {
         // position counts only for a tap on its place (the gesture fallback below): an
         // action through the node reaches it wherever the layout moved it.
         var node = nodes.checked(ref, staleOk, skipText = action == "set_text" || action == "clear")
+        HumanInput.markActed()      // checked: from here the node is acted on
         val done: Boolean
         var via = "accessibility"
         when (action) {
@@ -245,6 +247,7 @@ class MuseAccessibility : AccessibilityService() {
     }
 
     private fun dispatch(g: GestureDescription): Boolean {
+        HumanInput.markActed()
         val latch = CountDownLatch(1)
         val ok = AtomicBoolean(false)
         val sent = Bridged.onMain(main) {
@@ -281,6 +284,7 @@ class MuseAccessibility : AccessibilityService() {
     /** Insert at the cursor (replacing a selection), as typing would. */
     fun typeText(text: String): JSONObject {
         val n = focusedInput()
+        HumanInput.markActed()
         val old = currentText(n)
         var start = n.textSelectionStart
         var end = n.textSelectionEnd
@@ -305,6 +309,7 @@ class MuseAccessibility : AccessibilityService() {
             else -> null
         }
         if (global != null) {
+            HumanInput.markActed()
             if (!performGlobalAction(global)) throw BridgeError("the system refused $key")
             return JSONObject().put("done", true)
         }
@@ -312,6 +317,7 @@ class MuseAccessibility : AccessibilityService() {
             "enter" -> {
                 if (Build.VERSION.SDK_INT < 30) needs(30, key)
                 val n = focusedInput()
+                HumanInput.markActed()
                 if (!n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
                     throw BridgeError("the field did not take enter")
             }
@@ -322,6 +328,7 @@ class MuseAccessibility : AccessibilityService() {
                     "volume_down" -> android.media.AudioManager.ADJUST_LOWER
                     else -> if (Build.VERSION.SDK_INT >= 23) android.media.AudioManager.ADJUST_TOGGLE_MUTE else needs(23, key)
                 }
+                HumanInput.markActed()
                 am.adjustSuggestedStreamVolume(dir, android.media.AudioManager.USE_DEFAULT_STREAM_TYPE,
                     android.media.AudioManager.FLAG_SHOW_UI)
                 val music = android.media.AudioManager.STREAM_MUSIC
@@ -336,6 +343,7 @@ class MuseAccessibility : AccessibilityService() {
                     "prev_track" -> android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS
                     else -> android.view.KeyEvent.KEYCODE_MEDIA_STOP
                 }
+                HumanInput.markActed()
                 am.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, code))
                 am.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, code))
             }
@@ -350,6 +358,7 @@ class MuseAccessibility : AccessibilityService() {
                     if (start == 0) return JSONObject().put("done", false)
                     start = old.offsetByCodePoints(start, -1)
                 }
+                HumanInput.markActed()
                 if (!setText(n, old.substring(0, start) + old.substring(end), start))
                     throw BridgeError("the field did not take the change")
             }

@@ -35,7 +35,7 @@ import subprocess
 import time
 
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
-                        control, deadline, device_guide, fileops, grid, imagefind,
+                        control, deadline, device_guide, fileops, grid, humaninput, imagefind,
                         inputlock, network, ocr, outcome, pixels, raw_input, routines, screen,
                         sequence, triggers, updater)
 from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
@@ -131,7 +131,8 @@ WINDOWS_SPECS = {
                         "elevated (admin: can drive admin windows), session (console/rdp/other, state, "
                         "locked, note when GUI commands cannot work), dpi (scale, awareness), "
                         "uia (top-level windows UI Automation sees), keep_awake, "
-                        "recent_messages (latest sends between accounts: who, when, ok; no text)."),
+                        "recent_messages (latest sends between accounts: who, when, ok; no text), "
+                        "human_input (active: a person used mouse/keyboard in the last 3 s)."),
         "required": {},
         "optional": {},
     },
@@ -247,7 +248,7 @@ LINUX_SPECS = {
     "file.list": {**WINDOWS_SPECS["file.list"], "required": {
         "path": {"type": "string", "description": "Absolute directory path."}}},
     "device.health": {
-        "description": "Device status: hostname, OS, uptime, memory, disk, software version, user, root, recent_messages (sends between accounts; no text).",
+        "description": "Device status: hostname, OS, uptime, memory, disk, software version, user, root, recent_messages (sends between accounts; no text), human_input (a person's input in the last 3 s).",
         "required": {},
         "optional": {},
     },
@@ -287,7 +288,7 @@ ANDROID_SPECS = {
     },
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
     "device.health": {
-        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text).",
+        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated).",
         "required": {},
         "optional": {},
     },
@@ -307,6 +308,22 @@ ANDROID_SPECS = {
 }
 _ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers)
 
+# Every action a person's input holds back takes force (outcome / humaninput).
+FORCE_SPEC = {"type": "boolean", "description": (
+    "Act even while a person is using the device (refused with human_interference otherwise); "
+    "only when the user asked.")}
+
+
+def _with_force(specs: dict) -> None:
+    for name in outcome.ACTION_COMMANDS - outcome.NOT_HUMAN_CHECKED:
+        spec = specs.get(name)
+        if spec is None or "force" in spec.get("optional", {}):
+            continue        # browser.input has its own force (also covers this)
+        specs[name] = {**spec, "optional": {**spec.get("optional", {}), "force": FORCE_SPEC}}
+
+
+for _specs in (WINDOWS_SPECS, LINUX_SPECS, LINUX_DESKTOP_SPECS, ANDROID_SPECS):
+    _with_force(_specs)
 
 
 def command_specs(windows: bool, desktop: bool = False, android: bool = False) -> dict:
@@ -355,6 +372,10 @@ def _release_keys() -> list[str]:
         return uia.release_modifiers()
     except Exception:
         return []
+
+
+# browser.input's own force (act on a covered element) also lets it past a person's input.
+FORCE_IS_HANDLER_PARAM = frozenset({"browser.input"})
 
 
 def _refused(result: dict, tracker, reason: str) -> dict:
@@ -507,7 +528,12 @@ class Executor:
         """Run one command; an action's result always carries its outcome."""
         if not outcome.is_action(command, params):
             return self._run_one(command, params, timeout_ms, None)
-        with outcome.tracking() as tracker:
+        force = params.get("force") is True
+        if command not in FORCE_IS_HANDLER_PARAM:
+            params = {k: v for k, v in params.items() if k != "force"}
+        humaninput.engaged(control.current())
+        with outcome.tracking() as tracker, humaninput.bypass(force), \
+                humaninput.watching(outcome.human_checked(command)):
             result = self._run_one(command, params, timeout_ms, tracker)
         return outcome.apply(result, tracker.sent)
 
@@ -524,6 +550,14 @@ class Executor:
             if refused:
                 log.info("%s refused by the guard: %s", command, refused)
                 return _refused(error(refused), tracker, outcome.GUARD_REFUSED)
+            if tracker is not None and outcome.human_checked(command):
+                found = humaninput.interference()
+                if found is not None:
+                    log.info("%s refused: a person is using the device", command)
+                    result = _refused(error(humaninput.refusal_text(found)), tracker,
+                                      outcome.HUMAN_INTERFERENCE)
+                    result["last_input_age_ms"] = found["last_input_age_ms"]
+                    return result
             if command == "system.run":
                 result = self.system_run(params, timeout_ms)
             elif command in _FILE_OPS:
@@ -869,6 +903,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
             health["last_crash"] = crash     # redacted: type and file:line only
     except Exception:
         pass
+    health["human_input"] = humaninput.status()     # a person using the mouse/keyboard/touch now
     health.update(control.health())
     for account in health.get("accounts") or ():
         account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox

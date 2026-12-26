@@ -6,12 +6,19 @@ import time
 
 import pytest
 
-from musegadget import outcome, raw_input, sequence
+from musegadget import humaninput, outcome, raw_input, sequence
 from musegadget.executor import Executor
 from musegadget.link_client import InvokeCache
 from musegadget.platforms.windows import uia, winmgr
 from musegadget.raw_input import InputError
 from musegadget.sequence import Runner, parse_steps
+
+
+@pytest.fixture(autouse=True)
+def quiet_human():
+    humaninput.reset_for_tests()
+    yield
+    humaninput.reset_for_tests()
 
 
 class Sends:
@@ -319,11 +326,12 @@ def test_an_interrupted_action_is_kept_as_unknown_for_its_repeat():
 
 # --- cost -----------------------------------------------------------------------------
 
-def test_outcome_adds_under_a_millisecond(monkeypatch):
+def test_outcome_and_human_check_add_under_a_millisecond(monkeypatch):
     executor = Executor(windows=True)
     monkeypatch.setitem(executor._handlers, "input.mouse", lambda p: {"x": 1})
     monkeypatch.setitem(executor._handlers, "ui.find", lambda p: {"x": 1})
     monkeypatch.setattr("musegadget.inputlock.needs_lock", lambda c, p: False)
+    humaninput.note_human("mouse", at=time.monotonic() - 60)       # a stale input to compare
 
     def average(command):
         n = 400
@@ -339,7 +347,7 @@ def test_outcome_adds_under_a_millisecond(monkeypatch):
     began = time.perf_counter()
     for _ in range(10_000):
         with outcome.tracking() as tracker:
-            pass
+            humaninput.interference()
         outcome.apply({"ok": True, "payload": {}}, tracker.sent)
     assert (time.perf_counter() - began) / 10_000 < 0.0001
 
@@ -433,3 +441,14 @@ def test_every_action_path_carries_an_outcome(label, kwargs, command, monkeypatc
         assert result["ok"] is ok, (command, behaviour, result)
         assert where["outcome"] == state, (label, command, behaviour, result)
         assert where["outcome_reason"]
+    humaninput.note_human("mouse")
+    monkeypatch.setitem(executor._handlers, command, handler("ok"))
+    result = executor.run(command, params)
+    where = result["payload"] if result["ok"] else result
+    if outcome.human_checked(command):
+        assert (where["outcome"], where["outcome_reason"]) == ("not_sent", "human_interference")
+    else:
+        assert where["outcome"] == "done"
+    assert ex.command_specs(kwargs.get("windows", False), kwargs.get("desktop", False),
+                            kwargs.get("android", False))[command]["optional"].get("force") \
+        or not outcome.human_checked(command)

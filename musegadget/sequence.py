@@ -36,7 +36,7 @@ from __future__ import annotations
 import threading
 import time
 
-from musegadget import host, inputlock, outcome, raw_input, refs
+from musegadget import host, humaninput, inputlock, outcome, raw_input, refs
 from musegadget.platforms.windows import uia, winmgr
 from musegadget.raw_input import InputError
 
@@ -366,7 +366,7 @@ class Runner:
         self.outcomes = [None] * len(steps)
         limit = time.monotonic() + RUN_LIMIT_S
         self._until = limit
-        watch = False
+        watch = humaninput.watched()
         cause = [outcome.STOPPED, "not run: the sequence stopped before it"]
 
         def ms() -> float:
@@ -425,7 +425,9 @@ class Runner:
         return sent
 
     def _check_person(self, turn: int) -> None:
-        pass
+        found = humaninput.interference()
+        if found is not None:
+            raise InputError("stopped: " + humaninput.refusal_text(found))
 
     def _mark(self, index: int, step: dict, tracker, turn: int, reason: str, detail: str) -> None:
         """The outcome of step ``index``, which stopped during its ``turn``-th repeat."""

@@ -127,6 +127,7 @@ object Phone {
             pm.getLaunchIntentForPackage(target) ?: throw BridgeError("$target has nothing to open")
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        HumanInput.markActed()
         try {
             ctx.startActivity(intent)
         } catch (e: Exception) {
@@ -136,6 +137,7 @@ object Phone {
     }
 
     fun clipboardSet(c: Context, text: String): JSONObject {
+        HumanInput.markActed()
         val ok = Bridged.onMain(main) {
             val cm = c.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Muse", text))

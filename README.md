@@ -24,6 +24,7 @@ English summary: see [the end of this file](#english-summary).
 | 剪贴板 | ✓ | ✓（要 xclip / xsel / wl-clipboard） | ✓ | 仅 App 在前台时 |
 | 自定义命令、拦截规则 | ✓ | ✓ | ✓ / ✓（App 里管理） | ✗ / ✓（App 内规则） |
 | 动作结果 `outcome` | ✓ | ✓ | ✓ | ✓ |
+| 有人在用时暂停 `human_input` | ✓ | X11 ✓ / Wayland ✓（root） | ✓（近似：点击、输入、切换 App） | ✓（近似：本 App 内触摸、App 被激活、解锁） |
 | 多个 Muse 账号、账号间消息 | ✓ | ✓ | ✓ | ✓ |
 | 代理 / 自备中转 | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
 | 自动更新 | ✓ | ✓ | App 内「更新」卡片 | 重新侧载 |
@@ -365,16 +366,23 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 平台：Windows、Linux 桌面 ✓；安卓、iPhone ✗。
 
-## 动作结果
+## 动作结果与有人在用
 
 每个会改变设备的动作（`ui.act`、`ui.window`、`input.*`、`input.sequence`、`routine.run`、`app.start`、`clipboard.set`、`browser.*` 的动作）都在结果里带上：
 
-- `outcome`：`done`（已发出）、`not_sent`（确定没发出：参数错、`ref` 过期、焦点守卫或拦截规则拒绝；改正后可以重试）、`unknown`（可能已发出但没法确认：发出一部分后出错、`observe` 没看到变化、打字回读对不上；先看屏幕，不要直接重试）。
-- `outcome_reason`：短码，如 `sent`（已发出、没有额外确认）、`confirmed`（打字回读或窗口出现确认了）、`observed`（`observe` 看到了变化）、`ref_stale`、`focus_changed`、`no_change`、`error_after_send`；`outcome_detail` 一句话说明。
+- `outcome`：`done`（已发出）、`not_sent`（确定没发出：参数错、`ref` 过期、焦点守卫或拦截规则拒绝、有人在用设备；改正后可以重试）、`unknown`（可能已发出但没法确认：发出一部分后出错、`observe` 没看到变化、打字回读对不上；先看屏幕，不要直接重试）。
+- `outcome_reason`：短码，如 `sent`（已发出、没有额外确认）、`confirmed`（打字回读或窗口出现确认了）、`observed`（`observe` 看到了变化）、`ref_stale`、`focus_changed`、`human_interference`、`no_change`、`error_after_send`；`outcome_detail` 一句话说明。
 - 不会为了确认而多等、多截图或多读界面：没要 `observe` 的动作发出即 `done` + `sent`。失败时这几个字段和 `ok`、`error` 并列，`error` 末尾也带 `[outcome …]`。
 - `input.sequence` 每步一个结果（`step_outcomes`），整批取最差的一步；停在半路时 `outcome_stopped_at` 说停在第几步，后面的步骤没有执行。
 - 连接在动作发出后断开：同一请求重发时只回原来的结果，结果已过期则回 `unknown`（`replay_refused`），从不再执行一遍。
 
+有人正在用鼠标键盘（手机上是点按、输入、切换 App）时，守护进程会让开：
+
+- `device.health` 的 `human_input`：`active`（最近 3 秒有人的输入）、`last_input_age_ms`、`source`（信号来源）。Muse 自己发出的输入不算。
+- 有人在用时，动作直接返回 `not_sent` + `human_interference`（附 `last_input_age_ms`），什么都不发；人停手 3 秒后恢复。`input.sequence` 执行中有人动了，立刻停在下一步之前。
+- 动作参数 `force=true` 照样执行（只在用户明确要求时用）。`input.post`（后台窗口消息）不受影响。
+- Muse 正在操作这台设备时，有人开始操作会给正在操作的 Muse 账号发一条 `human_input_started` 消息并记入设备日志，持续操作时最多每 10 秒一条。
+- 信号来源：Windows 低级键鼠钩子（`windows_ll_hooks`）；Linux X11 用 XInput2（`x11_xinput2`），Wayland 读 `/dev/input`（`wayland_evdev`，需 root）；安卓用无障碍事件近似（`accessibility_events`：点击、输入、切换 App，看不到纯滑动）。设环境变量 `MUSEGADGET_HUMAN_INPUT=0` 可关闭。
 
 ## 设备状态与诊断
 

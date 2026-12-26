@@ -684,6 +684,11 @@ def run(display_name: str) -> dict:
     executor = Executor(drop_ins=droidcustom.load(commands.commands_dir(state)),
                         guard=droidguard.RuleGuard(state, exec_guard=guard.load(state)),
                         windows=False, android=True)
+    try:        # a person touching the phone: Muse's actions wait (own thread)
+        from musegadget import humaninput
+        humaninput.start(android=True)
+    except Exception:
+        log.exception("human input watching did not start")
     names = config.device_names(state)
     names.setdefault("display_name", display_name)
     notes = config.account_notes(state)
