@@ -7,7 +7,28 @@ import UIKit
 /// developer services.
 @MainActor
 enum Commands {
-    static var specs: [String: Any] { baseSpecs.merging(moreSpecs) { a, _ in a }.merging(Messages.specs) { a, _ in a } }
+    static var specs: [String: Any] {
+        let all = baseSpecs.merging(moreSpecs) { a, _ in a }.merging(Messages.specs) { a, _ in a }
+        return withForce(all)
+    }
+
+    static let forceSpec: [String: Any] = [
+        "type": "boolean",
+        "description": "Run even while someone is using the iPhone (human_input.active). Only when the user asked for it.",
+    ]
+
+    /// Every action command takes force (the human_input check is in ActionOutcome.wrap).
+    static func withForce(_ all: [String: Any]) -> [String: Any] {
+        var out = all
+        for name in Accounts.actions {
+            guard var spec = out[name] as? [String: Any] else { continue }
+            var optional = spec["optional"] as? [String: Any] ?? [:]
+            optional["force"] = forceSpec
+            spec["optional"] = optional
+            out[name] = spec
+        }
+        return out
+    }
 
     static let baseSpecs: [String: Any] = [
         "screen.capture": [
@@ -96,7 +117,7 @@ enum Commands {
             "timeout_ms": 10000,
         ],
         "device.health": [
-            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this iPhone and who controls touch and keys (with several), recent_messages (sends between accounts: who, when, ok; no text).",
+            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this iPhone and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this iPhone can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text).",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 15000,
@@ -139,6 +160,9 @@ enum Commands {
        ref_stale, human_interference...), unknown (may have happened: screen.capture before retrying;
        never repeated by itself). input.sequence gives each step's outcome and stops at the first
        that is not done.
+    11. When someone uses the iPhone (touches Muse Gadget, opens it, unlocks the phone; iOS shows no
+       other touches) actions are refused for 3 s: not_sent + human_interference. Wait and retry;
+       `force=true` only when the user asks. `device.health` human_input shows it.
 
     Notes: each touch or key takes about a second (the phone opens a short screen session for input).
     The app must stay running in the background and the loopback VPN on. No passcode entry or unlock.
@@ -260,6 +284,7 @@ enum Commands {
             if let account = AccountContext.current { p["account"] = account }
             if let accounts = Accounts.shared.health() { p["accounts"] = accounts }
             p["recent_messages"] = ChatLog.shared.recent(ChatLog.healthCount, text: false)
+            p["human_input"] = HumanInput.shared.health()
             return ok(p)
         case "message.send": return await Messages.send(params)
         case "message.inbox": return Messages.inboxCommand(params)

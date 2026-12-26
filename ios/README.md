@@ -39,6 +39,7 @@ English summary at the end.
 - 打字和按键（`input.keyboard`）：英文 / 数字随时可用；中文和 emoji 需要开启「中文打字」。打字最多等几十秒：手机没回应时直接报错（`typing_timeout` / `busy`），连接不断，也不会重复打字。`cps` 调打字速度（默认每秒 12 字，丢字时调低），`slow=false` 不单独慢打第一个字；输入框打字时失去焦点（键盘收起）会报 `field_dropped_focus`，英文会改点屏幕键盘（`soft_keys=false` 关闭，从不按发送 / 回车）。`input.xctest` 可查看 / 开启 / 关闭中文打字，`idle_close_s` 设闲置自动关闭。
 - 动作串和触发器：`input.sequence`、`trigger.start` / `trigger.stop` / `trigger.list`。
 - 动作结果：每个动作（点按、打字、按键、`ui.act`、`input.sequence`、`app.*`）的回复都带 `outcome`：`done`（已发出；`outcome_reason=confirmed` 表示已读回确认，`sent` 表示没有现成的确认）、`not_sent`（确定没发，如拦截规则、`busy`、`ref_stale`）、`unknown`（可能已发但没法确认，先截图再决定，不会自动重发）。`input.sequence` 逐步给结果，遇到不是 `done` 的一步就停。
+- 有人在用手机时 Muse 先停：iOS 看不到别的 App 里的触摸，只能看到有人点 Muse Gadget 的界面、把它切到前台、解锁手机。之后 3 秒内的动作直接回 `not_sent` + `human_interference`（不执行），并告诉正在操作的 Muse 一次（持续时最多每 10 秒一次）；`device.health` 的 `human_input` 显示状态和信号来源。用户明确要求时 Muse 可以加 `force=true` 照做。
 - App：`app.list` / `app.start`（也能打开链接和设置页）/ `app.stop` / `app.install` / `app.uninstall`。
 - 模拟定位：`location.set` / `location.clear`。
 - 设备信息：`device.health`、`device.info`、`device.log`。

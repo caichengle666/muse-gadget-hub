@@ -1339,10 +1339,17 @@ extension Commands {
             let here = at
             var stepReason = "sent"
             for k in 0..<repeats {
+                if what != "wait", let age = HumanInput.shared.blockingAge(force: force) {
+                    results.append(["index": i, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": "human_interference",
+                                    "last_input_age_ms": age, "repeats_done": k])
+                    return stopped(i, ActionOutcome.notSent, "human_interference", "someone is using this iPhone (\(age) ms ago)")
+                }
                 let trace = ActionTrace()
+                if what != "wait" { HumanInput.shared.actionBegan(account: AccountContext.current) }
                 let raw = await ActionTrace.$current.withValue(trace) {
                     await runStep(step, at: here)
                 }
+                if what != "wait" { HumanInput.shared.actionEnded() }
                 let r = ActionOutcome.stamp(raw, sent: trace.sent)
                 let o = (r["outcome"] as? String) ?? ActionOutcome.unknown
                 let reason = (r["outcome_reason"] as? String) ?? ""
@@ -1370,7 +1377,7 @@ extension Commands {
     static func sequence(_ params: [String: Any]) async -> [String: Any] {
         guard let steps = params["steps"] as? [[String: Any]], !steps.isEmpty else { return fail("steps (an array of step objects) is required") }
         guard steps.count <= 200 else { return fail("at most 200 steps") }
-        return await runSteps(steps)
+        return await runSteps(steps, force: HumanInput.forced(params))
     }
 
     // MARK: - apps

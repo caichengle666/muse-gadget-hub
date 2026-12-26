@@ -42,3 +42,39 @@
 - HID 输入没有回执：`done` + `sent` 只表示报告都已发给手机，不代表 App 有反应；要确认请截图。
 - 一个 Rust 错误前缀不对的发送途中错误会被当成发送前错误（报 `not_sent`）；目前桥里发送途中的错误全部是 `touch:` / `button:` / `key:` 开头。反过来多点触控的报告构造错误也用 `touch:`，会偏保守地报 `unknown`。
 - 两个动作同时进行（trigger 在后台执行步骤）时，标记只记在各自的 trace 上，互不影响。
+
+## 功能三：人类干扰感知
+
+### 设计要点
+
+- **iOS 拿不到全局触摸**（别的 App 里的点按、音量键、控制中心都看不到，没有公开 API）。所以只用 App 能看到的信号近似，`device.health` 里如实标出：`human_input: {active, last_input_age_ms, source, global_touch: false, last_signal, events}`，`source` 固定为 `approx:app_ui_touch,app_activated,unlock`。
+  - `app_ui_touch`：手指碰到 Muse Gadget 自己的界面（每个窗口挂一个只看不拦的手势识别器，立即失败，不延迟、不取消触摸）。
+  - `app_activated`：Muse Gadget 回到前台（人打开了它，或它在前台时人解锁了手机）。
+  - `unlock`：手机从锁定变成解锁（SpringBoard 的 `com.apple.springboard.lockstate` Darwin 通知 + 读锁屏状态；有密码时再加 protectedDataDidBecomeAvailable）。锁屏本身不算（自动锁屏不是人）。
+- **区分 Muse 自己的输入**：iOS 上注入的 HID 触摸没有标记位可读，所以按时间区分——Muse 的动作执行期间及结束后 0.8 秒内看到的信号一律当作 Muse 自己的（它在前台时点到本 App、按 home / 锁屏键改变锁屏状态）。`input.sequence` 按步计算，步骤之间（`wait`、`expect` 等待、`gap_ms`）的人类信号能被看到。
+- **active** = 最近 3 秒内有上述信号。全部是内存里的时间戳，动作前检查不读手机、不调 XCTest。
+- **动作前拦截**：在 `ActionOutcome.wrap`（所有动作命令的唯一入口）里，active 时直接回 `outcome=not_sent`、`outcome_reason=human_interference`，附 `last_input_age_ms`、`human_input_source`，没有任何副作用。`force=true`（所有动作命令的 spec 里都有）绕过。
+- **动作中干扰**：`input.sequence`（以及 trigger 的 steps）每一步前检查；active 就停下，已执行的步骤保留各自的 outcome，当前及后面的步骤标 `not_sent` + `human_interference`，整批 `not_sent`（有 unknown 步则 unknown）。
+- **上报 human_input_started**：从无到有（边沿）时上报一次，持续期间最多每 10 秒一次：写进手机的事件日志和 `device.health.human_input.events`；如果最近 60 秒内有 Muse 账号在操作，还通过 `message.send` 用的同一条聊天通道发给这个账号的 Muse 一条消息（`[human_input_started] ...` + JSON 一行）。没在操作就不打扰 Muse。
+- **防误判**：截图、读界面、Muse 自己的通知 / 界面变化都不产生信号；Muse 动作期间的锁屏 / 解锁 / 本 App 触摸被忽略；锁屏、自动锁屏不算人。
+
+### 真机验证步骤
+
+| # | 步骤 | 期望 | 结果 |
+|---|------|------|------|
+| 1 | Muse 连续 `input.touch`（别的 App 在前台）时，人解锁手机 / 打开 Muse Gadget / 点一下 Muse Gadget 界面 | 下一个动作回 `not_sent` + `human_interference`（带 `last_input_age_ms`）；Muse 收到一条 `[human_input_started]` 消息；`device.health.human_input.active=true` | 未验证 |
+| 2 | 人停手 3 秒后再发动作 | 正常执行，`outcome=done` | 未验证 |
+| 3 | 同 1，但动作带 `force=true` | 照常执行 | 未验证 |
+| 4 | 人在 Muse Gadget 界面上连续点 30 秒 | Muse 最多收到 3–4 条 human_input_started（每 10 秒一次） | 未验证 |
+| 5 | Muse Gadget 在前台时 Muse `input.touch` 点它自己的界面 | 不触发 human_input（动作期间的触摸算 Muse 的） | 未验证 |
+| 6 | Muse `input.keyboard keys=lock`，再等手机自动锁屏 | 都不触发 | 未验证 |
+| 7 | `input.sequence`：tap、wait 5000、tap；wait 期间人点一下 Muse Gadget | 第 1 步 done，第 2 步（wait）done，第 3 步 `not_sent` + `human_interference`，整批 `not_sent` | 未验证 |
+| 8 | 人只在别的 App 里点按 | **不会**被发现（iOS 限制），动作照常执行 | 未验证 |
+
+### 已知限制
+
+- 看不到别的 App 里的触摸、音量键、控制中心、通知中心、Siri；人和 Muse 同时操作别的 App 时 Muse 不会停。这是平台限制，`global_touch: false` 写明了。
+- Muse 动作执行中及结束后 0.8 秒内人做的事也看不到（无法和 Muse 自己的输入区分）。
+- `app_activated` 可能被系统弹窗消失后 App 重新激活触发（偶发误报，3 秒后自动恢复）。
+- `com.apple.springboard.lockstate` 是 SpringBoard 的 Darwin 通知，不是文档化 API；收不到时只剩 protectedData（只在设了密码的手机上有）。
+- App 被系统挂起时收不到这些信号（上线保活靠定位，通常不会挂起）。

@@ -169,10 +169,21 @@ enum ActionOutcome {
     @MainActor
     static func wrap(_ command: String, _ params: [String: Any], account: String?,
                      _ body: () async -> [String: Any]) async -> [String: Any] {
+        // Someone is using the phone: refused before anything is sent (an in-memory
+        // timestamp, no read from the phone). force=true only when the user asked.
+        if let refused = HumanInput.shared.refusal(params) {
+            EventLog.add("\(command) 被拒：有人在用手机")
+            return stamp(refused, sent: false)
+        }
+        // input.sequence marks each of its steps itself, so a person stepping in during
+        // its waits is seen and stops the next step.
+        let marks = command != "input.sequence"
+        if marks { HumanInput.shared.actionBegan(account: account) }
         let trace = ActionTrace()
         let r = await ActionTrace.$current.withValue(trace) {
             await body()
         }
+        if marks { HumanInput.shared.actionEnded() }
         return stamp(r, sent: trace.sent)
     }
 }

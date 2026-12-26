@@ -80,6 +80,7 @@ final class Lab: ObservableObject {
             EventLog.add("App 回到前台")
         }
         watchVPN(true)
+        HumanInput.shared.start()
     }
 
     /// While the app is in front, look at the VPN every 2 s; when it comes up
