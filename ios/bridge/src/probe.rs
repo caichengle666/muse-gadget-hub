@@ -36,7 +36,7 @@ pub(crate) enum Route {
 }
 
 impl Route {
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         match self {
             Route::Vpn => "vpn".into(),
             Route::Ff00 => "ff00".into(),
@@ -113,7 +113,7 @@ fn all_routes() -> Vec<Route> {
 
 /// Order to try: the saved route first (own:<if> follows the interface's
 /// current address), then vpn, ff00, own:*.
-fn ordered_routes() -> Vec<Route> {
+pub(crate) fn ordered_routes() -> Vec<Route> {
     let mut all = all_routes();
     if let Some(name) = saved_route() {
         if let Some(i) = all.iter().position(|r| r.name() == name) {

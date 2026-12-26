@@ -477,22 +477,59 @@ pub extern "C" fn mg_pair_state() -> *mut c_char {
 
 async fn open_tunnel() -> Result<Conn, String> {
     let path = dir()?.join(PAIRING_FILE);
-    let mut file = RpPairingFile::read_from_file(&path)
+    RpPairingFile::read_from_file(&path)
         .await
         .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
-    let (stream, route) = tokio::time::timeout(CONNECT_TIMEOUT * 3, probe::tcp_any(rp_port()))
+    // A route can take the TCP connection and still refuse RemotePairing
+    // (iOS resets one from the phone's own address): try the next route then.
+    let mut errors: Vec<String> = Vec::new();
+    for route in probe::ordered_routes() {
+        let stream = match tokio::time::timeout(CONNECT_TIMEOUT, probe::connect_on(&route, rp_port())).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                errors.push(e);
+                continue;
+            }
+            Err(_) => {
+                errors.push(format!("{} port {}: timed out", route.name(), rp_port()));
+                continue;
+            }
+        };
+        match tunnel_on(&path, &route, stream).await {
+            Ok(c) => {
+                probe::tunnel_up_on(&route);
+                return Ok(c);
+            }
+            Err(e) => errors.push(format!("{}: {e}", route.name())),
+        }
+    }
+    // Keep the wording the app reacts to: a pair-verify failure on every route
+    // that answered, else unreachable.
+    let all = errors.join("; ");
+    if errors.iter().any(|e| e.contains("pair-verify")) {
+        Err(format!("pair-verify failed (pair again?): {all}"))
+    } else {
+        Err(format!(
+            "cannot reach 10.7.0.1:{} or a VPN-free route ({all}); is the loopback VPN (LocalDevVPN / Shadowrocket / Loon) on?",
+            rp_port()
+        ))
+    }
+}
+
+async fn tunnel_on(path: &std::path::Path, route: &probe::Route, stream: tokio::net::TcpStream) -> Result<Conn, String> {
+    let mut file = RpPairingFile::read_from_file(path)
         .await
-        .map_err(|_| format!("10.7.0.1:{} timed out; is the loopback VPN on and Wi-Fi connected?", rp_port()))??;
+        .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
     let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
     rpc.connect(&mut file, || async { String::new() })
         .await
-        .map_err(|e| format!("pair-verify failed (pair again?): {e:?}"))?;
+        .map_err(|e| format!("pair-verify: {e:?}"))?;
     let port = rpc
         .create_tcp_listener()
         .await
         .map_err(|e| format!("tunnel listener: {e:?}"))?;
     // The tunnel port on the route RemotePairing answered on.
-    let raw = probe::connect_on(&route, port).await?;
+    let raw = probe::connect_on(route, port).await?;
     let tunnel = connect_tls_psk_tunnel_native(raw, rpc.encryption_key())
         .await
         .map_err(|e| format!("TLS-PSK tunnel: {e:?}"))?;
@@ -503,7 +540,6 @@ async fn open_tunnel() -> Result<Conn, String> {
     let mut adapter = adapter.to_async_handle();
     let rsd = adapter.connect(rsd_port).await.map_err(|e| format!("RSD connect: {e:?}"))?;
     let handshake = RsdHandshake::new(rsd).await.map_err(|e| format!("RSD handshake: {e:?}"))?;
-    probe::tunnel_up_on(&route);
     Ok(Conn { adapter, handshake })
 }
 
