@@ -600,6 +600,7 @@ static void redirectShared(Class c) {
         if (e) return [@"rebuild: " stringByAppendingString:e];
         if (!made) return @"rebuild: no session";
         freshSession = made;
+        @synchronized ([MGXCT class]) { enableLate = NO; enableLateResult = nil; }
         redirectShared(c);
         sharedOpened = YES;
         rebuilds++;
@@ -638,6 +639,15 @@ static void redirectShared(Class c) {
     }
 }
 
+/// An automation enable still waiting for iOS (a passcode prompt): not asked again.
+static BOOL enablePending = NO;
+/// We stopped waiting for it; its answer, when it comes, is kept for the next start.
+static BOOL enableGaveUp = NO;
+static BOOL enableLate = NO;
+static NSString *enableLateResult = nil;
+
++ (BOOL)automationPending { @synchronized ([MGXCT class]) { return enablePending; } }
+
 + (NSString *)startAutomation:(NSTimeInterval)timeout {
     guardAssertions();
     @try {
@@ -651,14 +661,51 @@ static void redirectShared(Class c) {
         SEL enable = NSSelectorFromString(@"enableAutomationModeWithError:");
         if (![session respondsToSelector:enable]) return @"automation mode: this iOS has no enableAutomationModeWithError:";
         // enableAutomationModeWithError: blocks until iOS answers, which can be
-        // never (a passcode prompt nobody sees): wait on a thread of its own.
-        NSString *r = onOwnThread(MAX(5.0, MIN(timeout, 45.0)), @"MGXCT.automation", ^NSString *{
-            NSError *err = nil;
-            BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
-            if (!ok) return [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
-            return nil;
-        });
-        if (r) return r;
+        // never (a passcode prompt nobody sees): wait on a thread of its own. An
+        // enable still waiting is never asked a second time ("needs_user: ..."),
+        // and one that answered after we stopped waiting is used by the next start.
+        @synchronized ([MGXCT class]) {
+            if (enablePending) return @"needs_user: turning automation mode on is still waiting for the phone (passcode prompt?)";
+            if (enableLate) {
+                enableLate = NO;
+                NSString *late = enableLateResult;
+                enableLateResult = nil;
+                if (late) return late;
+                [self noEventConfirmationDelay];
+                return nil;
+            }
+            enablePending = YES;
+            enableGaveUp = NO;
+        }
+        __block NSString *r = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        NSThread *t = [[NSThread alloc] initWithBlock:^{
+            guardAssertions();
+            NSString *e = nil;
+            @try {
+                NSError *err = nil;
+                BOOL ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(session, enable, &err);
+                if (!ok) e = [@"automation mode: " stringByAppendingString:err.localizedDescription ?: @"refused (Settings › Developer › Enable UI Automation?)"];
+            } @catch (NSException *x) { e = describeException(x); }
+            @synchronized ([MGXCT class]) {
+                enablePending = NO;
+                if (enableGaveUp) { enableLate = YES; enableLateResult = e; }
+                r = e;
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        t.name = @"MGXCT.automation";
+        [t start];
+        NSTimeInterval wait = MAX(5.0, MIN(timeout, 45.0));
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC))) != 0) {
+            @synchronized ([MGXCT class]) {
+                if (enablePending) {
+                    enableGaveUp = YES;
+                    return [NSString stringWithFormat:@"needs_user: no answer within %.0f s turning automation mode on (passcode prompt?)", wait];
+                }
+            }
+        }
+        @synchronized ([MGXCT class]) { if (r) return r; }
         [self noEventConfirmationDelay];
         return nil;
     } @catch (NSException *e) {

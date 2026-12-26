@@ -70,10 +70,16 @@ actor XCTSession {
     private var starting = false
     private var lastUse = Date.distantPast
     private var idleWatch: Task<Void, Never>?
+    /// close() is releasing the sessions (it awaits): ready() waits for it.
+    private var closing = false
+    /// The last stop was the idle one (health: idle_stopped).
+    private var idleStopped = false
 
     /// Close automation (and its banner) after this many idle seconds; 0 = never.
+    /// The next command that needs it turns it on again by itself.
     static let idleKey = "xct_idle_close_s"
-    static var idleClose: Int { UserDefaults.standard.object(forKey: idleKey) as? Int ?? 0 }
+    static let idleDefault = 90
+    static var idleClose: Int { UserDefaults.standard.object(forKey: idleKey) as? Int ?? idleDefault }
 
     // MARK: getting ready
 
@@ -97,11 +103,11 @@ actor XCTSession {
         // One start at a time (XCTest opens its daemon session once per process):
         // a second caller waits for the first, then uses what it set up.
         var waited = 0
-        while starting && waited < 900 {
+        while (starting || closing) && waited < 900 {
             try? await Task.sleep(nanoseconds: 100_000_000)
             waited += 1
         }
-        if starting { return "busy: XCTest is still starting for another request" }
+        if starting || closing { return "busy: XCTest is still starting or stopping for another request" }
         if authorized, level == .read || automation {
             lastUse = Date()
             return nil
@@ -151,8 +157,15 @@ actor XCTSession {
             note("XCTest 会话已打开（只读）")
         }
         if level == .write, !automation {
-            if let e = await Commands.offText({ MGXCT.startAutomation(60) }) { return await fail(level, "automation: \(e)") }
+            if let e = await Commands.offText({ MGXCT.startAutomation(60) }) {
+                if e.hasPrefix("needs_user:") {
+                    watchPending()
+                    return await fail(level, "automation_needs_user: 开启自动化时手机没有回应，可能在等锁屏密码（\(e.dropFirst(11).trimmingCharacters(in: .whitespaces))）；没有打字")
+                }
+                return await fail(level, "automation: \(e)")
+            }
             automation = true
+            idleStopped = false
             note("自动化已开启")
         }
         failure = nil
@@ -169,17 +182,63 @@ actor XCTSession {
         return nil
     }
 
-    /// End the sessions (and with them automation mode and its banner).
-    func close(_ why: String) async {
+    /// Something XCTest is under way (typing, an event, starting, stopping):
+    /// the sessions must not be released under it.
+    var inUse: Bool { typing || starting || closing || MGXCT.synthesizing() }
+
+    /// End the sessions (and with them automation mode and its banner): the
+    /// bridge drops testmanagerd's test session for this app. The next command
+    /// that needs XCTest builds a new session and turns automation on again
+    /// (no passcode unless iOS asks for it, normally once after a restart).
+    /// Refused (false) while XCTest is in use, unless `evenIfBusy` (going offline).
+    @discardableResult
+    func close(_ why: String, idle: Bool = false, evenIfBusy: Bool = false) async -> Bool {
+        if !evenIfBusy, inUse { return false }
         idleWatch?.cancel(); idleWatch = nil
-        guard authorized else { return }
-        _ = await Commands.off { Bridge.xctRelease() }
+        guard authorized else {
+            if idle { idleStopped = true }
+            return true
+        }
+        // Marked closed before the release awaits, so nothing starts on the old
+        // sessions meanwhile; ready() waits for `closing`.
+        closing = true
         authorized = false
         automation = false
         typedOnce = false
-        note("已关闭自动化：\(why)")
-        await show(.off, "已关闭（\(why)）", "下次打中文会自动重新开启")
+        _ = await Commands.off { Bridge.xctRelease() }
+        closing = false
+        idleStopped = idle
+        note("已停止自动化：\(why)")
+        await show(.off, idle ? "空闲 \(Self.idleClose) 秒，已自动停止" : "已停止（\(why)）", "Muse 需要时会自动重新开启")
+        return true
     }
+
+    private var pendingWatch: Task<Void, Never>?
+
+    /// An enable left waiting on the owner (passcode prompt) may still turn
+    /// automation on later, banner and all: when it answers, take it up (or
+    /// stop it), so the idle stop covers it too.
+    private func watchPending() {
+        guard pendingWatch == nil else { return }
+        pendingWatch = Task {
+            var n = 0
+            while MGXCT.automationPending() && n < 300 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                n += 1
+            }
+            await self.pendingDone()
+        }
+    }
+
+    private func pendingDone() async {
+        pendingWatch = nil
+        if MGXCT.automationPending() || automation || !authorized { return }
+        note("开启自动化的确认后来有了回应")
+        _ = await ready(.write, force: true)
+    }
+
+    /// The idle stop setting changed: watch with the new limit.
+    func rewatch() { watchIdle() }
 
     private func watchIdle() {
         idleWatch?.cancel(); idleWatch = nil
@@ -187,8 +246,12 @@ actor XCTSession {
         guard limit > 0, automation else { return }
         idleWatch = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                if await self.idleFor() >= Double(limit) { await self.close("闲置 \(limit) 秒"); return }
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if Task.isCancelled { return }
+                let idle = await self.idleFor()
+                if idle < Double(limit) { continue }
+                // Never under a typing call or an event still on its way: look again later.
+                if await self.close("空闲 \(limit) 秒", idle: true) { return }
             }
         }
     }
@@ -435,7 +498,9 @@ actor XCTSession {
 
     func report() async -> [String: Any] {
         let s = await MainActor.run { (AutomationStatus.shared.phase.rawValue, AutomationStatus.shared.detail, AutomationStatus.shared.hint) }
-        var r: [String: Any] = ["state": s.0, "automation": automation, "typing_confirmed": typedOnce,
+        let automationState = automation ? "on" : (idleStopped ? "idle_stopped" : "off")
+        var r: [String: Any] = ["state": s.0, "automation": automation, "automation_state": automationState,
+                                "typing_confirmed": typedOnce, "enable_waiting_for_user": MGXCT.automationPending(),
                                 "session_opened": MGXCT.sessionOpened(), "session_rebuilds": Int(MGXCT.rebuilds()), "idle_close_s": Self.idleClose,
                                 "event_path": MGXCT.lastPath(), "idle_waits_skipped": Int(MGXCT.idleWaitsSkipped()),
                                 "main_thread_failure": MGXCT.lastSwallowedFailure(),
@@ -444,6 +509,8 @@ actor XCTSession {
         if !s.1.isEmpty { r["detail"] = s.1 }
         if !s.2.isEmpty { r["hint"] = s.2 }
         if let f = failure { r["last_error"] = f.error }
+        if lastUse != Date.distantPast { r["idle_s"] = Int(idleFor()) }
+        if automation, Self.idleClose > 0 { r["stops_in_s"] = max(0, Self.idleClose - Int(idleFor())) }
         return r
     }
 
@@ -476,6 +543,9 @@ actor XCTSession {
     /// What went wrong and what to do, for someone who has never heard of XCTest.
     static func explain(_ e: String) -> (String, String) {
         let l = e.lowercased()
+        if l.hasPrefix("automation_needs_user") {
+            return ("开启自动化在等你确认", "解锁手机，弹出密码框就输入锁屏密码（重启手机后第一次会要）；之后 Muse 会自动开启")
+        }
         if l.hasPrefix("session_dead") || l.contains("more than once") {
             return ("自动化会话断了", "重建会话也失败了：把 Muse Gadget 从后台划掉重新打开")
         }

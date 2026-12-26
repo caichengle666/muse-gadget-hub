@@ -22,6 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// shows "Automation Running"). Blocks up to `timeout` s; call off the main
 /// thread. nil = OK.
 + (nullable NSString *)startAutomation:(NSTimeInterval)timeout;
+/// An enable is still waiting for iOS (most likely the passcode prompt).
++ (BOOL)automationPending;
 /// Type text into the focused field as XCTest does: any script, the input
 /// method is bypassed, `speed` characters per second (XCTest's own 60 drops
 /// characters in some apps). Blocks until done. nil = typed; "unknown: ..." =

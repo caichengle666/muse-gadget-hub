@@ -27,7 +27,7 @@ English summary at the end.
    - 有电脑或安卓导出的 `pairing.json`：选「导入配对文件」（也可以从剪贴板导入）。
    - 没有：保存 SDK 令牌，点「蓝牙配对」，用另一台手机的 Muse App 添加设备，点出现的 MG-ios。
 5. **Muse 上线**：打开「上线」，所有已配对的账号一起连上 Muse。
-6. **中文打字（可选）**：要输入中文和 emoji 时点「开启」。iOS 18–26 要先打开「设置 › 开发者 › 启用 UI 自动化」；重启手机后第一次开启需要输入锁屏密码。开启后屏幕顶部显示「自动化正在运行」，同时按住两个音量键可以停止。
+6. **中文打字（可选）**：要输入中文和 emoji 时点「开启」。iOS 18–26 要先打开「设置 › 开发者 › 启用 UI 自动化」；重启手机后第一次开启需要输入锁屏密码。开启后屏幕顶部显示「自动化正在运行」，同时按住两个音量键或点同一位置的「停止」可以停止。空闲 90 秒自动停止（横幅消失），Muse 需要打中文时会自动重新开启；如果这时手机要锁屏密码，命令返回 `not_sent` + `automation_needs_user`，解锁输入密码即可。
 
 后台保活：上线后，定位权限选「始终允许」，锁屏才不会掉线。
 
@@ -36,7 +36,7 @@ English summary at the end.
 - 截图（`screen.capture`，默认画坐标网格，标签就是 `input.touch` 要的坐标，`grid=off` 关掉，`grid=lines` 换成 A1 格子，`grid_*` 调间距、颜色、大小，和电脑 / 安卓版一样；`skip_same=true` 画面没变时不传图）、文字识别（`screen.ocr`）、以图找图（`screen.find_image`）。
 - 读界面控件并操作：`ui.tree` / `ui.find` / `ui.act` / `ui.wait` / `ui.windows`，以及读写系统弹窗的 `ui.alert`。
 - 点按和手势（`input.touch`）：点按、双击、长按、滑动、拖动、双指缩放、多指手势，以及桌面多选（`drag_collect`）。
-- 打字和按键（`input.keyboard`）：英文 / 数字随时可用；中文和 emoji 需要开启「中文打字」。打字最多等几十秒：手机没回应时直接报错（`typing_timeout` / `busy`），连接不断，也不会重复打字。`cps` 调打字速度（默认每秒 12 字，丢字时调低），`slow=false` 不单独慢打第一个字；输入框打字时失去焦点（键盘收起）会报 `field_dropped_focus`，英文会改点屏幕键盘（`soft_keys=false` 关闭，从不按发送 / 回车）。`input.xctest` 可查看 / 开启 / 关闭中文打字，`idle_close_s` 设闲置自动关闭。
+- 打字和按键（`input.keyboard`）：英文 / 数字随时可用；中文和 emoji 需要开启「中文打字」。打字最多等几十秒：手机没回应时直接报错（`typing_timeout` / `busy`），连接不断，也不会重复打字。`cps` 调打字速度（默认每秒 12 字，丢字时调低），`slow=false` 不单独慢打第一个字；输入框打字时失去焦点（键盘收起）会报 `field_dropped_focus`，英文会改点屏幕键盘（`soft_keys=false` 关闭，从不按发送 / 回车）。`input.xctest` 可查看 / 开启 / 关闭中文打字，`idle_close_s` 设空闲自动停止秒数（默认 90，0 = 不停）。
 - 动作串和触发器：`input.sequence`、`trigger.start` / `trigger.stop` / `trigger.list`。
 - 动作结果：每个动作（点按、打字、按键、`ui.act`、`input.sequence`、`app.*`）的回复都带 `outcome`：`done`（已发出；`outcome_reason=confirmed` 表示已读回确认，`sent` 表示没有现成的确认）、`not_sent`（确定没发，如拦截规则、`busy`、`ref_stale`）、`unknown`（可能已发但没法确认，先截图再决定，不会自动重发）。`input.sequence` 逐步给结果，遇到不是 `done` 的一步就停。
 - 有人在用手机时 Muse 先停：iOS 看不到别的 App 里的触摸，只能看到有人点 Muse Gadget 的界面、把它切到前台、解锁手机。之后 3 秒内的动作直接回 `not_sent` + `human_interference`（不执行），并告诉正在操作的 Muse 一次（持续时最多每 10 秒一次）；`device.health` 的 `human_input` 显示状态和信号来源。用户明确要求时 Muse 可以加 `force=true` 照做。

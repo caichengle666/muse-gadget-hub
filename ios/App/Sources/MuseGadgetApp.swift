@@ -355,6 +355,15 @@ final class Lab: ObservableObject {
         }
     }
 
+    /// Stop it now (首页 step 5's 停止): the banner goes; Muse turns it on again when it needs it.
+    func stopTyping() {
+        Task {
+            if await XCTSession.shared.close("手动停止") { say("中文打字已停止，Muse 需要时会自动重新开启") }
+            else { say("正在打字，没有停止；稍后再点") }
+            recheck()
+        }
+    }
+
     /// Delete the screenshots this app saved and hide the preview.
     func clearShots() {
         for name in ["screen.png", "muse-screen.png"] {
@@ -474,7 +483,7 @@ final class Online: ObservableObject {
         if on { start() } else {
             advertise(false); accounts.setOnline(false); KeepAlive.shared.stop()
             // Going offline ends automation mode and its "自动化正在运行" banner.
-            Task { await XCTSession.shared.close("下线") }
+            Task { await XCTSession.shared.close("下线", evenIfBusy: true) }
         }
     }
 
@@ -673,23 +682,34 @@ struct TypingStepRow: View {
     @ObservedObject var status: AutomationStatus
     let busy: Bool
     let start: () -> Void
+    let stop: () -> Void
+
+    /// "空闲 90 秒自动停止，Muse 需要时会自动重新开启" (or that it stays on).
+    private var idleLine: String {
+        let n = XCTSession.idleClose
+        return n > 0 ? "空闲 \(n) 秒自动停止，Muse 需要时会自动重新开启" : "不会自动停止"
+    }
 
     private var detail: String {
         switch status.phase {
-        case .ready: return status.detail
+        case .ready: return "\(status.detail)。\(idleLine)"
         case .starting: return status.detail + "。如果弹出密码框，输入锁屏密码"
         case .failed: return "\(status.detail)：\(status.hint)"
         case .off, .reading:
             let setting = ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
                 ? "先打开「设置 › 开发者 › 启用 UI 自动化」，再点「开启」。" : "点「开启」。"
-            return "Muse 在微信等 App 里打中文、表情要用。\(setting)第一次会要你输入锁屏密码；开启后屏幕会显示「自动化正在运行」，属正常，同时按住两个音量键可以停止"
+            let lead = status.detail.hasPrefix("空闲") ? "\(status.detail)。" : ""
+            return "\(lead)Muse 在微信等 App 里打中文、表情要用。\(setting)第一次会要你输入锁屏密码；开启后屏幕会显示「自动化正在运行」，属正常，同时按住两个音量键或点「停止」可以停止。\(idleLine)"
         }
     }
 
+    private var on: Bool { status.phase == .ready }
+
     var body: some View {
-        StepRow(number: 5, title: "中文打字（可选）", detail: detail, done: status.phase == .ready,
-                button: status.phase == .ready ? nil : (status.phase == .starting ? "开启中" : "开启"),
-                disabled: busy || status.phase == .starting, action: start)
+        StepRow(number: 5, title: "中文打字（可选）", detail: detail, done: on,
+                button: on ? "停止" : (status.phase == .starting ? "开启中" : "开启"),
+                disabled: on ? false : (busy || status.phase == .starting),
+                action: on ? stop : start)
     }
 }
 
@@ -883,7 +903,8 @@ struct ContentView: View {
                     button: lab.needsMount ? "挂载" : (lab.connected && !lab.ddiMounted ? "重连" : nil),
                     disabled: lab.busy) { lab.needsMount ? lab.mount() : lab.connect() }
             MuseStepRow(accounts: accounts)
-            TypingStepRow(status: AutomationStatus.shared, busy: lab.busy || !lab.connected) { lab.startTyping() }
+            TypingStepRow(status: AutomationStatus.shared, busy: lab.busy || !lab.connected,
+                          start: { lab.startTyping() }, stop: { lab.stopTyping() })
         } header: {
             Text("设置进度")
         }

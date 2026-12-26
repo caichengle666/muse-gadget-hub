@@ -36,7 +36,7 @@ final class MuseLink: ObservableObject {
     private var refusedRefreshes = 0
     private var firstRefusal = Date.distantPast
     private(set) var activeSession: LinkSession?
-    static let userAgent = "musegadget-ios/0.1.8"
+    static let userAgent = "musegadget-ios/0.1.9"
     /// The version Muse shows for this device: the app's own (Info.plist).
     static let appVersion: String = {
         let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String

@@ -86,6 +86,7 @@ enum ActionOutcome {
         "stale": notSent,
         "human_interference": notSent,
         "control_held": notSent,
+        "automation_needs_user": notSent,
         "typing_timeout": unknown,
         "partial": unknown,
         "field_dropped_focus": unknown,

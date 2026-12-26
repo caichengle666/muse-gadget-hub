@@ -96,11 +96,11 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). idle_close_s closes it after that many idle seconds (0 = never, the default). Answers state, detail and hint (what the owner should do).",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do).",
             "required": [String: Any](),
             "optional": [
                 "action": ["type": "string", "description": "status / start / stop."],
-                "idle_close_s": ["type": "integer", "description": "Close after this many idle seconds; 0 = never."],
+                "idle_close_s": ["type": "integer", "description": "Stop after this many idle seconds (default 90); 0 = never."],
             ],
             "timeout_ms": 150000,
         ],
@@ -139,7 +139,8 @@ enum Commands {
     2. Act: `input.touch` with x/y in those pixels (tap, double, long, swipe), or `direction` to scroll.
        Home: `input.keyboard keys=home`. Open an app: home, swipe down from the middle to search, type its
        name, tap it.
-    3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji are pasted.
+    3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji go through
+       XCTest automation (starts by itself, stops after 90 s idle; automation_needs_user = owner must unlock).
     4. Check: `screen.capture` again after each step.
     5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
@@ -220,12 +221,26 @@ enum Commands {
         case "input.touch": return await touch(params)
         case "input.keyboard": return await keyboard(params)
         case "input.xctest":
-            if let n = number(params["idle_close_s"]) { UserDefaults.standard.set(max(0, Int(n)), forKey: XCTSession.idleKey) }
+            if let n = number(params["idle_close_s"]) {
+                UserDefaults.standard.set(max(0, Int(n)), forKey: XCTSession.idleKey)
+                await XCTSession.shared.rewatch()
+            }
             switch params["action"] as? String ?? "status" {
             case "start":
-                if let e = await XCTSession.shared.ready(.write, force: true) { var r = fail(e); r["payload"] = await XCTSession.shared.report(); return r }
+                if let e = await XCTSession.shared.ready(.write, force: true) {
+                    var r = fail(e)
+                    if e.hasPrefix("automation_needs_user") { r["reason"] = "automation_needs_user" }
+                    r["payload"] = await XCTSession.shared.report()
+                    return r
+                }
             case "stop":
-                await XCTSession.shared.close("Muse 要求")
+                let stopped = await XCTSession.shared.close("Muse 要求")
+                if !stopped {
+                    var r = fail("busy: XCTest 正在打字或开启，没有停止；稍后再试")
+                    r["reason"] = "busy"
+                    r["payload"] = await XCTSession.shared.report()
+                    return r
+                }
             default:
                 break
             }
@@ -734,7 +749,7 @@ enum Commands {
                         // Nothing to type into, part typed already, the field dropped its
                         // focus mid-way, or an earlier type still busy: no other path
                         // should type it (HID keys would double or misplace it).
-                        let stops = ["no_focus", "partial:", "field_dropped_focus:", "busy:"]
+                        let stops = ["no_focus", "partial:", "field_dropped_focus:", "busy:", "automation_needs_user:"]
                         if let hit = stops.first(where: { e.hasPrefix($0) }) {
                             var r = fail(e)
                             r["reason"] = hit.trimmingCharacters(in: CharacterSet(charactersIn: ":"))

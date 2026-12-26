@@ -314,7 +314,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 平台差异：
 - 安卓键名：back、home、recents、notifications、quick_settings、enter、backspace、delete、lock、screenshot、power、split_screen 和媒体键。
-- iPhone 键名：home、enter、backspace、delete、tab、space、esc、上下左右、paste、select_all、lock、音量键和媒体键。中文和 emoji 要先在 App 首页「中文打字」点「开启」（iOS 18–26 先打开「设置 › 开发者 › 启用 UI 自动化」），开启后屏幕会显示「自动化正在运行」，同时按住两个音量键可停止。`input.xctest {action: status|start|stop, idle_close_s?}` 可查看 / 开启 / 关闭。没有选中输入框时不会打字（返回 `reason=no_focus`）。详见 [ios/README.md](ios/README.md)。
+- iPhone 键名：home、enter、backspace、delete、tab、space、esc、上下左右、paste、select_all、lock、音量键和媒体键。中文和 emoji 要先在 App 首页「中文打字」点「开启」（iOS 18–26 先打开「设置 › 开发者 › 启用 UI 自动化」），开启后屏幕会显示「自动化正在运行」，同时按住两个音量键或点「停止」可停止；空闲 90 秒自动停止，Muse 需要时自动重新开启（要锁屏密码时返回 `automation_needs_user`）。`input.xctest {action: status|start|stop, idle_close_s?}` 可查看 / 开启 / 关闭（默认 `idle_close_s=90`）。没有选中输入框时不会打字（返回 `reason=no_focus`）。详见 [ios/README.md](ios/README.md)。
 
 ## 后台输入（Windows、Linux X11）
 
