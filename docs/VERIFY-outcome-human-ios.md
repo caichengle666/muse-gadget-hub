@@ -1,7 +1,7 @@
 # 验证：动作结果三态（outcome）与人类干扰感知 —— iPhone（Muse Gadget iOS 0.1.8）
 
 本文只写 iPhone 部分；电脑 / 安卓见 `docs/VERIFY-outcome-human.md`。
-所有「结果」栏都是 **未验证**：CI 只证明能编译出 IPA，没有在真 iPhone 上跑过下面的步骤。
+2026-12-26 用户在 iPhone 13 Pro（iOS 27.2.1）上用 0.1.8 验证了部分步骤，标 ✓ 的行即是；其余仍为 **未验证**。
 
 ## 功能一：动作结果三态 outcome
 
@@ -25,11 +25,11 @@
 
 | # | 步骤 | 期望 | 结果 |
 |---|------|------|------|
-| 1 | `screen.capture` 后 `input.touch x=.. y=..`（WDA 没开，走 HID） | `outcome=done`，`outcome_reason=sent` | 未验证 |
+| 1 | `screen.capture` 后 `input.touch x=.. y=..`（WDA 没开，走 HID） | `outcome=done`，`outcome_reason=sent` | ✓ 2026-12-26 iPhone 13 Pro iOS 27.2.1 0.1.8：点按 `done` + `sent` |
 | 2 | 不截图直接 `input.touch x=10 y=10`（新装的 App，`imageSize` 为 0） | `not_sent`，没有任何点按 | 未验证 |
 | 3 | `ui.find` 拿到 ref，滑动列表让它移动，再 `ui.act ref=N` | `not_sent` + `ref_stale`，屏幕没被点 | 未验证 |
 | 4 | 拦截规则里加前台 App，`input.touch` | `not_sent` + `guard` | 未验证 |
-| 5 | 别的 App 在前台，开启中文打字后 `input.keyboard text=你好` 到已选中的输入框 | `done` + `confirmed`（verified=true） | 未验证 |
+| 5 | 别的 App 在前台，开启中文打字后 `input.keyboard text=你好` 到已选中的输入框 | `done` + `confirmed`（verified=true） | ✓ 2026-12-26 iPhone 13 Pro iOS 27.2.1 0.1.8：打字 `done` + `confirmed`，有读回 |
 | 6 | 同上但不选输入框 | `not_sent` + `no_focus` | 未验证 |
 | 7 | 关掉回环 VPN 后 `input.touch` | `not_sent`（连不上 10.7.0.1，发送前错误） | 未验证 |
 | 8 | `input.keyboard keys=lock` | `done` + `confirmed`（locked=true）或 `unknown` + `not_locked` | 未验证 |
@@ -62,8 +62,8 @@
 
 | # | 步骤 | 期望 | 结果 |
 |---|------|------|------|
-| 1 | Muse 连续 `input.touch`（别的 App 在前台）时，人解锁手机 / 打开 Muse Gadget / 点一下 Muse Gadget 界面 | 下一个动作回 `not_sent` + `human_interference`（带 `last_input_age_ms`）；Muse 收到一条 `[human_input_started]` 消息；`device.health.human_input.active=true` | 未验证 |
-| 2 | 人停手 3 秒后再发动作 | 正常执行，`outcome=done` | 未验证 |
+| 1 | Muse 连续 `input.touch`（别的 App 在前台）时，人解锁手机 / 打开 Muse Gadget / 点一下 Muse Gadget 界面 | 下一个动作回 `not_sent` + `human_interference`（带 `last_input_age_ms`）；Muse 收到一条 `[human_input_started]` 消息；`device.health.human_input.active=true` | ✓ 2026-12-26 iPhone 13 Pro iOS 27.2.1 0.1.8：点 Muse Gadget 界面后回 `human_interference`，事件推送到聊天（解锁 / 打开 App 两种信号未单独测） |
+| 2 | 人停手 3 秒后再发动作 | 正常执行，`outcome=done` | ✓ 2026-12-26 iPhone 13 Pro iOS 27.2.1 0.1.8：停手 3 秒后恢复执行 |
 | 3 | 同 1，但动作带 `force=true` | 照常执行 | 未验证 |
 | 4 | 人在 Muse Gadget 界面上连续点 30 秒 | Muse 最多收到 3–4 条 human_input_started（每 10 秒一次） | 未验证 |
 | 5 | Muse Gadget 在前台时 Muse `input.touch` 点它自己的界面 | 不触发 human_input（动作期间的触摸算 Muse 的） | 未验证 |

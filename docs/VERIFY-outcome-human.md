@@ -1,7 +1,7 @@
 # 验证：动作结果三态 outcome（功能一）与人类干扰感知（功能三）
 
 适用：Windows、Linux（X11 / Wayland）、安卓。iPhone 见 `docs/VERIFY-outcome-human-ios.md`。
-结果栏一律为「未验证」：以下真机步骤尚未在真机上执行过。单元测试（mock）已通过，见文末。
+Windows 1～11 已由用户在真机上执行（2026-12-26，Windows 11，v0.2.17rc1），结果见表；其余平台的结果栏仍为「未验证」。单元测试（mock）已通过，见文末。
 
 ## 设计要点
 
@@ -53,17 +53,17 @@
 
 | # | 平台 | 步骤 | 预期 | 结果 |
 |---|---|---|---|---|
-| 1 | Windows | `input.mouse {action:"click", ref:<旧 ref>}`，先让界面变化使 ref 过期 | `ok=false`，`outcome=not_sent`，`outcome_reason=ref_stale`，鼠标不动 | 未验证 |
-| 2 | Windows | 记事本在前台后切到别的窗口，`input.keyboard {text:"x"}` | `not_sent` + `focus_changed`，没有打字 | 未验证 |
-| 3 | Windows | `input.sequence` 点一个不会改变画面的位置并带 `observe` | `outcome=unknown`，`no_change` | 未验证 |
-| 4 | Windows | Muse 连续执行 `input.sequence`（多步 wait+click）时，人动一下鼠标 | 序列停在下一步，`step_outcomes` 后续为 `not_sent/human_interference`；Muse 收到 `human_input_started`，设备日志有同名一行 | 未验证 |
-| 5 | Windows | 人动鼠标后 1 秒内发 `input.mouse` | `not_sent` + `human_interference` + `last_input_age_ms`；`device.health.human_input.active=true`，`source=windows_ll_hooks` | 未验证 |
-| 6 | Windows | 人停手 3 秒后再发同一命令 | 正常执行，`done/sent` | 未验证 |
-| 7 | Windows | 人在动时发 `input.mouse {…, force:true}` | 执行 | 未验证 |
-| 8 | Windows | Muse 自己连续点击/打字 20 秒，人不碰 | `human_input.active` 始终 false，无 `human_input_started` | 未验证 |
-| 9 | Windows | 锁屏 → 输密码解锁 → 等 3 秒 | 最多 3 秒 active，之后 false；无持续干扰 | 未验证 |
-| 10 | Windows | 远程桌面连接/断开（会话保持） | 连接时最多一次边沿，3 秒后恢复 | 未验证 |
-| 11 | Windows | 显示/隐藏 Muse 指示器、`ui.window focus`、`screen.capture` | 不触发 active | 未验证 |
+| 1 | Windows | `input.mouse {action:"click", ref:<旧 ref>}`，先让界面变化使 ref 过期 | `ok=false`，`outcome=not_sent`，`outcome_reason=ref_stale`，鼠标不动 | ✓ 2026-12-26 Win11 v0.2.17rc1：`not_sent` + `ref_stale` |
+| 2 | Windows | 记事本在前台后切到别的窗口，`input.keyboard {text:"x"}` | `not_sent` + `focus_changed`，没有打字 | ✓ 2026-12-26 Win11 v0.2.17rc1：`not_sent` + `focus_changed` |
+| 3 | Windows | `input.sequence` 点一个不会改变画面的位置并带 `observe` | `outcome=unknown`，`no_change` | 未验证（2026-12-26 真机上屏幕一直在变，环境原因，没测成） |
+| 4 | Windows | Muse 连续执行 `input.sequence`（多步 wait+click）时，人动一下鼠标 | 序列停在下一步，`step_outcomes` 后续为 `not_sent/human_interference`；Muse 收到 `human_input_started`，设备日志有同名一行 | ✓ 2026-12-26 Win11 v0.2.17rc1：人动鼠标后序列停下，`human_interference`，收到 `human_input_started` 事件 |
+| 5 | Windows | 人动鼠标后 1 秒内发 `input.mouse` | `not_sent` + `human_interference` + `last_input_age_ms`；`device.health.human_input.active=true`，`source=windows_ll_hooks` | ✓ 2026-12-26 Win11 v0.2.17rc1 |
+| 6 | Windows | 人停手 3 秒后再发同一命令 | 正常执行，`done/sent` | ✓ 2026-12-26 Win11 v0.2.17rc1：停手 3 秒后恢复执行 |
+| 7 | Windows | 人在动时发 `input.mouse {…, force:true}` | 执行 | ✓ 2026-12-26 Win11 v0.2.17rc1：`force` 照常执行 |
+| 8 | Windows | Muse 自己连续点击/打字 20 秒，人不碰 | `human_input.active` 始终 false，无 `human_input_started` | ✓ 2026-12-26 Win11 v0.2.17rc1：Muse 自己的输入不误报，`source=windows_ll_hooks` |
+| 9 | Windows | 锁屏 → 输密码解锁 → 等 3 秒 | 最多 3 秒 active，之后 false；无持续干扰 | ✓ 2026-12-26 Win11 v0.2.17rc1：锁屏/解锁最多 3 秒 active |
+| 10 | Windows | 远程桌面连接/断开（会话保持） | 连接时最多一次边沿，3 秒后恢复 | 未验证（远程桌面未测） |
+| 11 | Windows | 显示/隐藏 Muse 指示器、`ui.window focus`、`screen.capture` | 不触发 active | 未验证（Muse 指示器未实现，无法测） |
 | 12 | Linux X11（本地或 xrdp） | 重复 4～8 | 同上，`source=x11_xinput2` | 未验证 |
 | 13 | Linux X11 + x11vnc | 通过 VNC 动鼠标 | 计为真人（XTEST 但非 Muse 发送期间） | 未验证 |
 | 14 | Linux Wayland（GNOME/KDE，root） | 重复 4～8 | `source=wayland_evdev`；Muse 的 uinput 输入不触发 | 未验证 |
