@@ -154,6 +154,10 @@ enum ActionOutcome {
         if detail.count > 300 { detail = String(detail.prefix(299)) + "…" }
         out["outcome"] = outcome
         out["outcome_reason"] = reason
+        // Same as the desktop: a relay that passes only the error text still carries it.
+        if !okv, let e = out["error"] as? String, !e.contains("[outcome ") {
+            out["error"] = e + " [outcome \(outcome): \(reason)]"
+        }
         if !detail.isEmpty { out["outcome_detail"] = detail }
         if okv {
             payload["outcome"] = outcome
