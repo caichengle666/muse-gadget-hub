@@ -136,7 +136,8 @@ enum Commands {
     The user's own iPhone, controlled through its developer services (no board, no computer).
 
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
-    2. Act: `input.touch` with x/y in those pixels (tap, double, long, swipe), or `direction` to scroll.
+    2. Act: `input.touch` with x/y in those pixels (tap, double, long, swipe, drag, pinch; drag_collect
+       picks several icons with a second finger; multi = up to 5 fingers), or `direction` to scroll.
        Home: `input.keyboard keys=home`. Open an app: home, swipe down from the middle to search, type its
        name, tap it.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji go through
