@@ -888,6 +888,7 @@ struct ContentView: View {
                 Text("只走 VPN").tag("vpn")
                 Text("只走 ff00").tag("ff00")
                 Text("只走本机 IPv4").tag("own")
+                Text("只走本机 IPv6").tag("own6")
             }
             .disabled(lab.busy)
             .onChange(of: lab.routeForce) { _, v in lab.setRoute(v) }

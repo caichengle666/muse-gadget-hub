@@ -33,6 +33,9 @@ pub(crate) enum Route {
     Vpn,
     Ff00,
     Own { ifname: String, ip: Ipv4Addr },
+    /// The phone's own global IPv6 address on <ifname> (source is also a GUA);
+    /// untested whether remotepairingd lets a GUA-sourced connection through.
+    Own6 { ifname: String, ip: Ipv6Addr },
 }
 
 impl Route {
@@ -41,6 +44,7 @@ impl Route {
             Route::Vpn => "vpn".into(),
             Route::Ff00 => "ff00".into(),
             Route::Own { ifname, .. } => format!("own:{ifname}"),
+            Route::Own6 { ifname, .. } => format!("own6:{ifname}"),
         }
     }
     fn target(&self) -> String {
@@ -48,6 +52,7 @@ impl Route {
             Route::Vpn => "10.7.0.1".into(),
             Route::Ff00 => "fe80:ff00::1%lo0".into(),
             Route::Own { ip, .. } => format!("::ffff:{ip} via lo0"),
+            Route::Own6 { ip, .. } => format!("{ip} via lo0"),
         }
     }
 }
@@ -89,6 +94,44 @@ fn own_ipv4() -> Vec<(String, Ipv4Addr)> {
     out
 }
 
+/// The phone's own global (2000::/3) IPv6 addresses on up, non-loopback,
+/// non-point-to-point interfaces (en0's GUA). Link-local, ULA and the VPN's
+/// own addresses are left out.
+fn own_ipv6() -> Vec<(String, Ipv6Addr)> {
+    let mut out = Vec::new();
+    #[cfg(unix)]
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut p = head;
+        while !p.is_null() {
+            let ifa = &*p;
+            p = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET6 {
+                continue;
+            }
+            let flags = ifa.ifa_flags as i32;
+            if flags & libc::IFF_UP == 0 || flags & libc::IFF_LOOPBACK != 0 || flags & libc::IFF_POINTOPOINT != 0 {
+                continue;
+            }
+            let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            // Global unicast only: first three bits 001 (2000::/3).
+            if ip.segments()[0] & 0xE000 != 0x2000 {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+            if !out.iter().any(|(n, a): &(String, Ipv6Addr)| n == &name && *a == ip) {
+                out.push((name, ip));
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
 const ROUTE_FILE: &str = "route";
 
 /// The route the last whole tunnel came up on (saved; vpn when none).
@@ -107,6 +150,9 @@ fn all_routes() -> Vec<Route> {
     let mut routes = vec![Route::Vpn, Route::Ff00];
     for (ifname, ip) in own_ipv4() {
         routes.push(Route::Own { ifname, ip });
+    }
+    for (ifname, ip) in own_ipv6() {
+        routes.push(Route::Own6 { ifname, ip });
     }
     routes
 }
@@ -129,8 +175,8 @@ pub extern "C" fn mg_set_route(name: *const std::ffi::c_char) -> *mut std::ffi::
     let name = crate::arg(name);
     guarded(async move {
         let d = dir()?;
-        if !["auto", "vpn", "ff00", "own"].contains(&name.as_str()) {
-            return Err(format!("unknown route {name}: auto, vpn, ff00 or own"));
+        if !["auto", "vpn", "ff00", "own", "own6"].contains(&name.as_str()) {
+            return Err(format!("unknown route {name}: auto, vpn, ff00, own or own6"));
         }
         std::fs::write(d.join(FORCE_FILE), &name).map_err(|e| e.to_string())?;
         Ok(json!({"route_force": name}))
@@ -139,7 +185,7 @@ pub extern "C" fn mg_set_route(name: *const std::ffi::c_char) -> *mut std::ffi::
 
 pub(crate) fn ordered_routes() -> Vec<Route> {
     if let Some(f) = forced_route() {
-        return all_routes().into_iter().filter(|r| r.name() == f || (f == "own" && r.name().starts_with("own:"))).collect();
+        return all_routes().into_iter().filter(|r| r.name() == f || (f == "own" && r.name().starts_with("own:")) || (f == "own6" && r.name().starts_with("own6:"))).collect();
     }
     let mut all = all_routes();
     if let Some(name) = saved_route() {
@@ -242,6 +288,11 @@ async fn connect(route: &Route, port: u16) -> Result<TcpStream, String> {
                 s.set_only_v6(false).map_err(|e| format!("IPV6_V6ONLY off: {e}"))?;
                 bind_lo0(&s).map_err(|e| format!("IPV6_BOUND_IF lo0: {e}"))?;
                 (s, SockAddr::from(SocketAddrV6::new(ip.to_ipv6_mapped(), port, 0, 0)))
+            }
+            Route::Own6 { ip, .. } => {
+                let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).map_err(|e| format!("socket: {e}"))?;
+                bind_lo0(&s).map_err(|e| format!("IPV6_BOUND_IF lo0: {e}"))?;
+                (s, SockAddr::from(SocketAddrV6::new(*ip, port, 0, 0)))
             }
         };
         #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -391,7 +442,7 @@ pub extern "C" fn mg_probe_direct() -> *mut std::ffi::c_char {
         };
         Ok(json!({
             "rp_port": rp,
-            "interfaces": own_ipv4().iter().map(|(n, a)| format!("{n} {a}")).collect::<Vec<_>>(),
+            "interfaces": own_ipv4().iter().map(|(n, a)| format!("{n} {a}")).chain(own_ipv6().iter().map(|(n, a)| format!("{n} {a}"))).collect::<Vec<_>>(),
             "results": rows,
             "lockdown_direct": lockdown_direct,
             "tunnel_direct": tunnel_direct,
@@ -411,7 +462,7 @@ const LOCKDOWN_PAIR_FILE: &str = "lockdown_pair.plist";
 #[no_mangle]
 pub extern "C" fn mg_lockdown_pair() -> *mut std::ffi::c_char {
     guarded(async {
-        let mut routes: Vec<Route> = all_routes().into_iter().filter(|r| matches!(r, Route::Own { .. })).collect();
+        let mut routes: Vec<Route> = all_routes().into_iter().filter(|r| matches!(r, Route::Own { .. } | Route::Own6 { .. })).collect();
         routes.push(Route::Ff00);
         let mut tries = Vec::new();
         for r in routes {
