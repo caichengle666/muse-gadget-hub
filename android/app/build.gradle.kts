@@ -74,6 +74,12 @@ android {
     sourceSets { getByName("main") { assets.srcDir(layout.buildDirectory.dir("relay-assets")) } }
 }
 
+dependencies {
+    // screen.ocr: Google ML Kit text recognition with the Chinese script model bundled in the
+    // APK (reads Chinese, English and digits on the phone: no model download, no Google Play).
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+}
+
 // The daemon's Python: the same package the PC runs, copied in at build time.
 val syncPython by tasks.registering(Sync::class) {
     from(rootDir.resolve("..")) {

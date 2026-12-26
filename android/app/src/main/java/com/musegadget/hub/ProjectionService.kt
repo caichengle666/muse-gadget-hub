@@ -357,6 +357,11 @@ class ProjectionService : Service() {
             (instance ?: throw BridgeError("screen recording is not authorized; open Muse Gadget and authorize screenshot capture"))
                 .screenshot(args)
 
+        /** The newest frame (shared: read it, never draw on it). */
+        fun frame(): Bitmap =
+            (instance ?: throw BridgeError("screen recording is not authorized; open Muse Gadget and authorize screenshot capture"))
+                .capture()
+
         fun pixels(args: JSONObject): JSONObject =
             (instance ?: throw BridgeError("screen recording is not authorized; open Muse Gadget and authorize screenshot capture"))
                 .pixels(args)

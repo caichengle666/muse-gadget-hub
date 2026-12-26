@@ -11,7 +11,7 @@ import base64
 import time
 
 from musegadget import focusguard, grid, inputlock, raw_input, screen
-from musegadget.platforms.android import droid
+from musegadget.platforms.android import droid, droidguard
 from musegadget.platforms.android.droid import DroidError
 
 MAX_NODES = 2000
@@ -100,7 +100,8 @@ SPECS = {
     "ui.wait": {
         "description": ("Wait until a node matching text/desc/id/class appears (or is gone), or, with "
                         "package alone, until that app is in front (or not), or, with window alone, until "
-                        "that window is open (or closed). Times out with an error. No ocr_text on Android."),
+                        "that window is open (or closed), or with ocr_text until OCR finds that text on screen "
+                        "(about once a second; x/y/width/height narrow it). Times out with an error."),
         "required": {},
         "optional": {
             **_MATCH,
@@ -109,6 +110,11 @@ SPECS = {
             "window": {"type": "string", "description": (
                 "ui.windows id, or an app by package/title. With text/desc/id/class: only that window. "
                 "Alone: wait for that window.")},
+            "ocr_text": {"type": "string", "description": "Wait for this text in OCR of the screen (case/space-insensitive)."},
+            "x": {"type": "integer", "description": "ocr_text area: left, screen pixels (with y, width, height)."},
+            "y": {"type": "integer", "description": "ocr_text area: top."},
+            "width": {"type": "integer", "description": "ocr_text area: width."},
+            "height": {"type": "integer", "description": "ocr_text area: height."},
             "gone": {"type": "boolean", "description": "Wait for it to disappear."},
             "timeout_ms": {"type": "integer", "description": f"Default 10000, max {MAX_WAIT_MS}."},
         },
@@ -292,6 +298,7 @@ def act(params: dict) -> dict:
     else:
         raise DroidError("give ref (from ui.find/ui.tree) or find_text")
     stale_ok = True if params.get("stale_ok") is True else None
+    droidguard.check_input("ui.act", params)
     out = droid.call("act", ref=ref, action=action, text=params.get("text"), stale_ok=stale_ok)
     if isinstance(out, dict):
         # Like Windows: the action and the element acted on (find_text: the node it found).
@@ -372,7 +379,7 @@ def _wait_check(params: dict):
     """ui.wait's one condition -> (present, kind, what, final): present() is the thing seen
     now (or None); final(seen) hands out a ref for the hit; kind/what as on Windows."""
     if params.get("ocr_text") not in (None, ""):
-        raise DroidError("ocr_text is not available on Android; use text")
+        return _ocr_check(params)
     selector = any(params.get(k) not in (None, "") for k in ("text", "desc", "id", "class_name"))
     package = params.get("package")
     window = params.get("window")
@@ -417,6 +424,42 @@ def _wait_check(params: dict):
     return node, "element", what, final
 
 
+OCR_POLL_S = 1.0        # ui.wait ocr_text: at most about one screen read a second
+
+
+def _ocr_check(params: dict):
+    """ui.wait ocr_text: the text in OCR of the screen (or x/y/width/height), as on the desktops."""
+    from musegadget.platforms.android import droidvision
+    from musegadget.triggers import TriggerError
+    text = params["ocr_text"]
+    if not isinstance(text, str) or not text.strip():
+        raise DroidError("ocr_text must be non-empty text")
+    keys = ("x", "y", "width", "height", "scale", "origin_x", "origin_y", "zoom")
+    try:
+        condition = droidvision.text_condition(
+            {**{k: params[k] for k in keys if params.get(k) is not None}, "text": text})
+    except TriggerError as exc:
+        raise DroidError(str(exc)) from None
+    last = [0.0]
+
+    def seen():
+        wait = OCR_POLL_S - (time.monotonic() - last[0])
+        if last[0] and wait > 0:
+            time.sleep(wait)
+        last[0] = time.monotonic()
+        try:
+            met, point, info = condition.check()
+        except TriggerError as exc:
+            raise DroidError(str(exc)) from None
+        if not met:
+            return None
+        hit = {"text": info.get("line", "")}
+        if point is not None:
+            hit["center"] = {"x": point[0], "y": point[1]}
+        return hit
+    return seen, "text", f"text {text!r} (OCR)", None
+
+
 def _window_like(windows: list[dict], window) -> dict | None:
     """ui.wait window alone: the window with this ui.windows id, or an app's window by
     package/title (not the keyboard)."""
@@ -446,7 +489,7 @@ def wait(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
             out = {"ok": True, "waited_ms": waited_ms, "gone": gone, "checks": checks}
             if gone:
                 out["was_present"] = bool(was_present)
-                given = {k: params[k] for k in ("text", "desc", "id", "class_name", "package", "window")
+                given = {k: params[k] for k in ("text", "desc", "id", "class_name", "package", "window", "ocr_text")
                          if params.get(k) not in (None, "")}
                 out["matched"] = {"kind": kind, **given}
             else:
@@ -679,6 +722,7 @@ def touch(params: dict) -> dict:
         raise DroidError(f"action must be one of {', '.join(_TOUCH)}")
     if action == "multi":
         fingers = _fingers(params)
+        droidguard.check_input("input.touch", params, point=(fingers[0][0][1], fingers[0][0][2]))
         seen = {}
         if params.get("check_foreground", True) is not False or params.get("window"):
             under = check_touch(fingers[0][0][1], fingers[0][0][2], params.get("window"))
@@ -698,6 +742,7 @@ def touch(params: dict) -> dict:
             seen_ref = {"ref": params["ref"], "snapshot": center["snapshot"]}
     if start is None:
         raise DroidError("give x/y or ref")
+    droidguard.check_input("input.touch", params, point=start)
     if action == "pinch":
         fingers, factor, ms = _pinch_fingers(params, start)
         seen = {}
@@ -773,6 +818,7 @@ def keyboard(params: dict) -> dict:
         if bad:
             raise DroidError(f"keys must be one of {', '.join(_KEYS)} (got {bad[0]!r}); "
                              f"several in order: [\"back\", \"home\"]")
+    droidguard.check_input("input.keyboard", params)
     switching = focusguard.any_switches(keys, phone=True)
     # Volume and media keys go to the whole phone, whatever app is in front.
     media = focusguard.all_media(keys)
@@ -799,6 +845,7 @@ def app_list(params: dict) -> dict:
 def app_start(params: dict) -> dict:
     if not any(params.get(k) for k in ("package", "name", "uri")):
         raise DroidError("give package, name or uri")
+    droidguard.check_input("app.start", params)
     out = droid.call("launch", package=params.get("package") or None,
                      name=params.get("name") or None, uri=params.get("uri") or None)
     # Like ui.window focus on the desktops: the app just started is the one being

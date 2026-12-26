@@ -396,6 +396,9 @@ class MuseAccessibility : AccessibilityService() {
         return bitmap ?: throw BridgeError("screenshot failed: $failure")
     }
 
+    /** The whole screen now, for screen.ocr / screen.find_image (a copy of its own). */
+    fun frame(what: String): Bitmap = capture(what)
+
     /** An area as raw BGRA bytes, shrunk to max_side px a side (trigger pixel/change). */
     fun pixels(a: JSONObject): JSONObject {
         val full = capture("trigger pixel/change")

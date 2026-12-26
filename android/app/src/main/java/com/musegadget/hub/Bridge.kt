@@ -1,5 +1,6 @@
 package com.musegadget.hub
 
+import android.graphics.Bitmap
 import android.os.Build
 import org.json.JSONObject
 
@@ -44,6 +45,9 @@ object Bridge {
             "key" -> service().key(a.getString("key"))
             "screenshot" -> screenshot(a)
             "pixels" -> pixels(a)
+            "ocr" -> Vision.ocr(a, ::frame)
+            "find_image" -> Vision.findImage(a, ::frame)
+            "image_size" -> Vision.imageSize(a)
             "events" -> Events.since(a.optLong("after", -1))
             "ble_notify" -> GadgetBle.notify(a.getJSONArray("packets"))
             "ble_disconnect" -> GadgetBle.disconnect(a.optLong("delay_ms", 0))
@@ -63,6 +67,18 @@ object Bridge {
             throw BridgeError("screenshots need Android 11+ through accessibility; on this Android " +
                 "${Build.VERSION.RELEASE} grant 截图备用 (screen recording) in the Muse Gadget app once")
         return ProjectionService.screenshot(a)
+    }
+
+    /** The whole screen as a Bitmap: accessibility (Android 11+), else screen recording. */
+    private fun frame(what: String): Bitmap {
+        val accessibility = MuseAccessibility.instance
+        if (accessibility != null) try { return accessibility.frame(what) } catch (e: BridgeError) {
+            if (ProjectionService.instance == null) throw BridgeError(projectionHint(e))
+        }
+        if (ProjectionService.instance == null && Build.VERSION.SDK_INT < 30)
+            throw BridgeError("$what needs a screenshot: Android 11+ through accessibility; on this Android " +
+                "${Build.VERSION.RELEASE} grant 截图备用 (screen recording) in the Muse Gadget app once")
+        return ProjectionService.frame()
     }
 
     private fun projectionHint(e: BridgeError): String =

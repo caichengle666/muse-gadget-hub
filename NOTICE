@@ -14,7 +14,9 @@ GNU GPL v3, unmodified; source: https://github.com/pbatard/libwdi).
 
 The Android APK bundles Chaquopy (MIT, https://chaquo.com/chaquopy/),
 CPython (PSF License), cryptography (Apache 2.0 / BSD), websockets (BSD)
-and python-socks (Apache 2.0), each under its own license.
+and python-socks (Apache 2.0), each under its own license, and Google ML
+Kit Text Recognition v2 with its Chinese model (ML Kit Terms of Service,
+https://developers.google.com/ml-kit/terms) for on-phone screen.ocr.
 
 Robustness work (invoke de-duplication, interrupted token renewal handling,
 crash reports, device.diagnose, the compromised CA root check, the device

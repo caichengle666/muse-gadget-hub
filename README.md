@@ -12,17 +12,17 @@ English summary: see [the end of this file](#english-summary).
 | 执行命令 `system.run` | PowerShell | bash（root） | sh（免 root） | ✗ |
 | 文件 `file.*`、`code.run` | ✓ | ✓ | ✓ | ✗ |
 | 截图 / 坐标网格 | ✓ / ✓ | X11 ✓ / ✓ | 11+ ✓ / ✓ | ✓ / ✓ |
-| 文字识别 / 以图找图 | ✓（可选组件） | X11 ✓（可选组件） | ✗ | ✓ / ✓ |
+| 文字识别 / 以图找图 | ✓（可选组件） | X11 ✓（可选组件） | 11+ ✓ / ✓（内置，离线） | ✓ / ✓ |
 | 界面树 `ui.*` | ✓ | ✓（需装 AT-SPI） | ✓（需开无障碍） | ✓ |
 | 点按与手势 | 鼠标 | 鼠标（X11） | 触摸，含双指缩放、多指 | 触摸，含双指缩放、多指、桌面多选 |
 | 键盘打字（含中文） | ✓ | ✓（X11） | ✓ | ✓（中文需开启「中文打字」） |
 | 媒体键 | ✓ | ✓ | ✓ | ✓ |
 | 后台输入 `input.post` | ✓ | ✗ | ✗ | ✗ |
-| 动作串 / 流程 / 触发器 | ✓ / ✓ / ✓ | ✓ / ✓ / ✓ | ✗ / ✗ / ✓ | ✓ / ✗ / ✓ |
+| 动作串 / 流程 / 触发器 | ✓ / ✓ / ✓ | ✓ / ✓ / ✓ | ✓ / ✓ / ✓ | ✓ / ✗ / ✓ |
 | 浏览器 `browser.*` | ✓ | ✓ | ✗ | ✗ |
 | App 启动 | `app.start` | `app.start` | `app.list`、`app.start` | `app.list/start/stop/install/uninstall` |
 | 剪贴板 | ✓ | ✓（要 xclip / xsel / wl-clipboard） | ✓ | 仅 App 在前台时 |
-| 自定义命令、拦截规则 | ✓ | ✓ | ✗ | ✗ / ✓（App 内规则） |
+| 自定义命令、拦截规则 | ✓ | ✓ | ✓ / ✓（App 里管理） | ✗ / ✓（App 内规则） |
 | 多个 Muse 账号、账号间消息 | ✓ | ✓ | ✓ | ✓ |
 | 代理 / 自备中转 | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
 | 自动更新 | ✓ | ✓ | App 内「更新」卡片 | 重新侧载 |
@@ -188,6 +188,10 @@ iPhone 看不到设备或连上就断时，依次试：
   4. 点「启动」。之后开机时会自动尝试上线。
 - **没有蓝牙或想从电脑搬过来**：配对需要真蓝牙（模拟器、云手机配不了）。可以在配对卡片点「导入配对文件」，选电脑状态目录里的 `pairing.json` 和 `sdk_token`，导入后自动上线；也可以「粘贴导入」。没有文件选择器的电视盒子：`adb push pairing.json sdk_token /sdcard/Android/data/com.musegadget.hub/files/import/` 后点「再找一次」；导出的文件在 `.../files/export/`，用 `adb pull` 取。同一份配对只能一台设备在线，切换前先停止旧设备。
 - **截图备用**：无障碍未连接时，可在「截图备用」授权一次系统屏幕录制，只用于截图，不授予远程点按。
+- **拦截规则与自定义命令**：在「常用操作」点「拦截规则与自定义命令」：
+  - 禁止操作的 App：从已安装的 App 里勾选，Muse 不能打开它们，它们在前台时也不能点按、打字（返回、主页键仍可用）。
+  - 拦截规则（JSON）：按命令、前台 App、路径、关键字拦截，可「导入」文件、「填入示例」或「清空规则」，保存后下一条命令起生效。
+  - 自定义命令：新建、导入（可多选 JSON 文件）、点一条编辑、删除；改完点「重启守护使命令生效」。
 - **健康自检**：一键自检、导出日志（已脱敏）、导出诊断、报告此设备。
 
 ## iPhone（实验）
@@ -246,7 +250,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 **`screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, scale?, list?, 区域?}`** 以图找图：在屏幕上找一小块图片，返回每处的编号、位置和相似度，支持 125%–200% 显示缩放。模板可以现在从屏幕截一块（`template_rect`，加 `save_as` 存下来）、用存过的名字，或图片文件；`list=true` 列出存过的模板。
 
-平台：Windows ✓；Linux 桌面 ✓；安卓 ✗；iPhone：`screen.ocr {text?, x,y,width,height?, fast?}`（中英文）、`screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, list?, delete?}`。
+平台：Windows ✓；Linux 桌面 ✓；安卓 11+ ✓（没开无障碍或低于 11 时先在 App 授权截图备用）：`screen.ocr {x,y,width,height? | region?, find?, fuzzy?, min_score?, words?, zoom?, fast?, max_lines?}` 在手机上离线识别中英文和数字，不用下载、不需要 Google 服务，适合游戏、自绘界面这类读不到界面树的 App；`screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, scale?, list?, delete?, 区域?}`。iPhone：`screen.ocr {text?, x,y,width,height?, fast?}`（中英文）、`screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, list?, delete?}`。
 
 ## 界面树：ui.tree / ui.find / ui.act / ui.wait
 
@@ -335,7 +339,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 平台：
 - Windows、Linux 桌面：全部 ✓。Linux 没有桌面时只有 `process`、`file` 触发器。
-- 安卓：没有 `input.sequence` 和 `routine.*`；触发条件有 `element`、`window`、`pixel`、`change`（Android 11+）、`foreground`、`notification`（通知或 toast）、`file`；步骤是 tap/double/long/swipe/drag/key/type/wait。
+- 安卓：`input.sequence` 步骤有 tap/double/long/swipe/drag（坐标或 `ref`）、key、type、wait、`launch`（打开 App 或链接）、`act`（按文字或编号点控件、填文字）；每步可带 `repeat`、`gap_ms`、`window`、`expect`（控件、窗口、文字、图片、像素），没给坐标的点按会点在 `expect` 找到的地方，例如 `{"do": "tap", "expect": {"when": "text", "text": "登录"}}`；没有 `observe`。`routine.*` ✓，存在手机上。触发条件有 `element`、`window`、`pixel`、`change`、`text`（出现某段文字）、`image`（出现某个图片）（后四个需 Android 11+ 或截图备用）、`foreground`、`notification`（通知或 toast）、`file`；步骤同 `input.sequence`。`ui.wait` 也能等 `ocr_text`。
 - iPhone：`input.sequence` 步骤是 tap/double/long/swipe/drag/key/type/wait，`expect` 支持文字、控件、图片；`trigger.start` 条件为 `text`、`element`、`image`、`foreground`，`trigger.stop {trigger_id?}`；没有 `routine.*`、`notify`、`keep`。
 
 ## App 启动、前台 App 与打开链接
@@ -394,7 +398,25 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - 改完要重启守护进程。写错的文件会跳过，原因记在日志里。
 - 这个文件夹里的程序等于让 Muse 直接执行：只放你自己写的、信得过的。
 
-平台：Windows、Linux ✓；安卓、iPhone ✗。
+安卓：在 App 的「拦截规则与自定义命令」里新建、导入、编辑、删除，改完点「重启守护使命令生效」。格式相同，另有两种写法：
+- `exec`：手机上的脚本，如 `["/system/bin/sh", "/sdcard/MuseGadget/backup.sh"]`（免 root，权限同 App）。
+- `steps`：一串手机动作（同安卓的 `input.sequence`），步骤里用 `{{参数名}}` 填入调用时给的参数。例 `wechat.send.json`：
+
+```json
+{
+  "description": "打开微信给联系人发一条消息。",
+  "required": {"to": {"type": "string", "description": "联系人名字"},
+               "text": {"type": "string", "description": "消息内容"}},
+  "steps": [
+    {"do": "launch", "package": "com.tencent.mm"},
+    {"do": "act", "find_text": "{{to}}", "expect": {"when": "element", "text": "{{to}}", "timeout_ms": 8000}},
+    {"do": "type", "text": "{{text}}"},
+    {"do": "act", "find_text": "发送"}
+  ]
+}
+```
+
+平台：Windows、Linux、安卓 ✓；iPhone ✗。
 
 ## 拦截规则
 
@@ -413,7 +435,25 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `examples` 文件夹里有一份示例（`guard.json` + `guard.ps1`），拒绝格式化磁盘、删除系统目录、结束系统关键进程等危险操作，复制到状态目录即可启用。它防的是误操作，不防故意绕过。
 - iPhone 在 App「设置 › 拦截规则」里设：禁止的 App（不能打开、安装、卸载，在前台时不能点按和打字，适合支付、银行 App）、禁止的链接、禁止的命令，存成同样格式的 `guard.json`（多了 `block_apps`、`block_urls`、`strict`）。iPhone 不能运行检查程序，`commands` 里列出的命令直接拒绝。详见 [ios/README.md](ios/README.md)。
 
-平台：Windows、Linux ✓；iPhone ✓（App 内规则）；安卓 ✗。
+安卓：不用写程序，在 App 的「拦截规则与自定义命令」里设置，保存后下一条命令起生效，不用重启：
+- 禁止操作的 App：勾选后 Muse 不能打开它们；它们在前台（或点按位置在它们上面）时，点按、打字、点控件都会被拒绝，返回、主页、最近任务和媒体键仍可用。
+- 规则 JSON：每条规则写上条件，全部符合就拒绝，`reason` 是告诉 Muse 的理由：
+
+```json
+{
+  "blocked_apps": ["com.eg.android.AlipayGphone"],
+  "rules": [
+    {"commands": ["system.run", "code.run"], "contains": ["reboot", "pm uninstall"], "reason": "不允许重启和卸载 App"},
+    {"deletes_in": ["/sdcard/DCIM", "/sdcard/Pictures"], "reason": "不允许删除照片"},
+    {"commands": ["screen.*"], "when_app": ["com.android.settings"], "reason": "不截设置页"}
+  ]
+}
+```
+
+- 条件：`commands`（命令名，可用 `*`）、`when_app`（前台 App）、`package`（打开这个 App）、`path`（读写这个文件夹或命令里提到它）、`deletes_in`（删除或覆盖这个文件夹里的文件）、`contains` / `regex`（参数里有这段文字）。
+- 动作串、流程、触发器和自定义命令里的点按、打字同样受规则限制。规则文件写错时，除了 `device.health` 等状态命令，Muse 的命令全部拒绝，直到改好或清空。
+
+平台：Windows、Linux、安卓 ✓；iPhone ✓（App 内规则）。
 
 ## 多个 Muse 账号
 
@@ -500,7 +540,7 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 
 - Windows: unzip `muse-gadget-windows.zip`, switch the adapter to WinUSB with Zadig and reboot, then double-click `Muse-Gadget.bat` (control center) and pair, or `Muse-Gadget.bat menu` item 1, or `python .\winpair.py --random-addr`. Tap `MuseGadget-XXXXXX` in the Muse app and confirm. Run from the control center, menu items 8–11 (8 start, 9 background on/off, 10 autostart, 11 remove autostart; 16 start as admin), or `python .\windaemon.py`. The Windows and Linux number menus share the same numbering (1–15; 16–17 Windows only).
 - Linux: `muse-gadget-linux.zip`, `bash muse-gadget.sh` (same numbers as Windows: 1 pair, 2 another account, 3/4 import/export, 7 device name, 8 run, 9 background on/off, 10 autostart, 13 chats, 14 proxy/relay). Optional AT-SPI for `ui.*`. X11 only for screen control.
-- Android: install `muse-gadget-android.apk` (32-bit: `-armv7.apk`), enable the accessibility service, save the token, pair or import `pairing.json` + `sdk_token`, tap Start.
+- Android: install `muse-gadget-android.apk` (32-bit: `-armv7.apk`), enable the accessibility service, save the token, pair or import `pairing.json` + `sdk_token`, tap Start. The phone also has offline Chinese/English `screen.ocr`, `screen.find_image`, `input.sequence`, `routine.*`, text/image triggers, and blocked apps, rules and custom commands managed in the app.
 - iPhone: see [ios/README.md](ios/README.md).
 - VPS without Bluetooth: USB passthrough, or import a pairing exported elsewhere.
 

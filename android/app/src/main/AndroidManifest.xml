@@ -56,6 +56,14 @@
             android:exported="false"
             android:label="对话" />
 
+        <!-- 拦截规则与自定义命令: blocked apps, the rules JSON, the custom-command folder. -->
+        <activity
+            android:name=".RulesActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:label="拦截规则与自定义命令" />
+
         <!-- Reads the clipboard: Android 10+ lets only the app in front read it. -->
         <activity
             android:name=".ClipActivity"

@@ -666,6 +666,7 @@ def run(display_name: str) -> dict:
     """Connect every paired account until ``stop``; blocks (the app's service thread)."""
     from musegadget import commands, guard, kept, triggers
     from musegadget.executor import Executor
+    from musegadget.platforms.android import droidcustom, droidguard
     from musegadget.service import Service
 
     with _lock:
@@ -679,8 +680,10 @@ def run(display_name: str) -> dict:
     accounts_on = [name for name, _ in paired]
     primary = config.primary_account(state)
     primary = primary if primary in accounts_on else accounts_on[0]
-    executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
-                        guard=guard.load(state), windows=False, android=True)
+    # The owner's 自定义命令 (exec or steps) and 拦截规则 (the app's rules, then guard.json's program).
+    executor = Executor(drop_ins=droidcustom.load(commands.commands_dir(state)),
+                        guard=droidguard.RuleGuard(state, exec_guard=guard.load(state)),
+                        windows=False, android=True)
     names = config.device_names(state)
     names.setdefault("display_name", display_name)
     notes = config.account_notes(state)
@@ -821,3 +824,44 @@ def apk_update(folder: str, download: bool = False, get=None) -> dict:
     except updater.UpdateError as exc:
         return {"error": str(exc)}
     return out
+
+
+# -- 拦截规则 and 自定义命令 (the app's rules screen) -------------------------------
+
+def guard_rules() -> dict:
+    """The rules screen: the JSON text, blocked apps, any problem, an example."""
+    from musegadget.platforms.android import droidguard
+    return droidguard.read_for_app(config.state_dir())
+
+
+def guard_save(text: str) -> dict:
+    """Check and save the rules JSON (empty: no rules); holds from the next command."""
+    from musegadget.platforms.android import droidguard
+    return droidguard.save_text(text, config.state_dir())
+
+
+def guard_set_blocked_apps(packages: str) -> dict:
+    """The app picker's choice (a JSON list of packages)."""
+    from musegadget.platforms.android import droidguard
+    return droidguard.set_blocked_apps(packages, config.state_dir())
+
+
+def custom_commands() -> dict:
+    from musegadget.platforms.android import droidcustom
+    return droidcustom.for_app(config.state_dir())
+
+
+def custom_command_read(name: str) -> dict:
+    from musegadget.platforms.android import droidcustom
+    return droidcustom.read(name, config.state_dir())
+
+
+def custom_command_save(name: str, text: str) -> dict:
+    """Check and save one command file (it is registered when the daemon starts again)."""
+    from musegadget.platforms.android import droidcustom
+    return droidcustom.save(name, text, config.state_dir())
+
+
+def custom_command_delete(name: str) -> dict:
+    from musegadget.platforms.android import droidcustom
+    return droidcustom.delete(name, config.state_dir())

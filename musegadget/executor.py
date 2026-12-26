@@ -38,7 +38,7 @@ from musegadget import (__version__, activity, apps, autoupdate, clipboard, host
                         control, deadline, device_guide, fileops, grid, imagefind, inputlock,
                         network, ocr, pixels, raw_input, routines, screen, sequence, triggers,
                         updater)
-from musegadget.platforms.android import droid, droidcmds, droidtrig
+from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
@@ -299,9 +299,11 @@ ANDROID_SPECS = {
     },
     **coderun.SPECS,
     **droidcmds.SPECS,
+    **droidvision.SPECS,
+    **droidsteps.SPECS,
     **droidtrig.SPECS,
 }
-_ANDROID_MODULES = (coderun, droidcmds, triggers)
+_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers)
 
 
 def command_specs(windows: bool, desktop: bool = False, android: bool = False) -> dict:
@@ -531,6 +533,12 @@ class Executor:
     def check_guard(self, command: str, params: dict) -> str:
         """Why the owner's guard refuses this command; empty when it may run."""
         guard = self.guard
+        rules = getattr(guard, "check", None)
+        if rules is not None:       # the phone's own rules (droidguard), then guard.json if any
+            refused = rules(command, params)
+            if refused:
+                return refused
+            guard = getattr(guard, "exec_guard", None)
         if guard is None or not guard.covers(command):
             return ""
         if guard.problem:
@@ -590,6 +598,14 @@ class Executor:
         return ok(result)
 
     def run_drop_in(self, command: DropInCommand, params: dict) -> dict:
+        run_steps = getattr(command, "run_steps", None)
+        if run_steps is not None:       # a phone command made of steps (droidcustom)
+            try:
+                return ok(run_steps(command.check_params(params)))
+            except InvalidCommand as exc:
+                return error(str(exc))
+            except _USER_ERRORS as exc:
+                return error(str(exc))
         try:
             request = json.dumps(command.check_params(params)).encode()
         except InvalidCommand as exc:

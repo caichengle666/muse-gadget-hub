@@ -166,10 +166,14 @@ def fake_clock(step=0.25):
     return clock
 
 
-def test_wait_ocr_text_is_refused(bridge):
-    with pytest.raises(DroidError, match="ocr_text is not available on Android; use text"):
-        droidcmds.wait({"ocr_text": "hello"})
-    assert not bridge.calls
+def test_wait_ocr_text_reads_the_screen(bridge):
+    bridge.answers["ocr"] = {"lines": [{"text": "hello world", "bounds": [10, 20, 110, 40],
+                                        "confidence": 0.9, "words": []}],
+                             "area": {"x": 0, "y": 0, "width": 1080, "height": 2400}}
+    out = droidcmds.wait({"ocr_text": "hello"})
+    assert out["ok"] and out["text"]["text"] == "hello world"
+    assert out["matched"]["kind"] == "text" and out["text"]["center"] == {"x": 35, "y": 30}   # "hello" within "hello world"
+    assert ops(bridge, "ocr") == [{}]           # the whole screen, read once
 
 
 def test_wait_package_in_front(bridge):

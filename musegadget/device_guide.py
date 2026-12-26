@@ -116,40 +116,40 @@ started in the background with its output in a file.
 
 ANDROID_GUIDE = """# Android phone gadget
 
-An Android phone, driven through its accessibility service. How to get
-a task done is up to you; prefer commands, then accessibility nodes,
-then the screen. Screenshots can also use a separately authorized
-MediaProjection session.
+An Android phone, driven through its accessibility service. Prefer
+commands, then accessibility nodes, then the screen. Screenshots can
+also use a separately authorized MediaProjection session.
 
 - `app.list` / `app.start` find and open apps, links and intents.
-- `ui.windows`, `ui.tree`, `ui.find`, `ui.wait` read what is on screen
-  as nodes with refs; `ui.act` clicks, edits, scrolls them.
-- `screen.capture` sees the screen; `input.touch` taps, long-presses,
-  swipes and drags; `input.keyboard` types text (any language) or
-  presses back, home, recents, enter and other system keys.
-- `screen.capture` labels its dots with screen x,y: click those
-  numbers as is (ticks between are 1/4 step). E.g. grid_step=100,
-  grid_cols=8, grid="lines" or "off", grid_color="#00FF00",
-  grid_label_format="{x}:{y}".
+- `ui.windows`, `ui.tree`, `ui.find`, `ui.wait` read the screen as
+  nodes with refs; `ui.act` clicks, edits, scrolls them.
+- `screen.capture` sees the screen; its dots are labelled with screen
+  x,y: tap those numbers as is (grid_step=100, grid="lines" or "off").
+- `input.touch` taps, long-presses, swipes, drags, pinches;
+  `input.keyboard` types text (any language) or presses back, home,
+  recents, enter and other keys.
+- `screen.ocr` reads text (Chinese, English) with centers to tap;
+  `screen.find_image` finds a picture (save_as keeps it). For apps that
+  draw their own UI (games, Flutter).
+- `input.sequence` runs many steps in one call (tap, swipe, key, type,
+  wait, launch, act), each may `expect` an element, window, OCR text or
+  image first and tap where it matched; `routine.save`/`routine.run`
+  keep and replay steps on the phone.
+- `trigger.*` watches the phone (node, window, pixel, area, OCR text,
+  image, app in front, notification, file) and runs the same steps.
 - `clipboard.get` / `clipboard.set`.
-- `trigger.*` watches the phone (a node or window appearing, a pixel
-  or area changing, an app coming to front, a notification, a file)
-  and runs taps and keys at once, with no round trip to you.
-- `system.run` is the app's own shell (no root); `file.*` reads,
-  writes and lists files the app can reach; `code.run` runs Python in
-  the app that can `call` any command, with loops and waits.
-- `device.health`: version, Android, battery, screen, permissions,
-  `recent_messages` between accounts (who, when, ok; no text).
-- `device.diagnose`: what is fine and what to fix (connection, proxy, permissions, battery).
-- Commands outside these families are the owner's own.
-- Results carry `duration_ms`.
+- `system.run` is the app's own shell (no root); `file.*` reads, writes
+  and lists files the app can reach; `code.run` runs Python that can
+  `call` any command, with loops and waits.
+- `device.health` (battery, screen, permissions, recent_messages);
+  `device.diagnose` says what to fix.
+- Other commands are the owner's own. Results carry `duration_ms`.
 
-Limits: UI, touch and keyboard commands need the accessibility service
-on. Without it, `screen.capture` and pixel reads work only after the owner
-authorizes screen recording in the app; this does not enable remote taps.
-Accessibility screenshots need Android 11+; secure screens (payments,
-passwords) capture black and may refuse input; the owner's guard may
-refuse a command, with its reason.
+Limits: UI, touch and keyboard need the accessibility service on.
+Without it, screenshots, OCR and pixel reads work only after the owner
+authorizes screen recording in the app (no remote taps). Accessibility
+screenshots need Android 11+; secure screens capture black and may
+refuse input; the owner's rules may refuse a command, with the reason.
 """
 
 

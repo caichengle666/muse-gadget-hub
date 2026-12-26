@@ -237,4 +237,6 @@ def test_linux_desktop_has_screen_ocr_without_background():
     assert "background" not in spec["optional"] and "min_score" in spec["optional"]
     assert "screen.ocr" in executor.handlers(False, desktop=True)
     assert "screen.ocr" not in executor.handlers(False)
-    assert "screen.ocr" not in executor.command_specs(False, android=True)
+    # The phone has its own screen.ocr (ML Kit, droidvision), not the desktop's.
+    assert "min_score" in executor.command_specs(False, android=True)["screen.ocr"]["optional"]
+    assert "background" not in executor.command_specs(False, android=True)["screen.ocr"]["optional"]

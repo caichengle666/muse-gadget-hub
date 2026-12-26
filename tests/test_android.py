@@ -45,7 +45,9 @@ def test_android_command_set_fits_registration():
             "input.touch", "input.keyboard", "app.list", "app.start", "clipboard.get",
             "clipboard.set", "system.run", "file.read", "device.health", "code.run",
             "trigger.start", "trigger.list", "trigger.stop"} <= set(specs)
-    assert not {"device.update", "input.mouse", "input.sequence", "browser.start"} & set(specs)
+    assert {"screen.ocr", "screen.find_image", "input.sequence", "routine.save", "routine.run",
+            "routine.list", "routine.delete"} <= set(specs)
+    assert not {"device.update", "input.mouse", "browser.start"} & set(specs)
     assert "notification" in specs["trigger.start"]["description"]
     assert "no root" in specs["system.run"]["description"]
 
