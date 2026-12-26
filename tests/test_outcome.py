@@ -460,6 +460,7 @@ def test_unknown_or_unresolvable_ref_is_ref_stale():
         "unknown ref 5; refs come from ui.find, ui.tree, ui.element_at or observe",
         "ref 7 no longer resolves (element gone); find it again with ui.find",
         "no node with ref 3; run ui.tree or ui.find again",
+        "node 3 is gone from the screen; run ui.tree or ui.find again",
         "ref 2 is stale (snapshot 4): name changed; run ui.find again",
     ):
         assert o.reason_for(text) == o.REF_STALE, text
