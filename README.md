@@ -49,8 +49,8 @@ irm https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install
 curl -fsSL https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.sh | bash
 ```
 
-- 会先问装在哪里，直接回车用默认目录：Windows `%LOCALAPPDATA%\Programs\MuseGadget`，Linux `/opt/muse-gadget`；也可以输入别的目录或别的盘（如 `D:\MuseGadget`）。
-- 自动下载最新版；已经装过就原地更新，配对、账号和自定义命令都保留。
+- 已经装过的电脑：不管当初装在哪个目录（包括手动解压的旧目录，如 `D:\winpair`），都会自动找到并原地更新，不再提问；配对、账号和自定义命令都保留。要装到别的目录，用 `MUSEGADGET_DIR`（Windows）或 `--dir`（Linux）指定。
+- 新电脑会问装在哪里，直接回车用默认目录：Windows `%LOCALAPPDATA%\Programs\MuseGadget`，Linux `/opt/muse-gadget`；也可以输入别的目录或别的盘（如 `D:\MuseGadget`）。自动下载最新版。
 - 缺 Python 时会提示安装（Windows 可用 winget 一键装，Linux 的 apt 系统可直接装 `python3 python3-venv`）。
 - 装完 Windows 会在开始菜单（可选桌面）添加 Muse Gadget 并打开控制中心；Linux 直接打开菜单，以后输入 `muse-gadget` 再打开。
 - Linux 不想回答问题：`curl -fsSL …/install.sh | bash -s -- -y`，目录用 `--dir 目录` 指定。
@@ -556,7 +556,7 @@ Apache-2.0，见 LICENSE。第三方许可见 NOTICE / ios/NOTICE。
 
 muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or an iPhone (experimental, iOS 17.4+) into a Muse community gadget: pair once over Bluetooth, then Muse runs commands, reads and writes files, sees the screen, taps and types on it over the network, like the official Linux musegadget.
 
-**One-line install.** Windows (PowerShell, no admin): `irm https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.ps1 | iex`; Linux: `curl -fsSL https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.sh | bash`. It asks for the folder (Enter = `%LOCALAPPDATA%\Programs\MuseGadget` / `/opt/muse-gadget`, or type another path or drive), updates an existing install in place, then opens the control center / menu. Phones: Android APK as before; iPhone IPA with your own signing tool.
+**One-line install.** Windows (PowerShell, no admin): `irm https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.ps1 | iex`; Linux: `curl -fsSL https://raw.githubusercontent.com/caichengle666/muse-gadget-hub/main/install.sh | bash`. It updates an existing install in place wherever it lives (found from the running daemon, the autostart task / systemd unit, or the shortcuts / `muse-gadget` command); only a fresh machine is asked for the folder (Enter = `%LOCALAPPDATA%\Programs\MuseGadget` / `/opt/muse-gadget`). `MUSEGADGET_DIR` / `--dir` picks another folder. Then it opens the control center / menu. Phones: Android APK as before; iPhone IPA with your own signing tool.
 
 **Setup.** Python 3.10+, a Bluetooth adapter (verified: Intel 8087:0032, CSR8510 0a12:0001, TP-Link UB500, Realtek RTL8761B, Broadcom 05ac:828d; others usually auto-detected, or `--vid/--pid`), Muse app › Settings › Devices › Developer mode › Allow community devices, and an SDK token (48 chars, `mgst_`) from the same page or https://gadgets.muse.ai.
 

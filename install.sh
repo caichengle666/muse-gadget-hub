@@ -5,7 +5,9 @@
 #   curl -fsSL .../install.sh | bash -s -- -y
 # 选项（也可用环境变量）：
 #   -y, --yes          全部用默认值，不提问              MUSEGADGET_YES=1
-#   -d, --dir 目录     安装目录（默认 /opt/muse-gadget）  MUSEGADGET_DIR=目录
+#   -d, --dir 目录     安装目录                           MUSEGADGET_DIR=目录
+#                      不指定时：已经装过的（正在运行的守护进程、systemd 服务、
+#                      muse-gadget 命令指向的目录）原地更新；新机器默认 /opt/muse-gadget
 #   --version 标签     安装指定版本，如 v0.2.15           MUSEGADGET_VERSION=v0.2.15
 #   --no-menu          装完不打开菜单                     MUSEGADGET_NO_MENU=1
 #   --no-launcher      不建 /usr/local/bin/muse-gadget    MUSEGADGET_NO_LAUNCHER=1
@@ -17,8 +19,9 @@ main() {
 
     local REPO="${MUSEGADGET_REPO:-caichengle666/muse-gadget-hub}"
     local ASSET="muse-gadget-linux.zip"
-    local DEFAULT_DIR="/opt/muse-gadget"
-    local LAUNCHER="/usr/local/bin/muse-gadget"
+    local DEFAULT_DIR="${MUSEGADGET_DEFAULT_DIR:-/opt/muse-gadget}"
+    local LAUNCHER="${MUSEGADGET_LAUNCHER:-/usr/local/bin/muse-gadget}"
+    UNIT_FILE="${MUSEGADGET_UNIT_FILE:-/etc/systemd/system/muse-gadget.service}"
     local MARK="# muse-gadget launcher (install.sh)"
     local YES="${MUSEGADGET_YES:-}"
     local DIR="${MUSEGADGET_DIR:-}"
@@ -41,6 +44,12 @@ main() {
         esac
         shift
     done
+
+    # Test hook: print what an existing-install search finds ("dir<TAB>source" lines), nothing else.
+    if [ -n "${MUSEGADGET_DETECT_ONLY:-}" ]; then
+        find_installs "$DEFAULT_DIR" "$LAUNCHER"
+        return 0
+    fi
 
     # 管道运行时标准输入是脚本本身，提问只能从终端（/dev/tty）读。
     TTY=""
@@ -67,6 +76,25 @@ main() {
     ensure_python
 
     # ---- 2. 安装目录 ----
+    # 已经装过的就地更新（不管当初装在哪）；只有新机器才用默认目录或提问。--dir 优先。
+    local detected=""
+    if [ -z "$DIR" ]; then
+        local found first_src
+        found="$(find_installs "$DEFAULT_DIR" "$LAUNCHER")" || found=""
+        if [ -n "$found" ]; then
+            DIR="$(printf '%s\n' "$found" | sed -n 1p | cut -f1)"
+            first_src="$(printf '%s\n' "$found" | sed -n 1p | cut -f2)"
+            detected=1
+            say "检测到已安装在 $DIR，将原地更新。"
+            if [ "$(printf '%s\n' "$found" | wc -l)" -gt 1 ]; then
+                say "（按 $(source_name "$first_src") 找到的这一份为准；另外还找到：）"
+                printf '%s\n' "$found" | sed 1d | while IFS="$(printf '\t')" read -r d src; do
+                    say "    $d（$(source_name "$src")）"
+                done
+                say "  要更新别的那份，请用 --dir 或 MUSEGADGET_DIR 指定。"
+            fi
+        fi
+    fi
     if [ -z "$DIR" ]; then
         if [ -n "$YES" ]; then DIR="$DEFAULT_DIR"
         else
@@ -92,10 +120,15 @@ main() {
     fi
 
     local existing="" old_version=""
-    if [ -f "$DIR/windaemon.py" ] && [ -f "$DIR/musegadget/__init__.py" ]; then
+    if [ -n "$detected" ] || install_like "$DIR"; then
         existing=1
-        old_version="$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' "$DIR/musegadget/__init__.py" | head -n1)"
-        say "$DIR 里已经装了 Muse Gadget ${old_version:+$old_version }，将就地更新（配对、账号、自定义命令都在 /var/lib/muse-gadget，不受影响）。"
+        [ -f "$DIR/musegadget/__init__.py" ] &&
+            old_version="$(sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' "$DIR/musegadget/__init__.py" | head -n1)"
+        if [ -n "$detected" ]; then
+            say "当前版本 ${old_version:-未知（旧的手动安装）}；配对、账号、自定义命令都在 /var/lib/muse-gadget，不受影响。"
+        else
+            say "$DIR 里已经装了 Muse Gadget ${old_version:+$old_version }，将就地更新（配对、账号、自定义命令都在 /var/lib/muse-gadget，不受影响）。"
+        fi
     elif [ -d "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
         if [ -n "$YES" ]; then
             die "$DIR 已有其他文件，不是 Muse Gadget 的安装目录。请换一个空目录（--dir 或 MUSEGADGET_DIR）。"
@@ -163,10 +196,16 @@ PY
             say "先停止开机自启服务 $unit ..."
             $SUDO systemctl stop "$unit" || say "服务没停下来，继续更新文件。"
         fi
-        if pgrep -f "$DIR/windaemon.py" >/dev/null 2>&1; then
+        # Exact pids from /proc (pkill -f would also hit any shell whose command line names the folder).
+        local pids pid
+        pids="$(daemon_pids "$DIR")"
+        if [ -n "$pids" ]; then
             say "先停止正在运行的守护进程..."
-            $SUDO pkill -f "$DIR/windaemon.py" 2>/dev/null || true
+            for pid in $pids; do
+                kill "$pid" 2>/dev/null || { [ -n "$SUDO" ] && sudo kill "$pid" 2>/dev/null; } || true
+            done
             sleep 1
+            [ -n "$was_active" ] || say "之前手动运行的守护进程已停止，请在菜单里重新启动它（选 10 开机自启也行），新版本才生效。"
         fi
     fi
 
@@ -204,7 +243,7 @@ PY
     if [ -z "$NO_LAUNCHER" ]; then
         if [ -e "$LAUNCHER" ] && ! grep -qF "$MARK" "$LAUNCHER" 2>/dev/null; then
             say "$LAUNCHER 已被别的程序占用，跳过。"
-        elif [ -n "$YES" ] || confirm "建一个 muse-gadget 命令，以后在任何地方输入 muse-gadget 就能打开菜单？[Y/n]：" y; then
+        elif [ -e "$LAUNCHER" ] || [ -n "$YES" ] || confirm "建一个 muse-gadget 命令，以后在任何地方输入 muse-gadget 就能打开菜单？[Y/n]：" y; then
             local tmp="$WORK/launcher"
             printf '#!/bin/sh\n%s\nexec bash "%s/muse-gadget.sh" "$@"\n' "$MARK" "$DIR" > "$tmp"
             if { [ -w "$(dirname "$LAUNCHER")" ] && install -m 755 "$tmp" "$LAUNCHER"; } ||
@@ -230,6 +269,103 @@ PY
 }
 
 say() { printf '%s\n' "$*"; }
+
+# An install folder: windaemon.py plus the program's package, or the menu of an older manual install.
+install_like() {
+    [ -n "$1" ] && [ -f "$1/windaemon.py" ] &&
+        { [ -d "$1/musegadget" ] || [ -f "$1/muse-gadget.sh" ] || [ -f "$1/Muse-Gadget.ps1" ]; }
+}
+
+source_name() {
+    case "$1" in
+        running) printf '正在运行的守护进程' ;;
+        systemd) printf 'systemd 服务' ;;
+        launcher) printf 'muse-gadget 命令' ;;
+        *) printf '默认目录' ;;
+    esac
+}
+
+# "pid<TAB>folder of its windaemon.py" for every running python daemon. A relative script path
+# is placed with /proc/<pid>/cwd; a process whose cwd cannot be read (another user's) is skipped.
+running_daemons() {
+    local p pid arg first script cwd
+    for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        [ -r "$p/cmdline" ] || continue
+        first="" script=""
+        while IFS= read -r -d '' arg; do
+            [ -n "$first" ] || first="$arg"
+            case "$arg" in windaemon.py|*/windaemon.py) script="$arg"; break ;; esac
+        done <"$p/cmdline" 2>/dev/null || true
+        [ -n "$script" ] || continue
+        case "${first##*/}" in python*) ;; *) continue ;; esac
+        case "$script" in
+            /*) ;;
+            *) cwd="$(readlink "$p/cwd" 2>/dev/null)" || continue
+               [ -n "$cwd" ] || continue
+               script="$cwd/$script" ;;
+        esac
+        printf '%s\t%s\n' "$pid" "$(dirname "$script")"
+    done
+}
+
+# Pids of the daemons running from folder $1.
+daemon_pids() {
+    local want pid d
+    want="$(canon_dir "$1")"
+    running_daemons | while IFS="$(printf '\t')" read -r pid d; do
+        [ "$(canon_dir "$d")" = "$want" ] && printf '%s\n' "$pid"
+    done || true
+    return 0
+}
+
+canon_dir() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "${1%/}"; }
+
+# The folder the systemd unit runs windaemon.py from (ExecStart, else WorkingDirectory).
+unit_install_dir() {
+    local unit="$1" wd exec script
+    [ -f "$unit" ] || return 0
+    wd="$(sed -n 's/^[[:space:]]*WorkingDirectory=-\{0,1\}//p' "$unit" | head -n1 | sed 's/^"\(.*\)"$/\1/')"
+    exec="$(sed -n 's/^[[:space:]]*ExecStart=//p' "$unit" | head -n1)"
+    script="$(printf '%s\n' "$exec" | sed -n 's/.*"\([^"]*windaemon\.py\)".*/\1/p')"
+    [ -n "$script" ] || script="$(printf '%s\n' "$exec" | grep -o '[^[:space:]"=]*windaemon\.py' | head -n1)"
+    case "$script" in
+        /*) dirname "$script" ;;
+        *) [ -z "$wd" ] || printf '%s\n' "$wd" ;;
+    esac
+    return 0
+}
+
+# The folder the muse-gadget command opens (the launcher install.sh writes, or a symlink).
+launcher_install_dir() {
+    local l="$1" target
+    [ -e "$l" ] || return 0
+    if [ -L "$l" ]; then
+        target="$(readlink -f "$l" 2>/dev/null)" && [ -n "$target" ] && dirname "$target"
+        return 0
+    fi
+    sed -n 's/^exec bash "\(.*\)\/muse-gadget\.sh".*/\1/p' "$l" 2>/dev/null | head -n1
+    return 0
+}
+
+# Every distinct install, most telling first: running daemon, systemd unit, launcher, default
+# folder. Prints "dir<TAB>source" lines; never fails.
+find_installs() {
+    local default="$1" launcher="$2" seen="" d c src pid
+    {
+        running_daemons | while IFS="$(printf '\t')" read -r pid d; do printf 'running\t%s\n' "$d"; done || true
+        unit_install_dir "$UNIT_FILE" | sed 's/^/systemd\t/'
+        launcher_install_dir "$launcher" | sed 's/^/launcher\t/'
+        printf 'default\t%s\n' "$default"
+    } | while IFS="$(printf '\t')" read -r src d; do
+        [ -n "$d" ] || continue
+        c="$(canon_dir "$d")"
+        case "$seen" in *"|$c|"*) continue ;; esac
+        seen="$seen|$c|"
+        install_like "$c" && printf '%s\t%s\n' "$c" "$src"
+    done || true
+    return 0
+}
 die() { printf '\n错误：%s\n' "$*" >&2; exit 1; }
 
 # One line from the terminal; prompt on stderr so $(ask ...) captures only the answer.

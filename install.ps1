@@ -5,7 +5,10 @@
 # This file is UTF-8 WITHOUT a BOM on purpose: a BOM breaks "irm | iex".
 #
 # Options (environment variables, set before the command):
-#   $env:MUSEGADGET_DIR = "D:\MuseGadget"    install directory (default %LOCALAPPDATA%\Programs\MuseGadget)
+#   $env:MUSEGADGET_DIR = "D:\MuseGadget"    install directory. Without it an existing install is
+#                                            found (running daemon/control center, the MuseGadgetWin
+#                                            task, shortcuts) and updated in place; a new machine
+#                                            gets %LOCALAPPDATA%\Programs\MuseGadget (or the typed one)
 #   $env:MUSEGADGET_YES = "1"                ask nothing, take every default
 #   $env:MUSEGADGET_VERSION = "v0.2.15"      a given release instead of the newest
 #   $env:MUSEGADGET_NO_LAUNCH = "1"          do not open the control center at the end
@@ -149,6 +152,155 @@
             (Test-Path -LiteralPath (Join-Path $Dir "musegadget\__init__.py"))
     }
 
+    # ---- Finding an existing install (updated in place, wherever it lives) ----
+    # An install folder: windaemon.py plus the program's package (musegadget\) or the menu
+    # (Muse-Gadget.ps1, as in older manual installs such as D:\winpair).
+    function Test-InstallLike([string]$Dir) {
+        if (-not $Dir) { return $false }
+        try {
+            return ((Test-Path -LiteralPath (Join-Path $Dir "windaemon.py") -PathType Leaf) -and (
+                (Test-Path -LiteralPath (Join-Path $Dir "musegadget") -PathType Container) -or
+                (Test-Path -LiteralPath (Join-Path $Dir "Muse-Gadget.ps1") -PathType Leaf)))
+        } catch { return $false }
+    }
+
+    # A folder as one comparable absolute path ("" when it is not one).
+    function Get-NormalDir([string]$Dir) {
+        $t = ([string]$Dir).Trim().Trim('"')
+        if (-not $t) { return "" }
+        try {
+            $t = [Environment]::ExpandEnvironmentVariables($t)
+            if (-not [IO.Path]::IsPathRooted($t)) { return "" }
+            $full = [IO.Path]::GetFullPath($t)
+            $root = [IO.Path]::GetPathRoot($full)
+            if ($full.Length -gt $root.Length) { $full = $full.TrimEnd([char[]]@('\', '/')) }
+            return $full
+        } catch { return "" }
+    }
+
+    # The folder of the windaemon.py a command line runs, or "" (a relative script
+    # path with no known working directory cannot be placed).
+    function Get-ScriptDirFromCommand([string]$Text, [string]$WorkDir = "") {
+        if (-not $Text) { return "" }
+        $m = [regex]::Match($Text, '"([^"]*windaemon\.py)"|''([^'']*windaemon\.py)''|(\S*windaemon\.py)', "IgnoreCase")
+        if (-not $m.Success) { return "" }
+        $script = $m.Groups[3].Value
+        if ($m.Groups[1].Success) { $script = $m.Groups[1].Value }
+        elseif ($m.Groups[2].Success) { $script = $m.Groups[2].Value }
+        try {
+            $script = [Environment]::ExpandEnvironmentVariables($script)
+            if (-not [IO.Path]::IsPathRooted($script)) {
+                if (-not $WorkDir) { return "" }
+                $script = Join-Path ([Environment]::ExpandEnvironmentVariables($WorkDir.Trim('"'))) $script
+            }
+            return (Split-Path -Parent ([IO.Path]::GetFullPath($script)))
+        } catch { return "" }
+    }
+
+    # (a) Running daemons (python/pythonw with windaemon.py) and control centers.
+    # An elevated daemon seen from a normal window has no CommandLine: skipped here,
+    # the task, shortcuts and default folder below still find that install.
+    function Get-RunningInstallDirs {
+        $procs = @()
+        try { $procs = @(Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction Stop) } catch {}
+        foreach ($p in $procs) {
+            $cmd = ""
+            try { $cmd = [string]$p.CommandLine } catch {}
+            if ($cmd -notlike "*windaemon.py*") { continue }
+            Get-ScriptDirFromCommand $cmd
+        }
+        foreach ($p in @(Get-Process -Name "Muse-Gadget-Gui" -ErrorAction SilentlyContinue)) {
+            $path = ""
+            try { $path = [string]$p.Path } catch {}
+            if ($path) { Split-Path -Parent $path }
+        }
+    }
+
+    # What a .lnk points at, or $null.
+    function Get-ShortcutInfo([string]$Path) {
+        try {
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+            return @{ Target = [string]$link.TargetPath; Arguments = [string]$link.Arguments; WorkDir = [string]$link.WorkingDirectory }
+        } catch { return $null }
+    }
+
+    # The install folders a shortcut points at: the windaemon.py it runs, or the folder of
+    # the control center / menu it opens.
+    function Get-ShortcutDirs([string]$Path) {
+        $info = Get-ShortcutInfo $Path
+        if (-not $info) { return }
+        $d = Get-ScriptDirFromCommand ($info.Target + " " + $info.Arguments) $info.WorkDir
+        if ($d) { $d }
+        if ($info.Target -and ((Split-Path -Leaf $info.Target) -like "Muse-Gadget*")) { Split-Path -Parent $info.Target }
+        if ($info.WorkDir) { $info.WorkDir }
+    }
+
+    # (b) Autostart: the MuseGadgetWin task (install-autostart.ps1 / the control center),
+    # plus a Run value or Startup shortcut someone set up by hand for windaemon.py.
+    function Get-AutostartInstallDirs {
+        $task = $null
+        try { $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+        if ($task) {
+            foreach ($a in @($task.Actions)) {
+                $wd = ""
+                try { $wd = [string]$a.WorkingDirectory } catch {}
+                $d = Get-ScriptDirFromCommand ([string]$a.Arguments) $wd
+                if ($d) { $d }
+                if ($wd) { $wd }
+            }
+        }
+        try {
+            $run = Get-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction Stop
+            foreach ($prop in $run.PSObject.Properties) {
+                $v = [string]$prop.Value
+                if ($v -like "*windaemon.py*") { Get-ScriptDirFromCommand $v }
+            }
+        } catch {}
+        $startup = ""
+        try { $startup = [Environment]::GetFolderPath("Startup") } catch {}
+        if ($startup -and (Test-Path -LiteralPath $startup)) {
+            foreach ($lnk in @(Get-ChildItem -LiteralPath $startup -Filter *.lnk -File -ErrorAction SilentlyContinue)) {
+                $info = Get-ShortcutInfo $lnk.FullName
+                if ($info -and (($info.Target + " " + $info.Arguments) -match "windaemon\.py|Muse-Gadget")) { Get-ShortcutDirs $lnk.FullName }
+            }
+        }
+    }
+
+    # (c) The start-menu and desktop shortcuts this installer creates.
+    function Get-ShortcutInstallDirs {
+        foreach ($folder in @("Programs", "Desktop")) {
+            $base = ""
+            try { $base = [Environment]::GetFolderPath($folder) } catch {}
+            if (-not $base) { continue }
+            $lnk = Join-Path $base "Muse Gadget.lnk"
+            if (Test-Path -LiteralPath $lnk) { Get-ShortcutDirs $lnk }
+        }
+    }
+
+    # Every distinct install found, most telling first: running (a), autostart (b),
+    # shortcuts (c), the default folder (d). Each is @{ Dir; Source }. Never throws.
+    function Find-ExistingInstalls {
+        $sources = @(
+            @{ Name = "正在运行"; Fn = "Get-RunningInstallDirs" },
+            @{ Name = "开机自启"; Fn = "Get-AutostartInstallDirs" },
+            @{ Name = "快捷方式"; Fn = "Get-ShortcutInstallDirs" })
+        $seen = @{}
+        $found = New-Object System.Collections.ArrayList
+        foreach ($s in $sources + @(@{ Name = "默认目录"; Fn = "" })) {
+            $dirs = @()
+            $fn = [string]$s.Fn
+            if ($fn) { try { $dirs = @(& $fn) } catch { $dirs = @() } }
+            elseif ($DefaultDir) { $dirs = @($DefaultDir) }
+            foreach ($raw in $dirs) {
+                $d = Get-NormalDir ([string]$raw)
+                if (-not $d -or $seen.ContainsKey($d.ToLower())) { continue }
+                $seen[$d.ToLower()] = $true
+                if (Test-InstallLike $d) { [void]$found.Add(@{ Dir = $d; Source = $s.Name }) }
+            }
+        }
+        foreach ($f in $found) { $f }
+    }
+
     function Get-InstalledVersion([string]$Dir) {
         try {
             $text = [IO.File]::ReadAllText((Join-Path $Dir "musegadget\__init__.py"))
@@ -189,7 +341,7 @@
                 Where-Object { (Test-Under $_.CommandLine $Dir) -and $_.CommandLine -like "*windaemon.py*" })
             foreach ($d in $daemons) {
                 Say "先停止正在运行的守护进程..."
-                try { Stop-Process -Id $d.ProcessId -Force } catch { Say "守护进程没停掉，装完请在控制中心里停止再启动。" "Yellow" }
+                try { Stop-Process -Id $d.ProcessId -Force; $State.StoppedDaemon = $true } catch { Say "守护进程没停掉，装完请在控制中心里停止再启动。" "Yellow" }
             }
         } catch {}
         Start-Sleep -Seconds 1
@@ -271,10 +423,28 @@
         Ensure-Python
 
         # ---- 2. Install directory ----
+        # An existing install is updated where it is (whatever folder it was put in);
+        # only a machine without one is asked. MUSEGADGET_DIR overrides both.
         $Dir = $null
+        $detected = $false
         if ($env:MUSEGADGET_DIR) {
             $Dir = Resolve-InstallDir $env:MUSEGADGET_DIR
             if (-not $Dir) { Fail "MUSEGADGET_DIR 指定的目录不能用：$($env:MUSEGADGET_DIR)" }
+        } else {
+            $installs = @(Find-ExistingInstalls)
+            if ($installs.Count -gt 0) {
+                $Dir = $installs[0].Dir
+                $detected = $true
+                Say "检测到已安装在 $Dir，将原地更新。" "Cyan"
+                if ($installs.Count -gt 1) {
+                    Say "（按 $($installs[0].Source) 找到的这一份为准；另外还找到：）" "Yellow"
+                    foreach ($other in ($installs | Select-Object -Skip 1)) { Say "    $($other.Dir)（$($other.Source)）" "Yellow" }
+                    Say "  要更新别的那份，请设置 MUSEGADGET_DIR 后再运行。" "Yellow"
+                }
+                if (-not (Test-Writable $Dir)) {
+                    Fail "$Dir 写不进去（可能需要管理员权限）。请用管理员身份打开 PowerShell 再运行这条命令，或用 MUSEGADGET_DIR 装到别的目录。"
+                }
+            }
         }
         while (-not $Dir) {
             $typed = Ask "安装到哪个目录？直接回车用默认 [$DefaultDir]，也可以输入别的盘，如 D:\MuseGadget"
@@ -283,11 +453,14 @@
             if (-not $Dir -and $State.Quiet) { Fail "默认目录 $DefaultDir 不能用。" }
         }
 
-        $existing = Test-Installed $Dir
+        $existing = $detected -or (Test-Installed $Dir) -or (Test-InstallLike $Dir)
         $oldVersion = ""
         if ($existing) {
             $oldVersion = Get-InstalledVersion $Dir
-            Say "$Dir 里已经装了 Muse Gadget $oldVersion，将就地更新（配对、账号、自定义命令都在 $(Join-Path $env:LOCALAPPDATA 'MuseGadgetWin')，不受影响）。" "Cyan"
+            $stateDir = Join-Path $env:LOCALAPPDATA 'MuseGadgetWin'
+            $shownOld = if ($oldVersion) { $oldVersion } else { "未知（旧的手动安装）" }
+            if ($detected) { Say "当前版本 $shownOld；配对、账号、自定义命令都在 $stateDir，不受影响。" }
+            else { Say "$Dir 里已经装了 Muse Gadget $oldVersion，将就地更新（配对、账号、自定义命令都在 $stateDir，不受影响）。" "Cyan" }
         } elseif (@(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count -gt 0) {
             if ($State.Quiet) { Fail "$Dir 已有其他文件，不是 Muse Gadget 的安装目录。请换一个空目录（MUSEGADGET_DIR）。" }
             if (-not (Ask-YesNo "$Dir 已有其他文件，不像 Muse Gadget 的安装目录。仍然装到这里？[y/N]" $false)) {
@@ -378,6 +551,9 @@
         if ($restartTask) {
             try { Start-ScheduledTask -TaskName $TaskName; Say "开机自启任务已重新启动。" "Green" }
             catch { Say "开机自启任务没能启动，请在控制中心里启动守护进程。" "Yellow" }
+        }
+        elseif ($State.StoppedDaemon) {
+            Say "之前手动运行的守护进程已停止，请在控制中心里重新启动它，新版本才生效。" "Yellow"
         }
 
         # ---- 7. Shortcuts ----
