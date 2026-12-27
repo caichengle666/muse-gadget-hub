@@ -1,4 +1,4 @@
-# 验证：Windows 操作提示浮层（功能二）
+# 验证：Windows 操作提示浮层（功能二）与平滑移动鼠标
 
 适用：Windows 10 / 11。Linux、安卓、iPhone 目前是空实现（`NullBackend`），不在本文范围。
 状态：单元测试（mock）已通过；Win32 部分在开发沙盒（无 Windows）里无法运行，下表结果栏全部为「未验证」，需在真机上执行。
@@ -8,7 +8,7 @@
 ### 结构
 - `musegadget/indicator.py`：平台无关的逻辑和接口。后端接口 `show(text)` / `hide()` / `set_enabled(bool)` / `state()` / `capture_guard()`；Linux、安卓、iPhone 用 `NullBackend`（全空）。
 - `musegadget/platforms/windows/indicator_win.py`：Windows 后端。守护进程一侧 `WindowsIndicator`；浮层本身是独立子进程 `python -m musegadget.platforms.windows.indicator_win --parent <守护 PID>`，纯 ctypes，无新依赖（numpy 已是依赖）。
-- 设置：状态目录 `options.json`（`musegadget/options.py`，扁平键 `"indicator.enabled"` 默认 true），按文件修改时间重读，控制中心改了即时生效。
+- 设置：状态目录 `options.json`（`musegadget/options.py`，扁平键 `"indicator.enabled"` 默认 true、`"mouse.smooth"` 默认 false），按文件修改时间重读，控制中心改了即时生效。
 
 ### 何时显示
 - `Executor._run_command` 对每个动作命令（`outcome.is_action`）调 `indicator.begin()` / `end()`（`finally`，异常也会结束）。只读命令（`screen.capture`、`ui.tree`、`ui.find`、`ui.act get_text`、`browser.tabs list` 等）不进入。
@@ -29,6 +29,11 @@
 - DPI：进程级 Per-Monitor v2（失败退回 `SetProcessDpiAwareness(2)`）；字号、边距按目标显示器 `GetDpiForMonitor` 缩放。
 - 位置：`MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY)` 的工作区（`rcWork`，避开任务栏）右下角，边距 16 逻辑像素；无前台窗口时主显示器。`WM_DISPLAYCHANGE`、`WM_SETTINGCHANGE(SPI_SETWORKAREA)`、`WM_DPICHANGED` 时重新绘制并定位。
 - 标记：固定类名 `MuseGadgetIndicator` + 窗口属性 `SetPropW("MuseGadgetIndicator")`。`winmgr.list_windows`（focusguard 用的窗口表）、`winmgr.visible_top_levels`（点击后找新弹窗）、`winmgr.window_at`、`winmgr.foreground_info`、`uia._window_hwnd`（ui.tree / ui.find 的前台窗口）都排除它。人类干扰判定只看键鼠钩子，浮层不产生输入，不会被算作人。
+
+### 平滑移动鼠标
+- `options.json` 的 `"mouse.smooth"`（默认关；控制中心「设置 › 操作提示」开关）。开时，点击前光标从当前位置约 0.2 秒分步（缓动曲线）移到目标，而不是瞬移；不增加任何确认等待。
+- 作用于 `ui.act` 的鼠标点击（`uia._mouse_click`，原来的 `SetCursorPos` 直接定位）和 `input.mouse` 的点击 / 移动 / 拖动起点 / 滚动定位（`raw_input.send_mouse`，paced 时）。`input.sequence` 不受影响（保持即时）。
+- 每一步 `SetCursorPos` 都包在 `humaninput.injecting()` 里，整个滑动期间不会被当作人类输入，不触发 `human_interference`。最后一步落在目标点，之后照旧检查光标位置再点击。
 
 ## 真机验证步骤
 
@@ -51,8 +56,11 @@
 | 13 | 任务管理器结束浮层子进程后再点击 | 浮层自动恢复；连杀 4 次后 `device.health.indicator.state` 为 `degraded`，命令照常成功 | 未验证 |
 | 14 | 结束守护进程 | 浮层子进程随之退出 | 未验证 |
 | 15 | Windows 10 1909 或更早（若有） | 截图前浮层临时隐藏、截图后恢复；health 为 `degraded`、`capture: hidden_while_capturing` | 未验证 |
-| 16 | 全屏游戏 / 视频、其他置顶窗口在前时点击 | 浮层仍在最上层（每次 show 重申置顶）；记录实际表现 | 未验证 |
-| 17 | 远程桌面会话、锁屏后解锁 | 记录实际表现 | 未验证 |
+| 16 | 控制中心打开「平滑移动鼠标」，`ui.act` 点击远处按钮 | 光标约 0.2 秒滑过去再点击；结果 `outcome` 为 `done`，不是 `human_interference` | 未验证 |
+| 17 | 同上，`input.mouse {"action": "click", "x": .., "y": ..}` | 同样平滑移动后点击 | 未验证 |
+| 18 | 关闭平滑移动后再点击 | 光标瞬移（原行为） | 未验证 |
+| 19 | 全屏游戏 / 视频、其他置顶窗口在前时点击 | 浮层仍在最上层（每次 show 重申置顶）；记录实际表现 | 未验证 |
+| 20 | 远程桌面会话、锁屏后解锁 | 记录实际表现 | 未验证 |
 
 ## 已知限制
 
@@ -64,7 +72,8 @@
 - 降级模式（老系统）下，截图会多约 0.05～0.5 秒，浮层在截图瞬间消失又出现。
 - 浮层子进程需要和守护同一个 Python（用 `python.exe` 无控制台启动），首次显示约有几百毫秒启动延迟（加载 numpy），首个动作可能看不到浮层直到它就绪。
 - Linux、安卓、iPhone 只有空接口。
+- 平滑移动不作用于 `input.sequence`、`input.post`、拖动中途路径（拖动本身已有插值）。
 
 ## 单元测试
 
-`tests/test_indicator.py`（mock，沙盒 Linux 上运行）：显示/2 秒隐藏/连续不闪/只读不触发/拒绝不显示/输入文本不泄露/关闭时不创建后端/运行时开关/后端异常降级/子进程协议、重启上限、旧系统截图隐藏/像素合成预乘 alpha/布局随 DPI/窗口样式位；Windows guide 字节上限。
+`tests/test_indicator.py`、`tests/test_smooth_mouse.py`（mock，沙盒 Linux 上运行）：显示/2 秒隐藏/连续不闪/只读不触发/拒绝不显示/输入文本不泄露/关闭时不创建后端/运行时开关/后端异常降级/子进程协议、重启上限、旧系统截图隐藏/像素合成预乘 alpha/布局随 DPI/窗口样式位；平滑移动步数、时长、终点、每步在 `injecting()` 内；Windows guide 字节上限。

@@ -288,6 +288,17 @@ def mouse(params: dict) -> dict:
 
 
 CLICKS = ("click", "double", "right", "middle")
+GLIDES = CLICKS + ("move", "down", "up", "drag", "scroll")
+
+
+def _glide_to(x: int, y: int) -> int:
+    """Smooth move (options.json mouse.smooth): steps taken, 0 when off."""
+    from musegadget import smoothmove
+    if not smoothmove.enabled():
+        return 0
+    import ctypes
+    user32 = ctypes.windll.user32
+    return smoothmove.glide(x, y, lambda: uia._cursor_at(user32), user32.SetCursorPos, on=True)
 
 
 def send_mouse(action: str, x=None, y=None, paced: bool = False, **options) -> None:
@@ -295,6 +306,8 @@ def send_mouse(action: str, x=None, y=None, paced: bool = False, **options) -> N
     paced; with ``paced`` clicks are too (hover, hold, gap), as a hand
     would. input.sequence leaves clicks instant: it has wait steps."""
     events = mouse_events(action, x, y, _virtual_rect(), **options)
+    if paced and x is not None and y is not None and action in GLIDES:
+        _glide_to(x, y)         # mouse.smooth on: the cursor glides there first
     if paced and action in CLICKS:
         _send(events[:1])
         uia.paced_clicks(_send, events[1], events[2], (len(events) - 1) // 2)

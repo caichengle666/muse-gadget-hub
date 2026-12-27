@@ -3,7 +3,7 @@
 Flat dotted keys, so the GUI (windows/Muse-Gadget-Gui.cpp) and the daemon read the
 same file without nesting::
 
-    {"indicator.enabled": true}
+    {"indicator.enabled": true, "mouse.smooth": false}
 
 A missing file or key is the default. The file is read again when it changes on
 disk (mtime), so a toggle in the GUI takes effect without restarting the daemon.
@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 FILE = "options.json"
 DEFAULTS = {
     "indicator.enabled": True,      # the on-screen "Muse is operating" overlay
+    "mouse.smooth": False,          # glide the cursor (~0.2 s) instead of jumping
 }
 
 _lock = threading.Lock()
