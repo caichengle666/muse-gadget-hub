@@ -1336,6 +1336,9 @@ const BUTTONS: &[(&str, u64, u64, u64)] = &[
     ("next-track", 0x0C, 0xB5, 80),
     ("prev-track", 0x0C, 0xB6, 80),
     ("media-stop", 0x0C, 0xB7, 80),
+    // Consumer Control itself (the collection's usage): no function, not a keyboard key,
+    // so it never lands in a text field; used by keep-awake.
+    ("nudge", 0x0C, 0x01, 30),
 ];
 const KEY_LEFT_SHIFT: u64 = 0xE1;
 const KEY_LEFT_GUI: u64 = 0xE3;

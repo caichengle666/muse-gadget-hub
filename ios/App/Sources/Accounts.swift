@@ -248,6 +248,7 @@ final class Accounts: ObservableObject {
     /// Action commands go through ActionOutcome.wrap, the one place their replies get
     /// outcome / outcome_reason / outcome_detail.
     func run(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
+        Commands.lastCommandAt = Date()
         let r = await runInner(account: account, command: command, params: params, link: link)
         return Notices.shared.attach(r, account: account)
     }

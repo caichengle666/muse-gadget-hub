@@ -335,7 +335,7 @@ enum Commands {
             p["stuck_calls"] = stuckReport()
             p["feedback"] = Notices.shared.health()
             p["action_budget"] = budgetReport()
-            p["keep_awake"] = awakeUntil.map { Int($0.timeIntervalSinceNow / 60) } ?? NSNull()
+            p["keep_awake"] = awakeUntil.map { u -> Any in awakeInfo.merging(["minutes_left": Int(u.timeIntervalSinceNow / 60)]) { _, b in b } } ?? NSNull()
             p["touch_route"] = await XCTSession.shared.writing ? "xctest" : (await wdaAlive() ? "wda" : "hid")
             return ok(p)
         case "device.probe_direct":

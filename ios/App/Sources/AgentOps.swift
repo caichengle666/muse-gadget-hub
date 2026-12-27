@@ -19,7 +19,8 @@ import UIKit
 //  7. App names resolved by score (exact > prefix > contains) over Home Screen names,
 //     Apple's apps in English/Chinese/Japanese/Korean, and names that opened before.
 //  8. Read-only commands retry once after a dropped connection; device.selftest.
-//  9. device.keep_awake (a key with no effect every 25 s) and the wake key.
+//  9. device.keep_awake (a non-keyboard event every interval_s, paused while Muse is
+//     idle) and the wake key.
 // 10. An action budget per rolling window, set by the owner in guard.json.
 extension Commands {
 
@@ -426,6 +427,10 @@ extension Commands {
 
     static var awakeUntil: Date?
     static var awakeTask: Task<Void, Never>?
+    static var awakeInfo: [String: Any] = [:]
+    /// When any Muse command last came in (Accounts.run).
+    static var lastCommandAt = Date()
+    static let idleStop: TimeInterval = 120
 
     static func keepAwake(_ params: [String: Any]) async -> [String: Any] {
         let on = (params["on"] as? Bool) ?? true
@@ -436,20 +441,39 @@ extension Commands {
             return ok(["keep_awake": false])
         }
         let minutes = max(1, min(number(params["minutes"]) ?? 30, 240))
+        let interval = max(10, min(number(params["interval_s"]) ?? 50, 290))
+        let event = (params["event"] as? String ?? "nudge").lowercased()
+        guard ["nudge", "f13"].contains(event) else { return fail("event must be nudge or f13") }
+        let hold = (params["hold"] as? Bool) == true
         let until = Date().addingTimeInterval(minutes * 60)
         awakeUntil = until
-        // A key with no effect (F13) every 25 s resets the auto-lock timer, like a
-        // person touching the phone. It never wakes a locked phone: once the owner
-        // locks it, keep-awake stops.
+        awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold]
+        lastCommandAt = Date()
+        // An event with no effect every interval_s resets the auto-lock timer, like a
+        // person touching the phone. nudge (default) is a consumer-page event, not a
+        // keyboard key: F13 makes iOS think a hardware keyboard is attached, so the
+        // owner's typing lags and the paste menu pops up. Skipped while Muse has sent
+        // nothing for 2 min (likely the owner is using the phone) unless hold=true.
+        // Never wakes a locked phone: once the owner locks it, keep-awake stops.
         awakeTask = Task { @MainActor in
+            var sent = 0, skipped = 0
             while !Task.isCancelled, Date() < until {
                 if MGXCT.lockState() == 1 { EventLog.add("保持亮屏：手机已锁，停止"); break }
-                _ = await off { Bridge.key("f13") }
-                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                if hold || Date().timeIntervalSince(lastCommandAt) < idleStop {
+                    _ = await off { event == "f13" ? Bridge.key("f13") : Bridge.button("nudge") }
+                    sent += 1
+                } else {
+                    skipped += 1
+                }
+                awakeInfo["sent"] = sent
+                awakeInfo["skipped_idle"] = skipped
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
             }
             awakeUntil = nil
         }
-        return ok(["keep_awake": true, "until_minutes": Int(minutes)])
+        return ok(["keep_awake": true, "until_minutes": Int(minutes), "event": event,
+                   "interval_s": Int(interval), "hold": hold,
+                   "note": "set interval_s about 10 s under the phone's Auto-Lock (30 s lock: 20). If the phone still locks with event=nudge, try event=f13."])
     }
 
     // MARK: 10. action budget
@@ -504,11 +528,14 @@ extension Commands {
         ] as [String: Any]
         d["device.feedback"] = Notices.spec
         d["device.keep_awake"] = [
-            "description": "Keep the iPhone from auto-locking while you work (a key with no effect every 25 s); stops by itself after minutes or when the owner locks the phone. Never unlocks.",
+            "description": "Keep the iPhone from auto-locking while you work (an event with no effect every interval_s, paused while you send nothing for 2 min); stops by itself after minutes or when the owner locks the phone. Never unlocks.",
             "required": [String: Any](),
             "optional": [
                 "on": ["type": "boolean", "description": "Default true; false stops it."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
+                "interval_s": ["type": "number", "description": "Seconds between events, 10-290. Default 50; keep it ~10 s under the phone's Auto-Lock."],
+                "event": ["type": "string", "description": "nudge (default: a non-keyboard event, never disturbs typing) or f13 (a keyboard key; fallback if nudge does not keep the screen on)."],
+                "hold": ["type": "boolean", "description": "Keep sending even when you send no command for 2 min (a long wait). Default false: paused while you are idle."],
             ],
         ] as [String: Any]
         return d
