@@ -8,6 +8,8 @@ the file changes, so an edit in the app holds from the next command::
 
     {
       "blocked_apps": ["com.tencent.mm", "com.eg.android.AlipayGphone"],
+      "paused": false,
+      "payment_apps": ["com.eg.android.AlipayGphone", "com.unionpay"],
       "rules": [
         {"commands": ["system.run", "code.run"], "contains": ["reboot"], "reason": "no reboots"},
         {"deletes_in": ["/sdcard/DCIM"], "reason": "photos stay"},
@@ -19,6 +21,18 @@ the file changes, so an edit in the app holds from the next command::
 - ``blocked_apps``: app.start of one of them is refused, and so is any touch,
   typing or ui.act while one of them is in front (or under the touched
   point); back, home, recents and media keys still work, so Muse can leave.
+  The screen is never read (screen.capture, OCR, find_image, pixel reads,
+  ui.tree, ui.find) while any visible window belongs to one of them, not
+  only the app in front. These refusals say ``policy``: the owner's choice,
+  Muse should not retry.
+- ``paused``: true holds Muse off the phone: every command but
+  device.health / device.guide / device.diagnose is refused (``policy``),
+  checked before every step of a sequence, a routine or a trigger too.
+- ``payment_apps``: packages that, seen on screen while Muse works, make the
+  phone remind its owner with a notification (nothing is refused). Absent:
+  ``DEFAULT_PAYMENT_APPS``; ``[]`` turns the reminder off. WeChat Pay has no
+  package of its own, so WeChat is not in the default list (add
+  ``com.tencent.mm`` to be reminded whenever WeChat is on screen).
 - ``rules``: each refuses what matches all of its parts: ``commands`` (names,
   ``*`` wildcards; default every command), ``when_app`` (an app in front),
   ``package`` (app.start of it), ``path`` (file.* under it, or system.run /
@@ -58,7 +72,22 @@ MAX_ITEMS = 100
 ALWAYS_ALLOWED = ("device.health", "device.guide", "device.diagnose")
 INPUT_COMMANDS = ("input.touch", "input.keyboard", "ui.act")
 FREE_KEYS = {"back", "home", "recents"} | set(focusguard.MEDIA_KEYS)
-_KEYS = {"blocked_apps", "rules"}
+_KEYS = {"blocked_apps", "rules", "paused", "payment_apps"}
+# Read-screen bridge operations: each is checked first (no read while a blocked app shows).
+READ_OPS = frozenset({"screenshot", "pixels", "ocr", "find_image", "tree", "find"})
+DEFAULT_PAYMENT_APPS = (
+    "com.eg.android.AlipayGphone",          # 支付宝
+    "com.unionpay",                         # 云闪付
+    "com.jd.jrapp",                         # 京东金融
+    "com.paypal.android.p2pmobile",         # PayPal
+    "jp.ne.paypay.android.app",             # PayPay
+    "com.google.android.apps.walletnfcrel", # Google Wallet
+    "com.samsung.android.spay",             # Samsung Wallet
+    "com.huawei.wallet",                    # 华为钱包
+)
+PAYMENT_REMIND_S = 600          # the same app again after this long
+POLICY = "policy"
+_POLICY_NOTE = " [policy: the owner's choice on this phone; do not retry]"
 _RULE_KEYS = {"commands", "when_app", "package", "path", "deletes_in", "contains", "regex", "reason"}
 _PACKAGE = re.compile(r"^[A-Za-z0-9_.*?\-]{1,200}$")
 _COMMAND = re.compile(r"^[a-z0-9_.*?\-]{1,80}$")
@@ -100,10 +129,33 @@ class Rules:
     rules: tuple = ()
     problem: str = ""
     raw: dict = field(default_factory=dict, compare=False)
+    paused: bool = False
+    payment_apps: tuple = DEFAULT_PAYMENT_APPS
 
     @property
     def empty(self) -> bool:
-        return not (self.blocked_apps or self.rules or self.problem)
+        """Nothing to refuse (the payment reminder refuses nothing)."""
+        return not (self.blocked_apps or self.rules or self.problem or self.paused)
+
+
+class Refusal(str):
+    """A refusal's text that knows its outcome reason (``policy`` for a blocked app or a pause)."""
+
+    def __new__(cls, text: str, reason: str = POLICY):
+        out = super().__new__(cls, text)
+        out.outcome_reason = reason
+        return out
+
+
+class PolicyError(DroidError):
+    """Refused by the owner's choice (a blocked app on screen, Muse paused): never sent; don't retry."""
+
+    outcome_reason = POLICY
+    outcome_state = "not_sent"
+
+
+def _policy(text: str) -> Refusal:
+    return Refusal(text + _POLICY_NOTE)
 
 
 # ---------------------------------------------------------------------------
@@ -151,8 +203,14 @@ def parse(data) -> Rules:
         raise RulesError("the file must hold a JSON object")
     unknown = set(data) - _KEYS
     if unknown:
-        raise RulesError(f"unknown keys: {', '.join(sorted(unknown))} (use blocked_apps, rules)")
+        raise RulesError(f"unknown keys: {', '.join(sorted(unknown))} "
+                         "(use blocked_apps, rules, paused, payment_apps)")
     blocked = _strings(data.get("blocked_apps"), "blocked_apps", _PACKAGE)
+    paused = data.get("paused", False)
+    if not isinstance(paused, bool):
+        raise RulesError("paused must be true or false")
+    payment = DEFAULT_PAYMENT_APPS if data.get("payment_apps") is None else \
+        _strings(data.get("payment_apps"), "payment_apps", _PACKAGE)
     raw_rules = data.get("rules") or []
     if not isinstance(raw_rules, list):
         raise RulesError("rules must be a list of rule objects")
@@ -189,7 +247,7 @@ def parse(data) -> Rules:
                 or rule.contains or rule.regex):
             raise RulesError(f"{where} matches nothing: give commands and/or a condition")
         rules.append(rule)
-    return Rules(blocked, tuple(rules), raw=data)
+    return Rules(blocked, tuple(rules), raw=data, paused=paused, payment_apps=payment)
 
 
 def path(state: Path | None = None) -> Path:
@@ -413,16 +471,18 @@ def refusal(command: str, params: dict, rules: Rules | None = None, windows=None
         return ""
     if rules.problem:
         return f"refused: {rules.problem}; fix it in the Muse Gadget app (拦截规则)"
+    if rules.paused:
+        return _policy("refused: the owner paused Muse on this phone (拦截规则 › 暂停)")
     c = Check(command, params, windows)
     if rules.blocked_apps:
         if command == "app.start" and _app_matches(c.start_package, rules.blocked_apps):
-            return f"refused by the owner's rules: {c.start_package} is a blocked app"
+            return _policy(f"refused by the owner's rules: {c.start_package} is a blocked app")
         if command in INPUT_COMMANDS and not _free_keys(command, c.params):
             if _app_matches(c.front, rules.blocked_apps):
-                return f"refused by the owner's rules: {c.front} is in front (a blocked app)"
+                return _policy(f"refused by the owner's rules: {c.front} is in front (a blocked app)")
             under = _package_at(point, c.windows)
             if under and _app_matches(under, rules.blocked_apps):
-                return f"refused by the owner's rules: the point is on {under} (a blocked app)"
+                return _policy(f"refused by the owner's rules: the point is on {under} (a blocked app)")
     for rule in rules.rules:
         if _rule_hits(rule, c):
             return f"refused by the owner's rules: {_why(rule, c)}"
@@ -453,13 +513,73 @@ def _package_at(point, windows=None) -> str:
 
 
 def check_input(command: str, params: dict, point=None) -> None:
-    """Where input is sent (droidcmds): DroidError when the owner's rules refuse it."""
+    """Where input is sent (droidcmds, so every step of a sequence, routine or trigger):
+    DroidError when the owner's rules refuse it (PolicyError for a blocked app or a pause)."""
     rules = current()
+    windows = None
+    if rules.payment_apps:
+        windows = _visible_windows()
+        remind_payment(rules, windows)
     if rules.empty:
         return
-    why = refusal(command, params, rules, point=point)
+    why = refusal(command, params, rules, windows=windows, point=point)
     if why:
-        raise DroidError(why)
+        raise PolicyError(why) if getattr(why, "outcome_reason", "") == POLICY else DroidError(why)
+
+
+def _visible_windows() -> list:
+    from musegadget.platforms.android import droidcmds
+    try:
+        return droidcmds.guard_windows()
+    except DroidError:
+        return []
+
+
+def check_read(op: str) -> None:
+    """Before every read of the screen (droid.call of a READ_OPS operation): refused while
+    Muse is paused or any visible window, not only the one in front, is a blocked app's."""
+    if op not in READ_OPS:
+        return
+    rules = current()
+    if rules.empty and not rules.payment_apps:
+        return
+    if rules.paused:
+        raise PolicyError(_policy("refused: the owner paused Muse on this phone (拦截规则 › 暂停)"))
+    windows = _visible_windows() if (rules.blocked_apps or rules.payment_apps) else []
+    if rules.payment_apps:
+        remind_payment(rules, windows)
+    for w in windows:
+        if w.get("type") in ("app", "system") and _app_matches(w.get("exe"), rules.blocked_apps):
+            raise PolicyError(_policy(f"refused by the owner's rules: a window of {w['exe']} (a blocked app) "
+                                      "is on screen, so the screen is not read"))
+
+
+_reminded: dict = {}            # payment package -> monotonic time of its last reminder
+_seen_payment: set = set()      # payment packages on screen at the last check
+
+
+def remind_payment(rules: Rules, windows: list, clock=None) -> list:
+    """A payment app on screen while Muse works: the owner gets a notification (once when it
+    appears, again after PAYMENT_REMIND_S). Never refuses anything. The packages reminded of."""
+    import time
+    now = (clock or time.monotonic)()
+    seen = {str(w.get("exe") or "") for w in windows
+            if w.get("type") == "app" and _app_matches(w.get("exe"), rules.payment_apps)}
+    sent = []
+    for package in sorted(seen):
+        last = _reminded.get(package)
+        if package in _seen_payment and last is not None and now - last < PAYMENT_REMIND_S:
+            continue
+        try:
+            droid.call("payment_alert", package=package)
+        except DroidError as exc:
+            log.debug("payment reminder not shown: %s", exc)
+            continue
+        _reminded[package] = now
+        sent.append(package)
+    _seen_payment.clear()
+    _seen_payment.update(seen)
+    return sent
 
 
 class RuleGuard:
@@ -470,6 +590,7 @@ class RuleGuard:
         self.exec_guard = exec_guard
 
     def check(self, command: str, params: dict) -> str:
+        """Empty, or why it is refused; a Refusal (outcome_reason ``policy``) for a blocked app or a pause."""
         try:
             return refusal(command, params, current(self.state))
         except Exception as exc:        # a rule that cannot be checked refuses, never passes
@@ -494,7 +615,8 @@ def read_for_app(state: Path | None = None) -> dict:
                 "example": json.dumps(EXAMPLE, ensure_ascii=False, indent=2)}
     rules = load(state)
     return {"text": text, "exists": file.exists(), "blocked_apps": list(rules.blocked_apps),
-            "rules": len(rules.rules), "problem": rules.problem,
+            "rules": len(rules.rules), "problem": rules.problem, "paused": rules.paused,
+            "payment_apps": list(rules.payment_apps),
             "example": json.dumps(EXAMPLE, ensure_ascii=False, indent=2), "path": str(file)}
 
 
@@ -512,7 +634,8 @@ def save_text(text: str, state: Path | None = None) -> dict:
     except RulesError as exc:
         return {"error": str(exc)}
     _write(path(state), json.dumps(data, ensure_ascii=False, indent=2) + "\n" if data else "")
-    return {"saved": True, "blocked_apps": list(rules.blocked_apps), "rules": len(rules.rules)}
+    return {"saved": True, "blocked_apps": list(rules.blocked_apps), "rules": len(rules.rules),
+            "paused": rules.paused}
 
 
 def set_blocked_apps(packages, state: Path | None = None) -> dict:
@@ -533,6 +656,24 @@ def set_blocked_apps(packages, state: Path | None = None) -> dict:
     if not data["blocked_apps"]:
         del data["blocked_apps"]
     return save_text(json.dumps(data, ensure_ascii=False), state)
+
+
+def set_paused(paused, state: Path | None = None) -> dict:
+    """The 暂停 switch: hold Muse off the phone (true) or let it work again; other rules kept."""
+    if isinstance(paused, str):
+        paused = paused.strip().lower() in ("1", "true", "yes", "on")
+    current_rules = load(state)
+    if current_rules.problem:
+        return {"error": current_rules.problem + "; fix the JSON first"}
+    data = dict(current_rules.raw)
+    if paused:
+        data["paused"] = True
+    else:
+        data.pop("paused", None)
+    out = save_text(json.dumps(data, ensure_ascii=False), state)
+    if out.get("saved"):
+        out["paused"] = bool(paused)
+    return out
 
 
 def _write(file: Path, text: str) -> None:

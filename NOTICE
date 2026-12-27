@@ -27,6 +27,25 @@ code was copied from it. The token rotation journal, the crash report format
 (link.error_report) and the compromised root fingerprints follow the upstream
 Muse Gadget SDK (Apache License 2.0, Meta Platforms, Inc. and affiliates).
 
+The Android app's text entry (set_text, paste, accessibility input method,
+each read back), click through the nearest clickable node, safe screen
+reading, the owner's pause and payment-app reminder, and the on-screen
+indicator are adapted from MuseDive for Android
+(https://github.com/notef-neighbor/musedive-android), Apache License 2.0.
+Files and parts taken from it keep its header ("Copyright 2026 notef",
+SPDX-License-Identifier: Apache-2.0). Its NOTICE reads:
+
+    MuseDive for Android
+    Copyright 2026 notef
+
+    This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+    This product includes software translated from the Muse Gadget SDK
+    (https://github.com/facebookincubator/muse-gadget-sdk, commit 6a1630e),
+    Copyright (c) Meta Platforms, Inc. and affiliates,
+    licensed under the Apache License, Version 2.0.
+    The translation follows MuseDive for iPhone's Swift port of the same SDK.
+
 Not affiliated with or endorsed by Meta. "Muse" is a trademark of its
 owner. Community device: pairing requires Developer mode / "Allow
 community devices" in the Muse app.

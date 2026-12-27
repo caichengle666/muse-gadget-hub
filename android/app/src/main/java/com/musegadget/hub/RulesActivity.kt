@@ -44,6 +44,9 @@ class RulesActivity : Activity() {
     private val background = Handler(worker.looper)
 
     private lateinit var blockedView: TextView
+    private lateinit var pauseState: TextView
+    private lateinit var pauseButton: TextView
+    private var paused = false
     private lateinit var rulesState: TextView
     private lateinit var editor: EditText
     private lateinit var commandsState: TextView
@@ -72,8 +75,15 @@ class RulesActivity : Activity() {
 
         val col = ui.column(ui.dp(14))
 
+        // 暂停
+        val pause = ui.card(col, null, "暂停 Muse", "暂停时 Muse 的命令一律被拒绝（动作串、触发器的每一步也一样），并告诉 Muse 不要重试；状态查询仍可用。")
+        pauseState = ui.text("读取中…", 13f, Palette.SUB)
+        ui.add(pause, pauseState, 12)
+        pauseButton = ui.secondary("暂停") { setPaused(!paused) }
+        ui.add(pause, pauseButton, 10)
+
         // 禁止操作的 App
-        val apps = ui.card(col, null, "禁止操作的 App", "选中的 App 不能被 Muse 打开；它在前台时 Muse 不能点击、输入（返回、主页键仍可用）。")
+        val apps = ui.card(col, null, "禁止操作的 App", "选中的 App 不能被 Muse 打开；它在前台时 Muse 不能点击、输入（返回、主页键仍可用）；屏幕上有它的任何窗口时 Muse 不截图、不读屏。支付 App 出现时会通知你（JSON 里 payment_apps 可改，[] 关闭）。")
         blockedView = ui.text("读取中…", 13f, Palette.SUB)
         ui.add(apps, blockedView, 12)
         ui.add(apps, ui.secondary("选择 App") { pickApps() }, 10)
@@ -150,6 +160,10 @@ class RulesActivity : Activity() {
         blocked = (0 until list.length()).map { list.getString(it) }
         blockedView.text = if (blocked.isEmpty()) "未选择（不限制）" else "已禁止 ${blocked.size} 个：" + blocked.joinToString("、")
         blockedView.setTextColor(if (blocked.isEmpty()) Palette.SUB else Palette.TEXT)
+        paused = r.optBoolean("paused")
+        pauseState.text = if (paused) "已暂停：Muse 现在不能操作这台手机。" else "未暂停。"
+        pauseState.setTextColor(if (paused) Palette.BAD else Palette.SUB)
+        pauseButton.text = if (paused) "恢复" else "暂停"
         val problem = r.optString("problem")
         rulesState.text = when {
             r.has("error") -> "读取失败：" + r.optString("error")
@@ -192,6 +206,14 @@ class RulesActivity : Activity() {
                 }
             }
             .setNegativeButton("取消", null).show()
+    }
+
+    private fun setPaused(on: Boolean) {
+        if (rules.optString("problem").isNotEmpty()) { toast("请先改好或清空规则 JSON"); return }
+        py({ Py.call("guard_set_paused", if (on) "true" else "false") }) { s ->
+            if (s.has("error")) toast("没有保存：" + s.optString("error"))
+            else { toast(if (on) "已暂停，下一条命令起生效" else "已恢复"); loadRules(fillEditor = true) }
+        }
     }
 
     /** Every launcher app, checked when blocked; blocked packages not installed stay listed. */

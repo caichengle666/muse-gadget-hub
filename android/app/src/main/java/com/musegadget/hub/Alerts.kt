@@ -26,6 +26,7 @@ object Alerts {
     const val ID_INSTALL = 5
     const val ID_ATTENTION = 6
     const val ID_RESTORE = 7
+    const val ID_PAYMENT = 8
 
     private fun manager(c: Context) = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -83,6 +84,18 @@ object Alerts {
                  else "建议把电池设为“不受限制”，并允许自启动，可减少再次中断。"),
             Intent(c, MainActivity::class.java),
             if (unrestricted) null else "电池不受限制" to battery)
+    }
+
+    /** A payment app (拦截规则 payment_apps) is on screen while Muse works: the owner should
+     *  know (after MuseDive for Android's PaymentStop; nothing is refused). Tapping opens the rules. */
+    fun paymentApp(c: Context, pkg: String): org.json.JSONObject {
+        val label = try {
+            c.packageManager.getApplicationLabel(c.packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: Exception) { pkg }
+        attention(c, ID_PAYMENT, "Muse 正在操作支付 App",
+            "屏幕上出现了「$label」。Muse 正在操作这台手机；如不是你的本意，可在拦截规则里暂停 Muse 或禁止这个 App。",
+            Intent(c, RulesActivity::class.java))
+        return org.json.JSONObject().put("shown", notificationsEnabled(c))
     }
 
     /** Notifications are off: the owner would miss every alert above. */

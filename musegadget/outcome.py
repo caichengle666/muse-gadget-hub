@@ -5,7 +5,7 @@ app change, a browser action) answers with::
 
     outcome         done | not_sent | unknown
     outcome_reason  short machine code (sent, confirmed, observed, ref_stale,
-                    focus_changed, human_interference, error_after_send, ...)
+                    focus_changed, human_interference, policy, error_after_send, ...)
     outcome_detail  one human sentence (optional)
 
 - ``done``: sent, and confirmed by a check the command already makes when one
@@ -53,6 +53,7 @@ INVALID_PARAMS = "invalid_params"
 UNSUPPORTED = "unsupported"
 PERMISSION = "permission"
 GUARD_REFUSED = "guard_refused"
+POLICY = "policy"                   # the owner's choice (a blocked app on screen, paused): don't retry
 INPUT_BUSY = "input_busy"
 EXPECT_FAILED = "expect_failed"
 STOPPED = "stopped"

@@ -45,17 +45,21 @@ object Bridge {
             "act" -> service().act(a.getInt("ref"), a.getString("action"), a.optString("text", ""),
                 a.optBoolean("stale_ok", false))
             "center" -> service().nodes.center(a.getInt("ref"), a.optBoolean("stale_ok", false))
-            "gesture" -> service().gesture(a.getJSONArray("strokes"))
+            "gesture" -> service().gesture(a.getJSONArray("strokes"), if (a.has("ref")) a.getInt("ref") else null)
             "fingers" -> service().fingers(a.getJSONArray("fingers"))
-            "type" -> service().typeText(a.getString("text"))
+            "type" -> service().typeText(a.getString("text"), a.optString("method", "auto"))
             "key" -> service().key(a.getString("key"))
-            "screenshot" -> screenshot(a)
-            "pixels" -> pixels(a)
+            // Every read of the screen's pixels is taken with the indicator hidden.
+            "screenshot" -> Indicator.hiddenForCapture { screenshot(a) }
+            "pixels" -> Indicator.hiddenForCapture { pixels(a) }
             "ocr" -> Vision.ocr(a, ::frame)
             "find_image" -> Vision.findImage(a, ::frame)
             "image_size" -> Vision.imageSize(a)
             "events" -> Events.since(a.optLong("after", -1))
             "human" -> HumanInput.state()
+            "payment_alert" -> Alerts.paymentApp(app, a.getString("package"))
+            "indicator_show" -> Indicator.show(a.optString("title", "Muse 正在操作"), a.optString("text", ""))
+            "indicator_hide" -> Indicator.hide()
             "ble_notify" -> GadgetBle.notify(a.getJSONArray("packets"))
             "ble_disconnect" -> GadgetBle.disconnect(a.optLong("delay_ms", 0))
             else -> throw BridgeError("unknown operation $op")
@@ -76,8 +80,11 @@ object Bridge {
         return ProjectionService.screenshot(a)
     }
 
+    /** The whole screen for OCR / find_image, with the indicator hidden. */
+    private fun frame(what: String): Bitmap = Indicator.hiddenForCapture { rawFrame(what) }
+
     /** The whole screen as a Bitmap: accessibility (Android 11+), else screen recording. */
-    private fun frame(what: String): Bitmap {
+    private fun rawFrame(what: String): Bitmap {
         val accessibility = MuseAccessibility.instance
         if (accessibility != null) try { return accessibility.frame(what) } catch (e: BridgeError) {
             if (ProjectionService.instance == null) throw BridgeError(projectionHint(e))

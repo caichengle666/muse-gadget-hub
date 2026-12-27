@@ -19,6 +19,8 @@ BRIDGE_CLASS = "com.musegadget.hub.Bridge"
 # Bridge operations that act on the phone (HumanInput.ACTION_OPS in the app): the
 # app's answer to one that failed says acted=false when it failed before acting.
 ACTION_OPS = frozenset({"launch", "clipboard_set", "act", "gesture", "fingers", "type", "key"})
+# Operations that read the screen (droidguard.READ_OPS): checked against the owner's rules first.
+READ_OPS = frozenset({"screenshot", "pixels", "ocr", "find_image", "tree", "find"})
 
 
 class DroidError(Exception):
@@ -55,6 +57,10 @@ def call(op: str, **args) -> dict:
             except ImportError:
                 raise DroidError("not running inside the Android app") from None
         impl = _impl
+    if op in READ_OPS:
+        # The owner's rules first: no read while paused or a blocked app is on screen.
+        from musegadget.platforms.android import droidguard
+        droidguard.check_read(op)
     acting = op in ACTION_OPS
     try:
         answer = impl(op, {k: v for k, v in args.items() if v is not None})

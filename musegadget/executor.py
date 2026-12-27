@@ -289,7 +289,7 @@ ANDROID_SPECS = {
     },
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
     "device.health": {
-        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated).",
+        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated), indicator (on/off/degraded).",
         "required": {},
         "optional": {},
     },
@@ -306,8 +306,9 @@ ANDROID_SPECS = {
     **droidvision.SPECS,
     **droidsteps.SPECS,
     **droidtrig.SPECS,
+    **indicator.SPECS,
 }
-_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers)
+_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers, indicator)
 
 # Every action a person's input holds back takes force (outcome / humaninput).
 FORCE_SPEC = {"type": "boolean", "description": (
@@ -555,7 +556,8 @@ class Executor:
             refused = self.check_guard(command, params)
             if refused:
                 log.info("%s refused by the guard: %s", command, refused)
-                return _refused(error(refused), tracker, outcome.GUARD_REFUSED)
+                return _refused(error(refused), tracker,
+                                getattr(refused, "outcome_reason", None) or outcome.GUARD_REFUSED)
             if tracker is not None and outcome.human_checked(command):
                 found = humaninput.interference()
                 if found is not None:
@@ -910,7 +912,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     except Exception:
         pass
     health["human_input"] = humaninput.status()     # a person using the mouse/keyboard/touch now
-    if windows:
+    if windows or android:
         health["indicator"] = indicator.status()    # the on-screen overlay: on/off/degraded
     health.update(control.health())
     for account in health.get("accounts") or ():

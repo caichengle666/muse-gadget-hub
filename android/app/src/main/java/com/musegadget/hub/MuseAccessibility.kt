@@ -36,12 +36,15 @@ class MuseAccessibility : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        Indicator.serviceGone()
         shots.shutdown()
         super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
+        // The indicator overlay is Muse's own drawing: never a person, never a window to report.
+        if (event.className?.toString() == Indicator.ROOT_CLASS) return
         HumanInput.onEvent(event, packageName)
         val kind = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window"
@@ -67,6 +70,9 @@ class MuseAccessibility : AccessibilityService() {
     fun windowsInfo(): JSONObject {
         val out = JSONArray()
         for (w in windows) {
+            // This app's own overlay (the indicator) is not a window Muse works with.
+            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                (w.root == null || w.root?.packageName?.toString() == packageName)) continue
             val r = Rect()
             w.getBoundsInScreen(r)
             val o = JSONObject().put("id", w.id).put("type", windowType(w.type))
@@ -99,21 +105,22 @@ class MuseAccessibility : AccessibilityService() {
         HumanInput.markActed()      // checked: from here the node is acted on
         val done: Boolean
         var via = "accessibility"
+        var method: String? = null
         when (action) {
             "click", "long_click", "check" -> {
                 val id = if (action == "long_click") AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
-                val wanted: (AccessibilityNodeInfo) -> Boolean =
-                    if (action == "long_click") { n -> n.isLongClickable } else { n -> n.isClickable }
-                // The text is often on a child of the clickable row: use the nearest one that can.
-                var target: AccessibilityNodeInfo? = node
-                while (target != null && !wanted(target)) target = target.parent
-                done = if (target != null && target.performAction(id)) true else {
-                    val r = Rect()
-                    node.getBoundsInScreen(r)
+                // The text is often on a child of the clickable row: the nearest node (itself or an
+                // ancestor) that takes the action and still covers the node's center gets it.
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                val target = clickableAncestor(node, r, id)
+                if (!r.isEmpty) Indicator.cursorAt(r.centerX().toFloat(), r.centerY().toFloat())
+                done = if (target != null && target.performAction(id)) { method = "click_action"; true } else {
                     if (r.isEmpty) false else {
                         nodes.checkPosition(ref, staleOk)
                         via = "gesture"
-                        val ms = if (action == "long_click") 800L else 50L
+                        method = "gesture"
+                        val ms = if (action == "long_click") 800L else TAP_MS
                         tap(r.centerX().toFloat(), r.centerY().toFloat(), ms)
                     }
                 }
@@ -146,12 +153,50 @@ class MuseAccessibility : AccessibilityService() {
         }
         if (!done) throw BridgeError("the app did not accept $action on node $ref")
         nodes.update(ref)       // our own change is not staleness next time
-        return JSONObject().put("done", true).put("via", via).put("ref", ref).put("snapshot", nodes.snapshot())
+        val out = JSONObject().put("done", true).put("via", via).put("ref", ref).put("snapshot", nodes.snapshot())
+        if (method != null) out.put("method", method)
+        return out
+    }
+
+    /** [node] or its nearest ancestor that takes [action] and covers the center of [box]
+     *  (an empty box: no covering check). At most 12 levels up. */
+    private fun clickableAncestor(node: AccessibilityNodeInfo, box: Rect, action: Int): AccessibilityNodeInfo? {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth++ < 12) {
+            if (current.actionList.any { it.id == action }) {
+                if (box.isEmpty) return current
+                val r = Rect()
+                current.getBoundsInScreen(r)
+                return if (r.contains(box.centerX(), box.centerY())) current else null
+            }
+            current = current.parent
+        }
+        return null
     }
 
     // -- gestures ------------------------------------------------------------
 
-    fun gesture(strokes: JSONArray): JSONObject {
+    fun gesture(strokes: JSONArray, ref: Int? = null): JSONObject {
+        // A tap on a node (input.touch ref=): its own click action when the node or its nearest
+        // clickable ancestor covers the point, else the gesture.
+        if (ref != null && strokes.length() == 1) {
+            val s = strokes.getJSONObject(0)
+            val pts = s.getJSONArray("points")
+            if (pts.length() == 1 && s.optLong("duration_ms", TAP_MS) < 500) {
+                val x = pts.getJSONArray(0).getDouble(0).toInt()
+                val y = pts.getJSONArray(0).getDouble(1).toInt()
+                val node = try { nodes.get(ref) } catch (e: BridgeError) { null }
+                val target = node?.let { clickableAncestor(it, Rect(x, y, x + 1, y + 1), AccessibilityNodeInfo.ACTION_CLICK) }
+                if (target != null) {
+                    Indicator.cursorAt(x.toFloat(), y.toFloat())
+                    HumanInput.markActed()
+                    if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return JSONObject().put("done", true).put("method", "click_action")
+                    }
+                }
+            }
+        }
         val builder = GestureDescription.Builder()
         val count = strokes.length()
         if (count == 0) throw BridgeError("no strokes")
@@ -166,11 +211,16 @@ class MuseAccessibility : AccessibilityService() {
                 val y = p.getDouble(1).toFloat().coerceAtLeast(0f)
                 if (j == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
-            val duration = s.optLong("duration_ms", 50).coerceIn(1, GestureDescription.getMaxGestureDuration())
+            // A press shorter than ~30 ms is missed by some views: a single-point stroke is held at least that long.
+            val low = if (points.length() <= 1) MIN_PRESS_MS else 1L
+            val duration = s.optLong("duration_ms", TAP_MS).coerceIn(low, GestureDescription.getMaxGestureDuration())
             builder.addStroke(GestureDescription.StrokeDescription(path, s.optLong("start_ms", 0), duration))
         }
+        strokes.getJSONObject(0).getJSONArray("points").optJSONArray(0)?.let {
+            Indicator.cursorAt(it.getDouble(0).toFloat(), it.getDouble(1).toFloat())     // posts only: never waits
+        }
         if (!dispatch(builder.build())) throw BridgeError("the gesture was cancelled (another touch or the screen changed)")
-        return JSONObject().put("done", true)
+        return JSONObject().put("done", true).put("method", "gesture")
     }
 
     /**
@@ -263,37 +313,18 @@ class MuseAccessibility : AccessibilityService() {
 
     // -- keys and text ---------------------------------------------------------
 
-    private fun focusedInput(): AccessibilityNodeInfo =
-        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-            ?: throw BridgeError("no text field has focus; tap or ui.act click one first")
+    private val entry by lazy { TextEntry(this, main) }
+
+    /** The focused editable field; right after a tap focus may still be on its way (a short poll). */
+    private fun focusedField(): TextEntry.Field =
+        entry.focused() ?: throw BridgeError("no text field has focus; tap or ui.act click one first")
 
     private fun currentText(n: AccessibilityNodeInfo): String =
         if (Build.VERSION.SDK_INT >= 26 && n.isShowingHintText) "" else n.text?.toString() ?: ""
 
-    private fun setText(n: AccessibilityNodeInfo, text: String, cursor: Int): Boolean {
-        val args = Bundle()
-        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
-        val sel = Bundle()
-        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
-        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
-        n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
-        return true
-    }
-
-    /** Insert at the cursor (replacing a selection), as typing would. */
-    fun typeText(text: String): JSONObject {
-        val n = focusedInput()
-        HumanInput.markActed()
-        val old = currentText(n)
-        var start = n.textSelectionStart
-        var end = n.textSelectionEnd
-        if (start < 0 || start > old.length) { start = old.length; end = old.length }
-        if (end < start || end > old.length) end = start
-        val new = old.substring(0, start) + text + old.substring(end)
-        if (!setText(n, new, start + text.length)) throw BridgeError("the field did not take the text")
-        return JSONObject().put("typed", text.length)
-    }
+    /** Insert at the cursor (replacing a selection), as typing would: set_text, paste, then the
+     *  accessibility input method, each read back (TextEntry). */
+    fun typeText(text: String, method: String = "auto"): JSONObject = entry.type(focusedField(), text, method)
 
     fun key(key: String): JSONObject {
         val global = when (key) {
@@ -316,10 +347,7 @@ class MuseAccessibility : AccessibilityService() {
         when (key) {
             "enter" -> {
                 if (Build.VERSION.SDK_INT < 30) needs(30, key)
-                val n = focusedInput()
-                HumanInput.markActed()
-                if (!n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id))
-                    throw BridgeError("the field did not take enter")
+                return JSONObject().put("done", true).put("method", entry.enter(focusedField()))
             }
             "volume_up", "volume_down", "mute" -> {
                 val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
@@ -348,7 +376,7 @@ class MuseAccessibility : AccessibilityService() {
                 am.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, code))
             }
             "backspace" -> {
-                val n = focusedInput()
+                val n = focusedField().node
                 val old = currentText(n)
                 var start = n.textSelectionStart
                 var end = n.textSelectionEnd
@@ -359,7 +387,7 @@ class MuseAccessibility : AccessibilityService() {
                     start = old.offsetByCodePoints(start, -1)
                 }
                 HumanInput.markActed()
-                if (!setText(n, old.substring(0, start) + old.substring(end), start))
+                if (!entry.setText(n, old.substring(0, start) + old.substring(end), start))
                     throw BridgeError("the field did not take the change")
             }
             else -> throw BridgeError("unknown key $key")
@@ -482,6 +510,9 @@ class MuseAccessibility : AccessibilityService() {
     companion object {
         @Volatile
         var instance: MuseAccessibility? = null
+        const val TAP_MS = 50L
+        /** Some views miss a press shorter than about 30 ms. */
+        const val MIN_PRESS_MS = 30L
     }
 }
 

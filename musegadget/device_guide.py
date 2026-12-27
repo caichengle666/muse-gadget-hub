@@ -148,7 +148,8 @@ Limits: UI, touch and keyboard need the accessibility service on.
 Without it, screenshots, OCR and pixel reads work only after the owner
 authorizes screen recording in the app (no remote taps). Accessibility
 screenshots need Android 11+; secure screens capture black and may
-refuse input; the owner's rules may refuse a command, with the reason.
+refuse input; the owner's rules may refuse a command (`policy`: don't
+retry).
 """
 
 
