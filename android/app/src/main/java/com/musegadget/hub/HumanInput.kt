@@ -20,7 +20,8 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object HumanInput {
     const val GRACE_MS = 1500L
-    val ACTION_OPS = setOf("launch", "clipboard_set", "act", "gesture", "fingers", "type", "key")
+    val ACTION_OPS = setOf("launch", "clipboard_set", "act", "gesture", "fingers", "type", "key",
+        "app_stop", "app_install", "app_uninstall", "location_set")
 
     private val acted = ThreadLocal<Boolean>()
     private val busy = AtomicInteger(0)

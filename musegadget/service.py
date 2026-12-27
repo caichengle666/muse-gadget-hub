@@ -48,6 +48,8 @@ from musegadget.link_client import (
 )
 
 log = logging.getLogger(__name__)
+# Ids of actions started (link_client.InvokeCache), kept across restarts.
+ACTION_LEDGER_FILE = "action-ledger.json"
 
 BACKOFF_BASE_S = 2.0
 BACKOFF_MAX_S = 60.0
@@ -264,6 +266,11 @@ class Service:
 
     def __post_init__(self) -> None:
         check_model(self.model_id, self.model_name, self.guide)
+        try:        # action ids survive a restart (replay_refused), per account folder
+            ledger = (self.directory or config.state_dir()) / ACTION_LEDGER_FILE
+        except Exception:
+            ledger = None
+        self._invoke_cache = link_client.InvokeCache(ledger=ledger)
 
     def command_pool(self) -> concurrent.futures.ThreadPoolExecutor:
         if self._command_pool is None:

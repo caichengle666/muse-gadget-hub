@@ -38,7 +38,7 @@ from musegadget import (__version__, activity, apps, autoupdate, clipboard, host
                         control, deadline, device_guide, fileops, grid, humaninput, imagefind,
                         indicator, inputlock, network, notices, ocr, outcome, pixels, raw_input, routines,
                         screen, sequence, triggers, updater, waitauth)
-from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
+from musegadget.platforms.android import droid, droidcmds, droidextra, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
@@ -290,7 +290,7 @@ ANDROID_SPECS = {
     },
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
     "device.health": {
-        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated), indicator (on/off/degraded).",
+        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated), indicator (on/off/degraded), last_exits (how the app's last runs ended: crash, anr, low_memory, killed by the system...).",
         "required": {},
         "optional": {},
     },
@@ -304,6 +304,7 @@ ANDROID_SPECS = {
     },
     **coderun.SPECS,
     **droidcmds.SPECS,
+    **droidextra.SPECS,
     **droidvision.SPECS,
     **droidsteps.SPECS,
     **droidtrig.SPECS,
@@ -311,7 +312,8 @@ ANDROID_SPECS = {
     **waitauth.SPECS,
     **notices.SPECS,
 }
-_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers, indicator, waitauth, notices)
+_ANDROID_MODULES = (coderun, droidcmds, droidextra, droidvision, droidsteps, triggers, indicator,
+                    waitauth, notices)
 
 # Every action a person's input holds back takes force (outcome / humaninput).
 FORCE_SPEC = {"type": "boolean", "description": (
@@ -891,6 +893,12 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
             health["phone"] = droid.call("info")
         except droid.DroidError as exc:
             health["phone_error"] = str(exc)
+        try:        # how the app's last runs ended (Android 11+): crash, ANR, low memory, killed...
+            exits = droid.call("exit_info").get("exits")
+            if exits:
+                health["last_exits"] = exits
+        except droid.DroidError:
+            pass
     else:
         health.update(xsession.facts())
     daemon = daemon_process()

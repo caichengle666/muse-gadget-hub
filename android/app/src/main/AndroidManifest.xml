@@ -21,6 +21,12 @@
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
+    <!-- app.stop / app.uninstall / location.set (brought over from the iPhone app). The mock
+         location permission only takes effect once the owner picks this app in Developer options. -->
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION"
+        tools:ignore="MockLocation,ProtectedPermissions" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
     <!-- Pairing: the phone advertises as a gadget and serves the setup GATT service. -->
@@ -114,5 +120,7 @@
         <!-- The 15-minute watchdog alarm: private, only our own PendingIntent reaches it. -->
         <receiver android:name=".WatchdogReceiver" android:exported="false" />
         <receiver android:name=".InstallReceiver" android:exported="false" />
+        <!-- app.install: the installer's answer for an APK Muse asked to install. -->
+        <receiver android:name=".AppInstallReceiver" android:exported="false" />
     </application>
 </manifest>

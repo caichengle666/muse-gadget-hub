@@ -264,6 +264,8 @@ ACTION_COMMANDS = frozenset({
     "input.post", "routine.run", "app.start", "clipboard.set",
     "browser.start", "browser.navigate", "browser.input", "browser.eval", "browser.dialog",
     "browser.tabs",
+    # Android (brought over from the iPhone app): ui.alert presses a button unless action=get.
+    "ui.alert", "app.stop", "app.install", "app.uninstall", "location.set",
 })
 # Actions a person using the device does not block: input.post sends window messages
 # to a back window without the real cursor or focus.
@@ -277,6 +279,8 @@ def is_action(command: str, params: dict | None = None) -> bool:
     params = params or {}
     if command == "ui.act":
         return str(params.get("action") or "").lower() not in READ_ONLY_ACTS
+    if command == "ui.alert":
+        return str(params.get("action") or "get").lower() != "get" or bool(params.get("button"))
     if command == "browser.tabs":
         return str(params.get("action") or "list").lower() != "list"
     return True

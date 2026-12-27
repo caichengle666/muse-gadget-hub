@@ -38,6 +38,14 @@ object Bridge {
             "launch" -> Phone.launch(app, a.optString("package", ""), a.optString("name", ""), a.optString("uri", ""))
             "clipboard_get" -> Phone.clipboardGet(app)
             "clipboard_set" -> Phone.clipboardSet(app, a.getString("text"))
+            "app_stop" -> DeviceExtras.appStop(app, a.getString("package"))
+            "app_uninstall" -> DeviceExtras.appUninstall(app, a.getString("package"))
+            "app_install" -> DeviceExtras.appInstall(app, a.getString("path"))
+            "install_status" -> DeviceExtras.installStatus(a.getInt("session"))
+            "location_set" -> DeviceExtras.locationSet(app, a.getDouble("latitude"), a.getDouble("longitude"),
+                a.optDouble("accuracy", 5.0), a.optDouble("altitude", 0.0))
+            "location_clear" -> DeviceExtras.locationClear(app)
+            "exit_info" -> DeviceExtras.exitInfo(app)
             "windows" -> service().windowsInfo()
             "tree" -> service().nodes.tree(service(), if (a.has("window")) a.getInt("window") else null,
                 a.optInt("max_nodes", 300), a.optBoolean("all", false))

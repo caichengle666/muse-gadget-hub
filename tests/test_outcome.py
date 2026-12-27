@@ -406,7 +406,8 @@ def _platform_actions():
     return out
 
 
-ACTION_PARAMS = {"ui.act": {"action": "click"}, "browser.tabs": {"action": "close"}}
+ACTION_PARAMS = {"ui.act": {"action": "click"}, "browser.tabs": {"action": "close"},
+                 "ui.alert": {"action": "accept"}}
 
 
 @pytest.mark.parametrize("label,kwargs,command", _platform_actions())

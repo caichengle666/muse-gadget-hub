@@ -19,6 +19,7 @@ App 是 Kotlin（`android/app`），守护进程是 Python（`musegadget/`，由
 | `ProjectionService.kt` | 截图备用（MediaProjection，只截图不点按） |
 | `Phone.kt` / `ClipActivity.kt` | 手机信息、App 列表/启动、剪贴板（读剪贴板要短暂前台） |
 | `GadgetBle.kt` | 蓝牙配对外设 |
+| `DeviceExtras.kt` | 从 iPhone 端搬来：app.stop / app.install / app.uninstall、模拟定位、进程退出原因（`AppInstallReceiver`） |
 | `DaemonService.kt` / `BootReceiver.kt` / `App.kt` | 前台服务跑 Python 守护、开机启动、启动 Python |
 | `MainActivity.kt` / `RulesActivity.kt` / `ChatActivity.kt` | 主界面、拦截规则与自定义命令（含暂停）、AI 对话 |
 | `Alerts.kt` / `ApkUpdate.kt` / `Prefs.kt` / `Ui.kt` / `Events.kt` | 通知（含支付提醒）、自更新、设置、界面样式、事件流 |
@@ -34,6 +35,7 @@ App 是 Kotlin（`android/app`），守护进程是 Python（`musegadget/`，由
 | `droidhuman.py` | 轮询桥 `human`，喂给共用 `humaninput` |
 | `droidindicator.py` | 指示器的安卓后端（桥 `indicator_show` / `indicator_hide`） |
 | `droidcustom.py` | 自定义命令 |
+| `droidextra.py` | 从 iPhone 端搬来：ui.alert、app.stop/install/uninstall、location.set/clear |
 | `droidapp.py` | App 调 Python 的入口：配对、启动守护、规则页、导入导出 |
 
 平台无关的共用部分：`executor.py`（命令总入口）、`outcome.py`、`humaninput.py`、`indicator.py`、`textlen.py`、`device_guide.py`。
@@ -86,6 +88,7 @@ python3 -m venv /tmp/mgh-venv && /tmp/mgh-venv/bin/pip install -q pytest -r requ
 
 - `docs/VERIFY-android-musedive.md`：打字、点击、读屏、拦截/暂停/支付提醒、指示器。
 - `docs/VERIFY-outcome-human.md`：动作结果三态与人类输入感知（含安卓）。
+- `docs/VERIFY-android-from-ios.md`：从 iPhone 端搬来的弹窗处理、App 停止/安装/卸载、模拟定位、重启防重发、退出原因。
 
 ## 已知坑
 
