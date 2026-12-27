@@ -456,3 +456,16 @@ def test_gui_has_the_indicator_switch():
     assert 'ReadOption(L"indicator.enabled", true)' in gui and "ACT_OPT_INDICATOR" in gui
     assert 'L"\\\\options.json"' in gui and options.FILE == "options.json"
     assert options.DEFAULTS["indicator.enabled"] is True
+
+
+def test_frame_glows_on_every_edge_and_is_clear_inside():
+    from musegadget.platforms.windows import indicator_win
+    out = indicator_win.frame_pixels(200, 120, 1.0)
+    assert out.shape == (120, 200, 4)
+    for y, x in ((0, 100), (119, 100), (60, 0), (60, 199), (0, 0)):
+        assert out[y, x, 3] == round(255 * indicator_win.FRAME_ALPHA)
+    assert out[60, 100, 3] == 0                       # the middle stays clear
+    assert out[60, 10, 3] < out[60, 1, 3]             # fades inwards
+    assert (out[..., :3] <= out[..., 3:4]).all()      # premultiplied
+    big = indicator_win.frame_pixels(400, 240, 2.0)
+    assert big[120, 30, 3] > 0 and out[60, 30, 3] == 0   # scales with DPI

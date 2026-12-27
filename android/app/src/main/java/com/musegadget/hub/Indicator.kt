@@ -178,6 +178,7 @@ class IndicatorRoot(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        drawFrame(canvas)
         drawLabel(canvas)
         val m = Indicator.motion ?: return
         val now = SystemClock.uptimeMillis()
@@ -199,6 +200,32 @@ class IndicatorRoot(context: Context) : View(context) {
         canvas.drawPath(arrow, paint)
         canvas.restore()
         postInvalidateOnAnimation()
+    }
+
+    /** A glow along all four edges of the screen (the same frame as Windows). */
+    private fun drawFrame(canvas: Canvas) {
+        if (Indicator.heading.isEmpty() && Indicator.line.isEmpty()) return
+        val solid = 3 * density
+        val glow = 18 * density
+        val steps = 12
+        paint.style = Paint.Style.STROKE
+        paint.color = ACCENT
+        val w = width.toFloat()
+        val h = height.toFloat()
+        // the glow: rings from the edge inwards, fading out
+        val ring = (glow - solid) / steps
+        paint.strokeWidth = ring + 0.5f
+        for (i in 0 until steps) {
+            val t = 1f - i.toFloat() / steps
+            paint.alpha = (230 * t * t).toInt()
+            val inset = solid + ring * i + ring / 2
+            canvas.drawRect(inset, inset, w - inset, h - inset, paint)
+        }
+        paint.alpha = 230
+        paint.strokeWidth = solid
+        canvas.drawRect(solid / 2, solid / 2, w - solid / 2, h - solid / 2, paint)
+        paint.style = Paint.Style.FILL
+        paint.alpha = 255
     }
 
     private fun drawLabel(canvas: Canvas) {

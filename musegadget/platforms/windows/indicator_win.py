@@ -18,7 +18,9 @@ device.health says ``degraded``: the daemon itself is never affected.
 
 Child side, ``main()``: plain ctypes, no new dependency.
 
-- One WS_POPUP window, WS_EX_TOPMOST | LAYERED | TRANSPARENT | TOOLWINDOW |
+- Two WS_POPUP windows of the class ``CLASS_NAME``: a full-screen frame (a glowing
+  border around the whole monitor, ``frame_pixels``) and the card at the
+  bottom-right above it. Both WS_EX_TOPMOST | LAYERED | TRANSPARENT | TOOLWINDOW |
   NOACTIVATE: always on top, never focused, clicks go through it, not in
   Alt-Tab. Shown with SWP_NOACTIVATE only; each show says HWND_TOPMOST again.
 - While still hidden, SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) and read
@@ -68,6 +70,9 @@ PAD, DOT, GAP, LINE_GAP, RADIUS, MARGIN = 14, 8, 8, 4, 12, 16
 TITLE_PX, TEXT_PX = 13, 15
 MIN_W, MAX_W = 200, 520
 FADE_STEPS, FADE_MS = 8, 25
+# the full-screen frame: a glow along every edge of the monitor
+FRAME_RGB = (64, 156, 255)
+FRAME_SOLID, FRAME_GLOW, FRAME_ALPHA = 3, 18, 0.9
 
 
 # --- the picture (pure, tested off Windows) ----------------------------------------------
@@ -121,6 +126,29 @@ def layout(title_size, text_size, scale: float) -> dict:
             "text_y": pad + title_size[1] + line_gap,
             "dot": (pad + dot / 2, pad + title_size[1] / 2, dot / 2),
             "radius": RADIUS * s}
+
+
+def frame_pixels(width: int, height: int, scale: float, rgb=FRAME_RGB):
+    """Premultiplied BGRA (h, w, 4 uint8): a border glow along all four edges, solid
+    for ``FRAME_SOLID`` px, fading out over ``FRAME_GLOW`` px; transparent inside."""
+    import numpy as np
+    s = max(scale, 0.5)
+    solid = max(1, round(FRAME_SOLID * s))
+    glow = max(solid + 1, round(FRAME_GLOW * s))
+    glow = min(glow, max(1, width // 2), max(1, height // 2))
+    d = np.arange(glow, dtype=np.float32)
+    profile = np.where(d < solid, 1.0, (1.0 - (d - solid) / max(1, glow - solid)) ** 2) * FRAME_ALPHA
+    profile = profile.astype(np.float32)
+    a = np.zeros((height, width), dtype=np.float32)
+    np.maximum(a[:glow, :], profile[:, None], out=a[:glow, :])
+    np.maximum(a[height - glow:, :], profile[::-1][:, None], out=a[height - glow:, :])
+    np.maximum(a[:, :glow], profile[None, :], out=a[:, :glow])
+    np.maximum(a[:, width - glow:], profile[::-1][None, :], out=a[:, width - glow:])
+    out = np.zeros((height, width, 4), dtype=np.uint8)
+    for i, channel in enumerate((2, 1, 0)):        # BGR from RGB
+        out[..., i] = np.rint(a * rgb[channel])
+    out[..., 3] = np.rint(a * 255)
+    return out
 
 
 def place(size, work_area, scale: float) -> tuple[int, int]:
@@ -488,6 +516,10 @@ class Overlay:
         self.queue: list[dict] = []
         self.queue_lock = threading.Lock()
         self.surface = None             # (memdc, bitmap, old, width, height)
+        self.frame = None               # the full-screen border window
+        self.frame_surface = None       # (memdc, bitmap, old, width, height)
+        self.frame_key = None
+        self.frame_rect = (0, 0, 0, 0)
         self.position = (0, 0)
         self._proc = api["WNDPROC"](self._wndproc)
 
@@ -502,6 +534,11 @@ class Overlay:
         wc.hInstance = hinst
         wc.lpszClassName = CLASS_NAME
         user32.RegisterClassExW(ctypes.byref(wc))
+        # the frame first, the card after it: the card stays above the frame
+        self.frame = user32.CreateWindowExW(EX_STYLE, CLASS_NAME, "", WS_POPUP, 0, 0, 1, 1,
+                                            None, None, hinst, None)
+        if self.frame:
+            user32.SetPropW(self.frame, PROP_NAME, ctypes.c_void_p(1))
         self.hwnd = user32.CreateWindowExW(EX_STYLE, CLASS_NAME, "", WS_POPUP, 0, 0, 1, 1,
                                            None, None, hinst, None)
         if not self.hwnd:
@@ -509,16 +546,22 @@ class Overlay:
         user32.SetPropW(self.hwnd, PROP_NAME, ctypes.c_void_p(1))
         return True
 
+    def windows(self) -> list:
+        return [h for h in (self.frame, self.hwnd) if h]
+
     def exclude_from_capture(self, build: int) -> bool:
         """WDA_EXCLUDEFROMCAPTURE while hidden, confirmed by reading it back."""
         if build < MIN_CAPTURE_EXCLUDE_BUILD:
             return False
         ctypes, w, user32 = self.api["ctypes"], self.api["w"], self.api["user32"]
-        if not user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE):
-            return False
-        got = w.DWORD()
-        return bool(user32.GetWindowDisplayAffinity(self.hwnd, ctypes.byref(got))) \
-            and got.value == WDA_EXCLUDEFROMCAPTURE
+        for hwnd in self.windows():
+            if not user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
+                return False
+            got = w.DWORD()
+            if not (user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(got))
+                    and got.value == WDA_EXCLUDEFROMCAPTURE):
+                return False
+        return True
 
     def post(self, message: dict) -> None:
         with self.queue_lock:
@@ -543,14 +586,16 @@ class Overlay:
                 return MA_NOACTIVATE
             if msg == WM_DPICHANGED:
                 self.drawn_key = None
+                self.frame_key = None
                 if self.visible:
                     self.draw()
                 return 0
             if msg == WM_DISPLAYCHANGE or (msg == WM_SETTINGCHANGE and wparam == SPI_SETWORKAREA):
                 self.drawn_key = None
+                self.frame_key = None
                 if self.visible:
                     self.draw()
-            if msg == WM_DESTROY:
+            if msg == WM_DESTROY and hwnd == self.hwnd:
                 user32.PostQuitMessage(0)
                 return 0
         except Exception as exc:        # a drawing error must not kill the loop
@@ -580,7 +625,8 @@ class Overlay:
                 user32.SetTimer(self.hwnd, FADE_TIMER, FADE_MS, None)
         elif cmd == "hide_now":
             self._stop_fade()
-            user32.ShowWindow(self.hwnd, SW_HIDE)
+            for hwnd in self.windows():
+                user32.ShowWindow(hwnd, SW_HIDE)
             self.visible = False
             with contextlib.suppress(Exception):
                 self.api["ctypes"].windll.dwmapi.DwmFlush()
@@ -589,16 +635,21 @@ class Overlay:
             if self.wanted and not self.visible:
                 self.draw()
                 self._show()
+                self._show()
         elif cmd == "quit":
+            if self.frame:
+                user32.DestroyWindow(self.frame)
             user32.DestroyWindow(self.hwnd)
 
     def _show(self) -> None:
         # Again on every show: another topmost window may have come over it.
-        self.api["user32"].SetWindowPos(
-            self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
-        if not self.visible:
-            self.api["user32"].ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        # The frame first, then the card, so the card ends up above the frame.
+        for hwnd in self.windows():
+            self.api["user32"].SetWindowPos(
+                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
+            if not self.visible:
+                self.api["user32"].ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         self.visible = True
 
     def _stop_fade(self) -> None:
@@ -611,7 +662,8 @@ class Overlay:
         self.alpha = max(0, self.alpha - 255 // FADE_STEPS - 1)
         if self.alpha <= 0:
             self.api["user32"].KillTimer(self.hwnd, FADE_TIMER)
-            self.api["user32"].ShowWindow(self.hwnd, SW_HIDE)
+            for hwnd in self.windows():
+                self.api["user32"].ShowWindow(hwnd, SW_HIDE)
             self.visible = False
             self.alpha = 255
             self._blend_only()
@@ -626,12 +678,14 @@ class Overlay:
 
     def _blend_only(self) -> None:
         ctypes = self.api["ctypes"]
-        self.api["user32"].UpdateLayeredWindow(self.hwnd, None, None, None, None, None, 0,
-                                               ctypes.byref(self._blend()), ULW_ALPHA)
+        for hwnd in self.windows():
+            self.api["user32"].UpdateLayeredWindow(hwnd, None, None, None, None, None, 0,
+                                                   ctypes.byref(self._blend()), ULW_ALPHA)
 
     # monitor
     def monitor(self):
-        """(work area, dpi scale) of the monitor with the foreground window, else primary."""
+        """(work area, dpi scale) of the monitor with the foreground window, else primary.
+        Also keeps that monitor's whole rectangle in ``self.monitor_rect`` for the frame."""
         api, ctypes, w = self.api, self.api["ctypes"], self.api["w"]
         user32 = api["user32"]
         foreground = user32.GetForegroundWindow()
@@ -643,6 +697,8 @@ class Overlay:
         info.cbSize = ctypes.sizeof(info)
         user32.GetMonitorInfoW(hmon, ctypes.byref(info))
         work = (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom)
+        self.monitor_rect = (info.rcMonitor.left, info.rcMonitor.top,
+                             info.rcMonitor.right, info.rcMonitor.bottom)
         dpi = 96
         try:
             dx, dy = ctypes.c_uint(), ctypes.c_uint()
@@ -665,6 +721,64 @@ class Overlay:
         x, y = place((width, height), work, scale)
         self.position = (x, y)
         self._update()
+        if self.frame:
+            try:
+                self._draw_frame(scale)
+            except Exception as exc:        # the card still shows without its frame
+                self.report({"event": "error", "error": f"frame: {type(exc).__name__}: {exc}"})
+
+    def _draw_frame(self, scale: float) -> None:
+        rect = getattr(self, "monitor_rect", None)
+        if not rect:
+            return
+        key = (rect, scale)
+        if key != self.frame_key or self.frame_surface is None:
+            self.frame_surface = self._render_frame(rect, scale)
+            self.frame_key = key
+        api, ctypes, w = self.api, self.api["ctypes"], self.api["w"]
+        memdc, _bitmap, _old, width, height = self.frame_surface
+        screen = api["user32"].GetDC(None)
+        try:
+            api["user32"].UpdateLayeredWindow(
+                self.frame, screen, ctypes.byref(w.POINT(rect[0], rect[1])),
+                ctypes.byref(w.SIZE(width, height)), memdc, ctypes.byref(w.POINT(0, 0)), 0,
+                ctypes.byref(self._blend()), ULW_ALPHA)
+        finally:
+            api["user32"].ReleaseDC(None, screen)
+
+    def _render_frame(self, rect, scale: float):
+        import numpy as np
+        api, ctypes = self.api, self.api["ctypes"]
+        gdi32 = api["gdi32"]
+        self._free_frame()
+        width, height = max(1, rect[2] - rect[0]), max(1, rect[3] - rect[1])
+        memdc = gdi32.CreateCompatibleDC(None)
+        try:
+            header = api["BITMAPINFOHEADER"]()
+            header.biSize = ctypes.sizeof(header)
+            header.biWidth, header.biHeight = width, -height
+            header.biPlanes, header.biBitCount, header.biCompression = 1, 32, 0
+            bits = ctypes.c_void_p()
+            bitmap = gdi32.CreateDIBSection(memdc, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+            if not bitmap or not bits.value:
+                raise OSError("CreateDIBSection failed")
+            old = gdi32.SelectObject(memdc, bitmap)
+            pixels = np.ctypeslib.as_array((ctypes.c_uint8 * (width * height * 4)).from_address(bits.value))
+            pixels.reshape(height, width, 4)[:] = frame_pixels(width, height, scale)
+            return (memdc, bitmap, old, width, height)
+        except Exception:
+            gdi32.DeleteDC(memdc)
+            raise
+
+    def _free_frame(self) -> None:
+        if self.frame_surface is None:
+            return
+        gdi32 = self.api["gdi32"]
+        memdc, bitmap, old, _w, _h = self.frame_surface
+        gdi32.SelectObject(memdc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(memdc)
+        self.frame_surface = None
 
     def _update(self) -> None:
         api, ctypes, w = self.api, self.api["ctypes"], self.api["w"]
@@ -814,6 +928,7 @@ def main(argv: list[str] | None = None) -> int:
         api["user32"].TranslateMessage(ctypes.byref(msg))
         api["user32"].DispatchMessageW(ctypes.byref(msg))
     overlay._free_surface()
+    overlay._free_frame()
     return 0
 
 

@@ -43,7 +43,7 @@
 - 时机：动作命令开始 → 显示「Muse 正在操作 · 动作」；最后一个动作结束 2 s 后隐藏；中途有新动作则取消隐藏（不闪，同一文案不重绘）；只读命令不触发。
 - 文案：命令 + 目标（`ui.act find_text`、App 名/包名等）；打字（`input.keyboard text`、`ui.act set_text`）只显示「输入文本（N 字）」，`clipboard.set` 显示「设置剪贴板」，从不显示内容。
 - 配置 `indicator.enabled`：状态目录 `options.json`（与 Windows 共用），默认开；关闭后不创建浮层。命令 `device.indicator {enabled?}` 运行时开关并回状态；`device.health.indicator` = on / off / degraded。
-- `Indicator.kt`：`TYPE_ACCESSIBILITY_OVERLAY`（无需悬浮窗权限），`FLAG_NOT_TOUCHABLE|FLAG_NOT_FOCUSABLE`，视图 `IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS`；所有调用只 post 到主线程，手势不等 UI 线程；`BadToken`/`InvalidDisplay`/`Security` 捕获 → degraded，命令照常；光标（借 MuseDive `MuseCursor`）飞到点击点后淡出。
+- `Indicator.kt`：`TYPE_ACCESSIBILITY_OVERLAY`（无需悬浮窗权限），`FLAG_NOT_TOUCHABLE|FLAG_NOT_FOCUSABLE`，视图 `IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS`；所有调用只 post 到主线程，手势不等 UI 线程；`BadToken`/`InvalidDisplay`/`Security` 捕获 → degraded，命令照常；全屏浮层沿四边画发光边框（实线 3 dp、渐隐 18 dp）；光标（借 MuseDive `MuseCursor`）飞到点击点后淡出。
 - 截图：`screenshot`、`pixels`、`ocr`、`find_image` 取像素前隐藏浮层（主线程设 INVISIBLE + 50 ms），取完恢复（无障碍截图和 MediaProjection 两条路径都包）。
 - 人类输入感知：浮层的无障碍事件（类名 `com.musegadget.hub.IndicatorRoot`）在 `onAccessibilityEvent` 最前面丢弃，不进 `HumanInput`、不进事件流。
 
@@ -62,7 +62,7 @@
 | 9 | 拦截某 App，分屏或画中画让它可见但不在前台，`screen.capture` / `screen.ocr` / `ui.tree` | 全部拒绝，带 `policy` / do not retry | 未验证 |
 | 10 | App 拦截规则页点「暂停 Muse」，发 `input.touch`、运行中的动作串、`device.health` | 前两者拒绝（policy），health 正常；点「恢复」后恢复 | 未验证 |
 | 11 | Muse 操作中打开支付宝 | 收到「Muse 正在操作支付 App」通知，只一次；操作不被拦 | 未验证 |
-| 12 | 执行一次 `ui.act click` | 底部出现「Muse 正在操作 · 点击『…』」，光标飞到点击点后淡出；约 2 s 后消失 | 未验证 |
+| 12 | 执行一次 `ui.act click` | 整屏四周亮起发光边框，底部出现「Muse 正在操作 · 点击『…』」，光标飞到点击点后淡出；约 2 s 后消失 | 未验证 |
 | 13 | 连续 5 次点按（间隔 <2 s） | 浮层一直在，不闪 | 未验证 |
 | 14 | 浮层显示时 `screen.capture`、`screen.ocr` | 截图里没有浮层，OCR 不识别出「Muse 正在操作」 | 未验证 |
 | 15 | 浮层显示时手指点它下面的按钮 | 点击穿透到 App；被控 App 输入法/焦点不丢 | 未验证 |

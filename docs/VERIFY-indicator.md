@@ -27,6 +27,7 @@
 - 截图排除：窗口创建后、首次显示前，在 build ≥ 19041 上 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE=0x11)` 并用 `GetWindowDisplayAffinity` 读回确认为 0x11。设置失败、读回不符或系统更老 → 不设置（避免 WDA_MONITOR 黑块），`ready.capture_excluded=false`，守护在每次 `screen.capture` 取图前发 `hide_now` 等 ack（最多 0.5 秒）+ 0.05 秒，取图后 `restore`；health 报 `degraded`（`capture: hidden_while_capturing`）。
 - 绘制：GDI 把白字画进 32 位自顶向下 DIB（`ANTIALIASED_QUALITY`，黑底白字得到覆盖率），再用 numpy 的 `compose()` 画圆角深色底（不透明度 0.86）、蓝色圆点、把文字覆盖率合成并预乘 alpha（GDI 写的 alpha 为 0，全部由我们重算），`UpdateLayeredWindow(ULW_ALPHA)` 上屏。只在文字、显示器或 DPI 变化时重绘；无帧循环；隐藏淡出用 8 步 25 ms 的定时器，只改 `SourceConstantAlpha`。
 - DPI：进程级 Per-Monitor v2（失败退回 `SetProcessDpiAwareness(2)`）；字号、边距按目标显示器 `GetDpiForMonitor` 缩放。
+- 全屏边框：第二个同类名窗口（`MuseGadgetIndicator`，同样置顶/穿透/不抢焦点/截图排除），铺满该显示器整个 `rcMonitor`（含任务栏），沿四边画蓝色发光边（实线 3、渐隐 18 逻辑像素），中间全透明；卡片窗口在它上面；淡出、hide_now、restore 两个窗口一起。
 - 位置：`MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY)` 的工作区（`rcWork`，避开任务栏）右下角，边距 16 逻辑像素；无前台窗口时主显示器。`WM_DISPLAYCHANGE`、`WM_SETTINGCHANGE(SPI_SETWORKAREA)`、`WM_DPICHANGED` 时重新绘制并定位。
 - 标记：固定类名 `MuseGadgetIndicator` + 窗口属性 `SetPropW("MuseGadgetIndicator")`。`winmgr.list_windows`（focusguard 用的窗口表）、`winmgr.visible_top_levels`（点击后找新弹窗）、`winmgr.window_at`、`winmgr.foreground_info`、`uia._window_hwnd`（ui.tree / ui.find 的前台窗口）都排除它。人类干扰判定只看键鼠钩子，浮层不产生输入，不会被算作人。
 
@@ -41,7 +42,7 @@
 
 | # | 步骤 | 预期 | 结果 |
 |---|------|------|------|
-| 1 | `ui.act {"find_text": "文件"}`（记事本里，或任一 `ui.click` 类动作） | 前台窗口所在显示器右下角出现「Muse 正在操作 / 点击『文件』」浮层；约 2 秒后淡出 | 未验证 |
+| 1 | `ui.act {"find_text": "文件"}`（记事本里，或任一 `ui.click` 类动作） | 前台窗口所在显示器右下角整屏四周亮起蓝色发光边框，右下角出现「Muse 正在操作 / 点击『文件』」卡片；约 2 秒后一起淡出 | 未验证 |
 | 2 | 连续发 3 个 `input.keyboard {"keys": "right"}`，间隔 <1 秒 | 浮层持续显示不闪，最后一个结束 2 秒后消失 | 未验证 |
 | 3 | `input.keyboard {"text": "hello 世界"}` | 浮层显示「输入文本（8 字）」，看不到输入内容 | 未验证 |
 | 4 | 浮层显示期间 `screen.capture`（再用 `monitor=1` 和 `window=` 各一次） | 截图里没有浮层；`device.health.indicator.capture` 为 `excluded` | 未验证 |
@@ -61,6 +62,7 @@
 | 18 | 关闭平滑移动后再点击 | 光标瞬移（原行为） | 未验证 |
 | 19 | 全屏游戏 / 视频、其他置顶窗口在前时点击 | 浮层仍在最上层（每次 show 重申置顶）；记录实际表现 | 未验证 |
 | 20 | 远程桌面会话、锁屏后解锁 | 记录实际表现 | 未验证 |
+| 21 | 边框显示时：截图、点击边框处的按钮、全屏视频 / 任务栏 | 截图里没有边框；点击穿透；边框盖住任务栏边缘但不挡操作 | 未验证 |
 
 ## 已知限制
 
