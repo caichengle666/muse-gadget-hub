@@ -1747,19 +1747,28 @@ int BuildSettings(HDC dc, int width) {
     // Operation hints: the on-screen indicator and smooth mouse moves (options.json)
     {
         const bool indicatorOn = ReadOption(L"indicator.enabled", true), smoothOn = ReadOption(L"mouse.smooth", false);
-        const bool feedbackOn = ReadOption(L"feedback.chat", false);
         const std::wstring indicatorLabel = L"Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）";
         const std::wstring smoothLabel = L"平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）";
-        const std::wstring feedbackLabel = L"操作反馈发到聊天（关闭时只随 Muse 下一条回复，不进聊天）";
-        const int h = 194; Card(dc, Rc(x, y, w, h));
+        const int h = 158; Card(dc, Rc(x, y, w, h));
         TextL(dc, L"set.optTitle", L"", L"操作提示", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
         Place(dc, ACT_OPT_INDICATOR, Rc(x + 22, y + 52, w - 44, 30), indicatorLabel, STYLE_CHECK, C_CARD, true, indicatorOn,
               indicatorLabel + (indicatorOn ? L"（已开启）" : L"（已关闭）"));
         Place(dc, ACT_OPT_SMOOTH_MOUSE, Rc(x + 22, y + 88, w - 44, 30), smoothLabel, STYLE_CHECK, C_CARD, true, smoothOn,
               smoothLabel + (smoothOn ? L"（已开启）" : L"（已关闭）"));
-        Place(dc, ACT_OPT_FEEDBACK_CHAT, Rc(x + 22, y + 124, w - 44, 30), feedbackLabel, STYLE_CHECK, C_CARD, true, feedbackOn,
+        TextL(dc, L"set.optHint", L"", L"改动立即生效，不用重启守护进程。", Rc(x + 22, y + 126, w - 44, 20), C_HINT, 12);
+        y += h + gap;
+    }
+    // Operation feedback (human_input_started and the like): the chat or Muse's replies only
+    // (options.json "feedback.chat"; same switch as the iPhone's and Android's 操作反馈)
+    {
+        const bool feedbackOn = ReadOption(L"feedback.chat", false);
+        const std::wstring feedbackLabel = L"操作反馈发到聊天";
+        const int h = 154; Card(dc, Rc(x, y, w, h));
+        TextL(dc, L"set.fbTitle", L"", L"操作反馈", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        Place(dc, ACT_OPT_FEEDBACK_CHAT, Rc(x + 22, y + 52, w - 44, 30), feedbackLabel, STYLE_CHECK, C_CARD, true, feedbackOn,
               feedbackLabel + (feedbackOn ? L"（已开启）" : L"（已关闭）"));
-        TextL(dc, L"set.optHint", L"", L"改动立即生效，不用重启守护进程。", Rc(x + 22, y + 162, w - 44, 20), C_HINT, 12);
+        TextL(dc, L"set.fbHint", L"", L"如「有人正在操作这台电脑」这类提示。默认关：不出现在聊天里，只附在 Muse 下一条命令的回复里给它自己看。要排查问题时再打开。改动立即生效。",
+              Rc(x + 22, y + 92, w - 44, 44), C_HINT, 12, false, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
         y += h + gap;
     }
     // Logs and files
