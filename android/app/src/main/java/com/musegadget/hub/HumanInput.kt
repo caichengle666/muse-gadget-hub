@@ -49,6 +49,11 @@ object HumanInput {
         museUntil = SystemClock.uptimeMillis() + GRACE_MS
     }
 
+    /** The action was refused by every way it tried: nothing on screen changed after all. */
+    fun clearActed() {
+        acted.set(false)
+    }
+
     fun actedHere(): Boolean = acted.get() == true
 
     fun onEvent(event: AccessibilityEvent, ownPackage: String) {

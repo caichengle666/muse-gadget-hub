@@ -8,11 +8,14 @@ input.touch unchanged.
 from __future__ import annotations
 
 import base64
+import logging
 import time
 
-from musegadget import focusguard, grid, inputlock, raw_input, screen
+from musegadget import focusguard, grid, inputlock, raw_input, screen, textlen
 from musegadget.platforms.android import droid, droidguard
 from musegadget.platforms.android.droid import DroidError
+
+log = logging.getLogger(__name__)
 
 MAX_NODES = 2000
 DEFAULT_TREE_NODES = 300
@@ -179,6 +182,9 @@ SPECS = {
         "required": {},
         "optional": {
             "text": {"type": "string", "description": "Text to type."},
+            "method": {"type": "string", "description": (
+                "auto (default): set_text, then paste, then the accessibility input method (Android 13+), "
+                "each read back (verified); set_text/paste/ime: only that one.")},
             "keys": {"type": "string", "description": "Key name; several in order with commas (\"back, home\") or as a list. volume_up/volume_down/mute/play_pause/next_track/prev_track/media_stop act on the whole phone (no foreground check)."},
             "window": {"type": "string", "description": "Type only if this app (package or title) is in front."},
             "check_foreground": {"type": "boolean", "description": (
@@ -780,7 +786,10 @@ def touch(params: dict) -> dict:
         under = check_touch(start[0], start[1], params.get("window"))
         if under:
             seen["window"] = {"title": under["title"], "exe": under["exe"]}
-    answer = droid.call("gesture", strokes=strokes)
+    # A tap on a ref: the node's own click action when it (or its clickable parent) covers
+    # the point, else the gesture; the answer's method says which.
+    by_ref = int(params["ref"]) if action == "tap" and seen_ref else None
+    answer = droid.call("gesture", strokes=strokes, ref=by_ref)
     if action in ("tap", "double", "long"):
         _remember_at(*start)
     return {"action": action, "x": start[0], "y": start[1], **seen_ref, **seen, **answer}
@@ -829,7 +838,11 @@ def keyboard(params: dict) -> dict:
     if text is not None:
         if not isinstance(text, str):
             raise DroidError("text must be a string")
-        return droid.call("type", text=text)
+        method = params.get("method")
+        if method is not None and method not in TYPE_METHODS:
+            raise DroidError(f"method must be one of {', '.join(TYPE_METHODS)}")
+        log.info("input.keyboard: %s", textlen.typing_label(text))     # never the text itself
+        return droid.call("type", text=text, method=method)
     result = {}
     for k in keys:
         result = droid.call("key", key="backspace" if k == "delete" else k)
@@ -866,6 +879,7 @@ def app_start(params: dict) -> dict:
     return out
 
 
+TYPE_METHODS = ("auto", "set_text", "paste", "ime")
 START_CHECKS = 10
 START_POLL_S = 0.2
 
