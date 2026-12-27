@@ -211,8 +211,13 @@ def current() -> str | None:
 
 # The Muse chat (session id) the running command came from, when Muse names it.
 _chat_session: contextvars.ContextVar = contextvars.ContextVar("musegadget_chat_session", default=None)
-SESSION_KEYS = ("session_id", "chat_session_id", "chat_id")     # in the link.invoke frame
-SESSION_PARAM = "_session_id"                                  # or in its params (taken out)
+# In the link.invoke frame (or its meta / context). "chat" is the name message.send and
+# message.inbox already give a Muse chat session id.
+SESSION_KEYS = ("session_id", "chat_session_id", "chat_id", "chat")
+# Or in its params, taken out before the command runs. A plain "chat" param is left
+# alone: message.send, message.inbox and device.feedback have their own.
+SESSION_PARAMS = ("_chat", "_session_id", "_chat_id")
+SESSION_PARAM = "_session_id"
 MAX_SESSION_LEN = 200
 
 
@@ -242,9 +247,10 @@ def invoke_session(message: dict, params: dict) -> tuple[str | None, dict]:
                         session = next((s for s in (_clean_session(inner.get(k)) for k in SESSION_KEYS) if s), None)
                         if session:
                             break
-        if isinstance(params, dict) and SESSION_PARAM in params:
-            session = session or _clean_session(params.get(SESSION_PARAM))
-            params = {k: v for k, v in params.items() if k != SESSION_PARAM}
+        if isinstance(params, dict) and any(k in params for k in SESSION_PARAMS):
+            for key in SESSION_PARAMS:
+                session = session or _clean_session(params.get(key))
+            params = {k: v for k, v in params.items() if k not in SESSION_PARAMS}
     except Exception:
         log.debug("invoke session unreadable", exc_info=True)
     return session, params

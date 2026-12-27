@@ -12,7 +12,9 @@ enum AccountContext {
 enum ChatContext {
     @TaskLocal static var current: String?
     static let param = "_session_id"
-    static let frameKeys = ["session_id", "chat_session_id", "chat_id"]
+    /// Also accepted in params (taken out): "_chat" is the name message.send's chat= uses.
+    static let params = ["_chat", "_session_id", "_chat_id"]
+    static let frameKeys = ["session_id", "chat_session_id", "chat_id", "chat"]
 
     static func clean(_ value: Any?) -> String? {
         var text: String
@@ -283,7 +285,11 @@ final class Accounts: ObservableObject {
     func run(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
         Commands.lastCommandAt = Date()
         var params = params
-        let session = ChatContext.clean(params.removeValue(forKey: ChatContext.param))
+        var session: String?
+        for key in ChatContext.params {
+            let value = params.removeValue(forKey: key)
+            if session == nil { session = ChatContext.clean(value) }
+        }
         let inner = params
         let r = await ChatContext.$current.withValue(session) {
             await runInner(account: account, command: command, params: inner, link: link)

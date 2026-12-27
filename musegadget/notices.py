@@ -4,7 +4,7 @@ By default it is not posted to the owner's chat (where it shows as a message
 from the device): it waits for the account it is for and rides on that
 account's next command reply as ``notices``, which only Muse reads. When Muse names
 the chat a command came from (``session_id`` in the link.invoke frame, or
-``_session_id`` in its params; control.invoke_session), feedback about that action
+``_chat`` in its params, the id message.send chat= takes; control.invoke_session), feedback about that action
 goes back to that chat only: its next reply, or that chat when chat is on. With chat
 on, feedback is posted only when the chat is named ("main" for the main chat); an
 action from an unnamed chat keeps it in replies, never in the main chat by guess. With chat
@@ -157,12 +157,22 @@ def attach(result: dict, account: str | None, session: str | None = None) -> dic
     if not q:
         return result
     out = dict(result)
+    extra = {"notices": q}
+    if not session and chat():
+        # Feedback to the chat is on but this chat is unnamed: ask Muse for it.
+        extra["session_id_needed"] = SESSION_ASK
     payload = out.get("payload")
     if out.get("ok") and isinstance(payload, dict):
-        out["payload"] = {**payload, "notices": q}
+        out["payload"] = {**payload, **extra}
     else:
-        out["notices"] = q
+        out.update(extra)
     return out
+
+
+SESSION_ASK = ("operation feedback to the chat is on, but this command did not say which chat it came "
+               "from, so the feedback above was kept for you instead of posted: pass _chat=<this chat's "
+               "session id, the same id message.send chat= takes; \"main\" for the main chat> in params "
+               "of your next commands and it goes to this chat only")
 
 
 def status() -> dict:
@@ -188,14 +198,14 @@ def reset_for_tests() -> None:
 SPECS = {
     "device.feedback": {
         "description": ("Operation feedback such as human_input_started: by default it is not posted to the "
-                        "owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it "
-                        "as a message to the chat the command came from, only when it names that chat with "
-                        "session_id (\"main\" = the main chat; only when the user asks), chat=false back to "
+                        "owner's chat but added as notices to your next command reply (from the same chat when the command names it with _chat=<chat session id>). chat=true posts it "
+                        "as a message to the chat the command came from, only when it names that chat with _chat "
+                        "(\"main\" = the main chat; only when the user asks), chat=false back to "
                         "replies only (kept). "
                         "Without chat: the current setting."),
         "required": {},
         "optional": {
-            "chat": {"type": "boolean", "description": "true: post feedback to the chat the action came from (needs session_id); false: only in replies (default)."},
+            "chat": {"type": "boolean", "description": "true: post feedback to the chat the action came from (needs _chat); false: only in replies (default)."},
         },
     },
 }

@@ -13,6 +13,7 @@ final class Notices: ObservableObject {
     static let chatKey = "feedback_chat"
     static let keep = 10
     static let maxAge: TimeInterval = 300
+    static let sessionAsk = "operation feedback to the chat is on, but this command did not say which chat it came from, so the feedback above was kept for you instead of posted: pass _chat=<this chat's session id, the same id message.send chat= takes; \"main\" for the main chat> in params of your next commands and it goes to this chat only"
 
     /// Send operation feedback to the chat (default off).
     @Published var chat: Bool = UserDefaults.standard.bool(forKey: Notices.chatKey) {
@@ -96,12 +97,15 @@ final class Notices: ObservableObject {
         let q = take(account, session: session)
         guard !q.isEmpty else { return r }
         var out = r
+        var extra: [String: Any] = ["notices": q]
+        // Feedback to the chat is on but this chat is unnamed: ask Muse for it.
+        if chat, (session ?? "").isEmpty { extra["session_id_needed"] = Self.sessionAsk }
         if (r["ok"] as? Bool) == true {
             var p = r["payload"] as? [String: Any] ?? [:]
-            p["notices"] = q
+            for (k, v) in extra { p[k] = v }
             out["payload"] = p
         } else {
-            out["notices"] = q
+            for (k, v) in extra { out[k] = v }
         }
         return out
     }
@@ -113,9 +117,9 @@ final class Notices: ObservableObject {
     // MARK: device.feedback
 
     static let spec: [String: Any] = [
-        "description": "Operation feedback such as human_input_started: by default it is not posted to the owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it as a message to the chat the command came from (only when it names that chat with session_id; "main" = the main chat; only when the user asks), chat=false back to replies only. Without chat: the current setting.",
+        "description": "Operation feedback such as human_input_started: by default it is not posted to the owner's chat but added as notices to your next command reply (from the same chat when the command names it with _chat=<chat session id>). chat=true posts it as a message to the chat the command came from (only when it names that chat with _chat; \"main\" = the main chat; only when the user asks), chat=false back to replies only. Without chat: the current setting.",
         "required": [String: Any](),
-        "optional": ["chat": ["type": "boolean", "description": "true: post feedback to the chat the action came from (needs session_id); false: only in replies (default)."]],
+        "optional": ["chat": ["type": "boolean", "description": "true: post feedback to the chat the action came from (needs _chat); false: only in replies (default)."]],
     ]
 
     func command(_ params: [String: Any]) -> [String: Any] {

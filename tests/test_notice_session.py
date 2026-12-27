@@ -24,6 +24,9 @@ def _clean(monkeypatch, tmp_path):
     ({"meta": {"session_id": "s-3"}}, {}, "s-3"),
     ({"context": {"chat_id": 42}}, {}, "42"),
     ({}, {"_session_id": "s-4", "x": 1}, "s-4"),
+    ({}, {"_chat": "s-5", "x": 1}, "s-5"),
+    ({}, {"_chat_id": "s-6", "x": 1}, "s-6"),
+    ({"chat": "s-7"}, {}, "s-7"),
     ({}, {"x": 1}, None),
     ({"session_id": ""}, {}, None),
     ({"session_id": "has space"}, {}, None),
@@ -36,7 +39,7 @@ def _clean(monkeypatch, tmp_path):
 def test_invoke_session_read_safely(message, params, want):
     session, out = control.invoke_session(message, params)
     assert session == want
-    assert "_session_id" not in out
+    assert not any(k in out for k in ("_session_id", "_chat", "_chat_id"))
     if "x" in params:
         assert out["x"] == 1
 
@@ -162,3 +165,25 @@ def test_set_chat_writes_options(tmp_path):
     import json
     notices.set_chat(True)
     assert json.loads((tmp_path / "options.json").read_text())["feedback.chat"] is True
+
+
+def test_reply_asks_for_the_chat_when_chat_is_on_and_unnamed():
+    notices.set_chat(True)
+    notices.post({"event": "e", "source": "a"}, "acc", None)
+    r = notices.attach({"ok": True, "payload": {}}, "acc")
+    assert r["payload"]["notices"] and "_chat=" in r["payload"]["session_id_needed"]
+    notices.post({"event": "e", "source": "a"}, "acc", None)
+    r = notices.attach({"ok": False, "error": "x"}, "acc", "side-1")
+    assert r["notices"] and "session_id_needed" not in r          # named: nothing to ask
+
+
+def test_no_ask_when_chat_is_off():
+    notices.post({"event": "e", "source": "a"}, "acc", None)
+    r = notices.attach({"ok": True, "payload": {}}, "acc")
+    assert "session_id_needed" not in r["payload"]
+
+
+def test_a_plain_chat_param_is_the_commands_own():
+    """message.send / message.inbox / device.feedback take chat=: never taken as the origin."""
+    session, out = control.invoke_session({}, {"chat": "their-chat", "text": "hi"})
+    assert session is None and out == {"chat": "their-chat", "text": "hi"}
