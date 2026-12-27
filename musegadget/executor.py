@@ -520,7 +520,7 @@ class Executor:
         with activity.command(command):     # in flight / last activity (auto-update waits)
             result = self._run_command(command, params, timeout_ms)
         # Operation feedback waiting for this account (human_input_started) rides on the reply.
-        result = notices.attach(result, control.current())
+        result = notices.attach(result, control.current(), control.chat_session())
         elapsed = int((time.monotonic() - started) * 1000)
         succeeded = bool(result.get("ok"))
         payload = result.get("payload")
@@ -541,7 +541,7 @@ class Executor:
         force = params.get("force") is True
         if command not in FORCE_IS_HANDLER_PARAM:
             params = {k: v for k, v in params.items() if k != "force"}
-        humaninput.engaged(control.current())
+        humaninput.engaged(control.current(), session=control.chat_session())
         # The on-screen indicator: shown at this action's first send, hidden 2 s after the last.
         shown = indicator.begin(command, params)
         try:

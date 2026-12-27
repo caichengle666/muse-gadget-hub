@@ -2,7 +2,10 @@
 
 By default it is not posted to the owner's chat (where it shows as a message
 from the device): it waits for the account it is for and rides on that
-account's next command reply as ``notices``, which only Muse reads. With chat
+account's next command reply as ``notices``, which only Muse reads. When Muse names
+the chat a command came from (``session_id`` in the link.invoke frame, or
+``_session_id`` in its params; control.invoke_session), feedback about that action
+goes back to that chat only: its next reply, or that chat when chat is on. With chat
 on (``device.feedback chat=true``, kept in ``feedback.json``) it goes to the
 chat as before through ``notify``. Messages the owner asked for (a trigger's
 ``notify``, ``message.send``, the update report) are not operation feedback.
@@ -23,7 +26,7 @@ RECENT = 5              # shown in device.health
 
 clock = time.time
 _lock = threading.Lock()
-_queues: dict = {}      # account (or "") -> list of notices, oldest first
+_queues: dict = {}      # (account or "", chat session or "") -> list of notices, oldest first
 _recent: list = []
 _chat: bool | None = None   # cached setting
 
@@ -59,14 +62,22 @@ def _fresh(q: list, now: float) -> list:
     return [n for n in q if now - n["_t"] < MAX_AGE_S]
 
 
-def post(detail: dict, account: str | None) -> None:
-    """Keep one notice for ``account``'s next reply. The same event and source in a row
-    is kept once, with count and last_at."""
+def _key(account: str | None, session: str | None) -> tuple:
+    return (account or "", session or "")
+
+
+def post(detail: dict, account: str | None, session: str | None = None) -> None:
+    """Keep one notice for ``account``'s next reply, from chat ``session`` when Muse
+    named the chat that was acting (None: any reply to the account). The same event
+    and source in a row is kept once, with count and last_at."""
     now = clock()
-    key = account or ""
+    key = _key(account, session)
     entry = {**detail, "at": _stamp(now), "_t": now}
     with _lock:
-        _recent.append({k: v for k, v in entry.items() if k != "_t"} | {"account": account})
+        shown = {k: v for k, v in entry.items() if k != "_t"} | {"account": account}
+        if session:
+            shown["session"] = session
+        _recent.append(shown)
         del _recent[:-RECENT]
         q = _fresh(_queues.get(key, []), now)
         last = q[-1] if q else None
@@ -79,20 +90,31 @@ def post(detail: dict, account: str | None) -> None:
         _queues[key] = q[-KEEP:]
 
 
-def take(account: str | None) -> list:
-    """What waits for ``account`` (its queue is emptied)."""
+def take(account: str | None, session: str | None = None) -> list:
+    """What waits for a reply to ``account`` from chat ``session`` (those queues are
+    emptied), oldest first: notices from that chat and ones with no chat named. A reply
+    whose chat is not named (Muse did not say) takes every notice of the account, so
+    nothing is stranded; a named chat never gets another chat's notices."""
     now = clock()
+    account = account or ""
     with _lock:
-        q = _fresh(_queues.pop(account or "", []), now)
+        if session:
+            keys = [k for k in ((account, ""), (account, session)) if k in _queues]
+        else:
+            keys = [k for k in _queues if k[0] == account]
+        q = []
+        for k in keys:
+            q.extend(_fresh(_queues.pop(k), now))
+    q.sort(key=lambda n: n["_t"])
     return [{k: v for k, v in n.items() if k != "_t"} for n in q]
 
 
-def attach(result: dict, account: str | None) -> dict:
+def attach(result: dict, account: str | None, session: str | None = None) -> dict:
     """``result`` with the waiting notices added: in the payload of a success, at the top
     level of a failure. Nothing waits: ``result`` itself."""
     if not isinstance(result, dict):
         return result
-    q = take(account)
+    q = take(account, session)
     if not q:
         return result
     out = dict(result)
@@ -122,7 +144,7 @@ def reset_for_tests() -> None:
 SPECS = {
     "device.feedback": {
         "description": ("Operation feedback such as human_input_started: by default it is not posted to the "
-                        "owner's chat but added as notices to your next command reply. chat=true posts it to "
+                        "owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it to "
                         "the chat as messages (only when the user asks), chat=false back to replies only (kept). "
                         "Without chat: the current setting."),
         "required": {},

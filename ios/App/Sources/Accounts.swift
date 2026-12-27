@@ -7,6 +7,39 @@ enum AccountContext {
     @TaskLocal static var current: String?
 }
 
+/// The Muse chat (session id) the running command came from, when Muse names it:
+/// operation feedback goes back to that chat.
+enum ChatContext {
+    @TaskLocal static var current: String?
+    static let param = "_session_id"
+    static let frameKeys = ["session_id", "chat_session_id", "chat_id"]
+
+    static func clean(_ value: Any?) -> String? {
+        var text: String
+        switch value {
+        case let s as String: text = s
+        case let n as Int: text = String(n)
+        default: return nil
+        }
+        text = text.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty, text.count <= 200,
+              text.unicodeScalars.allSatisfy({ !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0) })
+        else { return nil }
+        return text
+    }
+
+    /// The chat a link.invoke frame names (top level, or in meta / context), else nil.
+    static func fromFrame(_ message: [String: Any]) -> String? {
+        for k in frameKeys { if let s = clean(message[k]) { return s } }
+        for box in ["meta", "context"] {
+            if let inner = message[box] as? [String: Any] {
+                for k in frameKeys { if let s = clean(inner[k]) { return s } }
+            }
+        }
+        return nil
+    }
+}
+
 /// Several Muse accounts on one iPhone, as on the PC and Android hubs: each with its own
 /// folder (Application Support/accounts/<name>: pairing.json, sdk_token, rotation.json,
 /// inbox.json, muse.json) and Keychain items, and its own MuseLink, all online at once.
@@ -249,8 +282,13 @@ final class Accounts: ObservableObject {
     /// outcome / outcome_reason / outcome_detail.
     func run(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
         Commands.lastCommandAt = Date()
-        let r = await runInner(account: account, command: command, params: params, link: link)
-        return Notices.shared.attach(r, account: account)
+        var params = params
+        let session = ChatContext.clean(params.removeValue(forKey: ChatContext.param))
+        let inner = params
+        let r = await ChatContext.$current.withValue(session) {
+            await runInner(account: account, command: command, params: inner, link: link)
+        }
+        return Notices.shared.attach(r, account: account, session: session)
     }
 
     private func runInner(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {

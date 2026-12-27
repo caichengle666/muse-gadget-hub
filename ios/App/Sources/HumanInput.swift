@@ -36,6 +36,7 @@ final class HumanInput {
     private var started = false
     private var events: [[String: Any]] = []
     private var lastActor: String?
+    private var lastSession: String?
     private var lastActionAt = Date.distantPast
 
     /// A Muse action is running or just ended: what is seen now is Muse's own doing.
@@ -56,6 +57,7 @@ final class HumanInput {
     func actionBegan(account: String?) {
         running += 1
         if let account { lastActor = account }
+        lastSession = ChatContext.current
         lastActionAt = Date()
     }
 
@@ -120,7 +122,7 @@ final class HumanInput {
             message += "\n" + String(decoding: d, as: UTF8.self)
         }
         Notices.shared.post(["event": "human_input_started", "source": signal, "pause_s": Int(Self.activeWindow)],
-                            text: message, account: account, link: link)
+                            text: message, account: account, session: lastSession, link: link)
     }
 
     func appActivated() {

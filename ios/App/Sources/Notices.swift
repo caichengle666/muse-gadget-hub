@@ -19,23 +19,35 @@ final class Notices: ObservableObject {
         didSet { UserDefaults.standard.set(chat, forKey: Self.chatKey) }
     }
 
-    private var queues: [String: [[String: Any]]] = [:]
+    /// Keyed by account and the Muse chat (session id) that was acting, "" when Muse
+    /// did not name one.
+    private var queues: [QueueKey: [[String: Any]]] = [:]
+
+    struct QueueKey: Hashable {
+        let account: String
+        let session: String
+    }
     private var recent: [[String: Any]] = []
 
     /// Hand one notice to `account`: to its chat when feedback goes to the chat, else
     /// into its queue. The same event and source in a row is kept once (count, last_at).
-    func post(_ notice: [String: Any], text: String, account: String, link: MuseLink?) {
+    /// `session`: the Muse chat the acting command came from, when Muse named it; the
+    /// notice goes back there (its next reply, or that chat when feedback goes to the chat).
+    func post(_ notice: [String: Any], text: String, account: String, session: String? = nil, link: MuseLink?) {
         var n = notice
         n["at"] = ISO8601DateFormatter().string(from: Date())
-        recent.append(n.merging(["account": account]) { a, _ in a })
+        var shown = n.merging(["account": account]) { a, _ in a }
+        if let session { shown["session"] = session }
+        recent.append(shown)
         if recent.count > Self.keep { recent.removeFirst(recent.count - Self.keep) }
         if chat, let link, link.connected {
             Task { @MainActor in
-                if let e = await link.sendChat(text, chat: nil) { EventLog.add("\(n["event"] ?? "通知") 没发到 Muse：\(e)") }
+                if let e = await link.sendChat(text, chat: session) { EventLog.add("\(n["event"] ?? "通知") 没发到 Muse：\(e)") }
             }
             return
         }
-        var q = prune(queues[account] ?? [])
+        let key = QueueKey(account: account, session: session ?? "")
+        var q = prune(queues[key] ?? [])
         if var last = q.last, last["event"] as? String == n["event"] as? String,
            last["source"] as? String == n["source"] as? String {
             last["count"] = ((last["count"] as? Int) ?? 1) + 1
@@ -45,7 +57,7 @@ final class Notices: ObservableObject {
             q.append(n)
         }
         if q.count > Self.keep { q.removeFirst(q.count - Self.keep) }
-        queues[account] = q
+        queues[key] = q
     }
 
     private func prune(_ q: [[String: Any]]) -> [[String: Any]] {
@@ -57,17 +69,28 @@ final class Notices: ObservableObject {
         }
     }
 
-    /// Take what waits for `account` (empties its queue).
-    func take(_ account: String) -> [[String: Any]] {
-        let q = prune(queues[account] ?? [])
-        queues[account] = nil
-        return q
+    /// Take what waits for a reply to `account` from chat `session` (empties those
+    /// queues): that chat's notices and ones with no chat named. A reply with no chat
+    /// named takes all of the account's, so nothing is stranded; a named chat never
+    /// gets another chat's notices.
+    func take(_ account: String, session: String? = nil) -> [[String: Any]] {
+        let keys: [QueueKey]
+        if let session, !session.isEmpty {
+            keys = [QueueKey(account: account, session: ""), QueueKey(account: account, session: session)]
+        } else {
+            keys = queues.keys.filter { $0.account == account }
+        }
+        var q: [[String: Any]] = []
+        for k in keys {
+            if let found = queues.removeValue(forKey: k) { q += prune(found) }
+        }
+        return q.sorted { (($0["at"] as? String) ?? "") < (($1["at"] as? String) ?? "") }
     }
 
     /// A command reply with the waiting notices added (in the payload of a success, at
     /// the top level of a failure). Nothing waits: the reply as it was.
-    func attach(_ r: [String: Any], account: String) -> [String: Any] {
-        let q = take(account)
+    func attach(_ r: [String: Any], account: String, session: String? = nil) -> [String: Any] {
+        let q = take(account, session: session)
         guard !q.isEmpty else { return r }
         var out = r
         if (r["ok"] as? Bool) == true {
@@ -87,7 +110,7 @@ final class Notices: ObservableObject {
     // MARK: device.feedback
 
     static let spec: [String: Any] = [
-        "description": "Operation feedback such as human_input_started: by default it is not posted to the owner's chat but added as notices to your next command reply. chat=true posts it to the chat as messages (only when the user asks), chat=false back to replies only. Without chat: the current setting.",
+        "description": "Operation feedback such as human_input_started: by default it is not posted to the owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it to the chat as messages (only when the user asks), chat=false back to replies only. Without chat: the current setting.",
         "required": [String: Any](),
         "optional": ["chat": ["type": "boolean", "description": "true: post feedback to the chat; false: only in replies (default)."]],
     ]

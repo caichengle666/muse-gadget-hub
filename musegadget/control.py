@@ -209,6 +209,61 @@ def current() -> str | None:
     return _account.get()
 
 
+# The Muse chat (session id) the running command came from, when Muse names it.
+_chat_session: contextvars.ContextVar = contextvars.ContextVar("musegadget_chat_session", default=None)
+SESSION_KEYS = ("session_id", "chat_session_id", "chat_id")     # in the link.invoke frame
+SESSION_PARAM = "_session_id"                                  # or in its params (taken out)
+MAX_SESSION_LEN = 200
+
+
+def _clean_session(value) -> str | None:
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text or len(text) > MAX_SESSION_LEN or not text.isprintable() or any(c.isspace() for c in text):
+        return None
+    return text
+
+
+def invoke_session(message: dict, params: dict) -> tuple[str | None, dict]:
+    """The chat a link.invoke came from (None when Muse does not say), and ``params``
+    without the session key Muse may have put there. Never raises."""
+    session = None
+    try:
+        if isinstance(message, dict):
+            for key in SESSION_KEYS:
+                session = _clean_session(message.get(key))
+                if session:
+                    break
+            if not session:
+                for box in ("meta", "context"):
+                    inner = message.get(box)
+                    if isinstance(inner, dict):
+                        session = next((s for s in (_clean_session(inner.get(k)) for k in SESSION_KEYS) if s), None)
+                        if session:
+                            break
+        if isinstance(params, dict) and SESSION_PARAM in params:
+            session = session or _clean_session(params.get(SESSION_PARAM))
+            params = {k: v for k, v in params.items() if k != SESSION_PARAM}
+    except Exception:
+        log.debug("invoke session unreadable", exc_info=True)
+    return session, params
+
+
+def chat_session() -> str | None:
+    return _chat_session.get()
+
+
+@contextlib.contextmanager
+def in_chat(session: str | None):
+    """The command running inside came from Muse chat ``session`` (None: not named)."""
+    token = _chat_session.set(session)
+    try:
+        yield
+    finally:
+        _chat_session.reset(token)
+
+
 @contextlib.contextmanager
 def acting_as(name: str | None):
     token = _account.set(name)

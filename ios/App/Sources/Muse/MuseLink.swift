@@ -746,7 +746,11 @@ final class LinkSession {
             Task { try? await sendControl(["method": "link.result", "id": invokeId, "ok": false, "error": "command must be a string"]) }
             return
         }
-        let params = (message["params"] as? [String: Any]) ?? [:]
+        var framed = (message["params"] as? [String: Any]) ?? [:]
+        // The Muse chat it came from, when Muse names it in the frame: carried in params
+        // to Accounts.run, which takes it out and runs the command in ChatContext.
+        if let session = ChatContext.fromFrame(message) { framed[ChatContext.param] = session }
+        let params = framed
         if command == "device.guide" {
             Task { try? await sendControl(["method": "link.result", "id": invokeId, "ok": true,
                                            "payload": ["format": "markdown", "guide": guide]]) }

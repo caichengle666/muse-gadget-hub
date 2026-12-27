@@ -1209,6 +1209,9 @@ class LinkSession:
         command = message.get("command") or ""
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
         timeout_ms = message.get("timeout_ms") or None
+        # The Muse chat it came from, when Muse names it: operation feedback goes back there.
+        from musegadget import control
+        session, params = control.invoke_session(message, params)
         if not invoke_id:
             return
         if not isinstance(command, str):
@@ -1257,7 +1260,8 @@ class LinkSession:
         # The run is a task of its own: when this session ends (and cancels what
         # waits here) the command still finishes, and its result stays in the
         # cache for the repeat Muse sends on the next session.
-        run = asyncio.ensure_future(self._run_invoke(invoke_id, command, params, timeout_ms, shown))
+        run = asyncio.ensure_future(self._run_invoke(invoke_id, command, params, timeout_ms, shown,
+                                                     session=session))
 
         def settle(task: asyncio.Future) -> None:
             failed = task.cancelled() or task.exception() is not None
@@ -1277,7 +1281,7 @@ class LinkSession:
             await self.send({"method": "link.result", "id": invoke_id, **result})
 
     async def _run_invoke(self, invoke_id, command: str, params: dict,
-                          timeout_ms, shown: str) -> dict | None:
+                          timeout_ms, shown: str, session: str | None = None) -> dict | None:
         """Run one command; its link.result fields, or None when it did not run."""
         await self._invokes.acquire()
         started = time.monotonic()
@@ -1287,7 +1291,9 @@ class LinkSession:
             # When it starts, not when it was queued (a busy pool holds it): never for a pairing that's gone.
             if guard is not None and not guard():
                 return _NOT_RUN
-            return self._run_command(command, params, timeout_ms)
+            from musegadget import control
+            with control.in_chat(session):
+                return self._run_command(command, params, timeout_ms)
         try:
             worker = asyncio.get_running_loop().run_in_executor(
                 self._command_pool or shared_command_pool(), run_owned)

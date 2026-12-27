@@ -58,6 +58,7 @@ _last_inject = -1e9
 _injecting = 0
 _last_action: float | None = None
 _last_account: str | None = None
+_last_session: str | None = None    # the Muse chat that acted last (when Muse names it)
 _exempt_until = 0.0
 _exempt_depth = 0
 _exempt_reason = ""
@@ -175,12 +176,15 @@ def refusal_text(found: dict) -> str:
             f"({WINDOW_S:g} s quiet) or pass force=true only if the user asked to act anyway")
 
 
-def engaged(account: str | None = None, now: float | None = None) -> None:
-    """Muse runs an action now: human_input_started is reported for a while."""
-    global _last_action, _last_account
+def engaged(account: str | None = None, now: float | None = None,
+            session: str | None = None) -> None:
+    """Muse runs an action now: human_input_started is reported for a while, to
+    ``account`` and the chat ``session`` it came from (None: not named)."""
+    global _last_action, _last_account, _last_session
     _last_action = clock() if now is None else now
     if account is not None:
         _last_account = account
+    _last_session = session
 
 
 @contextlib.contextmanager
@@ -243,7 +247,7 @@ def _report(now: float, repeat: bool) -> None:
     if exempt_now(now):             # the person was asked to act (device.wait_auth)
         return
     entry = {"at": now, "repeat": repeat, "kind": _last_kind, "source": _source,
-             "account": _last_account}
+             "account": _last_account, "session": _last_session}
     _reports.append(entry)
     del _reports[:-20]
     threading.Thread(target=_send_report, args=(entry,), name="human-input-report",
@@ -263,12 +267,15 @@ def _send_report(entry: dict) -> None:
             reporter(text, detail, entry["account"])
             return
         from musegadget import notices
+        session = entry.get("session")
         if not notices.chat():
-            # Not in the owner's chat by default: on the account's next reply.
-            notices.post(detail, entry["account"])
+            # Not in the owner's chat by default: on the next reply to that account,
+            # from the chat that was acting when Muse names it.
+            notices.post(detail, entry["account"], session)
             return
         from musegadget import notify
-        notify.send(notify.compose(text, detail), account=entry["account"])
+        # Back to the chat the action came from (None: the main chat).
+        notify.send(notify.compose(text, detail), chat=session, account=entry["account"])
     except Exception:
         log.debug("human_input_started not reported", exc_info=True)
 
@@ -320,10 +327,11 @@ def stop() -> None:
 def reset_for_tests() -> None:
     """Forget all state (tests)."""
     global _last_human, _last_kind, _last_report, _started_at, _last_inject, _injecting
-    global _last_action, _last_account, _exempt_until, _exempt_depth, _exempt_reason, reporter
+    global _last_action, _last_account, _last_session, _exempt_until, _exempt_depth, _exempt_reason
+    global reporter
     _last_human, _last_kind, _last_report, _started_at = None, "", 0.0, None
     _last_inject, _injecting = -1e9, 0
-    _last_action, _last_account = None, None
+    _last_action, _last_account, _last_session = None, None, None
     _exempt_until, _exempt_depth, _exempt_reason = 0.0, 0, ""
     _reports.clear()
     reporter = None

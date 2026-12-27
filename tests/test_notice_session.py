@@ -1,0 +1,123 @@
+"""Operation feedback goes back to the Muse chat the action came from, when Muse names it."""
+import asyncio
+
+import pytest
+
+from musegadget import control, humaninput, notices, notify
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch, tmp_path):
+    monkeypatch.setattr("musegadget.config.state_dir", lambda: tmp_path)
+    notices.reset_for_tests()
+    notices._chat = None
+    humaninput.reset_for_tests()
+    monkeypatch.setattr(humaninput, "reporter", None)
+    yield
+    notices.reset_for_tests()
+    humaninput.reset_for_tests()
+
+
+@pytest.mark.parametrize("message,params,want", [
+    ({"session_id": "s-1"}, {}, "s-1"),
+    ({"chat_session_id": "s-2"}, {}, "s-2"),
+    ({"meta": {"session_id": "s-3"}}, {}, "s-3"),
+    ({"context": {"chat_id": 42}}, {}, "42"),
+    ({}, {"_session_id": "s-4", "x": 1}, "s-4"),
+    ({}, {"x": 1}, None),
+    ({"session_id": ""}, {}, None),
+    ({"session_id": "has space"}, {}, None),
+    ({"session_id": "x" * 201}, {}, None),
+    ({"session_id": True}, {}, None),
+    ({"session_id": {"a": 1}}, {}, None),
+    ({"session_id": "bad\nline"}, {}, None),
+    ({"meta": "junk"}, {}, None),
+])
+def test_invoke_session_read_safely(message, params, want):
+    session, out = control.invoke_session(message, params)
+    assert session == want
+    assert "_session_id" not in out
+    if "x" in params:
+        assert out["x"] == 1
+
+
+def test_invoke_session_never_raises():
+    assert control.invoke_session(None, None) == (None, None)
+    assert control.invoke_session("junk", {"_session_id": None}) == (None, {})
+
+
+def test_frame_wins_over_params():
+    assert control.invoke_session({"session_id": "a"}, {"_session_id": "b"})[0] == "a"
+
+
+def test_notice_goes_back_to_its_chat_only():
+    notices.post({"event": "human_input_started", "source": "mouse"}, "acc", "side-1")
+    assert notices.take("acc", "main-x") == []          # another chat of the account
+    assert notices.take("other", "side-1") == []        # another account
+    got = notices.take("acc", "side-1")
+    assert len(got) == 1 and got[0]["source"] == "mouse"
+    assert notices.take("acc", "side-1") == []
+
+
+def test_unnamed_reply_takes_everything_for_the_account():
+    notices.post({"event": "e", "source": "a"}, "acc", "side-1")
+    notices.post({"event": "e", "source": "b"}, "acc", None)
+    notices.post({"event": "e", "source": "c"}, "zzz", "side-1")
+    got = notices.take("acc")
+    assert [n["source"] for n in got] == ["a", "b"]
+    assert notices.take("zzz", "side-1")[0]["source"] == "c"
+
+
+def test_named_reply_also_takes_unnamed_notices():
+    notices.post({"event": "e", "source": "b"}, "acc", None)
+    assert [n["source"] for n in notices.take("acc", "side-9")] == ["b"]
+
+
+def test_report_carries_the_acting_chat(monkeypatch):
+    humaninput.engaged("acc", now=humaninput.clock(), session="side-7")
+    humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False,
+                             "account": humaninput._last_account, "session": humaninput._last_session})
+    assert notices.take("acc", "main") == []
+    assert notices.take("acc", "side-7")[0]["event"] == humaninput.EVENT
+
+
+def test_chat_mode_posts_to_that_chat(monkeypatch):
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda *a, **k: sent.append(k) or True)
+    notices.set_chat(True)
+    humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False,
+                             "account": "acc", "session": "side-2"})
+    humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False, "account": "acc"})
+    assert [k["chat"] for k in sent] == ["side-2", None]
+    assert all(k["account"] == "acc" for k in sent)
+
+
+def test_engaged_without_session_clears_the_old_one():
+    humaninput.engaged("acc", session="side-1")
+    humaninput.engaged("acc")
+    assert humaninput._last_session is None
+
+
+def test_link_runs_the_command_inside_its_chat():
+    from tests.test_robustness import _session
+    from musegadget.link_client import InvokeCache
+    seen = []
+
+    def runner(name, params, timeout_ms):
+        seen.append((control.chat_session(), dict(params)))
+        return {"ok": True, "payload": {}}
+
+    async def body():
+        s, sent = _session(runner, InvokeCache())
+        await s._invoke({"id": "c1", "command": "device.health", "params": {"_session_id": "side-3"}})
+        await s._invoke({"id": "c2", "command": "device.health", "params": {}, "session_id": "side-4"})
+        await s._invoke({"id": "c3", "command": "device.health", "params": {}})
+        for _ in range(50):
+            if len(sent) >= 3:
+                break
+            await asyncio.sleep(0.02)
+        return sent
+
+    asyncio.run(body())
+    assert seen == [("side-3", {}), ("side-4", {}), (None, {})]
+    assert control.chat_session() is None
