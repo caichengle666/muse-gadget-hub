@@ -61,7 +61,7 @@ def test_queue_is_bounded():
 
 def test_command_sets_and_keeps(tmp_path):
     assert notices.command({"chat": True})["chat"] is True
-    notices._chat = None            # read back from feedback.json
+    notices._chat = None            # read back from options.json
     assert notices.chat() is True
     assert notices.command({})["chat"] is True
     with pytest.raises(notices.FeedbackError):

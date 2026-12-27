@@ -32,14 +32,17 @@ _chat: bool | None = None   # cached setting
 
 
 def chat() -> bool:
-    """Feedback goes to the chat (default False). options.json ``feedback.chat`` (the
-    Windows control center's switch; reread when the file changes) wins; else the
-    older feedback.json (cached)."""
+    """Feedback goes to the chat (default False). options.json ``feedback.chat`` is the
+    one setting every switch reads and writes (the Windows control center, the console
+    menus, device.feedback); reread when the file changes. An older feedback.json
+    (device.feedback before 0.2.17) is moved into it once, so a switch never shows off
+    while feedback still goes to the chat."""
     global _chat
     try:
         from musegadget import options
-        if "feedback.chat" in options._load():
-            return options.flag("feedback.chat")
+        if "feedback.chat" not in options._load():
+            _migrate(options)
+        return options.flag("feedback.chat")
     except Exception:
         log.debug("options unreadable", exc_info=True)
     if _chat is None:
@@ -52,18 +55,30 @@ def chat() -> bool:
     return _chat
 
 
+def _migrate(options) -> None:
+    """feedback.json's chat into options.json (once; feedback.json is then removed)."""
+    from musegadget import config
+    try:
+        old = config.load_json(FILE)
+    except Exception:
+        old = None
+    if not isinstance(old, dict) or "chat" not in old:
+        return
+    options.set("feedback.chat", bool(old.get("chat")))
+    try:
+        (config.state_dir() / FILE).unlink()
+    except OSError:
+        pass
+    log.info("operation feedback setting moved to options.json (chat=%s)", bool(old.get("chat")))
+
+
 def set_chat(on: bool) -> None:
-    """Saved in options.json (what the GUI shows) and feedback.json (older readers)."""
+    """Saved in options.json, what every switch shows."""
     global _chat
     _chat = bool(on)
     try:
         from musegadget import options
         options.set("feedback.chat", _chat)
-    except Exception:
-        log.warning("feedback setting not saved to options", exc_info=True)
-    try:
-        from musegadget import config
-        config.save_json(FILE, {"chat": _chat})
     except Exception:
         log.warning("feedback setting not saved", exc_info=True)
 

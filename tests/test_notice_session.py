@@ -123,23 +123,39 @@ def test_link_runs_the_command_inside_its_chat():
     assert control.chat_session() is None
 
 
-def test_gui_switch_in_options_json_wins(tmp_path):
+def test_options_json_is_the_setting(tmp_path):
     import json
     from musegadget import options
-    (tmp_path / "feedback.json").write_text('{"chat": false}')
     (tmp_path / "options.json").write_text(json.dumps({"feedback.chat": True}))
     options.reset_for_tests()
     assert notices.chat() is True
     (tmp_path / "options.json").write_text(json.dumps({"feedback.chat": "junk"}))
     options.reset_for_tests()
     assert notices.chat() is False          # a bad value is the default
-    (tmp_path / "options.json").write_text("{broken")
+
+
+def test_old_feedback_json_moves_into_options(tmp_path):
+    """device.feedback chat=true before 0.2.17 left feedback.json: the switch must show it."""
+    import json
+    from musegadget import options
+    (tmp_path / "feedback.json").write_text('{"chat": true}')
+    (tmp_path / "options.json").write_text(json.dumps({"indicator.enabled": False}))
     options.reset_for_tests()
-    assert notices.chat() is False          # unreadable: feedback.json
+    assert notices.chat() is True
+    data = json.loads((tmp_path / "options.json").read_text())
+    assert data == {"indicator.enabled": False, "feedback.chat": True}
+    assert not (tmp_path / "feedback.json").exists()
+    (tmp_path / "options.json").write_text(json.dumps({**data, "feedback.chat": False}))
+    options.reset_for_tests()
+    assert notices.chat() is False          # the switch turned off wins from then on
 
 
-def test_set_chat_writes_both(tmp_path):
+def test_no_setting_anywhere_is_off(tmp_path):
+    assert notices.chat() is False
+    assert not (tmp_path / "options.json").exists()
+
+
+def test_set_chat_writes_options(tmp_path):
     import json
     notices.set_chat(True)
     assert json.loads((tmp_path / "options.json").read_text())["feedback.chat"] is True
-    assert json.loads((tmp_path / "feedback.json").read_text())["chat"] is True
