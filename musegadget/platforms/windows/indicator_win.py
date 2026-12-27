@@ -21,7 +21,7 @@ Child side, ``main()``: plain ctypes, no new dependency.
 - Five WS_POPUP windows of the class ``CLASS_NAME``: four thin strips along the
   edges of the monitor (a rainbow glow that flows around the screen,
   ``edge_strips`` + ``rainbow_pixels``, repainted every ``ANIM_MS`` while shown)
-  and the card at the bottom-right above them. All WS_EX_TOPMOST | LAYERED | TRANSPARENT | TOOLWINDOW |
+  and the pill at the bottom centre, one line "Muse 正在操作 · <what>" (as on Android). All WS_EX_TOPMOST | LAYERED | TRANSPARENT | TOOLWINDOW |
   NOACTIVATE: always on top, never focused, clicks go through it, not in
   Alt-Tab. Shown with SWP_NOACTIVATE only; each show says HWND_TOPMOST again.
 - While still hidden, SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) and read
@@ -31,9 +31,9 @@ Child side, ``main()``: plain ctypes, no new dependency.
 - Drawn with GDI into a 32-bit DIB: white text on black gives the text's
   coverage, then ``compose`` (numpy) paints the rounded dark plate and the dot
   and premultiplies alpha; UpdateLayeredWindow(ULW_ALPHA) puts it on screen.
-  The card is redrawn only when the text, the monitor or the DPI changes; only the
+  The pill is redrawn only when the text, the monitor or the DPI changes; only the
   thin edge strips animate.
-- Per-Monitor DPI v2; bottom-right of the work area (clear of the taskbar) of
+- Per-Monitor DPI v2; bottom centre of the work area (clear of the taskbar) of
   the monitor holding the foreground window (primary when none); placed again
   on WM_DISPLAYCHANGE and work-area changes.
 - Marked with the class name ``CLASS_NAME`` and the window property
@@ -67,10 +67,12 @@ _CREATE_NO_WINDOW = 0x08000000
 # look (logical pixels at 96 dpi; scaled by the monitor's DPI)
 BG_RGB = (24, 24, 28)
 BG_ALPHA = 0.86
-DOT_RGB = (64, 156, 255)
-PAD, DOT, GAP, LINE_GAP, RADIUS, MARGIN = 14, 8, 8, 4, 12, 16
-TITLE_PX, TEXT_PX = 13, 15
-MIN_W, MAX_W = 200, 520
+DOT_RGB = (229, 83, 45)         # the Android pill's accent
+# one line, "Muse 正在操作 · 点击「确定」", in a pill at the bottom centre (like Android)
+PAD, DOT, GAP, MARGIN = 14, 8, 8, 64
+TEXT_PX = 15
+MIN_W, MAX_W = 160, 760
+SEP = " · "
 FADE_STEPS, FADE_MS = 8, 25
 # the full-screen frame: a rainbow glow along every edge of the monitor, flowing around it
 FRAME_SOLID, FRAME_GLOW, FRAME_ALPHA = 3, 18, 0.9
@@ -118,18 +120,22 @@ def compose(text_cov, radius: float, dot=None, bg_rgb=BG_RGB, bg_alpha=BG_ALPHA,
     return out
 
 
-def layout(title_size, text_size, scale: float) -> dict:
-    """Window size and where things go, in device pixels, from the text extents."""
+def label(title: str, text: str) -> str:
+    """The pill's one line: "Muse 正在操作 · 点击「确定」"."""
+    return SEP.join(part for part in (title, text) if part)
+
+
+def layout(text_size, scale: float) -> dict:
+    """Pill size and where things go, in device pixels, from the line's extent."""
     s = max(scale, 0.5)
-    pad, dot, gap, line_gap = (round(v * s) for v in (PAD, DOT, GAP, LINE_GAP))
-    inner = max(dot + gap + title_size[0], text_size[0])
-    width = max(round(MIN_W * s), min(round(MAX_W * s), pad * 2 + inner))
-    height = pad * 2 + title_size[1] + line_gap + text_size[1]
+    pad, dot, gap = (round(v * s) for v in (PAD, DOT, GAP))
+    vpad = round(pad * 0.7)
+    width = max(round(MIN_W * s), min(round(MAX_W * s), pad * 2 + dot + gap + text_size[0]))
+    height = vpad * 2 + text_size[1]
     return {"width": width, "height": height, "pad": pad,
-            "title_x": pad + dot + gap, "title_y": pad,
-            "text_y": pad + title_size[1] + line_gap,
-            "dot": (pad + dot / 2, pad + title_size[1] / 2, dot / 2),
-            "radius": RADIUS * s}
+            "text_x": pad + dot + gap, "text_y": vpad,
+            "dot": (pad + dot / 2, height / 2, dot / 2),
+            "radius": height / 2}
 
 
 def _edge_profile(scale: float, limit: int):
@@ -216,10 +222,10 @@ def rainbow_pixels(alpha, u, phase: float):
 
 
 def place(size, work_area, scale: float) -> tuple[int, int]:
-    """Bottom-right of the work area (left, top, right, bottom), ``MARGIN`` in."""
+    """Bottom centre of the work area (left, top, right, bottom), ``MARGIN`` up."""
     margin = round(MARGIN * max(scale, 0.5))
     left, top, right, bottom = work_area
-    x = max(left, right - size[0] - margin)
+    x = max(left, left + (right - left - size[0]) // 2)
     y = max(top, bottom - size[1] - margin)
     return x, y
 
@@ -599,7 +605,7 @@ class Overlay:
         wc.hInstance = hinst
         wc.lpszClassName = CLASS_NAME
         user32.RegisterClassExW(ctypes.byref(wc))
-        # the edges first, the card after them: the card stays above the frame
+        # the edges first, the pill after them: the pill stays above the frame
         for _ in range(4):
             edge = user32.CreateWindowExW(EX_STYLE, CLASS_NAME, "", WS_POPUP, 0, 0, 1, 1,
                                           None, None, hinst, None)
@@ -716,7 +722,7 @@ class Overlay:
 
     def _show(self) -> None:
         # Again on every show: another topmost window may have come over it.
-        # The frame first, then the card, so the card ends up above the frame.
+        # The frame first, then the pill, so the pill ends up above the frame.
         for hwnd in self.windows():
             self.api["user32"].SetWindowPos(
                 hwnd, HWND_TOPMOST, 0, 0, 0, 0,
@@ -800,7 +806,7 @@ class Overlay:
         if self.frames:
             try:
                 self._draw_frame(scale)
-            except Exception as exc:        # the card still shows without its frame
+            except Exception as exc:        # the pill still shows without its frame
                 self.report({"event": "error", "error": f"frame: {type(exc).__name__}: {exc}"})
 
     def _draw_frame(self, scale: float) -> None:
@@ -902,14 +908,11 @@ class Overlay:
         gdi32, user32 = api["gdi32"], api["user32"]
         self._free_surface()
         memdc = gdi32.CreateCompatibleDC(None)
-        title_font = self._font(round(TITLE_PX * scale), 400)
         text_font = self._font(round(TEXT_PX * scale), 600)
+        line = label(self.title, self.text)
         try:
-            old_font = gdi32.SelectObject(memdc, title_font)
-            title_size = self._extent(memdc, self.title)
-            gdi32.SelectObject(memdc, text_font)
-            text_size = self._extent(memdc, self.text)
-            box = layout(title_size, text_size, scale)
+            old_font = gdi32.SelectObject(memdc, text_font)
+            box = layout(self._extent(memdc, line), scale)
             width, height = box["width"], box["height"]
             header = api["BITMAPINFOHEADER"]()
             header.biSize = ctypes.sizeof(header)
@@ -923,16 +926,9 @@ class Overlay:
             pixels = np.ctypeslib.as_array((ctypes.c_uint8 * (width * height * 4)).from_address(bits.value))
             pixels[:] = 0
             gdi32.SetBkMode(memdc, 1)                              # TRANSPARENT
-            pad = box["pad"]
-            gdi32.SelectObject(memdc, title_font)
-            gdi32.SetTextColor(memdc, 0x00C8C8C8)                  # dimmer: lower coverage
-            rect = w.RECT(box["title_x"], box["title_y"], width - pad, box["text_y"])
-            user32.DrawTextW(memdc, self.title, -1, ctypes.byref(rect),
-                             DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP)
-            gdi32.SelectObject(memdc, text_font)
             gdi32.SetTextColor(memdc, 0x00FFFFFF)
-            rect = w.RECT(pad, box["text_y"], width - pad, height - pad + 2)
-            user32.DrawTextW(memdc, self.text, -1, ctypes.byref(rect),
+            rect = w.RECT(box["text_x"], box["text_y"], width - box["pad"], height)
+            user32.DrawTextW(memdc, line, -1, ctypes.byref(rect),
                              DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP)
             gdi32.GdiFlush()
             view = pixels.reshape(height, width, 4)
@@ -944,7 +940,6 @@ class Overlay:
             gdi32.DeleteDC(memdc)
             raise
         finally:
-            gdi32.DeleteObject(title_font)
             gdi32.DeleteObject(text_font)
 
 

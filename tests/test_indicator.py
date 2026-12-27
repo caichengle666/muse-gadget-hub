@@ -422,7 +422,7 @@ def test_compose_premultiplied_rounded_plate():
     assert tuple(plate[:3]) == tuple(round(c * indicator_win.BG_ALPHA) for c in (28, 24, 24))
     assert tuple(out[20, 65]) == (255, 255, 255, 255)  # text: opaque white
     dot = out[14, 14]
-    assert dot[3] == 255 and dot[0] > dot[2]           # blue dot (B > R)
+    assert dot[3] == 255 and dot[2] > dot[0]           # orange-red dot (R > B), as on Android
     assert (out[..., :3] <= out[..., 3:4]).all()       # premultiplied everywhere
     edge = out[0, 60]                                   # top edge: partly covered
     assert 0 < edge[3] < 255 or edge[3] == round(255 * indicator_win.BG_ALPHA * 0.5)
@@ -430,17 +430,20 @@ def test_compose_premultiplied_rounded_plate():
 
 def test_layout_and_place_scale_with_dpi():
     from musegadget.platforms.windows import indicator_win
-    small = indicator_win.layout((80, 17), (120, 20), 1.0)
-    big = indicator_win.layout((160, 34), (240, 40), 2.0)
+    small = indicator_win.layout((200, 20), 1.0)
+    big = indicator_win.layout((400, 40), 2.0)
     assert big["width"] == 2 * small["width"] and big["pad"] == 2 * small["pad"]
     assert small["width"] >= indicator_win.MIN_W
-    huge = indicator_win.layout((10, 17), (5000, 20), 1.0)
+    assert small["radius"] == small["height"] / 2              # a pill
+    huge = indicator_win.layout((5000, 20), 1.0)
     assert huge["width"] == indicator_win.MAX_W
-    # bottom-right of the work area (taskbar excluded), margin in
-    x, y = indicator_win.place((200, 60), (0, 0, 1920, 1040), 1.0)
-    assert (x, y) == (1920 - 200 - 16, 1040 - 60 - 16)
-    x, y = indicator_win.place((400, 120), (-2560, 0, 0, 1400), 2.0)   # a monitor left of primary
-    assert (x, y) == (-400 - 32, 1400 - 120 - 32)
+    assert indicator_win.label("Muse 正在操作", "点击") == "Muse 正在操作 · 点击"
+    assert indicator_win.label("Muse 正在操作", "") == "Muse 正在操作"
+    # bottom centre of the work area (taskbar excluded), margin up
+    x, y = indicator_win.place((200, 40), (0, 0, 1920, 1040), 1.0)
+    assert (x, y) == ((1920 - 200) // 2, 1040 - 40 - 64)
+    x, y = indicator_win.place((400, 80), (-2560, 0, 0, 1400), 2.0)   # a monitor left of primary
+    assert (x, y) == (-2560 + (2560 - 400) // 2, 1400 - 80 - 128)
 
 
 def test_child_refuses_off_windows():
