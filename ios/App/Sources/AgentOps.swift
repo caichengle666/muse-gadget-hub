@@ -443,7 +443,7 @@ extension Commands {
         let minutes = max(1, min(number(params["minutes"]) ?? 30, 240))
         let interval = max(10, min(number(params["interval_s"]) ?? 50, 290))
         let event = (params["event"] as? String ?? "brightness").lowercased()
-        let events = ["brightness", "volume", "nudge", "f13"]
+        let events = ["brightness", "volume"]
         guard events.contains(event) else { return fail("event must be one of \(events.joined(separator: ", "))") }
         let hold = (params["hold"] as? Bool) == true
         let until = Date().addingTimeInterval(minutes * 60)
@@ -451,12 +451,11 @@ extension Commands {
         awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold]
         lastCommandAt = Date()
         // A user-activity event every interval_s resets the auto-lock timer, like a
-        // person touching the phone. Tested on device (0.1.13, 2026-12-27): f13 keeps the
-        // screen on but pops the paste/select menu in the owner's text field every time;
-        // nudge (consumer 0x01) does not disturb typing but iOS does not count it as
-        // activity. brightness (default) and volume are consumer keys iOS acts on, sent
-        // as a pair (up then down) so nothing changes in the end. Skipped while Muse has sent
-        // nothing for 2 min (likely the owner is using the phone) unless hold=true.
+        // person touching the phone: a brightness (default) or volume key, sent down then
+        // up so nothing changes in the end. Both are consumer keys, not keyboard keys, so
+        // the owner's text field never sees them (a keyboard key such as F13 popped the
+        // paste menu; the bare consumer usage did not count as activity; device test
+        // 2026-12-27). Skipped while Muse has sent nothing for 2 min unless hold=true.
         // Never wakes a locked phone: once the owner locks it, keep-awake stops.
         awakeTask = Task { @MainActor in
             var sent = 0, skipped = 0
@@ -465,10 +464,8 @@ extension Commands {
                 if hold || Date().timeIntervalSince(lastCommandAt) < idleStop {
                     _ = await off { () -> [String: Any] in
                         switch event {
-                        case "f13": return Bridge.key("f13")
-                        case "nudge": return Bridge.button("nudge")
-                        case "volume": _ = Bridge.button("volume-up"); return Bridge.button("volume-down")
-                        default: _ = Bridge.button("brightness-up"); return Bridge.button("brightness-down")
+                        case "volume": _ = Bridge.button("volume-down"); return Bridge.button("volume-up")
+                        default: _ = Bridge.button("brightness-down"); return Bridge.button("brightness-up")
                         }
                     }
                     sent += 1
@@ -483,7 +480,7 @@ extension Commands {
         }
         return ok(["keep_awake": true, "until_minutes": Int(minutes), "event": event,
                    "interval_s": Int(interval), "hold": hold,
-                   "note": "set interval_s about 10 s under the phone's Auto-Lock (30 s lock: 20). event: brightness (default) or volume; f13 keeps the screen on but disturbs typing, nudge does not keep it on."])
+                   "note": "set interval_s about 10 s under the phone's Auto-Lock (30 s lock: 20). event: brightness (default) or volume."])
     }
 
     // MARK: 10. action budget
@@ -544,7 +541,7 @@ extension Commands {
                 "on": ["type": "boolean", "description": "Default true; false stops it."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
                 "interval_s": ["type": "number", "description": "Seconds between events, 10-290. Default 50; keep it ~10 s under the phone's Auto-Lock."],
-                "event": ["type": "string", "description": "brightness (default: brightness up then down) or volume (volume up then down, shows the volume HUD). Both are non-keyboard. f13 keeps the screen on but pops the paste menu in text fields; nudge does not keep it on."],
+                "event": ["type": "string", "description": "brightness (default: brightness down then up) or volume (volume down then up). Neither disturbs typing; net change none."],
                 "hold": ["type": "boolean", "description": "Keep sending even when you send no command for 2 min (a long wait). Default false: paused while you are idle."],
             ],
         ] as [String: Any]

@@ -1336,11 +1336,8 @@ const BUTTONS: &[(&str, u64, u64, u64)] = &[
     ("next-track", 0x0C, 0xB5, 80),
     ("prev-track", 0x0C, 0xB6, 80),
     ("media-stop", 0x0C, 0xB7, 80),
-    // Consumer Control itself (the collection's usage): no function, not a keyboard key,
-    // so it never lands in a text field; used by keep-awake.
-    ("nudge", 0x0C, 0x01, 30),
     // Display brightness: real user activity, but not a keyboard key, so no text field
-    // sees it. keep-awake sends up then down (net change none).
+    // sees it. keep-awake sends down then up (net change none).
     ("brightness-up", 0x0C, 0x6F, 30),
     ("brightness-down", 0x0C, 0x70, 30),
 ];
@@ -1404,8 +1401,6 @@ fn named_key(name: &str) -> Option<u64> {
         "left" => 0x50,
         "down" => 0x51,
         "up" => 0x52,
-        // No effect in any app: resets the auto-lock timer (device.keep_awake).
-        "f13" => 0x68,
         _ => return None,
     })
 }
