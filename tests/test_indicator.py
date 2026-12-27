@@ -458,14 +458,33 @@ def test_gui_has_the_indicator_switch():
     assert options.DEFAULTS["indicator.enabled"] is True
 
 
-def test_frame_glows_on_every_edge_and_is_clear_inside():
+def test_edge_strips_cover_the_border_once_and_flow_as_a_rainbow():
+    import numpy as np
     from musegadget.platforms.windows import indicator_win
-    out = indicator_win.frame_pixels(200, 120, 1.0)
-    assert out.shape == (120, 200, 4)
-    for y, x in ((0, 100), (119, 100), (60, 0), (60, 199), (0, 0)):
-        assert out[y, x, 3] == round(255 * indicator_win.FRAME_ALPHA)
-    assert out[60, 100, 3] == 0                       # the middle stays clear
-    assert out[60, 10, 3] < out[60, 1, 3]             # fades inwards
-    assert (out[..., :3] <= out[..., 3:4]).all()      # premultiplied
-    big = indicator_win.frame_pixels(400, 240, 2.0)
-    assert big[120, 30, 3] > 0 and out[60, 30, 3] == 0   # scales with DPI
+    strips = indicator_win.edge_strips(200, 120, 1.0)
+    assert len(strips) == 4
+    cover = np.zeros((120, 200), dtype=int)
+    for st in strips:
+        assert st["alpha"].shape == st["u"].shape == (st["h"], st["w"])
+        cover[st["y"]:st["y"] + st["h"], st["x"]:st["x"] + st["w"]] += 1
+    assert cover.max() == 1 and cover[60, 100] == 0           # no overlap, middle untouched
+    top = strips[0]
+    peak = round(255 * indicator_win.FRAME_ALPHA)
+    assert indicator_win.rainbow_pixels(top["alpha"], top["u"], 0)[0, 100, 3] == peak
+    assert top["alpha"][-1, 100] < top["alpha"][0, 100]         # fades inwards
+    for st in strips:                                           # u runs 0..1 around the screen
+        assert 0 <= st["u"].min() and st["u"].max() < 1
+    red = indicator_win.rainbow_pixels(np.ones((1, 1)), np.zeros((1, 1)), 0)[0, 0]
+    assert tuple(red) == (0, 0, 255, 255)                       # BGRA
+    green = indicator_win.rainbow_pixels(np.ones((1, 1)), np.full((1, 1), 1 / 3), 0)[0, 0]
+    assert tuple(green) == (0, 255, 0, 255)
+    moved = indicator_win.rainbow_pixels(np.ones((1, 1)), np.zeros((1, 1)), 1 / 3)[0, 0]
+    assert tuple(moved) == tuple(green)                         # the phase moves the colours
+    half = indicator_win.rainbow_pixels(np.full((1, 1), 0.5), np.zeros((1, 1)), 0)[0, 0]
+    assert half[2] <= half[3]                                   # premultiplied
+    for st in strips:
+        fast = indicator_win.rainbow_strip(st, 0.25)
+        slow = indicator_win.rainbow_pixels(st["alpha"], st["u"], 0.25)
+        assert np.abs(fast.astype(int) - slow).max() <= 1
+    big = indicator_win.edge_strips(400, 240, 2.0)
+    assert big[0]["h"] > top["h"]                               # scales with DPI

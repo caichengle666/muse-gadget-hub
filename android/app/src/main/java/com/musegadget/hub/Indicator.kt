@@ -10,10 +10,12 @@ package com.musegadget.hub
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.SweepGradient
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -202,9 +204,23 @@ class IndicatorRoot(context: Context) : View(context) {
         postInvalidateOnAnimation()
     }
 
-    /** A glow along all four edges of the screen (the same frame as Windows). */
+    private val rainbow = intArrayOf(0xFFFF0000.toInt(), 0xFFFFFF00.toInt(), 0xFF00FF00.toInt(),
+        0xFF00FFFF.toInt(), 0xFF0000FF.toInt(), 0xFFFF00FF.toInt(), 0xFFFF0000.toInt())
+    private var sweep: SweepGradient? = null
+    private val spin = Matrix()
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        sweep = SweepGradient(w / 2f, h / 2f, rainbow, null)
+    }
+
+    /** A rainbow glow along all four edges of the screen, flowing around it (as on Windows). */
     private fun drawFrame(canvas: Canvas) {
         if (Indicator.heading.isEmpty() && Indicator.line.isEmpty()) return
+        val shader = sweep ?: SweepGradient(width / 2f, height / 2f, rainbow, null).also { sweep = it }
+        val turn = (SystemClock.uptimeMillis() % RAINBOW_PERIOD_MS) * 360f / RAINBOW_PERIOD_MS
+        spin.setRotate(turn, width / 2f, height / 2f)
+        shader.setLocalMatrix(spin)
+        paint.shader = shader
         val solid = 3 * density
         val glow = 18 * density
         val steps = 12
@@ -224,8 +240,10 @@ class IndicatorRoot(context: Context) : View(context) {
         paint.alpha = 230
         paint.strokeWidth = solid
         canvas.drawRect(solid / 2, solid / 2, w - solid / 2, h - solid / 2, paint)
+        paint.shader = null
         paint.style = Paint.Style.FILL
         paint.alpha = 255
+        postInvalidateOnAnimation()          // keeps flowing while the overlay is up
     }
 
     private fun drawLabel(canvas: Canvas) {
@@ -248,5 +266,8 @@ class IndicatorRoot(context: Context) : View(context) {
         canvas.drawText(shown, pill.left + pad * 1.6f, baseline, textPaint)
     }
 
-    private companion object { const val ACCENT = 0xFFE5532D.toInt() }
+    private companion object {
+        const val ACCENT = 0xFFE5532D.toInt()
+        const val RAINBOW_PERIOD_MS = 4000L
+    }
 }

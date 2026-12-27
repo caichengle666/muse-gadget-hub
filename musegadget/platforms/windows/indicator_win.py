@@ -18,9 +18,10 @@ device.health says ``degraded``: the daemon itself is never affected.
 
 Child side, ``main()``: plain ctypes, no new dependency.
 
-- Two WS_POPUP windows of the class ``CLASS_NAME``: a full-screen frame (a glowing
-  border around the whole monitor, ``frame_pixels``) and the card at the
-  bottom-right above it. Both WS_EX_TOPMOST | LAYERED | TRANSPARENT | TOOLWINDOW |
+- Five WS_POPUP windows of the class ``CLASS_NAME``: four thin strips along the
+  edges of the monitor (a rainbow glow that flows around the screen,
+  ``edge_strips`` + ``rainbow_pixels``, repainted every ``ANIM_MS`` while shown)
+  and the card at the bottom-right above them. All WS_EX_TOPMOST | LAYERED | TRANSPARENT | TOOLWINDOW |
   NOACTIVATE: always on top, never focused, clicks go through it, not in
   Alt-Tab. Shown with SWP_NOACTIVATE only; each show says HWND_TOPMOST again.
 - While still hidden, SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) and read
@@ -30,7 +31,8 @@ Child side, ``main()``: plain ctypes, no new dependency.
 - Drawn with GDI into a 32-bit DIB: white text on black gives the text's
   coverage, then ``compose`` (numpy) paints the rounded dark plate and the dot
   and premultiplies alpha; UpdateLayeredWindow(ULW_ALPHA) puts it on screen.
-  Redrawn only when the text, the monitor or the DPI changes; no frame loop.
+  The card is redrawn only when the text, the monitor or the DPI changes; only the
+  thin edge strips animate.
 - Per-Monitor DPI v2; bottom-right of the work area (clear of the taskbar) of
   the monitor holding the foreground window (primary when none); placed again
   on WM_DISPLAYCHANGE and work-area changes.
@@ -70,9 +72,11 @@ PAD, DOT, GAP, LINE_GAP, RADIUS, MARGIN = 14, 8, 8, 4, 12, 16
 TITLE_PX, TEXT_PX = 13, 15
 MIN_W, MAX_W = 200, 520
 FADE_STEPS, FADE_MS = 8, 25
-# the full-screen frame: a glow along every edge of the monitor
-FRAME_RGB = (64, 156, 255)
+# the full-screen frame: a rainbow glow along every edge of the monitor, flowing around it
 FRAME_SOLID, FRAME_GLOW, FRAME_ALPHA = 3, 18, 0.9
+ANIM_MS = 50                    # 20 frames a second, only while shown
+RAINBOW_PERIOD_S = 4.0          # one full turn of the colours around the screen
+ANIM_TIMER = 2
 
 
 # --- the picture (pure, tested off Windows) ----------------------------------------------
@@ -128,25 +132,85 @@ def layout(title_size, text_size, scale: float) -> dict:
             "radius": RADIUS * s}
 
 
-def frame_pixels(width: int, height: int, scale: float, rgb=FRAME_RGB):
-    """Premultiplied BGRA (h, w, 4 uint8): a border glow along all four edges, solid
-    for ``FRAME_SOLID`` px, fading out over ``FRAME_GLOW`` px; transparent inside."""
+def _edge_profile(scale: float, limit: int):
     import numpy as np
     s = max(scale, 0.5)
     solid = max(1, round(FRAME_SOLID * s))
     glow = max(solid + 1, round(FRAME_GLOW * s))
-    glow = min(glow, max(1, width // 2), max(1, height // 2))
+    glow = max(1, min(glow, limit))
     d = np.arange(glow, dtype=np.float32)
     profile = np.where(d < solid, 1.0, (1.0 - (d - solid) / max(1, glow - solid)) ** 2) * FRAME_ALPHA
-    profile = profile.astype(np.float32)
-    a = np.zeros((height, width), dtype=np.float32)
-    np.maximum(a[:glow, :], profile[:, None], out=a[:glow, :])
-    np.maximum(a[height - glow:, :], profile[::-1][:, None], out=a[height - glow:, :])
-    np.maximum(a[:, :glow], profile[None, :], out=a[:, :glow])
-    np.maximum(a[:, width - glow:], profile[::-1][None, :], out=a[:, width - glow:])
-    out = np.zeros((height, width, 4), dtype=np.uint8)
-    for i, channel in enumerate((2, 1, 0)):        # BGR from RGB
-        out[..., i] = np.rint(a * rgb[channel])
+    return profile.astype(np.float32)
+
+
+def edge_strips(width: int, height: int, scale: float) -> list[dict]:
+    """The four edge windows of a ``width`` x ``height`` monitor, relative to its corner.
+
+    Each: ``x, y, w, h``, ``alpha`` (h, w) of the glow (solid at the edge, fading
+    inwards, the corners covered once by the top and bottom strips), and ``u`` (h, w),
+    where the pixel sits around the screen, 0..1 clockwise from the top-left."""
+    import numpy as np
+    profile = _edge_profile(scale, max(1, min(width, height) // 2))
+    g = len(profile)
+    perimeter = float(2 * (width + height))
+    xs = np.arange(width, dtype=np.float32)
+    side_h = max(0, height - 2 * g)
+    ys = np.arange(g, g + side_h, dtype=np.float32)
+    left_a = np.zeros(width, np.float32)
+    left_a[:g] = profile
+    right_a = left_a[::-1]
+    across = np.maximum(left_a, right_a)                 # the glow of the left/right edges
+    top_alpha = np.maximum(profile[:, None], across[None, :])
+    bottom_alpha = top_alpha[::-1]
+    strips = [
+        {"x": 0, "y": 0, "w": width, "h": g, "alpha": top_alpha,
+         "u": np.broadcast_to(xs[None, :] / perimeter, (g, width))},
+        {"x": 0, "y": height - g, "w": width, "h": g, "alpha": bottom_alpha,
+         "u": np.broadcast_to(((width + height) + (width - xs))[None, :] / perimeter, (g, width))},
+    ]
+    if side_h:
+        side = np.broadcast_to(profile[None, :], (side_h, g))
+        strips.append({"x": width - g, "y": g, "w": g, "h": side_h, "alpha": side[:, ::-1],
+                       "u": np.broadcast_to(((width + ys) / perimeter)[:, None], (side_h, g))})
+        strips.append({"x": 0, "y": g, "w": g, "h": side_h, "alpha": side,
+                       "u": np.broadcast_to(((2 * width + height + (height - ys)) / perimeter)[:, None],
+                                            (side_h, g))})
+    return strips
+
+
+def _hue_rgb(h):
+    """Fully saturated colours for hues ``h`` (0..1 wraps): (..., 3) float RGB 0..1."""
+    import numpy as np
+    h6 = (np.asarray(h, dtype=np.float32) % 1.0) * 6.0
+    return np.stack([np.clip(np.abs((h6 + k) % 6.0 - 3.0) - 1.0, 0.0, 1.0) for k in (0.0, 4.0, 2.0)],
+                    axis=-1)
+
+
+def rainbow_strip(strip: dict, phase: float, out=None):
+    """``rainbow_pixels`` for one of ``edge_strips``, its hue worked out once per line."""
+    import numpy as np
+    alpha = strip["alpha"]
+    u = strip["u"]
+    line = u[0, :] if strip["w"] >= strip["h"] else u[:, 0]
+    bgr = (_hue_rgb(line + phase)[:, ::-1] * 255.0).astype(np.float32)
+    bgr = bgr[None, :, :] if strip["w"] >= strip["h"] else bgr[:, None, :]
+    if out is None:
+        out = np.empty(alpha.shape + (4,), dtype=np.uint8)
+    np.multiply(alpha[..., None], bgr, out=strip.setdefault("_buf", np.empty(alpha.shape + (3,), np.float32)))
+    out[..., :3] = strip["_buf"]
+    out[..., 3] = strip.setdefault("_a8", np.rint(alpha * 255).astype(np.uint8))
+    return out
+
+
+def rainbow_pixels(alpha, u, phase: float):
+    """Premultiplied BGRA (h, w, 4 uint8): fully saturated hue ``u + phase`` (0..1 wraps)."""
+    import numpy as np
+    a = np.asarray(alpha, dtype=np.float32)
+    h6 = ((np.asarray(u, dtype=np.float32) + phase) % 1.0) * 6.0
+    rgb = [np.clip(np.abs((h6 + k) % 6.0 - 3.0) - 1.0, 0.0, 1.0) for k in (0.0, 4.0, 2.0)]
+    out = np.empty(a.shape + (4,), dtype=np.uint8)
+    for i, c in enumerate((rgb[2], rgb[1], rgb[0])):      # BGR
+        out[..., i] = np.rint(c * a * 255)
     out[..., 3] = np.rint(a * 255)
     return out
 
@@ -516,10 +580,11 @@ class Overlay:
         self.queue: list[dict] = []
         self.queue_lock = threading.Lock()
         self.surface = None             # (memdc, bitmap, old, width, height)
-        self.frame = None               # the full-screen border window
-        self.frame_surface = None       # (memdc, bitmap, old, width, height)
+        self.frames: list = []          # the four edge windows
+        self.strips: list = []          # per edge: (strip dict, memdc, bitmap, old, pixels view)
         self.frame_key = None
-        self.frame_rect = (0, 0, 0, 0)
+        self.frame_origin = (0, 0)
+        self.anim_start = time.monotonic()
         self.position = (0, 0)
         self._proc = api["WNDPROC"](self._wndproc)
 
@@ -534,11 +599,13 @@ class Overlay:
         wc.hInstance = hinst
         wc.lpszClassName = CLASS_NAME
         user32.RegisterClassExW(ctypes.byref(wc))
-        # the frame first, the card after it: the card stays above the frame
-        self.frame = user32.CreateWindowExW(EX_STYLE, CLASS_NAME, "", WS_POPUP, 0, 0, 1, 1,
-                                            None, None, hinst, None)
-        if self.frame:
-            user32.SetPropW(self.frame, PROP_NAME, ctypes.c_void_p(1))
+        # the edges first, the card after them: the card stays above the frame
+        for _ in range(4):
+            edge = user32.CreateWindowExW(EX_STYLE, CLASS_NAME, "", WS_POPUP, 0, 0, 1, 1,
+                                          None, None, hinst, None)
+            if edge:
+                user32.SetPropW(edge, PROP_NAME, ctypes.c_void_p(1))
+                self.frames.append(edge)
         self.hwnd = user32.CreateWindowExW(EX_STYLE, CLASS_NAME, "", WS_POPUP, 0, 0, 1, 1,
                                            None, None, hinst, None)
         if not self.hwnd:
@@ -547,7 +614,7 @@ class Overlay:
         return True
 
     def windows(self) -> list:
-        return [h for h in (self.frame, self.hwnd) if h]
+        return [h for h in (*self.frames, self.hwnd) if h]
 
     def exclude_from_capture(self, build: int) -> bool:
         """WDA_EXCLUDEFROMCAPTURE while hidden, confirmed by reading it back."""
@@ -579,6 +646,10 @@ class Overlay:
                 return 0
             if msg == WM_TIMER and wparam == FADE_TIMER:
                 self._fade_step()
+                return 0
+            if msg == WM_TIMER and wparam == ANIM_TIMER:
+                if self.visible:
+                    self._paint_frame()
                 return 0
             if msg == WM_NCHITTEST:
                 return HTTRANSPARENT
@@ -625,6 +696,7 @@ class Overlay:
                 user32.SetTimer(self.hwnd, FADE_TIMER, FADE_MS, None)
         elif cmd == "hide_now":
             self._stop_fade()
+            user32.KillTimer(self.hwnd, ANIM_TIMER)
             for hwnd in self.windows():
                 user32.ShowWindow(hwnd, SW_HIDE)
             self.visible = False
@@ -637,8 +709,9 @@ class Overlay:
                 self._show()
                 self._show()
         elif cmd == "quit":
-            if self.frame:
-                user32.DestroyWindow(self.frame)
+            user32.KillTimer(self.hwnd, ANIM_TIMER)
+            for edge in self.frames:
+                user32.DestroyWindow(edge)
             user32.DestroyWindow(self.hwnd)
 
     def _show(self) -> None:
@@ -650,6 +723,8 @@ class Overlay:
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
             if not self.visible:
                 self.api["user32"].ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        if self.frames and not self.visible:
+            self.api["user32"].SetTimer(self.hwnd, ANIM_TIMER, ANIM_MS, None)
         self.visible = True
 
     def _stop_fade(self) -> None:
@@ -662,6 +737,7 @@ class Overlay:
         self.alpha = max(0, self.alpha - 255 // FADE_STEPS - 1)
         if self.alpha <= 0:
             self.api["user32"].KillTimer(self.hwnd, FADE_TIMER)
+            self.api["user32"].KillTimer(self.hwnd, ANIM_TIMER)
             for hwnd in self.windows():
                 self.api["user32"].ShowWindow(hwnd, SW_HIDE)
             self.visible = False
@@ -721,7 +797,7 @@ class Overlay:
         x, y = place((width, height), work, scale)
         self.position = (x, y)
         self._update()
-        if self.frame:
+        if self.frames:
             try:
                 self._draw_frame(scale)
             except Exception as exc:        # the card still shows without its frame
@@ -732,53 +808,61 @@ class Overlay:
         if not rect:
             return
         key = (rect, scale)
-        if key != self.frame_key or self.frame_surface is None:
-            self.frame_surface = self._render_frame(rect, scale)
+        if key != self.frame_key or not self.strips:
+            self._build_strips(rect, scale)
             self.frame_key = key
-        api, ctypes, w = self.api, self.api["ctypes"], self.api["w"]
-        memdc, _bitmap, _old, width, height = self.frame_surface
-        screen = api["user32"].GetDC(None)
-        try:
-            api["user32"].UpdateLayeredWindow(
-                self.frame, screen, ctypes.byref(w.POINT(rect[0], rect[1])),
-                ctypes.byref(w.SIZE(width, height)), memdc, ctypes.byref(w.POINT(0, 0)), 0,
-                ctypes.byref(self._blend()), ULW_ALPHA)
-        finally:
-            api["user32"].ReleaseDC(None, screen)
+        self._paint_frame()
 
-    def _render_frame(self, rect, scale: float):
+    def _build_strips(self, rect, scale: float) -> None:
         import numpy as np
         api, ctypes = self.api, self.api["ctypes"]
         gdi32 = api["gdi32"]
         self._free_frame()
         width, height = max(1, rect[2] - rect[0]), max(1, rect[3] - rect[1])
-        memdc = gdi32.CreateCompatibleDC(None)
-        try:
+        self.frame_origin = (rect[0], rect[1])
+        for strip in edge_strips(width, height, scale)[:len(self.frames)]:
+            w_, h_ = strip["w"], strip["h"]
+            memdc = gdi32.CreateCompatibleDC(None)
             header = api["BITMAPINFOHEADER"]()
             header.biSize = ctypes.sizeof(header)
-            header.biWidth, header.biHeight = width, -height
+            header.biWidth, header.biHeight = w_, -h_
             header.biPlanes, header.biBitCount, header.biCompression = 1, 32, 0
             bits = ctypes.c_void_p()
             bitmap = gdi32.CreateDIBSection(memdc, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
             if not bitmap or not bits.value:
+                gdi32.DeleteDC(memdc)
+                self._free_frame()
                 raise OSError("CreateDIBSection failed")
             old = gdi32.SelectObject(memdc, bitmap)
-            pixels = np.ctypeslib.as_array((ctypes.c_uint8 * (width * height * 4)).from_address(bits.value))
-            pixels.reshape(height, width, 4)[:] = frame_pixels(width, height, scale)
-            return (memdc, bitmap, old, width, height)
-        except Exception:
-            gdi32.DeleteDC(memdc)
-            raise
+            view = np.ctypeslib.as_array((ctypes.c_uint8 * (w_ * h_ * 4)).from_address(bits.value))
+            self.strips.append((strip, memdc, bitmap, old, view.reshape(h_, w_, 4)))
+
+    def _paint_frame(self) -> None:
+        """One animation step: the colours move on around the screen."""
+        if not self.strips:
+            return
+        api, ctypes, w = self.api, self.api["ctypes"], self.api["w"]
+        phase = ((time.monotonic() - self.anim_start) / RAINBOW_PERIOD_S) % 1.0
+        ox, oy = self.frame_origin
+        blend = ctypes.byref(self._blend())
+        screen = api["user32"].GetDC(None)
+        try:
+            for edge, (strip, memdc, _bitmap, _old, view) in zip(self.frames, self.strips):
+                rainbow_strip(strip, -phase, out=view)
+                api["user32"].UpdateLayeredWindow(
+                    edge, screen, ctypes.byref(w.POINT(ox + strip["x"], oy + strip["y"])),
+                    ctypes.byref(w.SIZE(strip["w"], strip["h"])), memdc,
+                    ctypes.byref(w.POINT(0, 0)), 0, blend, ULW_ALPHA)
+        finally:
+            api["user32"].ReleaseDC(None, screen)
 
     def _free_frame(self) -> None:
-        if self.frame_surface is None:
-            return
         gdi32 = self.api["gdi32"]
-        memdc, bitmap, old, _w, _h = self.frame_surface
-        gdi32.SelectObject(memdc, old)
-        gdi32.DeleteObject(bitmap)
-        gdi32.DeleteDC(memdc)
-        self.frame_surface = None
+        for _strip, memdc, bitmap, old, _view in self.strips:
+            gdi32.SelectObject(memdc, old)
+            gdi32.DeleteObject(bitmap)
+            gdi32.DeleteDC(memdc)
+        self.strips = []
 
     def _update(self) -> None:
         api, ctypes, w = self.api, self.api["ctypes"], self.api["w"]

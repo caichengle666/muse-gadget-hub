@@ -47,7 +47,7 @@
 - **ref_stale**：ref 对应的元素自被找到后变了（文字、角色、移动或尺寸变化超过 8 px）就拒绝，`not_sent` + `ref_stale`，除非 `stale_ok`；`get_text` 从不拒绝。
 - **guide 字节上限**：`device.guide` 总上限 2048 字节（UTF-8）；`WINDOWS_GUIDE` 必须 ≤ 2048 − 512 = 1536 字节（留给 capabilities），`tests/test_device_guide.py` 检查。加新命令时先压缩现有文字，细节写进命令 spec 而不是 guide。`link.register`（全部 spec）也有总大小上限（`tests/test_executor.py`）。
 - **截图排除与降级**：指示器窗口隐藏时设 `WDA_EXCLUDEFROMCAPTURE (0x11)` 并读回确认；build < 19041 或读回不符就不设（避免 WDA_MONITOR 黑块），改为 `screen.capture` 取图前 `hide_now`（等 ack）、取图后 `restore`，`device.health.indicator` 报 `degraded`。指示器任何故障都不能影响命令。
-- **指示器是两个窗口**：全屏边框窗口 + 右下角卡片窗口，类名 / 属性都是 `MuseGadgetIndicator`；显示、淡出、隐藏、截图排除必须两个一起处理（`Overlay.windows()`）。
+- **指示器是五个窗口**：四个边框细条窗口（七彩流动，显示时 `ANIM_TIMER` 50 ms 重画）+ 右下角卡片窗口，类名 / 属性都是 `MuseGadgetIndicator`；显示、淡出、隐藏、截图排除必须五个一起处理（`Overlay.windows()`）。
 - **指示器不是窗口**：类名 / 属性 `MuseGadgetIndicator`。新增枚举窗口、取前台窗口、找弹窗的代码必须用 `winmgr.is_indicator()` 或 `INDICATOR_CLASS` 排除它。
 - **指示器不泄露内容**：文案只写命令和目标；打字只写「输入文本（N 字）」，网址只写域名。新增动作命令时在 `indicator.describe()` 加一条并补测试。
 - **平滑移动**：`options.json` 的 `mouse.smooth`（默认关），约 0.2 秒、最多 16 步缓动，最后一步落在目标，之后照旧精确定位并检查光标。作用于 `ui.act` 点击和 `input.mouse`（paced）；`input.sequence` 保持即时。
