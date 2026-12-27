@@ -35,7 +35,7 @@ import subprocess
 import time
 
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
-                        control, deadline, device_guide, fileops, grid, humaninput, imagefind,
+                        control, deadline, device_guide, fileops, grid, humaninput, imagefind, indicator,
                         inputlock, network, ocr, outcome, pixels, raw_input, routines, screen,
                         sequence, triggers, updater)
 from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
@@ -288,7 +288,7 @@ ANDROID_SPECS = {
     },
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
     "device.health": {
-        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated).",
+        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated), indicator (on/off/degraded).",
         "required": {},
         "optional": {},
     },
@@ -305,8 +305,9 @@ ANDROID_SPECS = {
     **droidvision.SPECS,
     **droidsteps.SPECS,
     **droidtrig.SPECS,
+    **indicator.SPECS,
 }
-_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers)
+_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers, indicator)
 
 # Every action a person's input holds back takes force (outcome / humaninput).
 FORCE_SPEC = {"type": "boolean", "description": (
@@ -354,7 +355,7 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
                 background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
-                clipboard.ClipboardError,
+                clipboard.ClipboardError, indicator.IndicatorError,
                 deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
@@ -532,9 +533,13 @@ class Executor:
         if command not in FORCE_IS_HANDLER_PARAM:
             params = {k: v for k, v in params.items() if k != "force"}
         humaninput.engaged(control.current())
-        with outcome.tracking() as tracker, humaninput.bypass(force), \
-                humaninput.watching(outcome.human_checked(command)):
-            result = self._run_one(command, params, timeout_ms, tracker)
+        indicator.INDICATOR.action_started(command, params)     # the overlay: never fails the action
+        try:
+            with outcome.tracking() as tracker, humaninput.bypass(force), \
+                    humaninput.watching(outcome.human_checked(command)):
+                result = self._run_one(command, params, timeout_ms, tracker)
+        finally:
+            indicator.INDICATOR.action_finished(command, params)
         return outcome.apply(result, tracker.sent)
 
     def _run_one(self, command: str, params: dict, timeout_ms: int | None,
@@ -885,6 +890,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         health["daemon"] = daemon
     from musegadget import deadline
     health["stuck_calls"] = deadline.stuck()    # calls past their deadline, still blocked
+    health["indicator"] = indicator.status()    # the on-screen overlay: on / off / degraded
     from musegadget import linkstatus
     health["link"] = linkstatus.snapshot()       # each account's connection step and last failure
     if not android:

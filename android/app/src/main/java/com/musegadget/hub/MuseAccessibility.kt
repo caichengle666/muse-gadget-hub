@@ -36,12 +36,15 @@ class MuseAccessibility : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        Indicator.serviceGone()
         shots.shutdown()
         super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
+        // The indicator overlay is Muse's own drawing: never a person, never a window to report.
+        if (event.className?.toString() == Indicator.ROOT_CLASS) return
         HumanInput.onEvent(event, packageName)
         val kind = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window"
@@ -111,6 +114,7 @@ class MuseAccessibility : AccessibilityService() {
                 val r = Rect()
                 node.getBoundsInScreen(r)
                 val target = clickableAncestor(node, r, id)
+                if (!r.isEmpty) Indicator.cursorAt(r.centerX().toFloat(), r.centerY().toFloat())
                 done = if (target != null && target.performAction(id)) { method = "click_action"; true } else {
                     if (r.isEmpty) false else {
                         nodes.checkPosition(ref, staleOk)
@@ -185,6 +189,7 @@ class MuseAccessibility : AccessibilityService() {
                 val node = try { nodes.get(ref) } catch (e: BridgeError) { null }
                 val target = node?.let { clickableAncestor(it, Rect(x, y, x + 1, y + 1), AccessibilityNodeInfo.ACTION_CLICK) }
                 if (target != null) {
+                    Indicator.cursorAt(x.toFloat(), y.toFloat())
                     HumanInput.markActed()
                     if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         return JSONObject().put("done", true).put("method", "click_action")
@@ -210,6 +215,9 @@ class MuseAccessibility : AccessibilityService() {
             val low = if (points.length() <= 1) MIN_PRESS_MS else 1L
             val duration = s.optLong("duration_ms", TAP_MS).coerceIn(low, GestureDescription.getMaxGestureDuration())
             builder.addStroke(GestureDescription.StrokeDescription(path, s.optLong("start_ms", 0), duration))
+        }
+        strokes.getJSONObject(0).getJSONArray("points").optJSONArray(0)?.let {
+            Indicator.cursorAt(it.getDouble(0).toFloat(), it.getDouble(1).toFloat())     // posts only: never waits
         }
         if (!dispatch(builder.build())) throw BridgeError("the gesture was cancelled (another touch or the screen changed)")
         return JSONObject().put("done", true).put("method", "gesture")

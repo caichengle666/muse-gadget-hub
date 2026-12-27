@@ -684,6 +684,11 @@ def run(display_name: str) -> dict:
     executor = Executor(drop_ins=droidcustom.load(commands.commands_dir(state)),
                         guard=droidguard.RuleGuard(state, exec_guard=guard.load(state)),
                         windows=False, android=True)
+    try:        # 「Muse 正在操作」 on screen while Muse acts (indicator.enabled, default on)
+        from musegadget.platforms.android import droidindicator
+        droidindicator.install()
+    except Exception:
+        log.exception("the indicator did not start")
     try:        # a person touching the phone: Muse's actions wait (own thread)
         from musegadget import humaninput
         humaninput.start(android=True)
