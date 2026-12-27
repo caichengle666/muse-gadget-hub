@@ -9,7 +9,8 @@ import UIKit
 enum Commands {
     static var specs: [String: Any] {
         let all = baseSpecs.merging(moreSpecs) { a, _ in a }.merging(Messages.specs) { a, _ in a }
-        return withForce(all)
+            .merging(agentSpecs) { a, _ in a }
+        return withForce(patchSpecs(all))
     }
 
     static let forceSpec: [String: Any] = [
@@ -87,7 +88,7 @@ enum Commands {
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
                 "method": ["type": "string", "description": "paste (default) or keys (ASCII key by key over the hardware keyboard, for fields that block paste; a Chinese input method turns letters into pinyin)."],
-                "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\"). Media keys: volume_up, volume_down, mute, play_pause, next_track, prev_track, media_stop."],
+                "keys": ["type": "string", "description": "Key names in order, separated by commas (\"select_all, backspace\"). Media keys: volume_up, volume_down, mute, play_pause, next_track, prev_track, media_stop. wake: light a dark, locked screen (never unlocks)."],
                 "cps": ["type": "integer", "description": "XCTest typing speed in characters per second after the first one (1-60). Default 12; lower it for apps that drop characters."],
                 "slow": ["type": "boolean", "description": "Type the first character alone and slowly, pause 0.5 s, then the rest (default true; some fields skip characters right after focusing)."],
                 "soft_keys": ["type": "boolean", "description": "When the field loses focus while typing ASCII (the keyboard went away), tap the on-screen keyboard's keys instead (default true). Never presses Return/Send."],
@@ -122,12 +123,6 @@ enum Commands {
             "optional": [String: Any](),
             "timeout_ms": 15000,
         ],
-        "device.probe_direct": [
-            "description": "Diagnostic: which routes reach this iPhone's own developer services without the loopback VPN. Tries vpn (10.7.0.1), ff00 (fe80:ff00::1%lo0) and own:<interface> (::ffff:<own IPv4> via lo0) on lockdownd 62078 (QueryType) and RemotePairing (pair-verify, then the whole tunnel). Returns results (one row per route and port), lockdown_direct, tunnel_direct, verdict, best_route; the best route with a tunnel is saved and tried first from then on. Takes up to a minute.",
-            "required": [String: Any](),
-            "optional": [String: Any](),
-            "timeout_ms": 90000,
-        ],
         "device.guide": [
             "description": "How to operate this iPhone.",
             "required": [String: Any](),
@@ -144,16 +139,16 @@ enum Commands {
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
     2. Act: `input.touch` x/y in those pixels: tap, double, long, swipe, drag, pinch, drag_collect
        (multi-select icons), multi (5 fingers); `direction` scrolls.
-       Home: `input.keyboard keys=home`. Open an app: home, swipe down from the middle to search, type its
-       name, tap it.
+       Home: `input.keyboard keys=home`. Taps return `hit` (what was touched; `empty` = nothing there);
+       direction swipes return `moved`.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji go through
        XCTest automation (starts by itself, stops after 90 s idle; automation_needs_user = owner must unlock).
     4. Check: `screen.capture` again after each step.
-    5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`.
+    5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
     7. Steps in one go: `input.sequence`; react later: `trigger.start`.
-    8. Also: `location.set` / `location.clear`, `device.log`, `device.info`.
+    8. Also: `location.*`, `device.log`, `device.info`, `device.keep_awake`, `device.selftest`.
     9. Several Muse accounts may be paired. One controls touch/keys at a time, until 60 s after its last
        action (the primary takes it at once); others are refused with the holder (`device.health`).
        `message.send to_account=... text=...` chats to another account's Muse; `message.inbox`.
@@ -162,9 +157,9 @@ enum Commands {
        before retrying; never repeated by itself). input.sequence gives each step's and stops at the
        first not done.
     11. Someone using the iPhone (touching or opening Muse Gadget, unlocking; other touches are not
-       seen) refuses actions for 3 s with human_interference. Wait; `force=true` only if the user asks.
+       seen) refuses actions for 3 s with human_interference (`notices` on replies). Wait; `force=true` only if the user asks.
 
-    Each touch or key takes about a second. Keep the app running, loopback VPN on. No unlock.
+    Keep the app running, loopback VPN on. No unlock.
     """
 
     /// The last screenshot's size in image pixels (what x/y refer to).
@@ -186,7 +181,7 @@ enum Commands {
     }
 
     /// Keys that only leave or switch off the app in front: allowed into a blocked app.
-    static let escapeKeys: Set<String> = ["home", "lock", "power", "volume-up", "volume-down", "mute",
+    static let escapeKeys: Set<String> = ["home", "lock", "wake", "power", "volume-up", "volume-down", "mute",
                                           "play-pause", "next-track", "prev-track", "media-stop"]
 
     static func number(_ v: Any?) -> Double? {
@@ -206,15 +201,46 @@ enum Commands {
             r["reason"] = "guard"
             return r
         }
+        // Circuit breaker: never queue a UI call behind an XCTest call that is stuck.
+        if let busy = stuckRefusal(command) { return busy }
         let spec = specs[command] as? [String: Any]
         guard let ms = number(spec?["timeout_ms"]), ms >= 8000 else {
-            return await run(command, params, link: link)
+            let r = await run(command, params, link: link)
+            if retryOnce.contains(command), transient(r) {
+                EventLog.add("\(command) 连接断了，重连后重试一次")
+                var again = await run(command, params, link: link)
+                if (again["ok"] as? Bool) == true, var p = again["payload"] as? [String: Any] { p["retried"] = true; again["payload"] = p }
+                return again
+            }
+            return r
         }
         let limit = ms / 1000 - 4
         let box = ParamBox(params)
         let started = Date()
-        let r = await withDeadline(limit) { await Commands.run(command, box.params, link: link) }
+        let first = Task { @MainActor in await Commands.run(command, box.params, link: link) }
+        var inner = first
+        var r = await withDeadline(limit) { await first.value }
+        // Read-only commands get one more try after a dropped connection (never actions:
+        // one that failed half way may have acted).
+        if let got = r, retryOnce.contains(command), transient(got), Date().timeIntervalSince(started) < limit / 2 {
+            EventLog.add("\(command) 连接断了，重连后重试一次")
+            let second = Task { @MainActor in await Commands.run(command, box.params, link: link) }
+            inner = second
+            r = await withDeadline(limit - Date().timeIntervalSince(started)) { await second.value }
+            if var again = r, (again["ok"] as? Bool) == true, var p = again["payload"] as? [String: Any] {
+                p["retried"] = true
+                again["payload"] = p
+                r = again
+            }
+        }
         if let r { return r }
+        stuckCalls[command] = started
+        let late = inner
+        Task { @MainActor in
+            _ = await late.value
+            stuckCalls[command] = nil
+            EventLog.add("\(command) 迟了 \(Int(Date().timeIntervalSince(started))) 秒才做完")
+        }
         EventLog.add("\(command) \(Int(limit)) 秒没做完，先回复 Muse（连接保持，命令可能仍在手机上完成）")
         var f = fail("\(command) did not finish within \(Int(Date().timeIntervalSince(started))) s on the phone; answered early so the connection stays up (it may still complete: check with screen.capture)")
         f["reason"] = "phone_timeout"
@@ -222,9 +248,10 @@ enum Commands {
     }
 
     static func run(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        if let r = await runAgent(command, params, link: link) { return r }
         switch command {
         case "screen.capture": return await capture(params, link: link)
-        case "input.touch": return await touch(params)
+        case "input.touch": return await agentTouch(params)
         case "input.keyboard": return await keyboard(params)
         case "input.xctest":
             if let n = number(params["idle_close_s"]) {
@@ -299,10 +326,12 @@ enum Commands {
             if let accounts = Accounts.shared.health() { p["accounts"] = accounts }
             p["recent_messages"] = ChatLog.shared.recent(ChatLog.healthCount, text: false)
             p["human_input"] = HumanInput.shared.health()
+            p["stuck_calls"] = stuckReport()
+            p["feedback"] = Notices.shared.health()
+            p["action_budget"] = budgetReport()
+            p["keep_awake"] = awakeUntil.map { u -> Any in awakeInfo.merging(["minutes_left": Int(u.timeIntervalSinceNow / 60)]) { _, b in b } } ?? NSNull()
+            p["touch_route"] = await XCTSession.shared.writing ? "xctest" : (await wdaAlive() ? "wda" : "hid")
             return ok(p)
-        case "device.probe_direct":
-            let r = await off { Bridge.probeDirect() }
-            return bridgeError(r) ?? ok(r.filter { $0.key != "ok" })
         case "message.send": return await Messages.send(params)
         case "message.inbox": return Messages.inboxCommand(params)
         default:
@@ -403,7 +432,13 @@ enum Commands {
             // lifts while moving, as a finger does. Up/down scrolls and stops.
             let sideways = dir == "left" || dir == "right"
             let ms = UInt32(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
-            if params["via"] as? String != "hid", let w = await wdaTouch("swipe", x1, y1, x2, y2, ms: Int(ms)) {
+            let flingX = (params["fling"] as? Bool) ?? sideways
+            var finger: Finger = [(x1, y1, 0), (x2, y2, Double(ms) / 1000)]
+            if !flingX { finger.append((x2, y2, Double(ms) / 1000 + 0.12)) }
+            if let r = await xctGesture([finger], name: "swipe", via: params["via"] as? String) {
+                return (r["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "xctest"]) : r
+            }
+            if params["via"] as? String != "hid", params["via"] as? String != "xctest", let w = await wdaTouch("swipe", x1, y1, x2, y2, ms: Int(ms)) {
                 return (w["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "wda"]) : w
             }
             let fling = (params["fling"] as? Bool) ?? sideways
@@ -417,6 +452,18 @@ enum Commands {
         }
         if action == "pinch" { return await pinch(params, ux, uy) }
         if action == "drag_collect" { return await dragCollect(params, ux, uy, fraction: fraction) }
+        // This app's own XCTest first (when automation is on, or via=xctest; a path in
+        // points needs it), then WebDriverAgent, then the CoreDevice HID path.
+        if let f = fingers(action, params, ux, uy, fraction: fraction) {
+            let via: String? = params["points"] != nil && params["via"] == nil ? "xctest" : params["via"] as? String
+            if let r = await xctGesture(f, name: action, via: via) {
+                guard (r["ok"] as? Bool) == true else { return r }
+                var out: [String: Any] = ["action": action, "at": [x, y], "via": "xctest"]
+                if let ex = number(params["end_x"]), let ey = number(params["end_y"]) { out["end"] = [ex, ey] }
+                if let pts = params["points"] as? [Any] { out["points"] = pts.count }
+                return ok(out)
+            }
+        }
         // WebDriverAgent, when it is running, synthesizes touches through XCTest
         // (works where the CoreDevice HID path is gated, e.g. iOS 27.2).
         if params["via"] as? String != "hid" {
@@ -792,6 +839,17 @@ enum Commands {
             }
         }
         for name in names {
+            if name == "wake" {
+                // Wakes a locked (dark) phone to its lock screen; an unlocked one is left alone.
+                if MGXCT.lockState() == 1 {
+                    let r = await off { Bridge.button("home") }
+                    if let e = bridgeError(r) { return e }
+                    done.append("wake")
+                } else {
+                    done.append("wake (already awake)")
+                }
+                continue
+            }
             if name == "lock" {
                 let r = await pressLock()
                 if (r["ok"] as? Bool) != true { return r }

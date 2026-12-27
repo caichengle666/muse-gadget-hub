@@ -9,7 +9,6 @@ English summary at the end.
 - iOS 17.4 或更新，已开启开发者模式（设置 › 隐私与安全性 › 开发者模式）。
 - Wi-Fi。
 - 一个回环 VPN，让 10.7.0.1 指回本机：LocalDevVPN，或 Shadowrocket（「Include Route 10.7.0.1/32」）、Loon 3.5.3+（IP Rewrite 插件）等。
-  - 试验中：免 VPN 路线。「手动测试 › 探测免 VPN 路线」（或指令 device.probe_direct）分别走 VPN、fe80:ff00::1%lo0、本机 IPv4（::ffff:地址，绑 lo0）去连 lockdownd 和 RemotePairing，能建完整隧道的最优路线会记住，之后先走它，不通再退回其它路线。
 - Sideloadly（用你的 Apple ID 签名安装）。
 - Muse App 的 SDK 令牌（Muse App 设置 › 设备 › 开发者模式），或电脑 / 安卓版导出的 `pairing.json`。
 
@@ -36,12 +35,16 @@ English summary at the end.
 
 - 截图（`screen.capture`，默认画坐标网格，标签就是 `input.touch` 要的坐标，`grid=off` 关掉，`grid=lines` 换成 A1 格子，`grid_*` 调间距、颜色、大小，和电脑 / 安卓版一样；`skip_same=true` 画面没变时不传图）、文字识别（`screen.ocr`）、以图找图（`screen.find_image`）。
 - 读界面控件并操作：`ui.tree` / `ui.find` / `ui.act` / `ui.wait` / `ui.windows`，以及读写系统弹窗的 `ui.alert`。
-- 点按和手势（`input.touch`）：点按、双击、长按、滑动、拖动、双指缩放、多指手势，以及桌面多选（`drag_collect`）。
+- 点按和手势（`input.touch`）：点按、双击、长按、滑动、拖动、双指缩放、多指手势，以及桌面多选（`drag_collect`）。中文打字（自动化）开着时，点按、滑动、拖动走 App 自己的 XCTest 合成触摸（约 0.3 秒，不开投屏流）；没开时用 WebDriverAgent 或 CoreDevice HID。`via=xctest|wda|hid` 指定路线，`points` 让拖动 / 滑动沿折线走不抬手。
+- 操作反馈：点按回复带 `hit`（点到的控件类型、文字、ref；`empty=true` 表示点在空白处）；按方向滑动回复带 `moved`（画面变没变，没变多半是到底了）。`ui.scroll_to` 一直滑到某个控件或文字出现，到底就停。
+- 界面树更快：`ui.tree` 默认每个元素最多读 60 个子元素（`max_children`，0 = 不限），长列表也在一秒内；控件几乎没文字时（网页、游戏）自动附上 `ocr_items`；`ui.find` 找不到控件但屏幕上有这段文字时返回 `ocr_matches`。
+- 卡住不排队：一个 XCTest 调用超时还没回来时，后面的界面命令立即回 `busy` 并说明是哪个卡住（`device.health` 的 `stuck_calls`），截图和点按不受影响。只读命令（截图、读树、OCR 等）遇到连接断开会自动重连重试一次（回复带 `retried`）。
+- 自检和亮屏：`device.selftest` 逐层检查（服务、磁盘镜像、截图、XCTest、前台 App、界面树、OCR、命中测试），不碰屏幕；`device.keep_awake` 让手机在操作期间不自动锁屏（默认 30 分钟，手机被锁就停，从不解锁）；`input.keyboard keys=wake` 点亮黑屏的锁屏。
 - 打字和按键（`input.keyboard`）：英文 / 数字随时可用；中文和 emoji 需要开启「中文打字」。打字最多等几十秒：手机没回应时直接报错（`typing_timeout` / `busy`），连接不断，也不会重复打字。`cps` 调打字速度（默认每秒 12 字，丢字时调低），`slow=false` 不单独慢打第一个字；输入框打字时失去焦点（键盘收起）会报 `field_dropped_focus`，英文会改点屏幕键盘（`soft_keys=false` 关闭，从不按发送 / 回车）。`input.xctest` 可查看 / 开启 / 关闭中文打字，`idle_close_s` 设空闲自动停止秒数（默认 90，0 = 不停）。
 - 动作串和触发器：`input.sequence`、`trigger.start` / `trigger.stop` / `trigger.list`。
 - 动作结果：每个动作（点按、打字、按键、`ui.act`、`input.sequence`、`app.*`）的回复都带 `outcome`：`done`（已发出；`outcome_reason=confirmed` 表示已读回确认，`sent` 表示没有现成的确认）、`not_sent`（确定没发，如拦截规则、`busy`、`ref_stale`）、`unknown`（可能已发但没法确认，先截图再决定，不会自动重发）。`input.sequence` 逐步给结果，遇到不是 `done` 的一步就停。
 - 有人在用手机时 Muse 先停：iOS 看不到别的 App 里的触摸，只能看到有人点 Muse Gadget 的界面、把它切到前台、解锁手机。之后 3 秒内的动作直接回 `not_sent` + `human_interference`（不执行），并告诉正在操作的 Muse 一次（持续时最多每 10 秒一次）；`device.health` 的 `human_input` 显示状态和信号来源。用户明确要求时 Muse 可以加 `force=true` 照做。
-- App：`app.list` / `app.start`（也能打开链接和设置页）/ `app.stop` / `app.install` / `app.uninstall`。
+- App：`app.list` / `app.start`（也能打开链接和设置页）/ `app.stop` / `app.install` / `app.uninstall`。`app.start name=` 按完全相同 > 开头相同 > 包含打分，认得系统 App 的中英日韩叫法，并记住用某个名字成功打开过的 App。
 - 模拟定位：`location.set` / `location.clear`。
 - 设备信息：`device.health`、`device.info`、`device.log`。
 - 剪贴板：`clipboard.get` / `clipboard.set`（只在 App 在前台时可用）。
@@ -80,9 +83,13 @@ English summary at the end.
   "block_apps": ["com.example.bank", "com.example.pay.*"],
   "block_urls": ["alipay:", "https://pay.example.com"],
   "commands": ["app.uninstall"],
-  "strict": false
+  "strict": false,
+  "max_actions": 200,
+  "window_s": 600
 }
 ```
+
+`max_actions` / `window_s` 是动作预算：`window_s` 秒内最多做 `max_actions` 个动作（默认 600 秒 200 个，`0` = 不限），超了回 `not_sent` + `reason=budget`，防止 Muse 跑飞了一直点。
 
 电脑版的 `exec`、`timeout_ms` 会保留但不用：iPhone 不能运行检查程序，`commands` 里列出的命令直接拒绝。它防的是误操作，不防故意绕过。
 
@@ -109,7 +116,7 @@ English summary at the end.
 
 Turns the iPhone into a Muse gadget that controls itself, no computer needed.
 
-- **Needs:** iOS 17.4+, Developer Mode, Wi-Fi, a loopback VPN for 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32", Loon 3.5.3+ IP Rewrite; experimental VPN-free routes: device.probe_direct tries fe80:ff00::1%lo0 and the phone's own IPv4 via lo0, and remembers the best one that gives a whole tunnel), Sideloadly, and an SDK token or a `pairing.json` exported by the PC or Android hub.
+- **Needs:** iOS 17.4+, Developer Mode, Wi-Fi, a loopback VPN for 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32", Loon 3.5.3+ IP Rewrite; the only route), Sideloadly, and an SDK token or a `pairing.json` exported by the PC or Android hub.
 - **Install:** download `MuseGadget-unsigned.ipa` from an `ios-v*` pre-release and sign it with Sideloadly.
 - **Setup (home screen steps):** pair on device (Settings › Privacy & Security › Developer Mode › "Pair with Muse Gadget", use the code the app shows), connect developer services, mount the DDI, add an account (import `pairing.json`, or save the token and pair over Bluetooth as MG-ios from the Muse app on another phone), go online. Optional: turn on Chinese typing (iOS 18–26: Settings › Developer › Enable UI Automation first; hold both volume buttons to stop). Set location permission to "Always" so it stays online when locked.
 - **Muse can:** take screenshots (with the same coordinate grid as the PC and Android hubs, labels in touch coordinates; `grid=off` turns it off), read text and find images, read and act on UI controls and system alerts, tap and gesture (incl. pinch, multi-finger, home-screen multi-select), type (Chinese with Chinese typing on; typing never hangs: no answer within seconds returns `typing_timeout` / `busy` and nothing is typed twice; `cps`, `slow`, `soft_keys`), run action sequences and triggers, list / open / stop / install / uninstall apps and open links, simulate location, read device info and logs, use the clipboard while in front, and message between accounts.

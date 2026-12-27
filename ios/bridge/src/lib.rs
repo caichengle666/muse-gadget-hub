@@ -39,7 +39,6 @@ use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, Mutex};
 
 mod more;
-mod probe;
 
 const HOST_NAME: &str = "Muse Gadget";
 /// A real Mac model, so the phone shows a computer icon (an unknown model such
@@ -140,13 +139,22 @@ fn dir() -> Result<PathBuf, String> {
     DIR.lock().unwrap().clone().ok_or_else(|| "mg_init was not called".to_string())
 }
 
-/// A connection to the phone's own service on `port`: the saved route first,
-/// then the loopback VPN (10.7.0.1) and the VPN-free ones (probe.rs).
+/// The one route: the loopback VPN (LocalDevVPN / Shadowrocket / Loon) points
+/// 10.7.0.1 back at this phone's own developer services.
+const LOOPBACK: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 7, 0, 1);
+
+/// Whether the open tunnel is up (for status: "route").
+static TUNNEL_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A connection to the phone's own service on `port` over 10.7.0.1.
 async fn tcp(port: u16) -> Result<tokio::net::TcpStream, String> {
-    tokio::time::timeout(CONNECT_TIMEOUT * 3, probe::tcp_any(port))
-        .await
-        .map_err(|_| format!("10.7.0.1:{port} timed out; is the loopback VPN on and Wi-Fi connected?"))?
-        .map(|(s, _)| s)
+    match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect((LOOPBACK, port))).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(format!(
+            "cannot reach 10.7.0.1:{port} ({e}); is the loopback VPN (LocalDevVPN / Shadowrocket / Loon) on and the phone online?"
+        )),
+        Err(_) => Err(format!("10.7.0.1:{port} timed out; is the loopback VPN on and the phone online?")),
+    }
 }
 
 #[no_mangle]
@@ -480,43 +488,15 @@ async fn open_tunnel() -> Result<Conn, String> {
     RpPairingFile::read_from_file(&path)
         .await
         .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
-    // A route can take the TCP connection and still refuse RemotePairing
-    // (iOS resets one from the phone's own address): try the next route then.
-    let mut errors: Vec<String> = Vec::new();
-    for route in probe::ordered_routes() {
-        let stream = match tokio::time::timeout(CONNECT_TIMEOUT, probe::connect_on(&route, rp_port())).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                errors.push(e);
-                continue;
-            }
-            Err(_) => {
-                errors.push(format!("{} port {}: timed out", route.name(), rp_port()));
-                continue;
-            }
-        };
-        match tunnel_on(&path, &route, stream).await {
-            Ok(c) => {
-                probe::tunnel_up_on(&route);
-                return Ok(c);
-            }
-            Err(e) => errors.push(format!("{}: {e}", route.name())),
-        }
-    }
-    // Keep the wording the app reacts to: a pair-verify failure on every route
-    // that answered, else unreachable.
-    let all = errors.join("; ");
-    if errors.iter().any(|e| e.contains("pair-verify")) {
-        Err(format!("pair-verify failed (pair again?): {all}"))
-    } else {
-        Err(format!(
-            "cannot reach 10.7.0.1:{} or a VPN-free route ({all}); is the loopback VPN (LocalDevVPN / Shadowrocket / Loon) on?",
-            rp_port()
-        ))
-    }
+    let stream = tcp(rp_port()).await?;
+    let c = tunnel_on(&path, stream).await.map_err(|e| {
+        if e.contains("pair-verify") { format!("pair-verify failed (pair again?): {e}") } else { e }
+    })?;
+    TUNNEL_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(c)
 }
 
-async fn tunnel_on(path: &std::path::Path, route: &probe::Route, stream: tokio::net::TcpStream) -> Result<Conn, String> {
+async fn tunnel_on(path: &std::path::Path, stream: tokio::net::TcpStream) -> Result<Conn, String> {
     let mut file = RpPairingFile::read_from_file(path)
         .await
         .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
@@ -528,8 +508,7 @@ async fn tunnel_on(path: &std::path::Path, route: &probe::Route, stream: tokio::
         .create_tcp_listener()
         .await
         .map_err(|e| format!("tunnel listener: {e:?}"))?;
-    // The tunnel port on the route RemotePairing answered on.
-    let raw = probe::connect_on(route, port).await?;
+    let raw = tcp(port).await?;
     let tunnel = connect_tls_psk_tunnel_native(raw, rpc.encryption_key())
         .await
         .map_err(|e| format!("TLS-PSK tunnel: {e:?}"))?;
@@ -554,6 +533,7 @@ async fn conn() -> Result<tokio::sync::MutexGuard<'static, Option<Conn>>, String
 }
 
 async fn drop_conn() {
+    TUNNEL_UP.store(false, std::sync::atomic::Ordering::Relaxed);
     // A kept HID stream belongs to the tunnel that is going away: keeping it
     // would make the next gesture skip the auth gate and be dropped silently.
     // Same lock order as the gestures (CONN, then KEPT).
@@ -586,7 +566,7 @@ fn service_summary(c: &Conn) -> Value {
         "ddi_mounted": (has("instruments") || has("dtuhid")) && missing.is_empty(),
         "missing": missing,
         "names": names,
-        "route": probe::CURRENT.lock().unwrap().clone(),
+        "route": if TUNNEL_UP.load(std::sync::atomic::Ordering::Relaxed) { json!("vpn") } else { Value::Null },
     })
 }
 
@@ -1336,6 +1316,10 @@ const BUTTONS: &[(&str, u64, u64, u64)] = &[
     ("next-track", 0x0C, 0xB5, 80),
     ("prev-track", 0x0C, 0xB6, 80),
     ("media-stop", 0x0C, 0xB7, 80),
+    // Display brightness: real user activity, but not a keyboard key, so no text field
+    // sees it. keep-awake sends down then up (net change none).
+    ("brightness-up", 0x0C, 0x6F, 30),
+    ("brightness-down", 0x0C, 0x70, 30),
 ];
 const KEY_LEFT_SHIFT: u64 = 0xE1;
 const KEY_LEFT_GUI: u64 = 0xE3;

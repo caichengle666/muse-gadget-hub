@@ -47,6 +47,9 @@ class RulesActivity : Activity() {
     private lateinit var pauseState: TextView
     private lateinit var pauseButton: TextView
     private var paused = false
+    private lateinit var feedbackState: TextView
+    private lateinit var feedbackButton: TextView
+    private var feedbackChat = false
     private lateinit var rulesState: TextView
     private lateinit var editor: EditText
     private lateinit var commandsState: TextView
@@ -81,6 +84,13 @@ class RulesActivity : Activity() {
         ui.add(pause, pauseState, 12)
         pauseButton = ui.secondary("暂停") { setPaused(!paused) }
         ui.add(pause, pauseButton, 10)
+
+        // 操作反馈
+        val fb = ui.card(col, null, "操作反馈发到聊天", "如「有人正在操作这台手机」这类提示。默认关：不出现在聊天里，只附在 Muse 下一条命令的回复里给它自己看。要排查问题时再打开。")
+        feedbackState = ui.text("读取中…", 13f, Palette.SUB)
+        ui.add(fb, feedbackState, 12)
+        feedbackButton = ui.secondary("打开") { setFeedback(!feedbackChat) }
+        ui.add(fb, feedbackButton, 10)
 
         // 禁止操作的 App
         val apps = ui.card(col, null, "禁止操作的 App", "选中的 App 不能被 Muse 打开；它在前台时 Muse 不能点击、输入（返回、主页键仍可用）；屏幕上有它的任何窗口时 Muse 不截图、不读屏。支付 App 出现时会通知你（JSON 里 payment_apps 可改，[] 关闭）。")
@@ -135,6 +145,7 @@ class RulesActivity : Activity() {
         setContentView(root)
         loadRules(fillEditor = savedInstanceState == null)
         loadCommands()
+        loadFeedback()
     }
 
     override fun onDestroy() {
@@ -206,6 +217,22 @@ class RulesActivity : Activity() {
                 }
             }
             .setNegativeButton("取消", null).show()
+    }
+
+    private fun loadFeedback(): Unit = py({ Py.call("feedback") }) { r ->
+        feedbackChat = r.optBoolean("chat")
+        feedbackState.text = when {
+            r.has("error") -> "读取失败：" + r.optString("error")
+            feedbackChat -> "已打开：操作反馈会作为消息发到聊天。"
+            else -> "已关闭：只附在 Muse 的回复里，聊天里看不到。"
+        }
+        feedbackButton.text = if (feedbackChat) "关闭" else "打开"
+    }
+
+    private fun setFeedback(on: Boolean) {
+        py({ Py.call("feedback_set", if (on) "true" else "false") }) { r ->
+            if (r.has("error")) toast("没有保存：" + r.optString("error")) else loadFeedback()
+        }
     }
 
     private fun setPaused(on: Boolean) {

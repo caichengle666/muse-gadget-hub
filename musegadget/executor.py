@@ -36,8 +36,8 @@ import time
 
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
                         control, deadline, device_guide, fileops, grid, humaninput, imagefind,
-                        indicator, inputlock, network, ocr, outcome, pixels, raw_input, routines, screen,
-                        sequence, triggers, updater, waitauth)
+                        indicator, inputlock, network, notices, ocr, outcome, pixels, raw_input, routines,
+                        screen, sequence, triggers, updater, waitauth)
 from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
@@ -221,7 +221,7 @@ WINDOWS_SPECS = {
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
                     imagefind, triggers, background, browser, apps, clipboard, indicator, waitauth)
-_COMMON_MODULES = (updater, autoupdate, coderun)
+_COMMON_MODULES = (updater, autoupdate, coderun, notices)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget.platforms.linux import xapps, xatspi, xpost
 
@@ -309,8 +309,9 @@ ANDROID_SPECS = {
     **droidtrig.SPECS,
     **indicator.SPECS,
     **waitauth.SPECS,
+    **notices.SPECS,
 }
-_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers, indicator, waitauth)
+_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers, indicator, waitauth, notices)
 
 # Every action a person's input holds back takes force (outcome / humaninput).
 FORCE_SPEC = {"type": "boolean", "description": (
@@ -359,6 +360,7 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
                 clipboard.ClipboardError, indicator.IndicatorError, waitauth.WaitAuthError,
+                notices.FeedbackError,
                 deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
@@ -515,6 +517,8 @@ class Executor:
         started = time.monotonic()
         with activity.command(command):     # in flight / last activity (auto-update waits)
             result = self._run_command(command, params, timeout_ms)
+        # Operation feedback waiting for this account (human_input_started) rides on the reply.
+        result = notices.attach(result, control.current())
         elapsed = int((time.monotonic() - started) * 1000)
         succeeded = bool(result.get("ok"))
         payload = result.get("payload")
@@ -914,6 +918,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     except Exception:
         pass
     health["human_input"] = humaninput.status()     # a person using the mouse/keyboard/touch now
+    health["feedback"] = notices.status()           # operation feedback: chat or replies only
     if windows or android or "device.indicator" in LINUX_DESKTOP_SPECS and xsession.desktop():
         health["indicator"] = indicator.status()    # the on-screen overlay: on/off/degraded
     health.update(control.health())

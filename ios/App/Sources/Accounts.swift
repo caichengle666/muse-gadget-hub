@@ -22,7 +22,7 @@ final class Accounts: ObservableObject {
     static let holdSeconds: TimeInterval = 60
     /// Commands that touch, type or change what is on screen: they need control.
     static let actions: Set<String> = [
-        "input.touch", "input.keyboard", "input.sequence", "ui.act", "app.start", "app.stop",
+        "input.touch", "input.keyboard", "input.sequence", "ui.act", "ui.scroll_to", "app.start", "app.stop",
         "app.install", "app.uninstall", "clipboard.set", "location.set", "location.clear",
     ]
 
@@ -248,12 +248,19 @@ final class Accounts: ObservableObject {
     /// Action commands go through ActionOutcome.wrap, the one place their replies get
     /// outcome / outcome_reason / outcome_detail.
     func run(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
+        Commands.lastCommandAt = Date()
+        let r = await runInner(account: account, command: command, params: params, link: link)
+        return Notices.shared.attach(r, account: account)
+    }
+
+    private func runInner(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
         guard Self.actions.contains(command) else {
             return await AccountContext.$current.withValue(account) {
                 await Commands.runBounded(command, params, link: link)
             }
         }
         return await ActionOutcome.wrap(command, params, account: account) {
+            if let over = Commands.budgetRefusal(command) { return over }
             if let why = self.claim(account) {
                 var r = Commands.fail(why)
                 r["reason"] = "control_held"

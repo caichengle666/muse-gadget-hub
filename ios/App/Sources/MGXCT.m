@@ -194,10 +194,13 @@ static void failureProof(void) {
 // XCAXClient_iOS+FBSnapshotReqParams and FBXCAXClientProxy, BSD-3-Clause)
 
 static int snapshotDepth = 30;
+static int snapshotMaxChildren = 0;
 static IMP originalDefaultParameters = NULL;
 
 + (void)setSnapshotDepth:(int)depth { snapshotDepth = depth; }
 + (int)snapshotDepth { return snapshotDepth; }
++ (void)setSnapshotMaxChildren:(int)count { snapshotMaxChildren = count; }
++ (int)snapshotMaxChildren { return snapshotMaxChildren; }
 
 static id axClient(void) {
     id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
@@ -215,6 +218,13 @@ static id axClient(void) {
             NSDictionary *base = ((id (*)(id, SEL))originalDefaultParameters)(me, NSSelectorFromString(@"defaultParameters"));
             NSMutableDictionary *r = [NSMutableDictionary dictionaryWithDictionary:[base isKindOfClass:[NSDictionary class]] ? base : @{}];
             if (snapshotDepth > 0) r[@"maxDepth"] = @(snapshotDepth);
+            // Breadth too (WebDriverAgent's maxChildren / maxArrayCount): a feed scrolled
+            // far down no longer sends every row it ever loaded.
+            if (snapshotMaxChildren > 0) {
+                r[@"maxChildren"] = @(snapshotMaxChildren);
+                r[@"maxArrayCount"] = @(snapshotMaxChildren);
+            }
+            r[@"traverseFromParentsToChildren"] = @YES;
             return r.copy;
         }));
     }
@@ -783,6 +793,96 @@ static int inflight = 0;
     } @catch (NSException *e) {
         return describeException(e);
     }
+}
+
+static NSArray *snapshotAttributes(void);
+
++ (NSString *)gesture:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)fingers name:(NSString *)name {
+    guardAssertions();
+    if ([self synthesizing]) return @"busy: an earlier XCTest event has not returned yet";
+    if (fingers.count == 0) return @"no fingers";
+    @try {
+        Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
+        Class pathClass = NSClassFromString(@"XCPointerEventPath");
+        if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), name, 1);
+        SEL initTouch = NSSelectorFromString(@"initForTouchAtPoint:offset:");
+        SEL move = NSSelectorFromString(@"moveToPoint:atOffset:");
+        SEL lift = NSSelectorFromString(@"liftUpAtOffset:");
+        double last = 0;
+        for (NSArray<NSArray<NSNumber *> *> *finger in fingers) {
+            if (finger.count == 0) continue;
+            NSArray<NSNumber *> *first = finger.firstObject;
+            if (first.count < 3) return @"each point is [x, y, t]";
+            id path = [pathClass alloc];
+            if (![path respondsToSelector:initTouch] || ![path respondsToSelector:lift]) return @"no XCPointerEventPath touch selectors";
+            CGPoint p0 = CGPointMake(first[0].doubleValue, first[1].doubleValue);
+            path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, p0, first[2].doubleValue);
+            double t = first[2].doubleValue;
+            for (NSUInteger i = 1; i < finger.count; i++) {
+                NSArray<NSNumber *> *pt = finger[i];
+                if (pt.count < 3) return @"each point is [x, y, t]";
+                t = MAX(t, pt[2].doubleValue);
+                if (![path respondsToSelector:move]) return @"no XCPointerEventPath moveToPoint:atOffset:";
+                ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, move, CGPointMake(pt[0].doubleValue, pt[1].doubleValue), t);
+            }
+            // A finger with one point is a tap: it lifts 50 ms later.
+            double up = finger.count == 1 ? t + 0.05 : t;
+            ((void (*)(id, SEL, double))objc_msgSend)(path, lift, up);
+            last = MAX(last, up);
+            ((void (*)(id, SEL, id))objc_msgSend)(record, NSSelectorFromString(@"addPointerEventPath:"), path);
+        }
+        return [self synthesize:record timeout:last + 5];
+    } @catch (NSException *e) {
+        return describeException(e);
+    }
+}
+
++ (NSDictionary *)elementAtPoint:(CGPoint)point timeout:(NSTimeInterval)timeout {
+    id proxy = [MGXCT sessionOpened] ? call0([MGXCT daemonSession], @"daemonProxy") : nil;
+    SEL s = NSSelectorFromString(@"_XCT_requestElementAtPoint:reply:");
+    if (!proxy || ![proxy respondsToSelector:s]) return nil;
+    __block NSDictionary *found = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSThread *t = [[NSThread alloc] initWithBlock:^{
+        guardAssertions();
+        @try {
+            __block id element = nil;
+            dispatch_semaphore_t got = dispatch_semaphore_create(0);
+            ((void (*)(id, SEL, CGPoint, void (^)(id, NSError *)))objc_msgSend)(proxy, s, point, ^(id el, NSError *e) {
+                if (!e) element = el;
+                dispatch_semaphore_signal(got);
+            });
+            dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+            if (!element) { dispatch_semaphore_signal(sem); return; }
+            id ax = axClient();
+            SEL rs = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:error:");
+            NSMutableDictionary *params = [NSMutableDictionary dictionary];
+            id base = call0(ax, @"defaultParameters");
+            if ([base isKindOfClass:[NSDictionary class]]) [params addEntriesFromDictionary:base];
+            params[@"maxDepth"] = @2;          // the element and what it holds (a cell's text)
+            params[@"maxChildren"] = @8;
+            NSMutableDictionary *o = [NSMutableDictionary dictionaryWithDictionary:@{@"pid": @(pidOf(element))}];
+            if ([ax respondsToSelector:rs]) {
+                NSError *err = nil;
+                id result = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(ax, rs, element, snapshotAttributes(), params, &err);
+                id snap = nil;
+                @try { snap = [result valueForKey:@"_rootElementSnapshot"]; } @catch (NSException *x) {}
+                if (!snap) snap = result;
+                id dict = snap ? call0(snap, @"dictionaryRepresentation") : nil;
+                if ([dict isKindOfClass:[NSDictionary class]]) {
+                    NSInteger left = 12;
+                    [o addEntriesFromDictionary:convert(dict, 0, &left, CGRectZero)];
+                }
+            }
+            @synchronized ([MGXCT class]) { found = o.copy; }
+        } @catch (NSException *e) {}
+        dispatch_semaphore_signal(sem);
+    }];
+    t.name = @"MGXCT.elementAtPoint";
+    [t start];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeout + 0.5) * NSEC_PER_SEC)));
+    @synchronized ([MGXCT class]) { return found; }
 }
 
 + (NSString *)typeText:(NSString *)text speed:(NSInteger)speed timeout:(NSTimeInterval)timeout {

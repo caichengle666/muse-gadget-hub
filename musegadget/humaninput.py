@@ -18,7 +18,8 @@ Muse sent itself):
 is the check before each action: an in-memory timestamp compared with the
 clock, no system call. ``active`` means a person's input in the last
 ``WINDOW_S`` seconds. The first input after a quiet spell (an edge) is
-reported once as ``human_input_started`` on the notify channel to the account
+reported once as ``human_input_started`` (notices: on that account's next reply,
+or the notify channel when feedback goes to the chat) to the account
 whose action ran last, and written to the device log, again at most every
 ``REPEAT_S`` while it goes on, and only while Muse has been acting on the
 device recently (``ENGAGED_S``), so a person working alone is never reported.
@@ -260,6 +261,11 @@ def _send_report(entry: dict) -> None:
     try:
         if reporter is not None:
             reporter(text, detail, entry["account"])
+            return
+        from musegadget import notices
+        if not notices.chat():
+            # Not in the owner's chat by default: on the account's next reply.
+            notices.post(detail, entry["account"])
             return
         from musegadget import notify
         notify.send(notify.compose(text, detail), account=entry["account"])

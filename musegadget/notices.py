@@ -1,0 +1,149 @@
+"""Operation feedback for Muse (操作反馈), such as ``human_input_started``.
+
+By default it is not posted to the owner's chat (where it shows as a message
+from the device): it waits for the account it is for and rides on that
+account's next command reply as ``notices``, which only Muse reads. With chat
+on (``device.feedback chat=true``, kept in ``feedback.json``) it goes to the
+chat as before through ``notify``. Messages the owner asked for (a trigger's
+``notify``, ``message.send``, the update report) are not operation feedback.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+log = logging.getLogger(__name__)
+
+FILE = "feedback.json"
+KEEP = 10               # notices waiting per account
+MAX_AGE_S = 300.0       # older ones are dropped
+RECENT = 5              # shown in device.health
+
+clock = time.time
+_lock = threading.Lock()
+_queues: dict = {}      # account (or "") -> list of notices, oldest first
+_recent: list = []
+_chat: bool | None = None   # cached setting
+
+
+def chat() -> bool:
+    """Feedback goes to the chat (default False)."""
+    global _chat
+    if _chat is None:
+        try:
+            from musegadget import config
+            _chat = bool((config.load_json(FILE) or {}).get("chat", False))
+        except Exception:
+            log.debug("feedback setting unreadable", exc_info=True)
+            _chat = False
+    return _chat
+
+
+def set_chat(on: bool) -> None:
+    global _chat
+    _chat = bool(on)
+    try:
+        from musegadget import config
+        config.save_json(FILE, {"chat": _chat})
+    except Exception:
+        log.warning("feedback setting not saved", exc_info=True)
+
+
+def _stamp(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
+
+
+def _fresh(q: list, now: float) -> list:
+    return [n for n in q if now - n["_t"] < MAX_AGE_S]
+
+
+def post(detail: dict, account: str | None) -> None:
+    """Keep one notice for ``account``'s next reply. The same event and source in a row
+    is kept once, with count and last_at."""
+    now = clock()
+    key = account or ""
+    entry = {**detail, "at": _stamp(now), "_t": now}
+    with _lock:
+        _recent.append({k: v for k, v in entry.items() if k != "_t"} | {"account": account})
+        del _recent[:-RECENT]
+        q = _fresh(_queues.get(key, []), now)
+        last = q[-1] if q else None
+        if last and last.get("event") == entry.get("event") and last.get("source") == entry.get("source"):
+            last["count"] = last.get("count", 1) + 1
+            last["last_at"] = entry["at"]
+            last["_t"] = now
+        else:
+            q.append(entry)
+        _queues[key] = q[-KEEP:]
+
+
+def take(account: str | None) -> list:
+    """What waits for ``account`` (its queue is emptied)."""
+    now = clock()
+    with _lock:
+        q = _fresh(_queues.pop(account or "", []), now)
+    return [{k: v for k, v in n.items() if k != "_t"} for n in q]
+
+
+def attach(result: dict, account: str | None) -> dict:
+    """``result`` with the waiting notices added: in the payload of a success, at the top
+    level of a failure. Nothing waits: ``result`` itself."""
+    if not isinstance(result, dict):
+        return result
+    q = take(account)
+    if not q:
+        return result
+    out = dict(result)
+    payload = out.get("payload")
+    if out.get("ok") and isinstance(payload, dict):
+        out["payload"] = {**payload, "notices": q}
+    else:
+        out["notices"] = q
+    return out
+
+
+def status() -> dict:
+    with _lock:
+        waiting = sum(len(q) for q in _queues.values())
+        recent = list(_recent)
+    return {"chat": chat(), "waiting": waiting, "recent": recent}
+
+
+def reset_for_tests() -> None:
+    global _chat
+    with _lock:
+        _queues.clear()
+        _recent.clear()
+    _chat = False
+
+
+SPECS = {
+    "device.feedback": {
+        "description": ("Operation feedback such as human_input_started: by default it is not posted to the "
+                        "owner's chat but added as notices to your next command reply. chat=true posts it to "
+                        "the chat as messages (only when the user asks), chat=false back to replies only (kept). "
+                        "Without chat: the current setting."),
+        "required": {},
+        "optional": {
+            "chat": {"type": "boolean", "description": "true: post feedback to the chat; false: only in replies (default)."},
+        },
+    },
+}
+
+
+class FeedbackError(ValueError):
+    pass
+
+
+def command(params: dict) -> dict:
+    if "chat" in params:
+        if not isinstance(params["chat"], bool):
+            raise FeedbackError("chat must be true or false")
+        set_chat(params["chat"])
+        log.info("operation feedback now %s", "posted to the chat" if params["chat"] else "in replies only")
+    return status()
+
+
+OPERATIONS = {"device.feedback": command}

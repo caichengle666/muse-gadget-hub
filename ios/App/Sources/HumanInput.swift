@@ -104,24 +104,23 @@ final class HumanInput {
 
     /// human_input_started, once on the edge into active and at most every 10 s while it
     /// lasts: in the phone's log and device.health, and to the Muse that was driving
-    /// (acted in the last 60 s) as a chat message, the path message.send uses.
+    /// (acted in the last 60 s): as notices on its next reply, or as a chat message
+    /// when operation feedback goes to the chat (Notices).
     private func announce(_ signal: String, repeated: Bool) {
         let at = ISO8601DateFormatter().string(from: Date())
         let event: [String: Any] = ["event": "human_input_started", "signal": signal, "at": at, "repeat": repeated]
         events.append(event)
         if events.count > 10 { events.removeFirst(events.count - 10) }
         EventLog.add("有人在用手机（\(signal)）：Muse 的动作暂停，停手 3 秒后恢复")
-        guard let account = lastActor, Date().timeIntervalSince(lastActionAt) < Self.tellWithin,
-              let link = Accounts.shared.link(account), link.connected else { return }
+        guard let account = lastActor, Date().timeIntervalSince(lastActionAt) < Self.tellWithin else { return }
+        let link = Accounts.shared.link(account)
         var message = "[human_input_started] 有人正在操作这台 iPhone（\(signal)）。Muse 接下来的动作会被拒绝（outcome=not_sent, human_interference），人停手 3 秒后恢复；只有用户明确要求时才用 force=true。"
         let detail: [String: Any] = ["event": "human_input_started", "source": signal, "device": MuseLink.displayName]
         if let d = try? JSONSerialization.data(withJSONObject: detail, options: [.sortedKeys]) {
             message += "\n" + String(decoding: d, as: UTF8.self)
         }
-        let text = message
-        Task { @MainActor in
-            if let e = await link.sendChat(text, chat: nil) { EventLog.add("human_input_started 没发到 Muse：\(e)") }
-        }
+        Notices.shared.post(["event": "human_input_started", "source": signal, "pause_s": Int(Self.activeWindow)],
+                            text: message, account: account, link: link)
     }
 
     func appActivated() {
