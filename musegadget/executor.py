@@ -36,7 +36,7 @@ import time
 
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
                         control, deadline, device_guide, fileops, grid, humaninput, imagefind,
-                        inputlock, network, ocr, outcome, pixels, raw_input, routines, screen,
+                        indicator, inputlock, network, ocr, outcome, pixels, raw_input, routines, screen,
                         sequence, triggers, updater)
 from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
@@ -132,7 +132,8 @@ WINDOWS_SPECS = {
                         "locked, note when GUI commands cannot work), dpi (scale, awareness), "
                         "uia (top-level windows UI Automation sees), keep_awake, "
                         "recent_messages (latest sends between accounts: who, when, ok; no text), "
-                        "human_input (active: a person used mouse/keyboard in the last 3 s)."),
+                        "human_input (active: a person used mouse/keyboard in the last 3 s), "
+                        "indicator (the on-screen overlay: on/off/degraded)."),
         "required": {},
         "optional": {},
     },
@@ -219,7 +220,7 @@ WINDOWS_SPECS = {
 
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
-                    imagefind, triggers, background, browser, apps, clipboard)
+                    imagefind, triggers, background, browser, apps, clipboard, indicator)
 _COMMON_MODULES = (updater, autoupdate, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget.platforms.linux import xapps, xatspi, xpost
@@ -354,7 +355,7 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
                 background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
-                clipboard.ClipboardError,
+                clipboard.ClipboardError, indicator.IndicatorError,
                 deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
@@ -532,9 +533,14 @@ class Executor:
         if command not in FORCE_IS_HANDLER_PARAM:
             params = {k: v for k, v in params.items() if k != "force"}
         humaninput.engaged(control.current())
-        with outcome.tracking() as tracker, humaninput.bypass(force), \
-                humaninput.watching(outcome.human_checked(command)):
-            result = self._run_one(command, params, timeout_ms, tracker)
+        # The on-screen indicator: shown at this action's first send, hidden 2 s after the last.
+        shown = indicator.begin(command, params)
+        try:
+            with outcome.tracking() as tracker, humaninput.bypass(force), \
+                    humaninput.watching(outcome.human_checked(command)):
+                result = self._run_one(command, params, timeout_ms, tracker)
+        finally:
+            indicator.end(shown)
         return outcome.apply(result, tracker.sent)
 
     def _run_one(self, command: str, params: dict, timeout_ms: int | None,
@@ -904,6 +910,8 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     except Exception:
         pass
     health["human_input"] = humaninput.status()     # a person using the mouse/keyboard/touch now
+    if windows:
+        health["indicator"] = indicator.status()    # the on-screen overlay: on/off/degraded
     health.update(control.health())
     for account in health.get("accounts") or ():
         account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox

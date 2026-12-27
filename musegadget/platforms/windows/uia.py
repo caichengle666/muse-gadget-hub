@@ -513,7 +513,9 @@ def _window_hwnd(params: dict) -> int:
         except winmgr.WindowError as exc:
             raise UiaError(str(exc)) from None
     import ctypes
-    return ctypes.windll.user32.GetForegroundWindow() or 0
+    from musegadget.platforms.windows import winmgr
+    hwnd = ctypes.windll.user32.GetForegroundWindow() or 0
+    return 0 if winmgr.is_indicator(hwnd) else hwnd      # never Muse's own overlay
 
 
 def _root_for(params: dict):
@@ -1332,9 +1334,12 @@ def _mouse_click(x: int, y: int, double: bool = False,
     """Put the cursor on (x, y), check it got there, then click, paced."""
     import ctypes
     from musegadget import humaninput, outcome
+    from musegadget import smoothmove
     user32 = ctypes.windll.user32
     x, y = int(x), int(y)
     outcome.sending()
+    # mouse.smooth on: glide there (~0.2 s, each step inside injecting()) before the exact set.
+    smoothmove.glide(x, y, lambda: _cursor_at(user32), user32.SetCursorPos)
     for _ in range(3):
         with humaninput.injecting():        # SetCursorPos carries no mark of ours
             user32.SetCursorPos(x, y)

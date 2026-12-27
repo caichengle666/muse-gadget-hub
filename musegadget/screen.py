@@ -302,11 +302,13 @@ def grab_image(params: dict):
     area = requested_rect(params, _find_window)
     if area is not None:
         area = clip_rect(area, _virtual_screen_rect())
-    got = _capture_mss(monitor, area)
-    backend = "mss"
-    if got is None:
-        got = _capture_gdi(monitor, area)
-        backend = "gdi"
+    from musegadget import indicator
+    with indicator.capture_guard():     # the overlay never in the shot (hidden if it must be)
+        got = _capture_mss(monitor, area)
+        backend = "mss"
+        if got is None:
+            got = _capture_gdi(monitor, area)
+            backend = "gdi"
     image, rect = got
     return image, rect, backend, (None if area else monitor)
 

@@ -109,6 +109,7 @@ enum Action {
     ACT_RDP, ACT_MENU, ACT_EXIT,
     ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_PASTE_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE,
     ACT_CLEAR_AI_CHAT, ACT_NAV_CHAT, ACT_OPEN_CHAT, ACT_CHAT_BACK,
+    ACT_OPT_INDICATOR, ACT_OPT_SMOOTH_MOUSE,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -436,6 +437,14 @@ bool ParseJsonFile(const std::wstring& path, Json& root) {
 std::wstring JsonString(const Json* j, const std::wstring& fallback = L"") { return j && j->kind == Json::String ? j->string : fallback; }
 bool JsonBool(const Json* j) { return j && j->kind == Json::Boolean && j->boolean; }
 double JsonNumber(const Json* j, double fallback = 0) { return j && j->kind == Json::Number ? j->number : fallback; }
+// options.json in the state dir: flat on/off options the daemon rereads when the file changes
+// (musegadget/options.py): "indicator.enabled" (default on), "mouse.smooth" (default off).
+bool ReadOption(const wchar_t* key, bool fallback) {
+    Json root;
+    if (!ParseJsonFile(g_stateDir + L"\\options.json", root) || root.kind != Json::Object) return fallback;
+    const Json* value = root.get(key);
+    return value && value->kind == Json::Boolean ? value->boolean : fallback;
+}
 double UnixNowSeconds() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 std::wstring ReadProjectVersion() {
     std::wstring text = ReadText(g_appDir + L"\\musegadget\\__init__.py");
@@ -1734,6 +1743,20 @@ int BuildSettings(HDC dc, int width) {
         Place(dc, ACT_EDIT_PROXY, Rc(x + 22, y + 128, 150, 36), L"编辑代理和中转", STYLE_NORMAL, C_CARD);
         y += h + gap;
     }
+    // Operation hints: the on-screen indicator and smooth mouse moves (options.json)
+    {
+        const bool indicatorOn = ReadOption(L"indicator.enabled", true), smoothOn = ReadOption(L"mouse.smooth", false);
+        const std::wstring indicatorLabel = L"Muse 操作时在屏幕右下角显示提示浮层（截图里不会出现）";
+        const std::wstring smoothLabel = L"平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）";
+        const int h = 158; Card(dc, Rc(x, y, w, h));
+        TextL(dc, L"set.optTitle", L"", L"操作提示", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        Place(dc, ACT_OPT_INDICATOR, Rc(x + 22, y + 52, w - 44, 30), indicatorLabel, STYLE_CHECK, C_CARD, true, indicatorOn,
+              indicatorLabel + (indicatorOn ? L"（已开启）" : L"（已关闭）"));
+        Place(dc, ACT_OPT_SMOOTH_MOUSE, Rc(x + 22, y + 88, w - 44, 30), smoothLabel, STYLE_CHECK, C_CARD, true, smoothOn,
+              smoothLabel + (smoothOn ? L"（已开启）" : L"（已关闭）"));
+        TextL(dc, L"set.optHint", L"", L"改动立即生效，不用重启守护进程。", Rc(x + 22, y + 126, w - 44, 20), C_HINT, 12);
+        y += h + gap;
+    }
     // Logs and files
     {
         const int top = y;
@@ -2678,6 +2701,25 @@ std::wstring SaveAccountNote(const std::wstring& id, const std::wstring& note) {
     json += L"}\n";
     CreateDirectoryW(g_stateDir.c_str(), nullptr);
     return WriteUtf8File(g_stateDir + L"\\notes.json", json) ? L"" : L"无法写入 notes.json。";
+}
+// Saves one option in options.json, keeping the others; the daemon picks it up without a restart.
+std::wstring SaveOption(const std::wstring& key, bool on) {
+    Json current; std::map<std::wstring, bool> values;
+    if (ParseJsonFile(g_stateDir + L"\\options.json", current) && current.kind == Json::Object)
+        for (const auto& item : current.object) if (item.second.kind == Json::Boolean) values[item.first] = item.second.boolean;
+    values[key] = on;
+    std::wstring json = L"{"; bool first = true;
+    for (const auto& item : values) { json += (first ? L"" : L",") + std::wstring(L"\"") + JsonEscape(item.first) + L"\":" + (item.second ? L"true" : L"false"); first = false; }
+    json += L"}\n";
+    CreateDirectoryW(g_stateDir.c_str(), nullptr);
+    return WriteUtf8File(g_stateDir + L"\\options.json", json) ? L"" : L"无法写入 options.json。";
+}
+void ToggleOption(const wchar_t* key, bool fallback, const wchar_t* name) {
+    const bool on = !ReadOption(key, fallback);
+    const std::wstring error = SaveOption(key, on);
+    if (!error.empty()) { SetNotice(error, NOTICE_ERROR); return; }
+    SetNotice(std::wstring(name) + (on ? L"：已开启" : L"：已关闭") + L"，立即生效。", NOTICE_SUCCESS, 4000);
+    LayoutMain();
 }
 void EditAccountNote() {
     if (g_state.accounts.empty()) { SetNotice(L"还没有可以备注的账号。", NOTICE_INFO); return; }
@@ -3958,6 +4000,8 @@ void Dispatch(Action action) {
         case ACT_PRIMARY: EditPrimaryAccount(); break;
         case ACT_DEVICE_NAME: EditDeviceNames(); break;
         case ACT_EDIT_PROXY: EditProxy(); break;
+        case ACT_OPT_INDICATOR: ToggleOption(L"indicator.enabled", true, L"操作提示浮层"); break;
+        case ACT_OPT_SMOOTH_MOUSE: ToggleOption(L"mouse.smooth", false, L"平滑移动鼠标"); break;
         case ACT_ZADIG: {
             BtAdapter adapter;
             if (PrepareAdapter(adapter)) SetNotice(L"“" + adapter.name + L"”已是 WinUSB，可以配对。", NOTICE_SUCCESS);

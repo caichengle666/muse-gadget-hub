@@ -57,6 +57,22 @@ SPECS = {
 
 # Shell surfaces that are windows but not apps: taskbar, desktop.
 SHELL_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"})
+# Muse's own on-screen indicator (indicator_win): never a window being worked on,
+# never the foreground, never a popup a click opened.
+INDICATOR_CLASS = "MuseGadgetIndicator"
+
+
+def is_indicator(hwnd: int) -> bool:
+    """True for Muse's indicator overlay window."""
+    if not hwnd:
+        return False
+    try:
+        ctypes, _wintypes, user32 = _user32()
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, name, 64)
+        return name.value == INDICATOR_CLASS
+    except Exception:
+        return False
 
 
 def visible_to_outer(x: int, y: int, width: int, height: int,
@@ -249,7 +265,8 @@ def list_windows() -> list[dict]:
     user32.EnumWindows(callback_type(collect), 0)
     windows = [_describe(ctypes, wintypes, user32, h, foreground) for h in handles
                if not _is_cloaked(ctypes, wintypes, h)]
-    return [w for w in windows if w["class_name"] not in SHELL_CLASSES]
+    return [w for w in windows if w["class_name"] not in SHELL_CLASSES
+            and w["class_name"] != INDICATOR_CLASS]
 
 
 def visible_top_levels() -> set[int]:
@@ -259,7 +276,8 @@ def visible_top_levels() -> set[int]:
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def collect(hwnd, _lparam):
-        if hwnd and user32.IsWindowVisible(hwnd) and not _is_cloaked(ctypes, wintypes, hwnd):
+        if hwnd and user32.IsWindowVisible(hwnd) and not _is_cloaked(ctypes, wintypes, hwnd) \
+                and not is_indicator(hwnd):
             handles.add(int(hwnd))
         return True
 
@@ -393,13 +411,17 @@ def window_at(x: int, y: int) -> int:
     ctypes, wintypes, user32 = _user32()
     user32.WindowFromPoint.restype = wintypes.HWND
     hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0
-    return root_window(hwnd) if hwnd else 0
+    root = root_window(hwnd) if hwnd else 0
+    # The indicator is click-through (WindowFromPoint skips it); never report it anyway.
+    return 0 if is_indicator(root) else root
 
 
 def foreground_info() -> dict | None:
     _ctypes, _wintypes, user32 = _user32()
     hwnd = user32.GetForegroundWindow()
-    return describe(root_window(hwnd)) if hwnd else None
+    if not hwnd or is_indicator(hwnd):
+        return None
+    return describe(root_window(hwnd))
 
 
 def _guarded(info: dict | None) -> dict | None:
