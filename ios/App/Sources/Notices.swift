@@ -40,9 +40,12 @@ final class Notices: ObservableObject {
         if let session { shown["session"] = session }
         recent.append(shown)
         if recent.count > Self.keep { recent.removeFirst(recent.count - Self.keep) }
-        if chat, let link, link.connected {
+        // Chat on: only to the chat the action came from, when Muse named it ("main" is
+        // the main chat); an unnamed one stays in replies, never the main chat by guess.
+        if chat, let session, !session.isEmpty, let link, link.connected {
+            let target: String? = ["main", "default", "primary"].contains(session.lowercased()) ? nil : session
             Task { @MainActor in
-                if let e = await link.sendChat(text, chat: session) { EventLog.add("\(n["event"] ?? "通知") 没发到 Muse：\(e)") }
+                if let e = await link.sendChat(text, chat: target) { EventLog.add("\(n["event"] ?? "通知") 没发到 Muse：\(e)") }
             }
             return
         }
@@ -110,9 +113,9 @@ final class Notices: ObservableObject {
     // MARK: device.feedback
 
     static let spec: [String: Any] = [
-        "description": "Operation feedback such as human_input_started: by default it is not posted to the owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it to the chat as messages (only when the user asks), chat=false back to replies only. Without chat: the current setting.",
+        "description": "Operation feedback such as human_input_started: by default it is not posted to the owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it as a message to the chat the command came from (only when it names that chat with session_id; "main" = the main chat; only when the user asks), chat=false back to replies only. Without chat: the current setting.",
         "required": [String: Any](),
-        "optional": ["chat": ["type": "boolean", "description": "true: post feedback to the chat; false: only in replies (default)."]],
+        "optional": ["chat": ["type": "boolean", "description": "true: post feedback to the chat the action came from (needs session_id); false: only in replies (default)."]],
     ]
 
     func command(_ params: [String: Any]) -> [String: Any] {
@@ -133,7 +136,7 @@ struct FeedbackToggle: View {
         } header: {
             Text("操作反馈")
         } footer: {
-            Text("如「有人正在操作这台 iPhone」这类提示。默认关：不出现在聊天里，只附在 Muse 下一条命令的回复里给它自己看。要排查问题时再打开。")
+            Text("如「有人正在操作这台 iPhone」这类提示。默认关：不出现在聊天里，只附在 Muse 下一条命令的回复里给它自己看。打开后只发到发起操作的那个聊天（Muse 注明了是哪个聊天时），不会落到别的聊天。")
         }
     }
 }

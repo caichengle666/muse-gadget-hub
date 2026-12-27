@@ -81,15 +81,18 @@ def test_report_carries_the_acting_chat(monkeypatch):
     assert notices.take("acc", "side-7")[0]["event"] == humaninput.EVENT
 
 
-def test_chat_mode_posts_to_that_chat(monkeypatch):
+def test_chat_mode_posts_only_to_the_named_chat(monkeypatch):
     sent = []
     monkeypatch.setattr(notify, "send", lambda *a, **k: sent.append(k) or True)
     notices.set_chat(True)
-    humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False,
-                             "account": "acc", "session": "side-2"})
-    humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False, "account": "acc"})
-    assert [k["chat"] for k in sent] == ["side-2", None]
+    for session in ("side-2", "main", "MAIN", None, ""):
+        humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False,
+                                 "account": "acc", "session": session})
+    # side chat -> that chat; "main" -> the main chat (None); unnamed -> never posted
+    assert [k["chat"] for k in sent] == ["side-2", None, None]
     assert all(k["account"] == "acc" for k in sent)
+    kept = notices.take("acc")
+    assert len(kept) == 1 and kept[0]["count"] == 2        # the two unnamed ones, in replies
 
 
 def test_engaged_without_session_clears_the_old_one():

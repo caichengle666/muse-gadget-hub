@@ -87,7 +87,7 @@ def reset_for_tests() -> None:
 LABELS = {
     "indicator.enabled": "Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）",
     "mouse.smooth": "平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）",
-    "feedback.chat": "操作反馈发到聊天（关闭时只随 Muse 下一条回复，不进聊天）",
+    "feedback.chat": "操作反馈发到发起操作的那个聊天（关闭时只随 Muse 下一条回复）",
 }
 
 

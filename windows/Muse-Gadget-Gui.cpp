@@ -1750,7 +1750,7 @@ int BuildSettings(HDC dc, int width) {
         const bool feedbackOn = ReadOption(L"feedback.chat", false);
         const std::wstring indicatorLabel = L"Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）";
         const std::wstring smoothLabel = L"平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）";
-        const std::wstring feedbackLabel = L"操作反馈发到聊天（关闭时只随 Muse 下一条回复，不进聊天）";
+        const std::wstring feedbackLabel = L"操作反馈发到发起操作的那个聊天（关闭时只随 Muse 下一条回复）";
         const int h = 194; Card(dc, Rc(x, y, w, h));
         TextL(dc, L"set.optTitle", L"", L"操作提示", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
         Place(dc, ACT_OPT_INDICATOR, Rc(x + 22, y + 52, w - 44, 30), indicatorLabel, STYLE_CHECK, C_CARD, true, indicatorOn,

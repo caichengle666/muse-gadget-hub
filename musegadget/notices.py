@@ -6,6 +6,8 @@ account's next command reply as ``notices``, which only Muse reads. When Muse na
 the chat a command came from (``session_id`` in the link.invoke frame, or
 ``_session_id`` in its params; control.invoke_session), feedback about that action
 goes back to that chat only: its next reply, or that chat when chat is on. With chat
+on, feedback is posted only when the chat is named ("main" for the main chat); an
+action from an unnamed chat keeps it in replies, never in the main chat by guess. With chat
 on (``device.feedback chat=true``, kept in ``feedback.json``) it goes to the
 chat as before through ``notify``. Messages the owner asked for (a trigger's
 ``notify``, ``message.send``, the update report) are not operation feedback.
@@ -81,6 +83,14 @@ def set_chat(on: bool) -> None:
         options.set("feedback.chat", _chat)
     except Exception:
         log.warning("feedback setting not saved", exc_info=True)
+
+
+MAIN_NAMES = frozenset({"main", "default", "primary"})
+
+
+def chat_target(session: str) -> str | None:
+    """The send_chat session for a named chat: None (the main chat) for "main"."""
+    return None if session.strip().lower() in MAIN_NAMES else session
 
 
 def _stamp(t: float) -> str:
@@ -178,12 +188,14 @@ def reset_for_tests() -> None:
 SPECS = {
     "device.feedback": {
         "description": ("Operation feedback such as human_input_started: by default it is not posted to the "
-                        "owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it to "
-                        "the chat as messages (only when the user asks), chat=false back to replies only (kept). "
+                        "owner's chat but added as notices to your next command reply (from the same chat when the command names it with session_id). chat=true posts it "
+                        "as a message to the chat the command came from, only when it names that chat with "
+                        "session_id (\"main\" = the main chat; only when the user asks), chat=false back to "
+                        "replies only (kept). "
                         "Without chat: the current setting."),
         "required": {},
         "optional": {
-            "chat": {"type": "boolean", "description": "true: post feedback to the chat; false: only in replies (default)."},
+            "chat": {"type": "boolean", "description": "true: post feedback to the chat the action came from (needs session_id); false: only in replies (default)."},
         },
     },
 }

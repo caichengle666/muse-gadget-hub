@@ -84,7 +84,8 @@ def test_humaninput_report_goes_to_chat_when_on(monkeypatch):
     monkeypatch.setattr(notify, "send", lambda *a, **k: sent.append(a) or True)
     monkeypatch.setattr(humaninput, "reporter", None)
     notices.set_chat(True)
-    humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False, "account": "a"})
+    humaninput._send_report({"source": "mouse", "kind": "mouse", "repeat": False, "account": "a",
+                             "session": "main"})
     assert len(sent) == 1
     assert notices.take("a") == []
 

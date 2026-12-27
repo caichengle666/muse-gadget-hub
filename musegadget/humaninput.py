@@ -268,14 +268,15 @@ def _send_report(entry: dict) -> None:
             return
         from musegadget import notices
         session = entry.get("session")
-        if not notices.chat():
-            # Not in the owner's chat by default: on the next reply to that account,
-            # from the chat that was acting when Muse names it.
+        if not notices.chat() or not session:
+            # Replies only: by default, and with chat on whenever Muse did not say which
+            # chat the action came from (never guessed to be the main chat).
             notices.post(detail, entry["account"], session)
             return
         from musegadget import notify
-        # Back to the chat the action came from (None: the main chat).
-        notify.send(notify.compose(text, detail), chat=session, account=entry["account"])
+        # Chat on: only the chat the action came from ("main" is the main chat).
+        notify.send(notify.compose(text, detail), chat=notices.chat_target(session),
+                    account=entry["account"])
     except Exception:
         log.debug("human_input_started not reported", exc_info=True)
 

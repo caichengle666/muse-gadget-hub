@@ -86,7 +86,7 @@ class RulesActivity : Activity() {
         ui.add(pause, pauseButton, 10)
 
         // 操作反馈
-        val fb = ui.card(col, null, "操作反馈发到聊天", "如「有人正在操作这台手机」这类提示。默认关：不出现在聊天里，只附在 Muse 下一条命令的回复里给它自己看。要排查问题时再打开。")
+        val fb = ui.card(col, null, "操作反馈发到聊天", "如「有人正在操作这台手机」这类提示。默认关：不出现在聊天里，只附在 Muse 下一条命令的回复里给它自己看。打开后只发到发起操作的那个聊天（Muse 注明了是哪个聊天时），不会落到别的聊天。")
         feedbackState = ui.text("读取中…", 13f, Palette.SUB)
         ui.add(fb, feedbackState, 12)
         feedbackButton = ui.secondary("打开") { setFeedback(!feedbackChat) }
@@ -223,7 +223,7 @@ class RulesActivity : Activity() {
         feedbackChat = r.optBoolean("chat")
         feedbackState.text = when {
             r.has("error") -> "读取失败：" + r.optString("error")
-            feedbackChat -> "已打开：操作反馈会作为消息发到聊天。"
+            feedbackChat -> "已打开：操作反馈发到发起操作的那个聊天（Muse 注明了是哪个聊天时；没注明就只随回复）。"
             else -> "已关闭：只附在 Muse 的回复里，聊天里看不到。"
         }
         feedbackButton.text = if (feedbackChat) "关闭" else "打开"
