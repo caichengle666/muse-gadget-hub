@@ -1,6 +1,6 @@
 # 验证：Windows 操作提示浮层（功能二）与平滑移动鼠标
 
-适用：Windows 10 / 11。Linux、安卓、iPhone 目前是空实现（`NullBackend`），不在本文范围。
+适用：Windows 10 / 11；Linux X11 桌面见文末。Linux Wayland、iPhone 是空实现（`NullBackend`），安卓见 VERIFY-android-musedive。
 状态：单元测试（mock）已通过；Win32 部分在开发沙盒（无 Windows）里无法运行，下表结果栏全部为「未验证」，需在真机上执行。
 
 ## 设计要点
@@ -79,3 +79,13 @@
 ## 单元测试
 
 `tests/test_indicator.py`、`tests/test_smooth_mouse.py`（mock，沙盒 Linux 上运行）：显示/2 秒隐藏/连续不闪/只读不触发/拒绝不显示/输入文本不泄露/关闭时不创建后端/运行时开关/后端异常降级/子进程协议、重启上限、旧系统截图隐藏/像素合成预乘 alpha/布局随 DPI/窗口样式位；平滑移动步数、时长、终点、每步在 `injecting()` 内；Windows guide 字节上限。
+
+
+## Linux X11 桌面（2026-12-27）
+
+- 后端 `musegadget/platforms/linux/xindicator.py`，与 Windows 同一套画法（`musegadget/indicator_draw.py`）：底部居中一行胶囊「Muse 正在操作 · …」+ 四边七彩光，逻辑（何时显示/隐藏、文案）完全相同。
+- 独立线程 + 自己的 X 连接（`xsession.open_private`）；override-redirect 窗口，不进窗口列表、不抢焦点，每秒重新置顶；XShape 输入区域为空，点击穿透。
+- 有合成器（`_NET_WM_CM_S0` 有主人）用 32 位 ARGB 半透明；没有就用 bounding shape 只留实心部分。
+- X 不能把窗口排除出截图：`capture_guard` 在每次 screen.capture 前隐藏、截完再显示（health `capture=hidden_while_capturing`）。
+- Wayland 不显示（普通客户端无法置顶全屏覆盖）。
+- 沙盒 Xvfb 已验：无合成器 / xcompmgr 两种都画出胶囊和边框；指针下的窗口是根窗口（点击穿透）；capture_guard 内截图无浮层。真实桌面（GNOME on Xorg、KDE X11、xrdp）结果：未验证。

@@ -4,8 +4,9 @@ Platform-neutral logic; each platform supplies a backend with ``show(text)``,
 ``hide()``, ``set_enabled(bool)``, ``state()`` and ``capture_guard()``. Windows
 has one (platforms/windows/indicator_win: a click-through overlay in its own
 child process); Android installs one with ``set_backend`` (platforms/android/
-droidindicator: an accessibility overlay drawn by the app); Linux and iOS use
-``NullBackend`` for now.
+droidindicator: an accessibility overlay drawn by the app); Linux X11 has one
+(platforms/linux/xindicator: the same overlay drawn with python-xlib, hidden around
+each screenshot); Wayland and iOS use ``NullBackend``.
 
 When it shows and hides:
 
@@ -32,6 +33,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import sys
 import threading
 from urllib.parse import urlparse
 
@@ -182,7 +184,7 @@ def describe(command: str, params: dict | None) -> str:
 # --- backends ------------------------------------------------------------------------
 
 class NullBackend:
-    """No overlay on this platform yet (Linux X11, Android, iOS): every call is a no-op."""
+    """No overlay on this platform (Linux Wayland, iOS, no desktop): every call is a no-op."""
 
     supported = False
 
@@ -255,7 +257,19 @@ def platform_backend():
     if os.name == "nt":
         from musegadget.platforms.windows import indicator_win
         return indicator_win.WindowsIndicator()
+    if sys.platform.startswith("linux") and _x11_desktop():
+        from musegadget.platforms.linux import xindicator
+        return xindicator.X11Indicator()
     return NullBackend()
+
+
+def _x11_desktop() -> bool:
+    """A Linux X11 desktop (Wayland and no desktop keep the null backend)."""
+    try:
+        from musegadget.platforms.linux import xsession
+        return xsession.desktop() and xsession._wayland() is None and xsession._has_xlib()
+    except Exception:
+        return False
 
 
 # --- the controller ------------------------------------------------------------------

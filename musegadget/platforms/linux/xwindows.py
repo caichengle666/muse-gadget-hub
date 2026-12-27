@@ -145,12 +145,14 @@ def _client_windows(d) -> list:
     ids = _prop(d, root, "_NET_CLIENT_LIST")
     if ids is not None:
         return [d.create_resource_object("window", int(i)) for i in ids]
-    # No window manager: the mapped top-level windows with a name.
+    # No window manager: the mapped top-level windows with a name (override-redirect
+    # ones are popups and the indicator's own overlay, never application windows).
     from Xlib import X
     out = []
     for child in root.query_tree().children:
         try:
-            if child.get_attributes().map_state == X.IsViewable and _title(d, child):
+            attrs = child.get_attributes()
+            if attrs.map_state == X.IsViewable and not attrs.override_redirect and _title(d, child):
                 out.append(child)
         except Exception:
             continue
