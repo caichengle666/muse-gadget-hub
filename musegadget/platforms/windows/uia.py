@@ -513,7 +513,9 @@ def _window_hwnd(params: dict) -> int:
         except winmgr.WindowError as exc:
             raise UiaError(str(exc)) from None
     import ctypes
-    return ctypes.windll.user32.GetForegroundWindow() or 0
+    from musegadget.platforms.windows import winmgr
+    hwnd = ctypes.windll.user32.GetForegroundWindow() or 0
+    return 0 if winmgr.is_indicator(hwnd) else hwnd      # never Muse's own overlay
 
 
 def _root_for(params: dict):

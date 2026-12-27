@@ -35,17 +35,17 @@ WINDOWS_GUIDE = """# Windows PC gadget
 Runs as the signed-in user. Route priority: commands (`system.run`, `file.*`) >
 accessibility (`ui.*`, web: `browser.*`) > screen, OCR and coordinates.
 
-- `system.run` uses PowerShell. `ui.*`, OCR and image matches return `ref`s accepted by target commands.
-- `input.sequence` and `trigger.*` run locally; triggers wait for process, file, clipboard or window changes. `expect` checks the screen; `observe` reports settled changes.
+- `system.run` is PowerShell. `ui.*`, OCR and image matches return `ref`s for target commands.
+- `input.sequence` and `trigger.*` run locally; triggers wait for process/file/clipboard/window changes. `expect` checks the screen; `observe` reports settled changes.
 - `routine.*` replays saved steps; `code.run` runs Python calling commands; `input.post`/`background=true` act on a back window.
-- `app.start` opens a program or file and returns the window in front: check its title before typing.
-- `screen.capture` dots are labelled with screen x,y: click those numbers as is (grid_step=100, grid="lines"/"off").
+- `app.start` opens a program or file and returns the front window: check its title first.
+- `screen.capture` dots are labelled with screen x,y: click them as is (grid_step=100, grid="lines"/"off").
 - Start `browser.*` with `browser.start`; `attach=true` takes over your Chrome/Edge (click Allow).
 - Actions return `outcome`: done (`sent` = unconfirmed), not_sent (fix, retry), unknown (check screen, don't repeat). Person using the PC (`device.health` human_input): not_sent `human_interference`; wait 3 s; `force=true` only if asked.
-- `device.health`: capabilities; `device.diagnose`: what to fix; `device.update`: latest release.
-- Owner commands also exist; results include `duration_ms`.
+- `device.health`: capabilities; `device.diagnose`: what to fix; `device.update`: latest release; `device.indicator`: your on-screen overlay.
+- Owner commands exist too; results have `duration_ms`.
 
-Limits: the owner's guard may refuse commands; interactive prompts need a person. Run long work in the background with output in a file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
+Limits: the owner's guard may refuse commands; interactive prompts need a person. Long work: run in background, output to a file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
 """
 
 
@@ -95,7 +95,7 @@ Hyprland...), driven as root. How to do a task is up to you.
   trip; triggers wait for screen, window, element, text (OCR),
   clipboard, process and file changes.
 - `routine.*` replays saved steps; `app.start` opens a program or
-  file and returns the window in front: check its title before typing.
+  file and returns the window in front: check its title first.
 - `code.run` runs Python that can `call` any command.
 - Actions return `outcome`: done (`sent` = unconfirmed), not_sent
   (fix, retry), unknown (check screen, don't repeat). Person at the

@@ -384,6 +384,18 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - Muse 正在操作这台设备时，有人开始操作会给正在操作的 Muse 账号发一条 `human_input_started` 消息并记入设备日志，持续操作时最多每 10 秒一条。
 - 信号来源：Windows 低级键鼠钩子（`windows_ll_hooks`）；Linux X11 用 XInput2（`x11_xinput2`），Wayland 读 `/dev/input`（`wayland_evdev`，需 root）；安卓用无障碍事件近似（`accessibility_events`：点击、输入、切换 App，看不到纯滑动）。设环境变量 `MUSEGADGET_HUMAN_INPUT=0` 可关闭。
 
+## 操作提示浮层（Windows）
+
+Muse 在这台电脑上做动作时，屏幕右下角（前台窗口所在的显示器，避开任务栏）会出现一个半透明深色小浮层：「Muse 正在操作」加一句当前动作，如「点击『确定』」「打开应用『notepad』」。
+
+- 动作开始发出时出现，连续动作期间一直显示、只换文字；最后一个动作结束 2 秒后淡出。截图、读界面树等只读命令不会让它出现。
+- 打字只显示「输入文本（N 字）」，从不显示输入的内容；网址只显示域名。
+- 浮层不抢焦点、鼠标点击直接穿透、不出现在 Alt-Tab 里，也不会出现在 `screen.capture` 的截图里（Windows 10 2004 以前的系统改为截图时临时隐藏）。
+- 开关：控制中心「设置 › 操作提示」，或让 Muse 调 `device.indicator {"enabled": false}`（不带参数时返回当前状态）。设置保存在状态目录的 `options.json`（`"indicator.enabled"`，默认开），关掉后不会创建浮层窗口。
+- `device.health` 的 `indicator`：`on`、`off` 或 `degraded`（截图时临时隐藏，或浮层进程反复退出后已停用；`note` 说明原因）。浮层出问题不影响任何命令。
+
+Linux、安卓、iPhone 暂时没有浮层。
+
 ## 设备状态与诊断
 
 - `device.health`：设备和守护进程的整体状态（系统、内存、磁盘、各账号连接、网络、是否以管理员运行等），排查问题时用。
