@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Muse Gadget Linux 菜单：账号（配对、导入导出、主账号、备注、设备名）、运行（启动、守护进程、
-# 开机自启、日志、对话）、设置（网络、自定义命令）。编号和 Windows 菜单一致。
+# 开机自启、日志、对话）、设置（网络、自定义命令、操作提示）。编号和 Windows 菜单一致（16、17 是 Windows 专用）。
 # ./muse-gadget.sh <数字> 直接执行某一项（1-15）。和官方一样以 root 运行。
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -459,6 +459,8 @@ run_item() {
         15) mkdir -p "$COMMANDS"
             echo "自定义命令文件夹：$COMMANDS"
             echo "每个命令放一个 JSON 文件，文件名就是命令名，格式见 README。改完选 9 停止再选 9 开启才生效。" ;;
+        18) ensure_deps || return
+            MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.options ;;
         *) echo "没有这个选项。" ;;
     esac
 }
@@ -493,6 +495,7 @@ while true; do
     echo "【设置】"
     echo " 14  网络：代理 / 中转域名"
     echo " 15  自定义命令文件夹"
+    echo " 18  操作提示：屏幕浮层 / 平滑鼠标 / 操作反馈发到聊天"
     echo "  0  退出"
     echo ""
     read -r -p "请输入数字后回车：" pick

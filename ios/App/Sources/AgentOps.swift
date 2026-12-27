@@ -534,6 +534,7 @@ extension Commands {
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 90000,
         ] as [String: Any]
         d["device.feedback"] = Notices.spec
+        d["device.wait_auth"] = waitAuthSpec
         d["device.keep_awake"] = [
             "description": "Keep the iPhone from auto-locking while you work (an event with no effect every interval_s, paused while you send nothing for 2 min); stops by itself after minutes or when the owner locks the phone. Never unlocks.",
             "required": [String: Any](),
@@ -582,6 +583,7 @@ extension Commands {
         case "device.selftest": return await selftest(params, link: link)
         case "device.keep_awake": return await keepAwake(params)
         case "device.feedback": return Notices.shared.command(params)
+        case "device.wait_auth": return await waitAuth(params)
         default: return nil
         }
     }

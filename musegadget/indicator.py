@@ -275,10 +275,15 @@ def _x11_desktop() -> bool:
 
 def _show_titled(backend, text: str, title: str) -> None:
     """show() with another title where the backend takes one (Windows, Linux X11);
-    else the title goes in front of the text (Android draws its own heading)."""
+    else the title's sense goes in front of the text (Android draws its own heading)."""
+    import inspect
     try:
+        takes_title = "title" in inspect.signature(backend.show).parameters
+    except (TypeError, ValueError):
+        takes_title = False
+    if takes_title:
         backend.show(text, title=title)
-    except TypeError:
+    else:
         backend.show(f"等你操作：{text}")
 
 

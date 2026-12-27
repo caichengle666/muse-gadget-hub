@@ -13,9 +13,11 @@ dialog, a 2FA code: things it must not (or cannot) do itself. While it waits:
 
 It returns when the first of these happens:
 
-- ``gone``: the thing waited for was there and went away: the secure desktop (Windows:
-  UAC prompt or lock screen; the input desktop is not ``Default``) or a window whose
-  title contains ``window``;
+- ``gone``: the thing waited for was there and went away: the prompt only the person
+  clears (Windows: the secure desktop, i.e. a UAC prompt or the lock screen; Android: a
+  system / permission dialog, as ui.alert reads it; iPhone: the lock screen or a system
+  alert, ios/App/Sources/WaitAuth.swift), a window whose title contains ``window``
+  (desktops), or ``text`` on screen (OCR; every platform);
 - ``done``: the person used the device after the wait began and then left it alone for
   ``quiet_s`` (typing a password, then stopping);
 - ``timeout`` after ``timeout_s`` (default 180, at most 600); ``never_appeared`` when
@@ -73,9 +75,40 @@ def _window_titles() -> list[str] | None:
         return None
 
 
+def _android_dialog() -> bool | None:
+    try:
+        from musegadget.platforms.android import droidextra
+        found, _window = droidextra.find_alert()
+    except Exception:
+        return None
+    return found is not None
+
+
 def secure_desktop() -> bool | None:
-    """True while UAC / the lock screen holds input (Windows); None when unknown."""
-    return _windows_secure_desktop() if os.name == "nt" else None
+    """True while a prompt only the person clears is up: UAC / the lock screen
+    (Windows), a system or permission dialog (Android); None when unknown."""
+    from musegadget import host
+    if os.name == "nt":
+        return _windows_secure_desktop()
+    if host.ANDROID:
+        return _android_dialog()
+    return None
+
+
+def text_present(text: str) -> bool | None:
+    """``text`` is on screen (OCR, exact match); None when the screen can't be read."""
+    from musegadget import host
+    try:
+        if host.ANDROID:
+            from musegadget.platforms.android import droidvision
+            found = droidvision.screen_ocr({"find": text, "fuzzy": False, "max_lines": 1})
+        else:
+            from musegadget import ocr
+            found = ocr.ocr({"find": text, "fuzzy": False, "max_lines": 1})
+    except Exception:
+        log.debug("wait_auth: screen not readable", exc_info=True)
+        return None
+    return bool(found.get("count")) and not found.get("fuzzy")
 
 
 def window_present(title: str) -> bool | None:
@@ -100,8 +133,11 @@ def _number(params, key, default, low, high) -> float:
     return float(min(high, max(low, value)))
 
 
+TEXT_EVERY_S = 1.5              # OCR is the slow probe
+
+
 def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
-         sleep=time.sleep) -> dict:
+         probe_text=text_present, sleep=time.sleep) -> dict:
     until = str(params.get("until") or "auto").lower()
     if until not in ("auto", "gone", "done"):
         raise WaitAuthError("until must be auto, gone or done")
@@ -109,13 +145,17 @@ def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
     quiet = _number(params, "quiet_s", DEFAULT_QUIET_S, 1, 60)
     appear = _number(params, "appear_s", DEFAULT_APPEAR_S, 1, MAX_TIMEOUT_S)
     window = str(params.get("window") or "").strip()
+    text = str(params.get("text") or "").strip()
     reason = _clean_reason(params.get("reason")) or "需要你来操作"
-    if until == "gone" and not window and probe_secure() is None:
-        raise WaitAuthError("until=gone needs window= here (no secure desktop to watch on this platform)")
+    if until == "gone" and not window and not text and probe_secure() is None:
+        raise WaitAuthError("until=gone needs window= or text= here (no prompt to watch on this platform)")
 
     start = clock()
     seen_target = False
     window_seen = False
+    text_seen = False
+    text_state = None
+    text_at = None
     absent_since = None
     human_seen = False
     secure_seen = False
@@ -133,7 +173,10 @@ def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
                 break
             secure = probe_secure()
             win = probe_window(window) if window else None
-            present = bool(secure) or bool(win)
+            if text and (text_at is None or now - text_at >= TEXT_EVERY_S):
+                text_state, text_at = probe_text(text), now
+                text_seen = text_seen or bool(text_state)
+            present = bool(secure) or bool(win) or bool(text_state)
             secure_seen = secure_seen or bool(secure)
             window_seen = window_seen or bool(win)
             if present:
@@ -160,11 +203,14 @@ def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
     log.info("wait_auth: %s after %d ms (person %s)", resolved, waited, "seen" if human_seen else "not seen")
     out = {"resolved": resolved, "waited_ms": waited, "human_seen": human_seen,
            "reason": reason, "until": until}
+    if text:
+        out["text"] = text
+        out["text_seen"] = text_seen
     if window:
         out["window"] = window
         out["window_seen"] = window_seen
     if secure_seen:
-        out["secure_desktop_seen"] = True
+        out["secure_desktop_seen"] = True       # UAC / lock screen; Android: a system dialog
     if resolved == "timeout":
         out["hint"] = ("the person did not finish in time: take a screenshot to see where it stands, "
                        "then wait again or tell the user what is needed")
@@ -185,14 +231,17 @@ SPECS = {
         "description": (
             "Hand the screen to the person for something only they can do (a UAC prompt, a "
             "login or password, a permission dialog, a 2FA code) and wait until they are done. "
+            "Watches UAC / the lock screen (Windows) or a system dialog (Android) by itself; "
+            "window= and text= for the rest. "
             "Shows 'Muse 在等你 · reason' on screen; their input is expected (not interference). "
-            "Returns resolved: gone (the secure desktop / window went away), done (they used the "
+            "Returns resolved: gone (the prompt / window / text went away), done (they used the "
             "device, then stopped for quiet_s), timeout, never_appeared. Sends no input. Ask the "
             "user in the chat too; after it returns, take a screenshot before going on."),
         "required": {},
         "optional": {
             "reason": {"type": "string", "description": "What they need to do, short (shown on screen), e.g. 输入密码 / 点 UAC 的是."},
-            "window": {"type": "string", "description": "Wait until a window whose title contains this goes away (e.g. the login dialog)."},
+            "window": {"type": "string", "description": "Desktops: wait until a window whose title contains this goes away (e.g. the login dialog)."},
+            "text": {"type": "string", "description": "Wait until this text is no longer on screen (OCR), e.g. the prompt's title. Every platform."},
             "until": {"type": "string", "description": "auto (default: gone or done, whichever first), gone, or done."},
             "timeout_s": {"type": "number", "description": f"Give up after this many seconds. Default {DEFAULT_TIMEOUT_S}, max {MAX_TIMEOUT_S}."},
             "quiet_s": {"type": "number", "description": f"done = their input then this many quiet seconds. Default {DEFAULT_QUIET_S:g}."},

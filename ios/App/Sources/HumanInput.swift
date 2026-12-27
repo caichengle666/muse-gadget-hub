@@ -38,6 +38,24 @@ final class HumanInput {
     private var lastActor: String?
     private var lastSession: String?
     private var lastActionAt = Date.distantPast
+    // device.wait_auth: the person was asked to act, so their input is not interference.
+    private var exemptDepth = 0
+    private var exemptUntil = Date.distantPast
+    private(set) var exemptReason = ""
+
+    var exempt: Bool { exemptDepth > 0 || Date() < exemptUntil }
+
+    func beginExempt(_ reason: String) {
+        exemptDepth += 1
+        exemptReason = reason
+    }
+
+    /// The wait ended: Muse may act at once for `grace` seconds after.
+    func endExempt(grace: TimeInterval) {
+        exemptDepth = max(0, exemptDepth - 1)
+        exemptUntil = Date().addingTimeInterval(grace)
+        if exemptDepth == 0 { exemptReason = "" }
+    }
 
     /// A Muse action is running or just ended: what is seen now is Muse's own doing.
     var museActing: Bool { running > 0 || Date() < quietUntil }
@@ -76,7 +94,7 @@ final class HumanInput {
 
     /// The age of the human input that should stop an action now (nil: go ahead).
     func blockingAge(force: Bool) -> Int? {
-        if force || !active { return nil }
+        if force || !active || exempt { return nil }
         return ageMs() ?? 0
     }
 
@@ -98,6 +116,7 @@ final class HumanInput {
         let wasActive = active
         lastInput = now
         lastSignal = signal
+        if exempt { return }        // asked for (device.wait_auth): no human_input_started
         if !wasActive || now.timeIntervalSince(lastAnnounce) >= Self.repeatEvery {
             lastAnnounce = now
             announce(signal, repeated: wasActive)
@@ -177,6 +196,7 @@ final class HumanInput {
         if let age = ageMs() { d["last_input_age_ms"] = age } else { d["last_input_age_ms"] = NSNull() }
         if !lastSignal.isEmpty { d["last_signal"] = lastSignal }
         if !events.isEmpty { d["events"] = Array(events.suffix(3)) }
+        if exempt { d["exempt"] = exemptReason.isEmpty ? true : exemptReason }
         return d
     }
 }

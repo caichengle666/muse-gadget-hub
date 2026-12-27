@@ -60,9 +60,9 @@ def test_windows_and_linux_menus_share_numbers():
     sh = (ROOT / "muse-gadget.sh").read_text(encoding="utf-8")
     win = _menu_items(ps1, '"【账号】"', '"  0  退出"')
     lin = _menu_items(sh, '"【账号】"', '"  0  退出"')
-    assert sorted(win) == list(range(1, 18))
-    assert sorted(lin) == list(range(1, 16))
-    for number in range(1, 16):
+    assert sorted(win) == list(range(1, 19))
+    assert sorted(lin) == list(range(1, 16)) + [18]     # 16, 17 are Windows only
+    for number in list(range(1, 16)) + [18]:
         if number == 9:     # the on/off toggle names its current state at run time
             assert "守护进程" in lin[9]
             continue
@@ -71,7 +71,7 @@ def test_windows_and_linux_menus_share_numbers():
         assert heading in ps1 and heading in sh
     assert "【Windows 专用】" in ps1 and "【Windows 专用】" not in sh
     # Every number the Windows menu prints has a case; the GUI calls named actions only.
-    for number in range(1, 18):
+    for number in range(1, 19):
         assert re.search(rf'"{number}"', ps1), number
     gui = (ROOT / "windows" / "Muse-Gadget-Gui.cpp").read_text(encoding="utf-8")
     for action in re.findall(r'RunScript\(\w+, \{([^}]*)\}', gui):

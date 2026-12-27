@@ -82,3 +82,41 @@ def set(key: str, value) -> dict:   # noqa: A001 - options.set reads naturally
 def reset_for_tests() -> None:
     with _lock:
         _cache.update(mtime=None, path=None, data={})
+
+
+LABELS = {
+    "indicator.enabled": "Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）",
+    "mouse.smooth": "平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）",
+    "feedback.chat": "操作反馈发到聊天（关闭时只随 Muse 下一条回复，不进聊天）",
+}
+
+
+def menu(read=input, write=print) -> None:
+    """The console menus' 操作提示 item (muse-gadget.sh / Muse-Gadget.ps1 18):
+    the on/off options, a number toggles one; takes effect at once."""
+    keys = list(LABELS)
+    while True:
+        write("")
+        for i, key in enumerate(keys, 1):
+            write(f"  {i}  [{'开' if flag(key) else '关'}] {LABELS[key]}")
+        write("  0  返回")
+        try:
+            pick = read("输入数字切换开关，回车返回：").strip()
+        except EOFError:
+            return
+        if pick in ("", "0"):
+            return
+        if not pick.isdigit() or not 1 <= int(pick) <= len(keys):
+            write("没有这个选项。")
+            continue
+        key = keys[int(pick) - 1]
+        try:
+            set(key, not flag(key))
+        except (OSError, ValueError) as exc:
+            write(f"保存失败：{exc}")
+            continue
+        write(f"{LABELS[key].split('（')[0]}：{'已开启' if flag(key) else '已关闭'}，立即生效。")
+
+
+if __name__ == "__main__":
+    menu()

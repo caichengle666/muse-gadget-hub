@@ -1022,6 +1022,10 @@ function Invoke-Item([string]$Number) {
             Write-Host "改完要重启守护进程（选 9 停止再选 9 开启，或重启电脑）才会生效；写错的文件会被跳过，原因记在日志里。"
             Start-Process explorer.exe $CommandsDir
         }
+        "18" {
+            if (-not (Install-Deps)) { return }
+            python -m musegadget.options
+        }
         "17" {
             if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console; return }
             if (Request-Admin "17") { Connect-Console } else { exit }
@@ -1044,7 +1048,7 @@ if ($Item -eq "tray") { Start-Tray; exit }
 if ($Item -eq "menu") { $Item = "" }
 
 if ($Item) {
-    $interactiveItems = @("1", "2", "3", "4", "5", "6", "7", "10", "12", "13", "14", "17")
+    $interactiveItems = @("1", "2", "3", "4", "5", "6", "7", "10", "12", "13", "14", "17", "18")
     $headlessItems = @("9", "11", "15", "autostart", "autostart-admin", "autostart-remove", "daemon-start", "daemon-stop", "daemon-restart", "rdp-confirmed")
     $transcriptStarted = $false
     if ($Item -in $headlessItems) {
@@ -1086,6 +1090,7 @@ while ($true) {
     Write-Host "【设置】"
     Write-Host " 14  网络：代理 / 中转域名（国内直连被重置时用）"
     Write-Host " 15  自定义命令文件夹"
+    Write-Host " 18  操作提示：屏幕浮层 / 平滑鼠标 / 操作反馈发到聊天"
     Write-Host "【Windows 专用】"
     Write-Host " 16  以管理员启动（可控制管理员窗口）"
     Write-Host " 17  断开远程桌面但保持桌面活动（系统远程桌面用）"

@@ -100,3 +100,47 @@ def test_registered_on_every_platform():
     assert "device.wait_auth" in executor.handlers(windows=False, desktop=True)
     from musegadget import outcome
     assert not outcome.is_action("device.wait_auth", {})
+
+
+def test_text_until_gone_polls_ocr_sparingly(clk):
+    calls = []
+
+    def text_probe(t):
+        calls.append(clk.t)
+        return clk.t - start < 6
+
+    start = clk.t
+    r = waitauth.wait({"text": "输入密码", "until": "gone"}, probe_secure=lambda: None,
+                      probe_window=lambda t: None, probe_text=text_probe, sleep=clk.sleep)
+    assert r["resolved"] == "gone" and r["text_seen"] is True and r["text"] == "输入密码"
+    gaps = [b - a for a, b in zip(calls, calls[1:])]
+    assert gaps and min(gaps) >= waitauth.TEXT_EVERY_S - 1e-9
+
+
+def test_unreadable_screen_never_counts_as_gone(clk):
+    r = waitauth.wait({"text": "x", "until": "gone", "appear_s": 3}, probe_secure=lambda: None,
+                      probe_window=lambda t: None, probe_text=lambda t: None, sleep=clk.sleep)
+    assert r["resolved"] == "never_appeared" and r["text_seen"] is False
+
+
+def test_gone_needs_something_to_watch_on_linux():
+    with pytest.raises(waitauth.WaitAuthError):
+        waitauth.wait({"until": "gone"}, probe_secure=lambda: None)
+
+
+def test_android_dialog_probe(monkeypatch):
+    import sys, types
+    from musegadget import host
+    fake = types.SimpleNamespace(find_alert=lambda: ({"title": "允许定位?"}, {"id": 1}))
+    monkeypatch.setitem(sys.modules, "musegadget.platforms.android.droidextra", fake)
+    monkeypatch.setattr(host, "ANDROID", True)
+    monkeypatch.setattr(waitauth.os, "name", "posix")
+    import musegadget.platforms.android as pkg
+    monkeypatch.setattr(pkg, "droidextra", fake, raising=False)
+    assert waitauth.secure_desktop() is True
+    fake.find_alert = lambda: (None, None)
+    assert waitauth.secure_desktop() is False
+    def boom():
+        raise RuntimeError("no service")
+    fake.find_alert = boom
+    assert waitauth.secure_desktop() is None
