@@ -50,7 +50,7 @@ Not affiliated with or endorsed by Meta. "Muse" is a trademark of its
 owner. Community device: pairing requires Developer mode / "Allow
 community devices" in the Muse app.
 
-fonts/NotoSansSC-Bold.otf (in the release zips only, downloaded by the release
-workflow from https://github.com/notofonts/noto-cjk, tag Sans2.004): Noto Sans SC,
+fonts/NotoSansSC-Bold.otf (from https://github.com/notofonts/noto-cjk, tag
+Sans2.004, unmodified): Noto Sans SC,
 Copyright 2014-2021 Adobe (http://www.adobe.com/), licensed under the SIL Open Font
 License 1.1 (fonts/OFL.txt). Used by the on-screen indicator on Windows and Linux.

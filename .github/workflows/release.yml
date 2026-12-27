@@ -114,11 +114,7 @@ jobs:
           name: gui
       - name: Zadig 2.9 (pinned sha256 in tools/make_release.py)
         run: curl -fsSL -o zadig.exe https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe
-      - name: Noto Sans SC Bold, the indicator's font (OFL; pinned sha256 in tools/make_release.py)
-        run: |
-          curl -fsSL -o NotoSansSC-Bold.otf https://github.com/notofonts/noto-cjk/raw/Sans2.004/Sans/SubsetOTF/SC/NotoSansSC-Bold.otf
-          curl -fsSL -o OFL.txt https://github.com/notofonts/noto-cjk/raw/Sans2.004/LICENSE
-      - run: python3 tools/make_release.py --release --out dist --gui Muse-Gadget-Gui.exe --zadig zadig.exe --font NotoSansSC-Bold.otf --font-license OFL.txt
+      - run: python3 tools/make_release.py --release --out dist --gui Muse-Gadget-Gui.exe --zadig zadig.exe
       - uses: actions/upload-artifact@v4
         with:
           name: zips

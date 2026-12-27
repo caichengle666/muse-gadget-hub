@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import os
 
-# Noto Sans SC Bold (SIL OFL 1.1): not in the repository; the release workflow downloads
-# it (pinned sha256 in tools/make_release.py) into fonts/ of both zips.
+# Noto Sans SC Bold (SIL OFL 1.1, fonts/OFL.txt), kept in the repository's fonts/
+# (pinned sha256 in tools/make_release.py) and shipped in both zips.
 FONT_FILE = "NotoSansSC-Bold.otf"
 FONT_FACE = "Noto Sans SC"
 

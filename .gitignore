@@ -11,4 +11,3 @@ dist/
 *.res
 /Muse-Gadget-Gui.exe
 musegadget/build.json
-fonts/
