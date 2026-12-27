@@ -851,6 +851,12 @@ def guard_set_blocked_apps(packages: str) -> dict:
     return droidguard.set_blocked_apps(packages, config.state_dir())
 
 
+def guard_set_paused(paused: str) -> dict:
+    """The 暂停 switch ("true"/"false"): Muse held off the phone, other rules kept."""
+    from musegadget.platforms.android import droidguard
+    return droidguard.set_paused(paused, config.state_dir())
+
+
 def custom_commands() -> dict:
     from musegadget.platforms.android import droidcustom
     return droidcustom.for_app(config.state_dir())

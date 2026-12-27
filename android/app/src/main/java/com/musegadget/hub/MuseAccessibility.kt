@@ -67,6 +67,9 @@ class MuseAccessibility : AccessibilityService() {
     fun windowsInfo(): JSONObject {
         val out = JSONArray()
         for (w in windows) {
+            // This app's own overlay (the indicator) is not a window Muse works with.
+            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                (w.root == null || w.root?.packageName?.toString() == packageName)) continue
             val r = Rect()
             w.getBoundsInScreen(r)
             val o = JSONObject().put("id", w.id).put("type", windowType(w.type))

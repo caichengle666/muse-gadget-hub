@@ -549,7 +549,8 @@ class Executor:
             refused = self.check_guard(command, params)
             if refused:
                 log.info("%s refused by the guard: %s", command, refused)
-                return _refused(error(refused), tracker, outcome.GUARD_REFUSED)
+                return _refused(error(refused), tracker,
+                                getattr(refused, "outcome_reason", None) or outcome.GUARD_REFUSED)
             if tracker is not None and outcome.human_checked(command):
                 found = humaninput.interference()
                 if found is not None:

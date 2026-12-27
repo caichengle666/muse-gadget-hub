@@ -125,3 +125,121 @@ def test_click_source_prefers_covering_ancestor_and_holds_30ms():
     assert "clickableAncestor" in s and "r.contains(box.centerX(), box.centerY())" in s
     assert 'method = "click_action"' in s and 'method = "gesture"' in s
     assert "MIN_PRESS_MS = 30L" in s
+
+
+# --- 6: reading the screen safely -------------------------------------------------------
+
+def test_tree_and_find_skip_passwords_covered_text_and_overlays():
+    s = src("Nodes.kt")
+    assert "covers(service)" in s and "it.contains(r.centerX(), r.centerY())" in s
+    assert "TYPE_ACCESSIBILITY_OVERLAY" in s and "MAX_WALK = 4_000" in s
+    assert "if (n.isPassword && text.isNotEmpty()) return false" in s
+    assert "else if (!n.isPassword || showingHint)" in s
+    acc = src("MuseAccessibility.kt")
+    assert "This app's own overlay" in acc
+
+
+# --- 7, 8: the owner's rules: blocked windows, pause, payment apps ----------------------
+
+BANK = "com.example.bank"
+PAY = "com.eg.android.AlipayGphone"
+
+
+def rules(state, data):
+    import json
+    state.mkdir(parents=True, exist_ok=True)
+    (state / droidguard.FILE_NAME).write_text(json.dumps(data), encoding="utf-8")
+    droidguard.forget_cache()
+
+
+@pytest.fixture(autouse=True)
+def _payment_memory():
+    droidguard._reminded.clear()
+    droidguard._seen_payment.clear()
+    yield
+    droidguard._reminded.clear()
+    droidguard._seen_payment.clear()
+
+
+def test_no_screen_read_while_any_window_is_a_blocked_app(bridge, state):
+    from musegadget.executor import Executor
+    rules(state, {"blocked_apps": [BANK], "payment_apps": []})
+    bridge.extra = [window(BANK, 2, active=False, bounds=(0, 1600, 1080, 2400), layer=2)]  # not in front
+    bridge.answers["info"] = {"screen": {"width": 1080, "height": 2400, "density_dpi": 440}}
+    ex = Executor(windows=False, android=True, guard=droidguard.RuleGuard(state))
+    for command in ("screen.capture", "screen.ocr", "ui.tree", "ui.find"):
+        params = {"text": "x"} if command == "ui.find" else {}
+        out = ex.run(command, params)
+        assert not out["ok"] and "is on screen, so the screen is not read" in out["error"], command
+        assert "do not retry" in out["error"]
+    assert not bridge.ops("screenshot") and not bridge.ops("ocr") and not bridge.ops("tree")
+    with pytest.raises(droidguard.PolicyError):
+        droid.call("pixels", area={})
+    bridge.extra = []
+    bridge.answers["tree"] = {"nodes": [], "count": 0}
+    assert ex.run("ui.tree", {})["ok"]                 # gone from the screen: read again
+
+
+def test_blocked_app_input_says_policy(bridge, state):
+    from musegadget.executor import Executor
+    rules(state, {"blocked_apps": [BANK], "payment_apps": []})
+    ex = Executor(windows=False, android=True, guard=droidguard.RuleGuard(state))
+    out = ex.run("app.start", {"package": BANK})
+    assert out["outcome"] == "not_sent" and out["outcome_reason"] == "policy"
+    bridge.front = BANK
+    out = ex.run("input.touch", {"x": 1, "y": 1, "check_foreground": False})
+    assert out["outcome"] == "not_sent" and out["outcome_reason"] == "policy"
+
+
+def test_pause_refuses_everything_but_health_each_step_too(bridge, state):
+    from musegadget.executor import Executor
+    from musegadget.platforms.android import droidsteps
+    assert droidguard.set_paused(True, state)["paused"] is True
+    ex = Executor(windows=False, android=True, guard=droidguard.RuleGuard(state))
+    for command, params in (("input.touch", {"x": 1, "y": 1}), ("clipboard.get", {}), ("ui.tree", {})):
+        out = ex.run(command, params)
+        assert not out["ok"] and "paused Muse" in out["error"] and "do not retry" in out["error"]
+    assert ex.run("input.touch", {"x": 1, "y": 1})["outcome_reason"] == "policy"
+    assert ex.run("device.health", {})["ok"]
+    # a sequence started before the pause stops at its next step
+    out = droidsteps.run_sequence({"steps": [{"do": "tap", "x": 5, "y": 5}]})
+    assert out["completed"] is False and "paused" in out["error"]
+    with pytest.raises(droidguard.PolicyError):
+        droid.call("screenshot")
+    assert not bridge.ops("gesture") and not bridge.ops("screenshot")
+    shown = droidguard.read_for_app(state)
+    assert shown["paused"] is True
+    droidguard.set_paused(False, state)
+    assert droidguard.read_for_app(state)["paused"] is False
+    assert ex.run("input.touch", {"x": 1, "y": 1, "check_foreground": False})["ok"]
+
+
+def test_payment_app_on_screen_reminds_the_owner_once(bridge, state):
+    bridge.front = PAY
+    droidcmds.touch({"x": 1, "y": 1, "check_foreground": False})        # default list, no rules file
+    droidcmds.touch({"x": 2, "y": 2, "check_foreground": False})
+    assert [a["package"] for a in bridge.ops("payment_alert")] == [PAY]
+    assert bridge.ops("gesture")                                         # a reminder, not a refusal
+    bridge.front = APP
+    droidcmds.touch({"x": 1, "y": 1, "check_foreground": False})
+    bridge.front = PAY                                                   # back again: reminded again
+    droid.call("screenshot")
+    assert len(bridge.ops("payment_alert")) == 2
+
+
+def test_payment_list_is_configurable(bridge, state):
+    rules(state, {"payment_apps": []})
+    bridge.front = PAY
+    droidcmds.touch({"x": 1, "y": 1, "check_foreground": False})
+    assert not bridge.ops("payment_alert")
+    rules(state, {"payment_apps": ["com.tencent.mm"]})
+    bridge.front = "com.tencent.mm"
+    droidcmds.touch({"x": 1, "y": 1, "check_foreground": False})
+    assert bridge.ops("payment_alert")[-1]["package"] == "com.tencent.mm"
+    assert "WeChat" in droidguard.__doc__ and "com.tencent.mm" not in droidguard.DEFAULT_PAYMENT_APPS
+    assert "paused must be true or false" in droidguard.save_text('{"paused": "yes"}', state)["error"]
+
+
+def test_pause_switch_and_payment_alert_in_the_app():
+    assert 'Py.call("guard_set_paused"' in src("RulesActivity.kt")
+    assert '"payment_alert" -> Alerts.paymentApp' in src("Bridge.kt")

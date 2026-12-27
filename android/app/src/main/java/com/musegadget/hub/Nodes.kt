@@ -7,6 +7,7 @@ import android.os.Build
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
@@ -162,19 +163,58 @@ class Nodes {
         return r.isEmpty || !Rect.intersects(r, screen)
     }
 
+    /**
+     * For each window, the boxes of the windows drawn above it (dialogs, the notification shade,
+     * the keyboard): a node whose center is under one is hidden and not read. Accessibility
+     * overlays (this app's indicator, a magnifier) cover nothing. (After MuseDive for Android's
+     * ScreenTreeReader, Copyright 2026 notef, SPDX-License-Identifier: Apache-2.0.)
+     */
+    private fun covers(service: AccessibilityService): Map<Int, List<Rect>> {
+        val ws = try { service.windows } catch (e: Exception) { emptyList<AccessibilityWindowInfo>() }
+        val out = HashMap<Int, List<Rect>>()
+        for (w in ws) {
+            val above = ArrayList<Rect>()
+            for (o in ws) {
+                if (o.id == w.id || o.layer <= w.layer || !covering(o.type)) continue
+                val r = Rect()
+                o.getBoundsInScreen(r)
+                if (!r.isEmpty) above.add(r)
+            }
+            out[w.id] = above
+        }
+        return out
+    }
+
+    private fun covering(type: Int): Boolean = type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+        type != AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER &&
+        !(Build.VERSION.SDK_INT >= 29 && type == AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY)
+
+    private fun covered(n: AccessibilityNodeInfo, cover: Map<Int, List<Rect>>): Boolean {
+        val above = cover[n.windowId] ?: return false
+        if (above.isEmpty()) return false
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        return !r.isEmpty && above.any { it.contains(r.centerX(), r.centerY()) }
+    }
+
     fun tree(service: AccessibilityService, windowId: Int?, maxNodes: Int, all: Boolean): JSONObject {
         val root = if (windowId == null) service.rootInActiveWindow
         else service.windows.firstOrNull { it.id == windowId }?.root
         root ?: throw BridgeError(if (windowId == null) "no active window (screen off or locked?)" else "no window $windowId")
         reset()
         val shown = screen(service)
+        val cover = covers(service)
         val out = JSONArray()
         var truncated = false
+        var budget = MAX_WALK
         fun walk(node: AccessibilityNodeInfo, depth: Int, scroller: AccessibilityNodeInfo?) {
-            if (out.length() >= maxNodes) { truncated = true; return }
+            if (out.length() >= maxNodes || budget-- <= 0) { truncated = true; return }
             val visible = node.isVisibleToUser
             if (!visible && !all) return
-            if (all || worth(node)) out.put(describe(node, depth, true, scroller, shown))
+            // Hidden under a window above it: not read (all=true lists it, marked, without its text).
+            val hidden = covered(node, cover)
+            if (hidden && all) out.put(describe(node, depth, true, scroller, shown, hidden = true))
+            else if (!hidden && (all || worth(node))) out.put(describe(node, depth, true, scroller, shown))
             val next = if (node.isScrollable) node else scroller
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
@@ -204,11 +244,16 @@ class Nodes {
         val addRefs = a.optBoolean("add", false)
         if (keepRefs && !addRefs) reset()
         val shown = screen(service)
+        val cover = covers(service)
         val out = JSONArray()
-        val roots = service.windows.filter { windowId == null || it.id == windowId }.mapNotNull { it.root }
+        var budget = MAX_WALK
+        // Accessibility overlays (this app's indicator) are never searched.
+        val roots = service.windows.filter { (windowId == null || it.id == windowId) &&
+            it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }.mapNotNull { it.root }
             .ifEmpty { listOfNotNull(service.rootInActiveWindow) }
         fun has(s: CharSequence?, needle: String) = s?.toString()?.lowercase()?.contains(needle) ?: false
         fun matches(n: AccessibilityNodeInfo): Boolean {
+            if (n.isPassword && text.isNotEmpty()) return false        // a password is never matched by its text
             if (text.isNotEmpty() && !has(n.text, text)) return false
             if (desc.isNotEmpty() && !has(n.contentDescription, desc)) return false
             if (any.isNotEmpty() && !has(n.text, any) && !has(n.contentDescription, any)) return false
@@ -218,10 +263,10 @@ class Nodes {
             }
             if (cls.isNotEmpty() && !has(n.className, cls)) return false
             if (clickable && !n.isClickable) return false
-            return includeOffscreen || !offscreen(n, shown)
+            return includeOffscreen || (!offscreen(n, shown) && !covered(n, cover))
         }
         fun walk(n: AccessibilityNodeInfo, depth: Int, scroller: AccessibilityNodeInfo?) {
-            if (out.length() >= max) return
+            if (out.length() >= max || budget-- <= 0) return
             if (matches(n)) out.put(describe(n, depth, keepRefs, scroller, shown))
             val next = if (n.isScrollable) n else scroller
             for (i in 0 until n.childCount) walk(n.getChild(i) ?: continue, depth + 1, next)
@@ -241,15 +286,19 @@ class Nodes {
             n.viewIdResourceName != null
 
     private fun describe(n: AccessibilityNodeInfo, depth: Int, keepRef: Boolean,
-                         scroller: AccessibilityNodeInfo?, shown: Rect): JSONObject {
+                         scroller: AccessibilityNodeInfo?, shown: Rect, hidden: Boolean = false): JSONObject {
         val r = Rect()
         n.getBoundsInScreen(r)
         val o = JSONObject().put("depth", depth)
         if (keepRef) o.put("ref", keep(n))
         o.put("class", n.className?.toString()?.substringAfterLast('.') ?: "")
         val showingHint = Build.VERSION.SDK_INT >= 26 && n.isShowingHintText
-        n.text?.toString()?.takeIf { it.isNotEmpty() }?.let { o.put(if (showingHint) "hint" else "text", it.take(500)) }
-        n.contentDescription?.toString()?.takeIf { it.isNotEmpty() }?.let { o.put("desc", it.take(300)) }
+        // A password field's text is never read, and nothing is read under a window above it.
+        if (hidden) o.put("covered", true)
+        else if (!n.isPassword || showingHint) {
+            n.text?.toString()?.takeIf { it.isNotEmpty() }?.let { o.put(if (showingHint) "hint" else "text", it.take(500)) }
+        }
+        if (!hidden) n.contentDescription?.toString()?.takeIf { it.isNotEmpty() }?.let { o.put("desc", it.take(300)) }
         n.viewIdResourceName?.let { o.put("id", it.substringAfter(":id/")) }
         o.put("bounds", JSONArray(listOf(r.left, r.top, r.right, r.bottom)))
         if (offscreen(n, shown)) o.put("offscreen", true)
@@ -264,7 +313,7 @@ class Nodes {
         if (n.isFocused) can.add("focused")
         if (n.isSelected) can.add("selected")
         if (!n.isEnabled) can.add("disabled")
-        if (Build.VERSION.SDK_INT >= 26 && n.isPassword) can.add("password")
+        if (n.isPassword) can.add("password")
         if (can.isNotEmpty()) o.put("can", can.joinToString(","))
         return o
     }
@@ -272,5 +321,7 @@ class Nodes {
     companion object {
         /** Pixels a node may move or resize before its ref counts as stale. */
         const val TOLERANCE = 8
+        /** Nodes visited at most in one tree or find (a huge list); real screens have a few hundred. */
+        const val MAX_WALK = 4_000
     }
 }

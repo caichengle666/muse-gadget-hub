@@ -56,6 +56,7 @@ object Bridge {
             "image_size" -> Vision.imageSize(a)
             "events" -> Events.since(a.optLong("after", -1))
             "human" -> HumanInput.state()
+            "payment_alert" -> Alerts.paymentApp(app, a.getString("package"))
             "ble_notify" -> GadgetBle.notify(a.getJSONArray("packets"))
             "ble_disconnect" -> GadgetBle.disconnect(a.optLong("delay_ms", 0))
             else -> throw BridgeError("unknown operation $op")
