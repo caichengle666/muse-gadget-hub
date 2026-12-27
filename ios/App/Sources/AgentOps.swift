@@ -442,17 +442,20 @@ extension Commands {
         }
         let minutes = max(1, min(number(params["minutes"]) ?? 30, 240))
         let interval = max(10, min(number(params["interval_s"]) ?? 50, 290))
-        let event = (params["event"] as? String ?? "nudge").lowercased()
-        guard ["nudge", "f13"].contains(event) else { return fail("event must be nudge or f13") }
+        let event = (params["event"] as? String ?? "brightness").lowercased()
+        let events = ["brightness", "volume", "nudge", "f13"]
+        guard events.contains(event) else { return fail("event must be one of \(events.joined(separator: ", "))") }
         let hold = (params["hold"] as? Bool) == true
         let until = Date().addingTimeInterval(minutes * 60)
         awakeUntil = until
         awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold]
         lastCommandAt = Date()
-        // An event with no effect every interval_s resets the auto-lock timer, like a
-        // person touching the phone. nudge (default) is a consumer-page event, not a
-        // keyboard key: F13 makes iOS think a hardware keyboard is attached, so the
-        // owner's typing lags and the paste menu pops up. Skipped while Muse has sent
+        // A user-activity event every interval_s resets the auto-lock timer, like a
+        // person touching the phone. Tested on device (0.1.13, 2026-12-27): f13 keeps the
+        // screen on but pops the paste/select menu in the owner's text field every time;
+        // nudge (consumer 0x01) does not disturb typing but iOS does not count it as
+        // activity. brightness (default) and volume are consumer keys iOS acts on, sent
+        // as a pair (up then down) so nothing changes in the end. Skipped while Muse has sent
         // nothing for 2 min (likely the owner is using the phone) unless hold=true.
         // Never wakes a locked phone: once the owner locks it, keep-awake stops.
         awakeTask = Task { @MainActor in
@@ -460,7 +463,14 @@ extension Commands {
             while !Task.isCancelled, Date() < until {
                 if MGXCT.lockState() == 1 { EventLog.add("保持亮屏：手机已锁，停止"); break }
                 if hold || Date().timeIntervalSince(lastCommandAt) < idleStop {
-                    _ = await off { event == "f13" ? Bridge.key("f13") : Bridge.button("nudge") }
+                    _ = await off { () -> [String: Any] in
+                        switch event {
+                        case "f13": return Bridge.key("f13")
+                        case "nudge": return Bridge.button("nudge")
+                        case "volume": _ = Bridge.button("volume-up"); return Bridge.button("volume-down")
+                        default: _ = Bridge.button("brightness-up"); return Bridge.button("brightness-down")
+                        }
+                    }
                     sent += 1
                 } else {
                     skipped += 1
@@ -473,7 +483,7 @@ extension Commands {
         }
         return ok(["keep_awake": true, "until_minutes": Int(minutes), "event": event,
                    "interval_s": Int(interval), "hold": hold,
-                   "note": "set interval_s about 10 s under the phone's Auto-Lock (30 s lock: 20). If the phone still locks with event=nudge, try event=f13."])
+                   "note": "set interval_s about 10 s under the phone's Auto-Lock (30 s lock: 20). event: brightness (default) or volume; f13 keeps the screen on but disturbs typing, nudge does not keep it on."])
     }
 
     // MARK: 10. action budget
@@ -534,7 +544,7 @@ extension Commands {
                 "on": ["type": "boolean", "description": "Default true; false stops it."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
                 "interval_s": ["type": "number", "description": "Seconds between events, 10-290. Default 50; keep it ~10 s under the phone's Auto-Lock."],
-                "event": ["type": "string", "description": "nudge (default: a non-keyboard event, never disturbs typing) or f13 (a keyboard key; fallback if nudge does not keep the screen on)."],
+                "event": ["type": "string", "description": "brightness (default: brightness up then down) or volume (volume up then down, shows the volume HUD). Both are non-keyboard. f13 keeps the screen on but pops the paste menu in text fields; nudge does not keep it on."],
                 "hold": ["type": "boolean", "description": "Keep sending even when you send no command for 2 min (a long wait). Default false: paused while you are idle."],
             ],
         ] as [String: Any]
