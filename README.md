@@ -314,6 +314,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 平台差异：
 - 安卓键名：back、home、recents、notifications、quick_settings、enter、backspace、delete、lock、screenshot、power、split_screen 和媒体键。
+- 安卓打字 `method`：默认 `auto` 依次试「直接填入 → 粘贴 → 无障碍输入法（Android 13+）」，每次读回核对（结果 `method`、`verified`、`chars` 字数）；也可指定 `set_text` / `paste` / `ime`。刚点完输入框可以直接打字（会稍等焦点）。粘贴用过的剪贴板会恢复原内容，读不到原内容时清空；已有内容的密码框不会被整段覆盖。`enter` 优先用输入框自己的「发送 / 搜索 / 下一项」。
 - iPhone 键名：home、enter、backspace、delete、tab、space、esc、上下左右、paste、select_all、lock、音量键和媒体键。中文和 emoji 要先在 App 首页「中文打字」点「开启」（iOS 18–26 先打开「设置 › 开发者 › 启用 UI 自动化」），开启后屏幕会显示「自动化正在运行」，同时按住两个音量键或点「停止」可停止；空闲 90 秒自动停止，Muse 需要时自动重新开启（要锁屏密码时返回 `automation_needs_user`）。`input.xctest {action: status|start|stop, idle_close_s?}` 可查看 / 开启 / 关闭（默认 `idle_close_s=90`）。没有选中输入框时不会打字（返回 `reason=no_focus`）。详见 [ios/README.md](ios/README.md)。
 
 ## 后台输入（Windows、Linux X11）
@@ -389,6 +390,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `device.health`：设备和守护进程的整体状态（系统、内存、磁盘、各账号连接、网络、是否以管理员运行等），排查问题时用。
 - `device.guide`：这台设备的说明和当前能力（本地时间、显示器、前台窗口、输入法、可用功能）。
 - `device.diagnose`：逐项检查并给出处理办法（账号连接、代理、令牌、磁盘等；安卓还有无障碍、电池优化、截图权限）。
+- 操作指示器（安卓）：Muse 操作手机时屏幕底部显示「Muse 正在操作 · 当前动作」，点按时有光标飞到点击位置；最后一个动作结束 2 秒后消失，截图里不会有它，打字只显示「输入文本（N 字）」不显示内容。`device.indicator {enabled: false}` 关闭、`{enabled: true}` 打开（保存，默认开），`device.health` 的 `indicator` 是 on / off / degraded。
 
 平台：`device.health`、`device.guide` 所有平台；`device.diagnose` 电脑和安卓；`device.info`、`device.log` 仅 iPhone。
 
@@ -457,7 +459,9 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - iPhone 在 App「设置 › 拦截规则」里设：禁止的 App（不能打开、安装、卸载，在前台时不能点按和打字，适合支付、银行 App）、禁止的链接、禁止的命令，存成同样格式的 `guard.json`（多了 `block_apps`、`block_urls`、`strict`）。iPhone 不能运行检查程序，`commands` 里列出的命令直接拒绝。详见 [ios/README.md](ios/README.md)。
 
 安卓：不用写程序，在 App 的「拦截规则与自定义命令」里设置，保存后下一条命令起生效，不用重启：
-- 禁止操作的 App：勾选后 Muse 不能打开它们；它们在前台（或点按位置在它们上面）时，点按、打字、点控件都会被拒绝，返回、主页、最近任务和媒体键仍可用。
+- 禁止操作的 App：勾选后 Muse 不能打开它们；它们在前台（或点按位置在它们上面）时，点按、打字、点控件都会被拒绝，返回、主页、最近任务和媒体键仍可用。安卓上屏幕里只要有它的窗口（不在前台也算），Muse 就不截图、不识别文字、不读界面树。这类拒绝带 `policy`，告诉 Muse 不要重试。
+- 暂停（安卓）：拦截规则页点「暂停 Muse」，之后 Muse 的命令（包括正在跑的动作串、触发器的下一步）都被拒绝，状态查询除外；点「恢复」继续。也可在 JSON 里写 `"paused": true`。
+- 支付 App 提醒（安卓）：Muse 操作时屏幕上出现支付 App 会发通知提醒你（不拦截）。默认有支付宝、云闪付、京东金融、PayPal、PayPay、Google / 三星 / 华为钱包；JSON 里 `"payment_apps": [...]` 改列表，`[]` 关闭。微信支付页和微信其他页面分不开，默认不提醒，需要可加 `com.tencent.mm`。
 - 规则 JSON：每条规则写上条件，全部符合就拒绝，`reason` 是告诉 Muse 的理由：
 
 ```json
