@@ -210,10 +210,20 @@ extension Commands {
         let dir = (params["direction"] as? String ?? "up").lowercased()
         guard ["up", "down", "left", "right"].contains(dir) else { return fail("direction must be up, down, left or right") }
         let most = max(1, min(Int(number(params["max_swipes"]) ?? 10), 30))
+        // The end of the list: what is on screen (texts and their places) is the same as
+        // before the last swipe. A screenshot compare is not enough here: at the end iOS
+        // bounces and flashes the scroll bar, so the pixels change though nothing new shows.
+        var lastSeen: String?
+        var same = 0
         for swipes in 0...most {
+            var seen = ""
             if !ocrText.isEmpty {
-                if let found = await ocrItems(matching: ocrText), let first = found.first {
-                    return ok(["found": first, "swipes": swipes, "by": "ocr"])
+                let (lines, error) = await ocr(area: nil, fast: false)
+                if error == nil {
+                    if let hit = lines.first(where: { squash($0.text).contains(squash(ocrText)) }) {
+                        return ok(["found": lineDict(hit), "swipes": swipes, "by": "ocr"])
+                    }
+                    seen = lines.map { "\($0.text)@\(Int($0.rect.minY / 8))" }.joined(separator: "|")
                 }
             } else {
                 let (nodes, error) = await readTree()
@@ -222,16 +232,25 @@ extension Commands {
                     lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
                     return ok(["found": describe(n), "swipes": swipes, "by": "tree"])
                 }
+                seen = nodes.filter { $0.visible && onScreen($0.rect) && !$0.text.isEmpty }
+                    .map { "\($0.text)@\(Int($0.rect.minY / 4))" }.joined(separator: "|")
             }
+            if let lastSeen, !seen.isEmpty, seen == lastSeen {
+                same += 1
+                if same >= 1 {
+                    var f = fail("not found: reached the end of the list after \(swipes) swipe(s) (the screen stopped changing)")
+                    f["reason"] = "not_found"
+                    f["end_of_list"] = true
+                    f["swipes"] = swipes
+                    return f
+                }
+            }
+            lastSeen = seen
             if swipes == most { break }
-            let r = await agentTouch(["action": "swipe", "direction": dir, "via": params["via"] ?? NSNull(), "feedback": false])
+            let r = await agentTouch(["action": "swipe", "direction": dir, "via": params["via"] ?? NSNull(),
+                                      "feedback": false, "check_moved": false])
             if (r["ok"] as? Bool) != true { return r }
-            if ((r["payload"] as? [String: Any])?["moved"] as? Bool) == false {
-                var f = fail("not found: reached the end of the list after \(swipes + 1) swipe(s)")
-                f["reason"] = "not_found"
-                f["end_of_list"] = true
-                return f
-            }
+            try? await Task.sleep(nanoseconds: 500_000_000)       // let the list settle
         }
         var f = fail("not found after \(most) swipes")
         f["reason"] = "not_found"
@@ -515,6 +534,7 @@ extension Commands {
         add("ui.tree", [
             "max_children": ["type": "integer", "description": "Most children kept per element (default 60, 0 = all): long lists read in well under a second."],
             "ocr_fallback": ["type": "boolean", "description": "When the tree has almost no text on screen, add ocr_items from OCR. Default true."],
+            "ocr": ["type": "boolean", "description": "true: always add ocr_items (what OCR reads on screen), however much text the tree has."],
         ])
         add("ui.find", [
             "ocr_fallback": ["type": "boolean", "description": "No element matched text: look for it by OCR (ocr_matches with centers). Default true."],

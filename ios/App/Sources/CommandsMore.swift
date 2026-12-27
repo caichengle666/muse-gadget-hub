@@ -799,9 +799,10 @@ extension Commands {
                    "max_children": Int(MGXCT.snapshotMaxChildren())]
         // A web view or a canvas: the tree has almost no text. Add what OCR reads, with
         // centers input.touch takes, so one call is enough.
-        if !all, (params["ocr_fallback"] as? Bool) ?? true, thin(out), let items = await ocrItems() {
+        let forceOcr = (params["ocr"] as? Bool) == true
+        if forceOcr || (!all && ((params["ocr_fallback"] as? Bool) ?? true) && thin(out)), let items = await ocrItems() {
             payload["ocr_items"] = items
-            payload["hint"] = "the accessibility tree has almost no text here (web view or drawn UI): ocr_items are read from the screen; tap their center with input.touch"
+            if !forceOcr { payload["hint"] = "the accessibility tree has almost no text here (web view or drawn UI): ocr_items are read from the screen; tap their center with input.touch" }
         }
         return ok(payload)
     }
