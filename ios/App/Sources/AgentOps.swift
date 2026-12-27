@@ -1,0 +1,532 @@
+import Foundation
+import UIKit
+
+// Agent operation layer, improved from what the best iPhone automation projects do
+// (2026-12): iCTRL (Apache-2.0: synthesized XCTest touches, bounded snapshots, tap
+// feedback, OCR fallback, scroll feedback, circuit breaker), iphone-mcp (app names,
+// self-healing, selftest, keep-awake) and Fingertip (an action budget). Each one is
+// reimplemented here on this app's own pieces; no code is copied.
+//
+//  1. Touches through this app's own XCTest event synthesizer (no WebDriverAgent, no
+//     CoreDevice screen stream), falling back to WebDriverAgent, then HID.
+//  2. Tree reads bounded in breadth as well as depth (max_children).
+//  3. A tap reports what it hit, and warns when it hit nothing.
+//  4. ui.tree / ui.find add OCR when the accessibility tree is thin or has no match.
+//  5. Direction swipes report whether the screen moved; ui.scroll_to scrolls until an
+//     element or text shows, and stops at the end of the list.
+//  6. A circuit breaker: while an XCTest call is stuck past its deadline, the next UI
+//     call is refused at once, naming the stuck call; diagnostics always answer.
+//  7. App names resolved by score (exact > prefix > contains) over Home Screen names,
+//     Apple's apps in English/Chinese/Japanese/Korean, and names that opened before.
+//  8. Read-only commands retry once after a dropped connection; device.selftest.
+//  9. device.keep_awake (a key with no effect every 25 s) and the wake key.
+// 10. An action budget per rolling window, set by the owner in guard.json.
+extension Commands {
+
+    // MARK: 1. touch routing
+
+    /// One finger: points (x, y in 0...1 of the screen, t in seconds from the start).
+    typealias Finger = [(Double, Double, Double)]
+
+    /// How touches go out: auto (XCTest when automation is on, else WebDriverAgent
+    /// when it runs, else HID), xctest, wda or hid. input.touch via= overrides it.
+    static var touchVia: String { UserDefaults.standard.string(forKey: "touch_via") ?? "auto" }
+
+    /// Send fingers through XCTest. nil = XCTest is not the route for this one (the
+    /// caller goes on to WebDriverAgent / HID); else the result.
+    static func xctGesture(_ fingers: [Finger], name: String, via: String?) async -> [String: Any]? {
+        let want = (via ?? touchVia).lowercased()
+        if want == "hid" || want == "wda" { return nil }
+        if want == "xctest" {
+            if let e = await XCTSession.shared.ready(.write) {
+                var r = fail("XCTest touch: \(e)")
+                if e.hasPrefix("automation_needs_user") { r["reason"] = "automation_needs_user" }
+                return r
+            }
+        } else if !(await XCTSession.shared.writing) {
+            return nil
+        }
+        let size = UIScreen.main.bounds.size
+        let points: [[[NSNumber]]] = fingers.map { f in
+            f.map { [NSNumber(value: $0.0 * Double(size.width)), NSNumber(value: $0.1 * Double(size.height)), NSNumber(value: $0.2)] }
+        }
+        let box = ParamBox(["fingers": points, "name": name])
+        let e = await offText { MGXCT.gesture(box.params["fingers"] as? [[[NSNumber]]] ?? [], name: box.params["name"] as? String ?? "gesture") }
+        if e == nil || e?.hasPrefix("unknown") == true { ActionTrace.mark() }
+        guard let e else { return ok(["via": "xctest"]) }
+        if e.hasPrefix("unknown") {
+            var r = fail("the XCTest touch gave no answer in time; it may have gone through, so it was not repeated: check with screen.capture (\(e))")
+            r["reason"] = "send_error"
+            return r
+        }
+        if want == "xctest" { return fail("XCTest touch: \(e)") }
+        xctNote("XCTest touch refused (\(e)); WebDriverAgent / HID instead")
+        return nil
+    }
+
+    /// input.touch's gesture as XCTest fingers (tap, double, long, swipe, drag; drag and
+    /// swipe also take a polyline in points). nil = no XCTest form for this action.
+    static func fingers(_ action: String, _ params: [String: Any], _ ux: Double, _ uy: Double, fraction: Bool) -> [Finger]? {
+        func end() -> (Double, Double)? {
+            guard let a = number(params["end_x"]), let b = number(params["end_y"]) else { return nil }
+            return unit(a, b, fraction: fraction)
+        }
+        /// points [[x, y], ...] (same unit as x/y): a path through every point.
+        func path() -> [(Double, Double)]? {
+            guard let list = params["points"] as? [Any], list.count >= 2, list.count <= 64 else { return nil }
+            var out: [(Double, Double)] = []
+            for item in list {
+                guard let p = item as? [Any], p.count >= 2, let x = number(p[0]), let y = number(p[1]),
+                      let u = unit(x, y, fraction: fraction) else { return nil }
+                out.append(u)
+            }
+            return out
+        }
+        let s = { (ms: Double) in ms / 1000 }
+        switch action {
+        case "tap":
+            return [[(ux, uy, 0)]]
+        case "double":
+            let gap = s(max(30, min(number(params["gap_ms"]) ?? 80, 400)))
+            return [[(ux, uy, 0)], [(ux, uy, 0.05 + gap)]]
+        case "long":
+            return [[(ux, uy, 0), (ux, uy, s(number(params["duration_ms"]) ?? 800))]]
+        case "swipe":
+            let way = path() ?? end().map { [(ux, uy), $0] }
+            guard let way, let last = way.last else { return nil }
+            let sideways = abs(last.0 - ux) > 2 * abs(last.1 - uy)
+            let ms = s(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
+            let fling = (params["fling"] as? Bool) ?? sideways
+            var f: Finger = way.enumerated().map { i, p in (p.0, p.1, ms * Double(i) / Double(max(1, way.count - 1))) }
+            if !fling { f.append((last.0, last.1, ms + 0.12)) }    // rests before lifting: stops where it ends
+            return [f]
+        case "drag":
+            let way = path() ?? end().map { [(ux, uy), $0] }
+            guard let way, let last = way.last else { return nil }
+            let hold = s(number(params["hold_ms"]) ?? 600)
+            let move = s(number(params["duration_ms"]) ?? 800)
+            let endHold = s(number(params["end_hold_ms"]) ?? 1000)
+            var f: Finger = [(way[0].0, way[0].1, 0), (way[0].0, way[0].1, hold)]
+            for (i, p) in way.enumerated().dropFirst() {
+                f.append((p.0, p.1, hold + move * Double(i) / Double(way.count - 1)))
+            }
+            f.append((last.0, last.1, hold + move + endHold))
+            return [f]
+        default:
+            return nil
+        }
+    }
+
+    // MARK: 3. what a tap hits
+
+    static let emptyTypes: Set<String> = ["Other", "Window", "Application", "Group", "ScrollView", "Table", "CollectionView", "Any"]
+
+    /// The element under a point (0...1), read before tapping it: class, text, id,
+    /// bounds in input.touch pixels, the ref from the last ui.tree when it is one of
+    /// those, and empty=true when nothing tappable is there. nil = not known (XCTest's
+    /// session is not open, or no answer within 0.6 s): the tap goes ahead anyway.
+    static func hitInfo(_ fx: Double, _ fy: Double) async -> [String: Any]? {
+        guard MGXCT.sessionOpened() else { return nil }
+        let size = UIScreen.main.bounds.size
+        let pt = CGPoint(x: fx * Double(size.width), y: fy * Double(size.height))
+        let r = await off { (MGXCT.element(at: pt, timeout: 0.6) as? [String: Any]) ?? [:] }
+        guard !r.isEmpty else { return nil }
+        func label(_ d: [String: Any]) -> String {
+            for k in ["label", "value", "title", "identifier"] { if let s = d[k] as? String, !s.isEmpty { return s } }
+            for c in d["children"] as? [[String: Any]] ?? [] { let l = label(c); if !l.isEmpty { return l } }
+            return ""
+        }
+        let t = Int(number(r["type"]) ?? 0)
+        let cls = t >= 0 && t < xcTypes.count ? xcTypes[t] : "Other"
+        let text = label(r)
+        let frame = rect(r["frame"])
+        let sx = imageSize.width > 0 ? imageSize.width / size.width : 1
+        let sy = imageSize.height > 0 ? imageSize.height / size.height : 1
+        var hit: [String: Any] = ["class": cls,
+                                  "bounds": [Int(frame.minX * sx), Int(frame.minY * sy), Int(frame.maxX * sx), Int(frame.maxY * sy)]]
+        if !text.isEmpty { hit["text"] = String(text.prefix(120)) }
+        if let id = r["identifier"] as? String, !id.isEmpty, id != text { hit["id"] = id }
+        if let n = lastNodes.values.first(where: { $0.cls == cls && $0.text == text && dist($0.rect, frame) < 8 }) { hit["ref"] = n.ref }
+        if emptyTypes.contains(cls) && text.isEmpty {
+            hit["empty"] = true
+            hit["hint"] = "the point is on empty space (\(cls)), not on a control: if nothing happened, look again with screen.capture or ui.find"
+        }
+        if (r["enabled"] as? Bool) == false { hit["enabled"] = false }
+        return hit
+    }
+
+    /// input.touch with the agent-layer additions: what a tap hit (feedback=false skips
+    /// it) and, for a direction swipe, whether the screen moved (check_moved=false skips).
+    static func agentTouch(_ params: [String: Any]) async -> [String: Any] {
+        let action = (params["action"] as? String ?? "tap").lowercased()
+        let fraction = (params["unit"] as? String)?.lowercased() == "fraction"
+        var hit: [String: Any]?
+        if ["tap", "double", "long"].contains(action), (params["feedback"] as? Bool) ?? true,
+           let x = number(params["x"]), let y = number(params["y"]), let (ux, uy) = unit(x, y, fraction: fraction) {
+            hit = await hitInfo(ux, uy)
+        }
+        let checkMoved = action == "swipe" && params["x"] == nil && params["direction"] != nil && ((params["check_moved"] as? Bool) ?? true)
+        if checkMoved { _ = await off { Bridge.screenshot(to: Bridge.supportDir.appendingPathComponent("muse-before.png")) } }
+        var r = await touch(params)
+        guard (r["ok"] as? Bool) == true else { return r }
+        var p = r["payload"] as? [String: Any] ?? [:]
+        if let hit {
+            p["hit"] = hit
+            if let h = hit["hint"] { p["hint"] = h }
+        }
+        if checkMoved {
+            try? await Task.sleep(nanoseconds: 600_000_000)       // let the list settle
+            let after = await off { Bridge.screenshot(to: Bridge.supportDir.appendingPathComponent("muse-before.png")) }
+            if (after["ok"] as? Bool) == true {
+                let moved = (after["same_as_last"] as? Bool) != true
+                p["moved"] = moved
+                if !moved { p["hint"] = "the screen did not change: the end of the list, or nothing there scrolls" }
+            }
+        }
+        r["payload"] = p
+        return r
+    }
+
+    // MARK: 4. OCR when the tree is thin
+
+    /// The tree has almost nothing on screen to go by (a web view, a game, a canvas).
+    static func thin(_ shown: [[String: Any]]) -> Bool {
+        shown.filter { !((($0["text"] as? String) ?? "").isEmpty) }.count <= 2
+    }
+
+    static func ocrItems(matching text: String? = nil) async -> [[String: Any]]? {
+        let (lines, error) = await ocr(area: nil, fast: false)
+        if error != nil { return nil }
+        let pick = text.map { t in lines.filter { squash($0.text).contains(squash(t)) } } ?? lines
+        return pick.prefix(80).map(lineDict)
+    }
+
+    // MARK: 5. scroll to
+
+    static func scrollTo(_ params: [String: Any]) async -> [String: Any] {
+        if let why = await MuseGuard.refuseFront("touch") { return guardFail(why) }
+        let ocrText = (params["ocr_text"] as? String) ?? ""
+        guard hasCriteria(params) || !ocrText.isEmpty else { return fail("give text, desc, id, class_name or ocr_text") }
+        let dir = (params["direction"] as? String ?? "up").lowercased()
+        guard ["up", "down", "left", "right"].contains(dir) else { return fail("direction must be up, down, left or right") }
+        let most = max(1, min(Int(number(params["max_swipes"]) ?? 10), 30))
+        for swipes in 0...most {
+            if !ocrText.isEmpty {
+                if let found = await ocrItems(matching: ocrText), let first = found.first {
+                    return ok(["found": first, "swipes": swipes, "by": "ocr"])
+                }
+            } else {
+                let (nodes, error) = await readTree()
+                if let error { return treeError(error) }
+                if let n = nodes.first(where: { matches($0, params) && $0.visible && onScreen($0.rect) }) {
+                    lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
+                    return ok(["found": describe(n), "swipes": swipes, "by": "tree"])
+                }
+            }
+            if swipes == most { break }
+            let r = await agentTouch(["action": "swipe", "direction": dir, "via": params["via"] ?? NSNull(), "feedback": false])
+            if (r["ok"] as? Bool) != true { return r }
+            if ((r["payload"] as? [String: Any])?["moved"] as? Bool) == false {
+                var f = fail("not found: reached the end of the list after \(swipes + 1) swipe(s)")
+                f["reason"] = "not_found"
+                f["end_of_list"] = true
+                return f
+            }
+        }
+        var f = fail("not found after \(most) swipes")
+        f["reason"] = "not_found"
+        return f
+    }
+
+    // MARK: 6. circuit breaker
+
+    /// Calls still running on the phone after their deadline: command -> when it started.
+    static var stuckCalls: [String: Date] = [:]
+    /// The UI commands a stuck XCTest call holds up (screenshots, app launches and
+    /// diagnostics do not go through it).
+    static func xctFamily(_ command: String) -> Bool {
+        command.hasPrefix("ui.") || command == "input.keyboard" || command == "screen.ocr" || command == "ui.scroll_to"
+    }
+
+    static func stuckRefusal(_ command: String) -> [String: Any]? {
+        guard xctFamily(command), let (name, at) = stuckCalls.first(where: { xctFamily($0.key) }) else { return nil }
+        var r = fail("busy: \(name) from \(Int(Date().timeIntervalSince(at))) s ago is still stuck in XCTest on the phone, so \(command) was not queued behind it; screen.capture and input.touch still work, or input.xctest action=stop to reset")
+        r["reason"] = "busy"
+        r["stuck_calls"] = stuckReport()
+        return r
+    }
+
+    static func stuckReport() -> [[String: Any]] {
+        stuckCalls.map { ["command": $0.key, "age_s": Int(Date().timeIntervalSince($0.value))] }
+    }
+
+    // MARK: 7. app names
+
+    /// Apple's apps under the names people call them in English, Japanese, Korean and
+    /// everyday Chinese (the Home Screen name comes from the phone itself).
+    static let appleAliases: [String: [String]] = [
+        "com.apple.Preferences": ["Settings", "設定", "설정"],
+        "com.apple.mobilenotes": ["Notes", "メモ", "메모", "笔记"],
+        "com.apple.mobilesafari": ["Safari", "浏览器", "ブラウザ"],
+        "com.apple.mobileslideshow": ["Photos", "写真", "사진", "相册", "图库"],
+        "com.apple.camera": ["Camera", "カメラ", "카메라", "拍照"],
+        "com.apple.mobilecal": ["Calendar", "カレンダー", "캘린더"],
+        "com.apple.mobiletimer": ["Clock", "Alarm", "時計", "시계", "闹钟", "计时器"],
+        "com.apple.MobileSMS": ["Messages", "iMessage", "SMS", "メッセージ", "메시지", "短信", "消息"],
+        "com.apple.mobilephone": ["Phone", "電話", "전화", "拨号"],
+        "com.apple.mobilemail": ["Mail", "メール", "메일", "邮箱"],
+        "com.apple.Maps": ["Maps", "マップ", "지도"],
+        "com.apple.weather": ["Weather", "天気", "날씨"],
+        "com.apple.reminders": ["Reminders", "リマインダー", "미리 알림", "提醒"],
+        "com.apple.AppStore": ["App Store", "应用商店", "苹果商店"],
+        "com.apple.Music": ["Music", "Apple Music", "ミュージック", "음악"],
+        "com.apple.calculator": ["Calculator", "計算機", "계산기", "计算机"],
+        "com.apple.DocumentsApp": ["Files", "ファイル", "파일", "文件管理"],
+        "com.apple.Health": ["Health", "ヘルスケア", "건강"],
+        "com.apple.Passbook": ["Wallet", "Apple Pay", "ウォレット", "지갑"],
+        "com.apple.facetime": ["FaceTime", "视频通话"],
+        "com.apple.MobileAddressBook": ["Contacts", "連絡先", "연락처", "联系人"],
+        "com.apple.VoiceMemos": ["Voice Memos", "ボイスメモ", "음성 메모", "录音"],
+        "com.apple.findmy": ["Find My", "探す", "나의 찾기", "查找我的"],
+        "com.apple.shortcuts": ["Shortcuts", "ショートカット", "단축어", "捷径"],
+        "com.apple.tv": ["Apple TV", "TV"],
+        "com.apple.podcasts": ["Podcasts", "ポッドキャスト", "팟캐스트"],
+        "com.apple.iBooks": ["Books", "ブック", "도서", "书籍"],
+        "com.apple.stocks": ["Stocks", "株価", "주식", "股票"],
+        "com.apple.Home": ["Home", "ホーム", "홈", "家居"],
+        "com.apple.measure": ["Measure", "計測", "측정", "测量"],
+        "com.apple.Translate": ["Translate", "翻訳", "번역"],
+        "com.apple.compass": ["Compass", "コンパス", "나침반"],
+        "com.apple.Magnifier": ["Magnifier", "拡大鏡", "돋보기"],
+        "com.apple.freeform": ["Freeform", "フリーボード", "프리폼"],
+        "com.apple.journal": ["Journal", "ジャーナル", "저널", "日记"],
+        "com.apple.Fitness": ["Fitness", "フィットネス", "피트니스", "运动"],
+        "com.apple.tips": ["Tips", "ヒント", "팁"],
+        "com.apple.Passwords": ["Passwords", "パスワード", "암호"],
+    ]
+
+    static let aliasKey = "app_aliases"
+
+    /// Names that opened an app before (what the user calls it), name -> bundle id.
+    static var rememberedNames: [String: String] {
+        (UserDefaults.standard.dictionary(forKey: aliasKey) as? [String: String]) ?? [:]
+    }
+
+    static func rememberName(_ name: String, _ bundle: String) {
+        var all = rememberedNames
+        all[name.lowercased()] = bundle
+        if all.count > 200 { all = Dictionary(uniqueKeysWithValues: all.prefix(200).map { ($0.key, $0.value) }) }
+        UserDefaults.standard.set(all, forKey: aliasKey)
+    }
+
+    /// The app for a name: a name that opened it before, else the best score over the
+    /// Home Screen name, the bundle's own name, Apple's aliases and the bundle id:
+    /// exact 3, starts with 2, contains 1. One best -> it; several -> candidates.
+    static func resolveApp(_ name: String, _ apps: [[String: Any]]) -> (String?, String, [[String: Any]]) {
+        let installed = Set(apps.compactMap { $0["bundle_id"] as? String })
+        if let b = rememberedNames[name.lowercased()], installed.contains(b) { return (b, "remembered", []) }
+        let q = name.trimmingCharacters(in: .whitespaces)
+        func score(_ s: String) -> Int {
+            if s.isEmpty { return 0 }
+            if s.caseInsensitiveCompare(q) == .orderedSame { return 3 }
+            if s.range(of: q, options: [.caseInsensitive, .anchored, .diacriticInsensitive]) != nil { return 2 }
+            return contains(s, q) ? 1 : 0
+        }
+        var best = 0
+        var hits: [[String: Any]] = []
+        for a in apps {
+            let b = a["bundle_id"] as? String ?? ""
+            let names = [a["label"] as? String ?? "", a["name"] as? String ?? ""] + (appleAliases[b] ?? [])
+            let sc = max(names.map(score).max() ?? 0, b.localizedCaseInsensitiveContains(q) ? 1 : 0)
+            if sc > best { best = sc; hits = [a] } else if sc == best && sc > 0 { hits.append(a) }
+        }
+        if hits.count == 1, let b = hits[0]["bundle_id"] as? String {
+            return (b, ["", "contains", "prefix", "exact"][best], [])
+        }
+        return (nil, "", hits)
+    }
+
+    // MARK: 8. self-healing reads and the self-test
+
+    static let retryOnce: Set<String> = ["ui.tree", "ui.find", "ui.windows", "ui.alert", "screen.capture", "screen.ocr", "screen.find_image", "app.list", "device.info"]
+
+    /// A failure a fresh connection may fix (the tunnel or the XCTest session dropped).
+    static func transient(_ r: [String: Any]) -> Bool {
+        guard (r["ok"] as? Bool) != true else { return false }
+        let e = ((r["error"] as? String) ?? "").lowercased()
+        return ["broken pipe", "connection reset", "connection refused", "not connected", "tunnel", "session_dead", "invalidated", "timed out", "eof"].contains { e.contains($0) }
+    }
+
+    static func selftest(_ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        var steps: [[String: Any]] = []
+        func step(_ name: String, _ work: () async -> (Bool, String)) async {
+            let t = Date()
+            let (good, detail) = await work()
+            steps.append(["step": name, "ok": good, "ms": Int(Date().timeIntervalSince(t) * 1000), "detail": detail])
+        }
+        await step("developer services (loopback route, tunnel)") {
+            let r = await off { Bridge.status() }
+            return ((r["ok"] as? Bool) == true, (r["ok"] as? Bool) == true ? "route \(r["route"] ?? "?")" : (r["error"] as? String ?? "not connected"))
+        }
+        await step("developer disk image") {
+            let r = await off { Bridge.status() }
+            return ((r["ddi_mounted"] as? Bool) == true, (r["ddi_mounted"] as? Bool) == true ? "mounted" : "not mounted: open the app's 首页 and mount it")
+        }
+        await step("screenshot") {
+            let r = await off { Bridge.screenshot(to: Bridge.supportDir.appendingPathComponent("muse-selftest.png")) }
+            return ((r["ok"] as? Bool) == true, (r["ok"] as? Bool) == true ? "\(r["bytes"] ?? 0) bytes" : (r["error"] as? String ?? "failed"))
+        }
+        await step("XCTest session") {
+            let e = await ensureInProcess()
+            return (e == nil, e ?? "open")
+        }
+        await step("app in front") {
+            let b = await frontmostBundle()
+            return (!b.isEmpty, "\(b) (\(lastFrontHow["how"] ?? "?"))")
+        }
+        await step("accessibility tree") {
+            let (nodes, error) = await readTree()
+            return (error == nil && !nodes.isEmpty, error ?? "\(nodes.count) elements")
+        }
+        await step("OCR") {
+            let (lines, error) = await ocr(area: nil, fast: true)
+            return (error == nil, error ?? "\(lines.count) lines")
+        }
+        await step("hit test (no tap)") {
+            guard let h = await hitInfo(0.5, 0.5) else { return (false, "no answer (XCTest session not open?)") }
+            return (true, "\(h["class"] ?? "?") \(h["text"] ?? "")")
+        }
+        let w = await XCTSession.shared.writing
+        steps.append(["step": "touch route", "ok": true, "ms": 0,
+                      "detail": w ? "xctest (automation on)" : (await wdaAlive() ? "wda" : "hid (turns to xctest once automation is on)")])
+        let passed = steps.filter { ($0["ok"] as? Bool) == true }.count
+        return ok(["steps": steps, "passed": passed, "total": steps.count, "all_ok": passed == steps.count])
+    }
+
+    // MARK: 9. keep awake
+
+    static var awakeUntil: Date?
+    static var awakeTask: Task<Void, Never>?
+
+    static func keepAwake(_ params: [String: Any]) async -> [String: Any] {
+        let on = (params["on"] as? Bool) ?? true
+        awakeTask?.cancel()
+        awakeTask = nil
+        guard on else {
+            awakeUntil = nil
+            return ok(["keep_awake": false])
+        }
+        let minutes = max(1, min(number(params["minutes"]) ?? 30, 240))
+        let until = Date().addingTimeInterval(minutes * 60)
+        awakeUntil = until
+        // A key with no effect (F13) every 25 s resets the auto-lock timer, like a
+        // person touching the phone. It never wakes a locked phone: once the owner
+        // locks it, keep-awake stops.
+        awakeTask = Task { @MainActor in
+            while !Task.isCancelled, Date() < until {
+                if MGXCT.lockState() == 1 { EventLog.add("保持亮屏：手机已锁，停止"); break }
+                _ = await off { Bridge.key("f13") }
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+            }
+            awakeUntil = nil
+        }
+        return ok(["keep_awake": true, "until_minutes": Int(minutes)])
+    }
+
+    // MARK: 10. action budget
+
+    static var actionTimes: [Date] = []
+
+    /// Refused (not sent) when this action would go over the owner's budget: at most
+    /// max_actions in window_s (guard.json; default 200 in 600 s; 0 = no limit).
+    static func budgetRefusal(_ command: String) -> [String: Any]? {
+        let rules = MuseGuard.shared.rules
+        let most = rules.maxActions ?? 200
+        let window = Double(rules.windowS ?? 600)
+        guard most > 0 else { return nil }
+        let now = Date()
+        actionTimes.removeAll { now.timeIntervalSince($0) > window }
+        if actionTimes.count >= most {
+            let wait = Int(window - now.timeIntervalSince(actionTimes.first ?? now)) + 1
+            EventLog.add("\(command) 被拒：\(Int(window)) 秒内已做 \(most) 个动作（拦截规则 max_actions）")
+            var r = fail("refused: the owner's action budget is \(most) actions per \(Int(window)) s and it is used up; try again in \(wait) s, or ask the owner to raise max_actions")
+            r["reason"] = "budget"
+            return r
+        }
+        actionTimes.append(now)
+        return nil
+    }
+
+    static func budgetReport() -> [String: Any] {
+        let rules = MuseGuard.shared.rules
+        let window = Double(rules.windowS ?? 600)
+        let now = Date()
+        let used = actionTimes.filter { now.timeIntervalSince($0) <= window }.count
+        return ["max_actions": rules.maxActions ?? 200, "window_s": Int(window), "used": used]
+    }
+
+    // MARK: specs and dispatch
+
+    static var agentSpecs: [String: Any] {
+        var d: [String: Any] = [:]
+        d["ui.scroll_to"] = [
+            "description": "Scroll until an element (text/desc/id/class_name) or a text on screen (ocr_text) shows, then return it with its ref/center. Stops at the end of the list (end_of_list) instead of swiping on.",
+            "required": [String: Any](),
+            "optional": matchSpec.merging([
+                "ocr_text": ["type": "string", "description": "Instead of an element: this text found by OCR (web views, games)."],
+                "direction": ["type": "string", "description": "up (default: content moves up, shows what is below), down, left, right."],
+                "max_swipes": ["type": "integer", "description": "Default 10, max 30."],
+            ]) { a, _ in a },
+            "timeout_ms": 120000,
+        ] as [String: Any]
+        d["device.selftest"] = [
+            "description": "Check every layer step by step without touching anything: developer services, disk image, screenshot, XCTest session, app in front, tree, OCR, hit test, touch route. Each step ok/failed with ms and detail.",
+            "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 90000,
+        ] as [String: Any]
+        d["device.keep_awake"] = [
+            "description": "Keep the iPhone from auto-locking while you work (a key with no effect every 25 s); stops by itself after minutes or when the owner locks the phone. Never unlocks.",
+            "required": [String: Any](),
+            "optional": [
+                "on": ["type": "boolean", "description": "Default true; false stops it."],
+                "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
+            ],
+        ] as [String: Any]
+        return d
+    }
+
+    /// Add the agent-layer options to the existing specs.
+    static func patchSpecs(_ all: [String: Any]) -> [String: Any] {
+        var out = all
+        func add(_ name: String, _ extra: [String: Any], note: String? = nil) {
+            guard var spec = out[name] as? [String: Any] else { return }
+            var optional = spec["optional"] as? [String: Any] ?? [:]
+            for (k, v) in extra { optional[k] = v }
+            spec["optional"] = optional
+            if let note, let d = spec["description"] as? String { spec["description"] = d + " " + note }
+            out[name] = spec
+        }
+        add("input.touch", [
+            "via": ["type": "string", "description": "auto (default: XCTest when automation is on, else WebDriverAgent, else HID), xctest, wda or hid."],
+            "points": ["type": "array", "description": "drag / swipe: a path [[x, y], ...] (2-64 points, same unit) followed without lifting (XCTest)."],
+            "feedback": ["type": "boolean", "description": "tap/double/long: report what the point hit (hit {class, text, ref, empty}). Default true."],
+            "check_moved": ["type": "boolean", "description": "swipe with direction: report moved (did the screen change). Default true."],
+        ], note: "Taps report hit (the control under the point; empty=true when nothing is there); direction swipes report moved.")
+        add("ui.tree", [
+            "max_children": ["type": "integer", "description": "Most children kept per element (default 60, 0 = all): long lists read in well under a second."],
+            "ocr_fallback": ["type": "boolean", "description": "When the tree has almost no text on screen, add ocr_items from OCR. Default true."],
+        ])
+        add("ui.find", [
+            "ocr_fallback": ["type": "boolean", "description": "No element matched text: look for it by OCR (ocr_matches with centers). Default true."],
+        ])
+        return out
+    }
+
+    static func runAgent(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any]? {
+        switch command {
+        case "ui.scroll_to": return await scrollTo(params)
+        case "device.selftest": return await selftest(params, link: link)
+        case "device.keep_awake": return await keepAwake(params)
+        default: return nil
+        }
+    }
+}

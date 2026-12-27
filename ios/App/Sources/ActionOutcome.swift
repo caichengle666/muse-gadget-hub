@@ -82,6 +82,7 @@ enum ActionOutcome {
     static let byReason: [String: String] = [
         "guard": notSent,
         "busy": notSent,
+        "budget": notSent,
         "no_focus": notSent,
         "stale": notSent,
         "human_interference": notSent,

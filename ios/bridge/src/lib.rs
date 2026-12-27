@@ -1397,6 +1397,8 @@ fn named_key(name: &str) -> Option<u64> {
         "left" => 0x50,
         "down" => 0x51,
         "up" => 0x52,
+        // No effect in any app: resets the auto-lock timer (device.keep_awake).
+        "f13" => 0x68,
         _ => return None,
     })
 }

@@ -22,7 +22,7 @@ final class Accounts: ObservableObject {
     static let holdSeconds: TimeInterval = 60
     /// Commands that touch, type or change what is on screen: they need control.
     static let actions: Set<String> = [
-        "input.touch", "input.keyboard", "input.sequence", "ui.act", "app.start", "app.stop",
+        "input.touch", "input.keyboard", "input.sequence", "ui.act", "ui.scroll_to", "app.start", "app.stop",
         "app.install", "app.uninstall", "clipboard.set", "location.set", "location.clear",
     ]
 
@@ -254,6 +254,7 @@ final class Accounts: ObservableObject {
             }
         }
         return await ActionOutcome.wrap(command, params, account: account) {
+            if let over = Commands.budgetRefusal(command) { return over }
             if let why = self.claim(account) {
                 var r = Commands.fail(why)
                 r["reason"] = "control_held"

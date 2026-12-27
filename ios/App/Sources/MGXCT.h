@@ -36,6 +36,21 @@ NS_ASSUME_NONNULL_BEGIN
 /// A tap at `point` (screen points) through XCTest, works while this app is in
 /// the background. Needs automation started. nil = sent.
 + (nullable NSString *)tapAt:(CGPoint)point NS_SWIFT_NAME(tap(at:));
+/// A whole gesture through XCTest in one event record (iCTRL's synthesized touches,
+/// no idle waits): `fingers` is one array per finger of [x, y, t] (screen points,
+/// t in seconds from the start); a finger presses at its first point, moves through
+/// the others and lifts at its last. Fingers may overlap in time (pinch, multi) or
+/// follow each other (double tap). Needs automation started. nil = sent;
+/// "unknown: ..." = it may have gone out (never resend); else not sent.
++ (nullable NSString *)gesture:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)fingers name:(NSString *)name NS_SWIFT_NAME(gesture(_:name:));
+/// The element at a screen point as the accessibility client sees it (what a tap
+/// there will hit): {type, label, identifier, value, frame, pid}; nil when nothing
+/// answered within `timeout` s. Needs the daemon session.
++ (nullable NSDictionary *)elementAtPoint:(CGPoint)point timeout:(NSTimeInterval)timeout NS_SWIFT_NAME(element(at:timeout:));
+/// The most children per element the next tree reads keep (0 = no limit). The phone
+/// stops there, so a long list costs as much as its first screenful.
++ (void)setSnapshotMaxChildren:(int)count;
++ (int)snapshotMaxChildren;
 /// An earlier event record is still being synthesized (it timed out and XCTest
 /// has not let go of its thread).
 + (BOOL)synthesizing;

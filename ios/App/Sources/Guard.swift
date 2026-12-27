@@ -27,12 +27,15 @@ struct GuardRules: Equatable {
     /// Desktop keys kept as they were (not used on iPhone).
     var exec: [String] = []
     var timeoutMs: Int?
+    /// Action budget: at most maxActions actions in windowS seconds (nil = 200 in 600; 0 = no limit).
+    var maxActions: Int?
+    var windowS: Int?
 
     var isEmpty: Bool { commands.isEmpty && blockApps.isEmpty && blockURLs.isEmpty }
 
     struct ParseError: Error { let message: String }
 
-    static let keys: Set<String> = ["commands", "block_apps", "block_urls", "strict", "exec", "timeout_ms"]
+    static let keys: Set<String> = ["commands", "block_apps", "block_urls", "strict", "exec", "timeout_ms", "max_actions", "window_s"]
 
     static func parse(_ data: Data) throws -> GuardRules {
         guard let obj = try? JSONSerialization.jsonObject(with: data), let d = obj as? [String: Any] else {
@@ -53,6 +56,14 @@ struct GuardRules: Equatable {
         if let s = d["strict"] {
             guard let b = s as? Bool else { throw ParseError(message: "strict 要是 true 或 false") }
             r.strict = b
+        }
+        if let m = d["max_actions"] {
+            guard let n = m as? Int, n >= 0, n <= 100_000 else { throw ParseError(message: "max_actions 要是 0 到 100000 的整数（0 = 不限）") }
+            r.maxActions = n
+        }
+        if let w = d["window_s"] {
+            guard let n = w as? Int, n >= 10, n <= 86_400 else { throw ParseError(message: "window_s 要是 10 到 86400 的整数（秒）") }
+            r.windowS = n
         }
         if let t = d["timeout_ms"] {
             guard let n = t as? Int, n > 0, n <= 60_000 else { throw ParseError(message: "timeout_ms 要是 1 到 60000 的整数") }
@@ -77,6 +88,8 @@ struct GuardRules: Equatable {
         var d: [String: Any] = ["commands": commands, "block_apps": blockApps, "block_urls": blockURLs, "strict": strict]
         if !exec.isEmpty { d["exec"] = exec }
         if let t = timeoutMs { d["timeout_ms"] = t }
+        if let m = maxActions { d["max_actions"] = m }
+        if let w = windowS { d["window_s"] = w }
         return d
     }
 
@@ -145,7 +158,7 @@ struct GuardRules: Equatable {
         r.commands = GuardRules.clean(r.commands)
         r.blockApps = GuardRules.clean(r.blockApps)
         r.blockURLs = GuardRules.clean(r.blockURLs)
-        if r.isEmpty && r.exec.isEmpty && !r.strict {
+        if r.isEmpty && r.exec.isEmpty && !r.strict && r.maxActions == nil && r.windowS == nil {
             try? FileManager.default.removeItem(at: Self.file)
         } else {
             try? Data(r.text.utf8).write(to: Self.file, options: .atomic)

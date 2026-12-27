@@ -763,6 +763,9 @@ extension Commands {
         // depth: how many levels the phone walks (default 30; deeper is slower).
         let defaultDepth = MGXCT.snapshotDepth()
         if let d = number(params["depth"]) { MGXCT.setSnapshotDepth(Int32(max(3, min(d, 200)))) }
+        let defaultChildren = MGXCT.snapshotMaxChildren()
+        MGXCT.setSnapshotMaxChildren(Int32(max(0, min(number(params["max_children"]) ?? 60, 5000))))
+        defer { MGXCT.setSnapshotMaxChildren(defaultChildren) }
         if let t = number(params["timeout_ms"]) { treeTimeout = max(2, min(Double(t) / 1000, 60)) }
         let started = Date()
         let (nodes, error) = await readTree()
@@ -790,9 +793,17 @@ extension Commands {
             if out.count >= maxNodes { skipped += 1; continue }
             out.append(describe(n))
         }
-        return ok(["nodes": out, "count": out.count, "skipped": skipped,
+        var payload: [String: Any] = ["nodes": out, "count": out.count, "skipped": skipped,
                    "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
-                   "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs])
+                   "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs,
+                   "max_children": Int(MGXCT.snapshotMaxChildren())]
+        // A web view or a canvas: the tree has almost no text. Add what OCR reads, with
+        // centers input.touch takes, so one call is enough.
+        if !all, (params["ocr_fallback"] as? Bool) ?? true, thin(out), let items = await ocrItems() {
+            payload["ocr_items"] = items
+            payload["hint"] = "the accessibility tree has almost no text here (web view or drawn UI): ocr_items are read from the screen; tap their center with input.touch"
+        }
+        return ok(payload)
     }
 
     static func contains(_ hay: String, _ needle: String) -> Bool {
@@ -820,6 +831,11 @@ extension Commands {
         let offscreen = (params["include_offscreen"] as? Bool) ?? false
         let maxN = max(1, min(Int(number(params["max"]) ?? 20), 200))
         let hits = nodes.filter { matches($0, params) && (offscreen || ($0.visible && onScreen($0.rect))) }
+        if hits.isEmpty, let t = params["text"] as? String, !t.isEmpty, (params["ocr_fallback"] as? Bool) ?? true,
+           let seen = await ocrItems(matching: t), !seen.isEmpty {
+            return ok(["nodes": [], "element_count": 0, "ocr_matches": seen,
+                       "hint": "no element has this text, but it is on screen (drawn by the app): tap an ocr_matches center with input.touch"])
+        }
         if hits.isEmpty {
             var r = fail("not_found")
             r["reason"] = "not_found"
@@ -897,12 +913,19 @@ extension Commands {
         }
         let center = CGPoint(x: n.rect.midX, y: n.rect.midY)
         let (cx, cy) = frac(center)
-        func tap() async -> [String: Any]? { bridgeError(await off { Bridge.tap(cx, cy) }) }
+        func tap() async -> [String: Any]? {
+            if let r = await xctGesture([[(cx, cy, 0)]], name: "tap", via: params["via"] as? String) {
+                return (r["ok"] as? Bool) == true ? nil : r
+            }
+            return bridgeError(await off { Bridge.tap(cx, cy) })
+        }
         switch action {
         case "click", "check", "select", "focus":
             if let e = await tap() { return e }
         case "long_click":
-            if let e = bridgeError(await off { Bridge.drag(cx, cy, cx, cy, ms: 900) }) { return e }
+            if let r = await xctGesture([[(cx, cy, 0), (cx, cy, 0.9)]], name: "long", via: params["via"] as? String) {
+                if (r["ok"] as? Bool) != true { return r }
+            } else if let e = bridgeError(await off { Bridge.drag(cx, cy, cx, cy, ms: 900) }) { return e }
         case "set_text", "clear":
             if let e = await tap() { return e }
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -1441,10 +1464,8 @@ extension Commands {
         guard let name = params["name"] as? String, !name.isEmpty else { return (nil, fail("give package (bundle id) or name")) }
         let (apps, err) = await appsWithLabels(all: true)
         if let err { return (nil, err) }
-        let hits = apps.filter { nameMatches($0, name) }
-        let exact = hits.filter { ($0["label"] as? String ?? "").caseInsensitiveCompare(name) == .orderedSame || ($0["name"] as? String ?? "").caseInsensitiveCompare(name) == .orderedSame }
-        let pick = exact.count == 1 ? exact : hits
-        if pick.count == 1, let b = pick[0]["bundle_id"] as? String { return (b, nil) }
+        let (found, _, pick) = resolveApp(name, apps)
+        if let found { return (found, nil) }
         if pick.isEmpty { return (nil, fail("no app named \(name); see app.list")) }
         var e = fail("\(pick.count) apps match \(name); give package")
         e["candidates"] = pick.prefix(8).map { ["package": $0["bundle_id"] ?? "", "label": $0["label"] ?? "", "name": $0["name"] ?? ""] }
@@ -1528,7 +1549,12 @@ extension Commands {
         if let why = MuseGuard.refuseApp(bundle, "opening") { return guardFail(why) }
         let restart = (params["restart"] as? Bool) ?? false
         let r = await off { Bridge.appLaunch(bundle, restart: restart) }
-        return bridgeError(r) ?? ok(["package": bundle, "pid": r["pid"] ?? 0])
+        if let e = bridgeError(r) { return e }
+        // What the user called it opened it: next time that name goes straight here.
+        if let name = params["name"] as? String, !name.isEmpty, params["package"] == nil, params["bundle_id"] == nil {
+            rememberName(name, bundle)
+        }
+        return ok(["package": bundle, "pid": r["pid"] ?? 0])
     }
 
     static func appStop(_ params: [String: Any]) async -> [String: Any] {
