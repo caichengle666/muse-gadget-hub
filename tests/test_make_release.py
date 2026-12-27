@@ -77,3 +77,21 @@ def test_tag_must_equal_v_version():
 def test_current_version_is_releasable():
     from musegadget import __version__
     assert make_release.check_version(__version__) == __version__
+
+
+def test_font_goes_into_both_zips_when_its_sha256_matches(tmp_path, monkeypatch):
+    font = tmp_path / "NotoSansSC-Bold.otf"; font.write_bytes(b"OTTO fake")
+    lic = tmp_path / "OFL.txt"; lic.write_text("SIL Open Font License")
+    with pytest.raises(SystemExit):
+        make_release.build(tmp_path / "bad", None, None, False, font, lic)
+    monkeypatch.setattr(make_release, "FONT_SHA256", make_release.sha256(font))
+    make_release.build(tmp_path / "dist", None, None, False, font, lic)
+    for asset in ("muse-gadget-windows.zip", "muse-gadget-linux.zip"):
+        names = zipfile.ZipFile(tmp_path / "dist" / asset).namelist()
+        assert make_release.FONT_NAME in names and make_release.FONT_LICENSE in names
+
+
+def test_release_requires_the_font(tmp_path):
+    gui = tmp_path / "gui.exe"; gui.write_bytes(b"MZ")
+    with pytest.raises(SystemExit):
+        make_release.build(tmp_path / "dist", gui, None, True)

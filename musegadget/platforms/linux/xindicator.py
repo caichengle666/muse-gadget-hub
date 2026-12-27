@@ -59,7 +59,11 @@ FONT_PATHS = (
 # --- pure helpers (tested anywhere) ------------------------------------------------------
 
 def find_font(paths=FONT_PATHS) -> str | None:
-    """A font with Chinese glyphs: a known path, else fontconfig's pick for zh."""
+    """The bundled Noto Sans SC Bold, else a known path with Chinese glyphs, else
+    fontconfig's pick for zh."""
+    bundled = look.bundled_font()
+    if bundled:
+        return bundled
     for path in paths:
         if os.path.exists(path):
             return path

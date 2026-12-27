@@ -52,3 +52,10 @@ def test_failure_marks_degraded_and_never_raises_into_show(monkeypatch):
     ind.show("点击")
     ind._thread.join(2)
     assert ind.state() == "degraded" and "no display" in ind.details()["note"]
+
+
+def test_bundled_font_wins(monkeypatch, tmp_path):
+    from musegadget import indicator_draw
+    f = tmp_path / "NotoSansSC-Bold.otf"; f.write_bytes(b"x")
+    monkeypatch.setattr(indicator_draw, "bundled_font", lambda: str(f))
+    assert xindicator.find_font(paths=()) == str(f)

@@ -31,6 +31,9 @@ EXCLUDE_FILES = {".gitignore", "install.ps1", "install.sh"}   # one-line install
 WINDOWS_ONLY = re.compile(r"(\.ps1|\.bat|\.exe)$", re.I)
 LINUX_ONLY = {"muse-gadget.sh"}
 REQUIRED = ("windaemon.py", "musegadget/__init__.py", "musegadget/update_helper.py", "requirements.txt")
+FONT_SHA256 = "c6cb5a93abaa9edc8ee7463b7ebb7f42d618d40e6ed2f7a5371c97b0b64767c0"   # NotoSansSC-Bold.otf, noto-cjk Sans2.004
+FONT_NAME = "fonts/NotoSansSC-Bold.otf"
+FONT_LICENSE = "fonts/OFL.txt"
 ZADIG_SHA256 = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"   # zadig-2.9.exe
 
 
@@ -114,7 +117,8 @@ def write_zip(target: Path, files: list[tuple[str, "Path | bytes"]]) -> None:
             z.writestr(info, path if isinstance(path, bytes) else path.read_bytes())
 
 
-def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool) -> dict:
+def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool,
+          font: Path | None = None, font_license: Path | None = None) -> dict:
     names = tracked()
     for needed in REQUIRED:
         if needed not in names:
@@ -123,6 +127,10 @@ def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool)
         raise SystemExit("--gui and --zadig are required for a release")
     if zadig is not None and sha256(zadig) != ZADIG_SHA256:
         raise SystemExit("zadig.exe does not match the pinned sha256")
+    if require_extras and (font is None or font_license is None):
+        raise SystemExit("--font and --font-license are required for a release")
+    if font is not None and sha256(font) != FONT_SHA256:
+        raise SystemExit("the font does not match the pinned sha256")
     out.mkdir(parents=True, exist_ok=True)
     windows = [(n, ROOT / n) for n in names if n not in LINUX_ONLY]
     if gui is not None:
@@ -130,6 +138,10 @@ def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool)
     if zadig is not None:
         windows.append(("zadig.exe", zadig))
     linux = [(n, ROOT / n) for n in names if not WINDOWS_ONLY.search(n) and not n.startswith("examples/guard.ps1")]
+    if font is not None:
+        extra = [(FONT_NAME, font)] + ([(FONT_LICENSE, font_license)] if font_license else [])
+        windows += extra
+        linux += extra
     stamp = build_info()
     windows.append((BUILD_FILE, stamp))
     linux.append((BUILD_FILE, stamp))
@@ -146,7 +158,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default="dist")
     ap.add_argument("--gui", type=Path)
     ap.add_argument("--zadig", type=Path)
-    ap.add_argument("--release", action="store_true", help="require the GUI and Zadig")
+    ap.add_argument("--font", type=Path, help="NotoSansSC-Bold.otf (the indicator's font)")
+    ap.add_argument("--font-license", type=Path, help="its OFL text")
+    ap.add_argument("--release", action="store_true", help="require the GUI, Zadig and the font")
     ap.add_argument("--print-version", action="store_true",
                     help="print __version__ after checking it is normalized (and matches --tag)")
     ap.add_argument("--tag", help="the release tag; must be v<__version__>")
@@ -156,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.release or args.tag:
         check_version(version(), args.tag)
-    for asset, (count, size, digest) in build(Path(args.out), args.gui, args.zadig, args.release).items():
+    for asset, (count, size, digest) in build(Path(args.out), args.gui, args.zadig, args.release,
+                                                 args.font, args.font_license).items():
         print(f"{asset}: {count} files, {size} bytes, sha256 {digest}")
     return 0
 

@@ -7,6 +7,19 @@ platform backends put on screen (platforms/windows/indicator_win, platforms/linu
 
 from __future__ import annotations
 
+import os
+
+# Noto Sans SC Bold (SIL OFL 1.1): not in the repository; the release workflow downloads
+# it (pinned sha256 in tools/make_release.py) into fonts/ of both zips.
+FONT_FILE = "NotoSansSC-Bold.otf"
+FONT_FACE = "Noto Sans SC"
+
+
+def bundled_font() -> str | None:
+    """fonts/NotoSansSC-Bold.otf next to the package, when the release shipped it."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fonts", FONT_FILE)
+    return path if os.path.isfile(path) else None
+
 # look (logical pixels at 96 dpi; scaled by the monitor's DPI)
 BG_RGB = (24, 24, 28)
 BG_ALPHA = 0.86

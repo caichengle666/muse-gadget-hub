@@ -355,6 +355,7 @@ def _win32():
         ctypes.POINTER(ctypes.c_void_p), H, w.DWORD)
     sig(gdi32.SelectObject, H, H, H)
     sig(gdi32.DeleteObject, w.BOOL, H)
+    sig(gdi32.AddFontResourceExW, ctypes.c_int, w.LPCWSTR, w.DWORD, ctypes.c_void_p)
     sig(gdi32.CreateFontW, H, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.LPCWSTR)
     sig(gdi32.SetBkMode, ctypes.c_int, H, ctypes.c_int)
@@ -724,9 +725,25 @@ class Overlay:
         finally:
             api["user32"].ReleaseDC(None, screen)
 
-    def _font(self, px: int, weight: int):
-        return self.api["gdi32"].CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0,
-                                             "Microsoft YaHei UI")       # ANTIALIASED_QUALITY
+    def _face(self) -> tuple[str, int]:
+        """Noto Sans SC Bold from fonts/ (loaded for this process only), as on Linux;
+        Microsoft YaHei UI when the release did not ship it or it will not load."""
+        if not hasattr(self, "_face_cache"):
+            face = ("Microsoft YaHei UI", 600)
+            path = bundled_font()
+            if path:
+                try:
+                    if self.api["gdi32"].AddFontResourceExW(path, 0x10, None) > 0:   # FR_PRIVATE
+                        face = (FONT_FACE, 700)
+                except Exception:
+                    pass
+            self._face_cache = face
+        return self._face_cache
+
+    def _font(self, px: int, weight: int | None = None):
+        name, bold = self._face()
+        return self.api["gdi32"].CreateFontW(-px, 0, 0, 0, weight or bold, 0, 0, 0, 1, 0, 0, 4, 0,
+                                             name)       # ANTIALIASED_QUALITY
 
     def _extent(self, dc, text: str):
         ctypes, w = self.api["ctypes"], self.api["w"]
@@ -750,7 +767,7 @@ class Overlay:
         gdi32, user32 = api["gdi32"], api["user32"]
         self._free_surface()
         memdc = gdi32.CreateCompatibleDC(None)
-        text_font = self._font(round(TEXT_PX * scale), 600)
+        text_font = self._font(round(TEXT_PX * scale))
         line = label(self.title, self.text)
         try:
             old_font = gdi32.SelectObject(memdc, text_font)
