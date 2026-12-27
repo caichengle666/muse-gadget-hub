@@ -40,12 +40,14 @@ import enum
 import functools
 import json
 import logging
+import os
 import re
 import struct
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Sequence
 from urllib.parse import quote
@@ -102,10 +104,53 @@ class InvokeCache:
     resends. Only used on the event loop's thread."""
 
     def __init__(self, size: int = INVOKE_CACHE_SIZE, ttl: float = INVOKE_CACHE_TTL_S,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, ledger: Path | None = None,
+                 wall: Callable[[], float] = time.time) -> None:
         self._size, self._ttl, self._clock = size, ttl, clock
         self._entries: collections.OrderedDict = collections.OrderedDict()
         self._actions: collections.OrderedDict = collections.OrderedDict()    # id -> (at, command)
+        # The action ids also outlive a restart (the iPhone app's ActionLedger): a file of
+        # id -> [wall-clock time, command], so an action Muse resends after the daemon or
+        # the phone app restarted is answered unknown / replay_refused, never run again.
+        self._ledger, self._wall = ledger, wall
+        self._saved: collections.OrderedDict = collections.OrderedDict()      # id -> (wall at, command)
+        self._load_ledger()
+
+    def _load_ledger(self) -> None:
+        if self._ledger is None:
+            return
+        try:
+            data = json.loads(self._ledger.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        now = self._wall()
+        rows = data.get("actions") if isinstance(data, dict) else None
+        for key, row in (rows or {}).items():
+            try:
+                at, command = float(row[0]), str(row[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if 0 <= now - at <= ACTION_IDS_TTL_S:
+                self._saved[str(key)] = (at, command)
+        while len(self._saved) > ACTION_IDS_SIZE:
+            self._saved.popitem(last=False)
+
+    def _save_ledger(self) -> None:
+        if self._ledger is None:
+            return
+        now = self._wall()
+        for key in [k for k, (at, _c) in self._saved.items() if now - at > ACTION_IDS_TTL_S]:
+            del self._saved[key]
+        while len(self._saved) > ACTION_IDS_SIZE:
+            self._saved.popitem(last=False)
+        try:
+            self._ledger.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._ledger.with_name(f".{self._ledger.name}.tmp")
+            tmp.write_text(json.dumps({"actions": {k: [at, c] for k, (at, c) in self._saved.items()}}),
+                           encoding="utf-8")
+            os.replace(tmp, self._ledger)
+        except OSError as exc:      # best effort: a full disk never fails a command
+            log.debug("action ledger not saved: %s", exc)
 
     def _prune(self) -> None:
         now = self._clock()
@@ -135,19 +180,28 @@ class InvokeCache:
             while self._actions and (len(self._actions) > ACTION_IDS_SIZE or
                                      now - next(iter(self._actions.values()))[0] > ACTION_IDS_TTL_S):
                 self._actions.popitem(last=False)
+            if self._ledger is not None:
+                self._saved[invoke_id] = (self._wall(), command)
+                self._saved.move_to_end(invoke_id)
+                self._save_ledger()
         self._prune()
 
     def ran_action(self, invoke_id: str, command: str) -> bool:
         """True when this id already ran this action command (its result may be gone)."""
         entry = self._actions.get(invoke_id)
-        return entry is not None and entry[1] == command and \
-            self._clock() - entry[0] <= ACTION_IDS_TTL_S
+        if entry is not None and entry[1] == command and self._clock() - entry[0] <= ACTION_IDS_TTL_S:
+            return True
+        saved = self._saved.get(invoke_id)      # started before a restart
+        return saved is not None and saved[1] == command and \
+            0 <= self._wall() - saved[0] <= ACTION_IDS_TTL_S
 
     def finish(self, invoke_id: str, command: str, result: dict | None) -> None:
         """Keep ``result`` for repeats; None forgets the id (it did not run)."""
         if result is None:
             self._entries.pop(invoke_id, None)
             self._actions.pop(invoke_id, None)
+            if self._saved.pop(invoke_id, None) is not None:
+                self._save_ledger()
             return
         self._entries[invoke_id] = (self._clock(), command, result)
         self._prune()

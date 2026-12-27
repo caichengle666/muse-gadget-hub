@@ -196,6 +196,7 @@ iPhone 看不到设备或连上就断时，依次试：
   - 拦截规则（JSON）：按命令、前台 App、路径、关键字拦截，可「导入」文件、「填入示例」或「清空规则」，保存后下一条命令起生效。
   - 自定义命令：新建、导入（可多选 JSON 文件）、点一条编辑、删除；改完点「重启守护使命令生效」。
 - **健康自检**：一键自检、导出日志（已脱敏）、导出诊断、报告此设备。
+- **弹窗、App 管理、模拟定位**：`ui.alert` 读出当前对话框（权限框、安装/卸载确认、App 内弹窗），`action=accept` / `dismiss` / `button=文字` 直接按；`app.stop`、`app.install {path}`、`app.uninstall`（安装和卸载由系统弹确认框，再用 `ui.alert action=accept` 确认）；`location.set {latitude, longitude}` / `location.clear` 模拟定位，需在开发者选项把 Muse Gadget 选为模拟位置应用。
 
 ## iPhone（实验）
 
