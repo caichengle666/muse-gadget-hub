@@ -32,8 +32,16 @@ _chat: bool | None = None   # cached setting
 
 
 def chat() -> bool:
-    """Feedback goes to the chat (default False)."""
+    """Feedback goes to the chat (default False). options.json ``feedback.chat`` (the
+    Windows control center's switch; reread when the file changes) wins; else the
+    older feedback.json (cached)."""
     global _chat
+    try:
+        from musegadget import options
+        if "feedback.chat" in options._load():
+            return options.flag("feedback.chat")
+    except Exception:
+        log.debug("options unreadable", exc_info=True)
     if _chat is None:
         try:
             from musegadget import config
@@ -45,8 +53,14 @@ def chat() -> bool:
 
 
 def set_chat(on: bool) -> None:
+    """Saved in options.json (what the GUI shows) and feedback.json (older readers)."""
     global _chat
     _chat = bool(on)
+    try:
+        from musegadget import options
+        options.set("feedback.chat", _chat)
+    except Exception:
+        log.warning("feedback setting not saved to options", exc_info=True)
     try:
         from musegadget import config
         config.save_json(FILE, {"chat": _chat})
@@ -139,6 +153,11 @@ def reset_for_tests() -> None:
         _queues.clear()
         _recent.clear()
     _chat = False
+    try:
+        from musegadget import options
+        options.reset_for_tests()
+    except Exception:
+        pass
 
 
 SPECS = {

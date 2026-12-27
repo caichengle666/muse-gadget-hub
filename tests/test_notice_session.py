@@ -121,3 +121,25 @@ def test_link_runs_the_command_inside_its_chat():
     asyncio.run(body())
     assert seen == [("side-3", {}), ("side-4", {}), (None, {})]
     assert control.chat_session() is None
+
+
+def test_gui_switch_in_options_json_wins(tmp_path):
+    import json
+    from musegadget import options
+    (tmp_path / "feedback.json").write_text('{"chat": false}')
+    (tmp_path / "options.json").write_text(json.dumps({"feedback.chat": True}))
+    options.reset_for_tests()
+    assert notices.chat() is True
+    (tmp_path / "options.json").write_text(json.dumps({"feedback.chat": "junk"}))
+    options.reset_for_tests()
+    assert notices.chat() is False          # a bad value is the default
+    (tmp_path / "options.json").write_text("{broken")
+    options.reset_for_tests()
+    assert notices.chat() is False          # unreadable: feedback.json
+
+
+def test_set_chat_writes_both(tmp_path):
+    import json
+    notices.set_chat(True)
+    assert json.loads((tmp_path / "options.json").read_text())["feedback.chat"] is True
+    assert json.loads((tmp_path / "feedback.json").read_text())["chat"] is True

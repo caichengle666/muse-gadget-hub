@@ -23,6 +23,7 @@ FILE = "options.json"
 DEFAULTS = {
     "indicator.enabled": True,      # the on-screen "Muse is operating" overlay
     "mouse.smooth": False,          # glide the cursor (~0.2 s) instead of jumping
+    "feedback.chat": False,         # operation feedback (human_input_started) to the chat
 }
 
 _lock = threading.Lock()
