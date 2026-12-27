@@ -144,10 +144,10 @@ class X11Indicator:
         self._closed = False
 
     # backend interface
-    def show(self, text: str) -> None:
+    def show(self, text: str, title: str | None = None) -> None:
         from musegadget import indicator
         self._visible = True
-        self._post(("show", indicator.TITLE, text))
+        self._post(("show", title or indicator.TITLE, text))
 
     def hide(self) -> None:
         self._visible = False

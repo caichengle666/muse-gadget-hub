@@ -239,6 +239,8 @@ def _report(now: float, repeat: bool) -> None:
     action = _last_action
     if action is None or now - action > ENGAGED_S:
         return
+    if exempt_now(now):             # the person was asked to act (device.wait_auth)
+        return
     entry = {"at": now, "repeat": repeat, "kind": _last_kind, "source": _source,
              "account": _last_account}
     _reports.append(entry)

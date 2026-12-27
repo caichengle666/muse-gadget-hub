@@ -37,7 +37,7 @@ import time
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
                         control, deadline, device_guide, fileops, grid, humaninput, imagefind,
                         indicator, inputlock, network, ocr, outcome, pixels, raw_input, routines, screen,
-                        sequence, triggers, updater)
+                        sequence, triggers, updater, waitauth)
 from musegadget.platforms.android import droid, droidcmds, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
@@ -220,7 +220,7 @@ WINDOWS_SPECS = {
 
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
-                    imagefind, triggers, background, browser, apps, clipboard, indicator)
+                    imagefind, triggers, background, browser, apps, clipboard, indicator, waitauth)
 _COMMON_MODULES = (updater, autoupdate, coderun)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget.platforms.linux import xapps, xatspi, xpost
@@ -228,7 +228,8 @@ from musegadget.platforms.linux import xapps, xatspi, xpost
 # routines is platform-neutral: its steps run through input.sequence (xsteps here).
 # The same modules serve a Wayland session (platforms/linux/wayland); what it
 # cannot do is left out of link.register (Executor.current_builtins).
-_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps, browser, xpost)
+_X_MODULES = (xwindows, xscreen, xinput, xsteps, xatspi, clipboard, routines, xapps, browser, xpost,
+              indicator, waitauth)
 
 LINUX_SPECS = {
     "system.run": {
@@ -307,8 +308,9 @@ ANDROID_SPECS = {
     **droidsteps.SPECS,
     **droidtrig.SPECS,
     **indicator.SPECS,
+    **waitauth.SPECS,
 }
-_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers, indicator)
+_ANDROID_MODULES = (coderun, droidcmds, droidvision, droidsteps, triggers, indicator, waitauth)
 
 # Every action a person's input holds back takes force (outcome / humaninput).
 FORCE_SPEC = {"type": "boolean", "description": (
@@ -356,7 +358,7 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 ocr.OcrError, imagefind.ImageError, pixels.PixelError, triggers.TriggerError,
                 background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
-                clipboard.ClipboardError, indicator.IndicatorError,
+                clipboard.ClipboardError, indicator.IndicatorError, waitauth.WaitAuthError,
                 deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
@@ -912,7 +914,7 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     except Exception:
         pass
     health["human_input"] = humaninput.status()     # a person using the mouse/keyboard/touch now
-    if windows or android:
+    if windows or android or "device.indicator" in LINUX_DESKTOP_SPECS and xsession.desktop():
         health["indicator"] = indicator.status()    # the on-screen overlay: on/off/degraded
     health.update(control.health())
     for account in health.get("accounts") or ():

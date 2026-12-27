@@ -209,9 +209,9 @@ class WindowsIndicator:
             return self._restart() and self._write(message)
 
     # backend interface
-    def show(self, text: str) -> None:
+    def show(self, text: str, title: str | None = None) -> None:
         from musegadget import indicator
-        message = {"cmd": "show", "title": indicator.TITLE, "text": text}
+        message = {"cmd": "show", "title": title or indicator.TITLE, "text": text}
         self._visible = True
         self._last_show = message
         self._send(message)

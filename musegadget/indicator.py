@@ -42,6 +42,7 @@ from musegadget import options, outcome, textlen
 log = logging.getLogger(__name__)
 
 TITLE = "Muse 正在操作"
+WAIT_TITLE = "Muse 在等你"          # device.wait_auth: the person's turn
 HIDE_DELAY_S = 2.0
 MAX_NAME = 32
 OPTION = "indicator.enabled"
@@ -272,6 +273,15 @@ def _x11_desktop() -> bool:
         return False
 
 
+def _show_titled(backend, text: str, title: str) -> None:
+    """show() with another title where the backend takes one (Windows, Linux X11);
+    else the title goes in front of the text (Android draws its own heading)."""
+    try:
+        backend.show(text, title=title)
+    except TypeError:
+        backend.show(f"等你操作：{text}")
+
+
 # --- the controller ------------------------------------------------------------------
 
 class Indicator:
@@ -369,6 +379,23 @@ class Indicator:
             self._timer = timer
             timer.start()
 
+    @contextlib.contextmanager
+    def waiting(self, reason: str):
+        """device.wait_auth: "Muse 在等你 · reason" stays up until the wait ends."""
+        shown = False
+        with self._lock:
+            self._active += 1
+            self._cancel_timer()
+            if self.enabled():
+                backend = self._get_backend()
+                if backend is not None:
+                    shown = self._safely(_show_titled, backend, reason, WAIT_TITLE)
+                    self._shown = f"{WAIT_TITLE}\x00{reason}" if shown else self._shown
+        try:
+            yield
+        finally:
+            self.end(True)
+
     def _hide_if_idle(self) -> None:
         with self._lock:
             self._timer = None
@@ -418,7 +445,8 @@ class Indicator:
             out["state"] = DEGRADED
             out["note"] = self._failed
         elif backend is None:
-            supported = os.name == "nt" or self._factory is not platform_backend
+            supported = (os.name == "nt" or self._factory is not platform_backend
+                         or (sys.platform.startswith("linux") and _x11_desktop()))
             out["state"] = ON if supported else OFF
             if not supported:
                 out["note"] = "no indicator on this platform yet"
@@ -493,6 +521,11 @@ def _on_sending() -> None:
 
 
 outcome.listeners.append(_on_sending)
+
+
+def waiting(reason: str):
+    """device.wait_auth: "Muse 在等你 · reason" on screen for the length of the wait."""
+    return _default.waiting(reason)
 
 
 def capture_guard():
