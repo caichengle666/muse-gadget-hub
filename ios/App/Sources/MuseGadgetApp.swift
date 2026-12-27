@@ -813,6 +813,7 @@ struct ContentView: View {
                 } footer: {
                     Text("禁止 Muse 打开、操作的 App（如支付、银行）、链接和命令。")
                 }
+                FeedbackToggle()
                 Section("外观") { LookPicker() }
             }
             .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)

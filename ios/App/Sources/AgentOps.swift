@@ -483,6 +483,7 @@ extension Commands {
             "description": "Check every layer step by step without touching anything: developer services, disk image, screenshot, XCTest session, app in front, tree, OCR, hit test, touch route. Each step ok/failed with ms and detail.",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 90000,
         ] as [String: Any]
+        d["device.feedback"] = Notices.spec
         d["device.keep_awake"] = [
             "description": "Keep the iPhone from auto-locking while you work (a key with no effect every 25 s); stops by itself after minutes or when the owner locks the phone. Never unlocks.",
             "required": [String: Any](),
@@ -526,6 +527,7 @@ extension Commands {
         case "ui.scroll_to": return await scrollTo(params)
         case "device.selftest": return await selftest(params, link: link)
         case "device.keep_awake": return await keepAwake(params)
+        case "device.feedback": return Notices.shared.command(params)
         default: return nil
         }
     }

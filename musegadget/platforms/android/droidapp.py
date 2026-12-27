@@ -862,6 +862,19 @@ def guard_set_paused(paused: str) -> dict:
     return droidguard.set_paused(paused, config.state_dir())
 
 
+def feedback() -> dict:
+    """The 操作反馈 switch: whether human_input_started and the like go to the chat."""
+    from musegadget import notices
+    return notices.status()
+
+
+def feedback_set(on: str) -> dict:
+    """"true": operation feedback posted to the chat; "false": only on Muse's replies."""
+    from musegadget import notices
+    notices.set_chat(str(on).lower() == "true")
+    return notices.status()
+
+
 def custom_commands() -> dict:
     from musegadget.platforms.android import droidcustom
     return droidcustom.for_app(config.state_dir())

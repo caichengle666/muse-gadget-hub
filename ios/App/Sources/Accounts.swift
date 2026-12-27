@@ -248,6 +248,11 @@ final class Accounts: ObservableObject {
     /// Action commands go through ActionOutcome.wrap, the one place their replies get
     /// outcome / outcome_reason / outcome_detail.
     func run(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
+        let r = await runInner(account: account, command: command, params: params, link: link)
+        return Notices.shared.attach(r, account: account)
+    }
+
+    private func runInner(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
         guard Self.actions.contains(command) else {
             return await AccountContext.$current.withValue(account) {
                 await Commands.runBounded(command, params, link: link)

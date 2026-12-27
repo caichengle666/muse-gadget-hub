@@ -163,7 +163,7 @@ enum Commands {
        before retrying; never repeated by itself). input.sequence gives each step's and stops at the
        first not done.
     11. Someone using the iPhone (touching or opening Muse Gadget, unlocking; other touches are not
-       seen) refuses actions for 3 s with human_interference. Wait; `force=true` only if the user asks.
+       seen) refuses actions for 3 s with human_interference (`notices` on replies). Wait; `force=true` only if the user asks.
 
     Keep the app running, loopback VPN on. No unlock.
     """
@@ -333,6 +333,7 @@ enum Commands {
             p["recent_messages"] = ChatLog.shared.recent(ChatLog.healthCount, text: false)
             p["human_input"] = HumanInput.shared.health()
             p["stuck_calls"] = stuckReport()
+            p["feedback"] = Notices.shared.health()
             p["action_budget"] = budgetReport()
             p["keep_awake"] = awakeUntil.map { Int($0.timeIntervalSinceNow / 60) } ?? NSNull()
             p["touch_route"] = await XCTSession.shared.writing ? "xctest" : (await wdaAlive() ? "wda" : "hid")
