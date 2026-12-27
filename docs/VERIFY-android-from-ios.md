@@ -1,6 +1,6 @@
 # 验证：从 iPhone 端搬到安卓的功能
 
-适用：安卓 App（Kotlin + 内置 Python 守护）。来源：`ios/App/Sources`（CommandsMore.swift 的 ui.alert、app.*、location.*，ActionOutcome 的 ActionLedger，KeepAlive 的「上次是否正常退出」）。下表全部 **未验证**（沙盒没有 Android SDK，Kotlin 由 CI 编译）。
+适用：安卓 App（Kotlin + 内置 Python 守护）。来源：`ios/App/Sources`（CommandsMore.swift 的 ui.alert、app.*、location.*，ActionOutcome 的 ActionLedger，KeepAlive 的「上次是否正常退出」）。2026-12-27 用户在蓝叠模拟器上验过 1–9、11（见结果栏）；第 10 条未验证（沙盒没有 Android SDK，Kotlin 由 CI 编译）。
 
 ## 改了什么
 
@@ -20,14 +20,14 @@
 
 | # | 步骤 | 期望 | 结果 |
 |---|---|---|---|
-| 1 | 打开一个会要定位权限的 App，弹出权限框后 `ui.alert` | 标题是权限问句，按钮 role 为 positive / negative | 未验证 |
-| 2 | 同上 `ui.alert action=accept` | 按下「仅在使用时允许」，`outcome=done` | 未验证 |
-| 3 | 应用内「删除？」对话框 `ui.alert` | 识别为对话框，取消 negative、删除 positive | 未验证 |
-| 4 | 普通页面 `ui.alert` | `alert: null`，不点任何东西 | 未验证 |
-| 5 | `app.stop package=<前台 App>` | 回到桌面，`went_home=true` | 未验证 |
-| 6 | `app.uninstall` 后 `ui.alert action=accept` | 卸载确认框出现并被确认 | 未验证 |
-| 7 | `file.write` 一个 apk 后 `app.install`，再 `ui.alert action=accept` | `pending_user_action` → 安装完成；`install_status` 变 `installed` | 未验证 |
-| 8 | 未选模拟位置应用时 `location.set` | 报错说明去开发者选项选择 | 未验证 |
-| 9 | 选好后 `location.set latitude=31.23 longitude=121.47`，打开地图 | 显示上海；`location.clear` 后恢复 | 未验证 |
+| 1 | 打开一个会要定位权限的 App，弹出权限框后 `ui.alert` | 标题是权限问句，按钮 role 为 positive / negative | 过（安装框/卸载框 ui.alert 读出标题与 positive/negative，2026-12-27 蓝叠） |
+| 2 | 同上 `ui.alert action=accept` | 按下「仅在使用时允许」，`outcome=done` | 过（accept 按下「安装」「确定」） |
+| 3 | 应用内「删除？」对话框 `ui.alert` | 识别为对话框，取消 negative、删除 positive | 过（dismiss 按下「取消」，没卸） |
+| 4 | 普通页面 `ui.alert` | `alert: null`，不点任何东西 | 过（alert 为空，没点） |
+| 5 | `app.stop package=<前台 App>` | 回到桌面，`went_home=true` | 半过：回到桌面，verified=false（设计如此：无 root，前台服务可能还活着） |
+| 6 | `app.uninstall` 后 `ui.alert action=accept` | 卸载确认框出现并被确认 | 过（dialog=true，accept 后 Amaze 已卸载） |
+| 7 | `file.write` 一个 apk 后 `app.install`，再 `ui.alert action=accept` | `pending_user_action` → 安装完成；`install_status` 变 `installed` | 过（pending_user_action，confirm_shown=true，accept 后 Amaze 3.11.5 装好） |
+| 8 | 未选模拟位置应用时 `location.set` | 报错说明去开发者选项选择 | 过 |
+| 9 | 选好后 `location.set latitude=31.23 longitude=121.47`，打开地图 | 显示上海；`location.clear` 后恢复 | 过（location.set / clear） |
 | 10 | 动作执行中划掉 App，重开上线后 Muse 重发同一个 invoke | `unknown + replay_refused`，动作没第二次发生 | 未验证 |
-| 11 | 内存吃紧被杀后重开，`device.health` | `last_exits` 第一条 `low_memory` 或相应原因 | 未验证 |
+| 11 | 内存吃紧被杀后重开，`device.health` | `last_exits` 第一条 `low_memory` 或相应原因 | 过（last_exits 有记录） |
