@@ -88,13 +88,20 @@ object DeviceExtras {
         val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL))
         installs[id] = JSONObject().put("state", "installing")
         HumanInput.markActed()
-        installer.openSession(id).use { session ->
-            apk.inputStream().use { input ->
-                session.openWrite("app.apk", 0, apk.length()).use { out -> input.copyTo(out); session.fsync(out) }
+        try {
+            installer.openSession(id).use { session ->
+                apk.inputStream().use { input ->
+                    session.openWrite("app.apk", 0, apk.length()).use { out -> input.copyTo(out); session.fsync(out) }
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                val answer = Intent(c, AppInstallReceiver::class.java).putExtra(EXTRA_SESSION, id)
+                session.commit(PendingIntent.getBroadcast(c, id, answer, flags).intentSender)
             }
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-            val answer = Intent(c, AppInstallReceiver::class.java).putExtra(EXTRA_SESSION, id)
-            session.commit(PendingIntent.getBroadcast(c, id, answer, flags).intentSender)
+        } catch (e: Exception) {
+            // A failed write leaves the session open: abandon it, or they pile up to the system's limit.
+            try { installer.abandonSession(id) } catch (_: Exception) {}
+            installs[id] = JSONObject().put("state", "failed").put("message", e.message ?: e.toString())
+            throw e
         }
         return JSONObject().put("session", id).put("state", "installing")
     }
