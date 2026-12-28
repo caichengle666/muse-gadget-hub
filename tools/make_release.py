@@ -26,7 +26,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # Never shipped: sources of other artifacts and repo tooling.
-EXCLUDE_DIRS = ("android/", "windows/", ".github/", "tools/")
+# relay-worker/ stays: the menus point users at the relay-worker folder for the Worker code.
+# tests/ goes: an update or install.sh then removes the old tests/ (a managed directory).
+EXCLUDE_DIRS = ("android/", "windows/", ".github/", "tools/", "ios/", "docs/", "tests/")
 EXCLUDE_FILES = {".gitignore", "install.ps1", "install.sh"}   # one-line installers, fetched from main
 WINDOWS_ONLY = re.compile(r"(\.ps1|\.bat|\.exe)$", re.I)
 LINUX_ONLY = {"muse-gadget.sh"}

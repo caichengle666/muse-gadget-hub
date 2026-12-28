@@ -30,4 +30,6 @@ wrangler deploy
 
 - 只转发：`/api/fetch_vms`（GET）、`/api/device_token/refresh`（POST）及旧地址对应的 `/hatch-api/...` 两条、`/v1/noise`（WebSocket），其余 404。
 - Noise 端到端加密，Worker 只透传密文。HTTPS API 那一段 TLS 在 Cloudflare 解开，请求里有设备令牌：Worker 不记日志，请不要自己加，也别开 Logpush / 实时日志查看请求头。
-- 不需要任何密钥或环境变量。
+- 默认不需要任何密钥或环境变量。
+- 可选共享密钥：Worker「设置 → 变量和机密」加机密 `RELAY_SECRET`，之后每个请求都要带请求头 `X-Relay-Secret: <同一值>`，否则返回 401（定长比较）。只有在客户端会发这个头时才开，否则 hub 连不上；不设就和以前一样。
+- 上游连不上时 API 和 WebSocket 都返回 502 JSON `{"error":"upstream unreachable"}`。

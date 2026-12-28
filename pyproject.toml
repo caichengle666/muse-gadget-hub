@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "muse-gadget-hub"
-version = "0.2.17"
+dynamic = ["version"]
 description = "Pair a Windows or Linux computer as a Muse gadget over HCI-direct Bluetooth; one daemon serves several Muse accounts"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "fonts/OFL.txt"]
 dependencies = ['pyusb; sys_platform == "win32"', 'libusb-package; sys_platform == "win32"', "cryptography", "websockets>=15",
                 'comtypes; sys_platform == "win32"', "mss", "Pillow", "numpy", "psutil", "python-socks[asyncio]",
                 'python-xlib; sys_platform == "linux"']
@@ -22,4 +23,13 @@ ocr = ["rapidocr", "onnxruntime"]
 py-modules = ["winpair", "windaemon", "hcibridge", "gatt", "hci_transport", "hci_linux", "token_wizard"]
 packages = ["musegadget", "musegadget.noise", "musegadget.platforms", "musegadget.platforms.windows",
             "musegadget.platforms.linux", "musegadget.platforms.linux.wayland",
-            "musegadget.platforms.android"]
+            "musegadget.platforms.android", "musegadget.fonts"]
+# The repository's fonts/ (shared with the zips) installs as musegadget/fonts, where
+# indicator_draw.bundled_font() looks when there is no fonts/ next to the package.
+package-dir = { "musegadget.fonts" = "fonts" }
+
+[tool.setuptools.package-data]
+"musegadget.fonts" = ["NotoSansSC-Bold.otf", "OFL.txt"]
+
+[tool.setuptools.dynamic]
+version = { attr = "musegadget.__version__" }

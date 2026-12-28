@@ -16,9 +16,14 @@ FONT_FACE = "Noto Sans SC"
 
 
 def bundled_font() -> str | None:
-    """fonts/NotoSansSC-Bold.otf next to the package, when the release shipped it."""
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fonts", FONT_FILE)
-    return path if os.path.isfile(path) else None
+    """fonts/NotoSansSC-Bold.otf next to the package, when the release shipped it (zips,
+    checkout); else musegadget/fonts/, where a pip install puts it (pyproject package-dir)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(os.path.dirname(here), "fonts", FONT_FILE),
+                 os.path.join(here, "fonts", FONT_FILE)):
+        if os.path.isfile(path):
+            return path
+    return None
 
 # look (logical pixels at 96 dpi; scaled by the monitor's DPI)
 BG_RGB = (24, 24, 28)

@@ -20,7 +20,9 @@ def test_zips_split_by_platform(tmp_path):
     for names in (win, lin):
         for needed in make_release.REQUIRED:
             assert needed in names
-        assert not any(n.startswith(("android/", "windows/", ".github/", "tools/")) for n in names)
+        assert not any(n.startswith(("android/", "windows/", ".github/", "tools/", "ios/", "docs/", "tests/"))
+                       for n in names)
+        assert "relay-worker/worker.js" in names          # the menus point at this folder
     assert "Muse-Gadget-Gui.exe" in win and "Muse-Gadget.ps1" in win and "muse-gadget.sh" not in win
     assert "muse-gadget.sh" in lin
     assert not any(n.lower().endswith((".ps1", ".bat", ".exe")) for n in lin)

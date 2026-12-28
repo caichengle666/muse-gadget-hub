@@ -49,5 +49,6 @@ def test_version_bumped():
     # At least the version that shipped this feature; both files agree (later bumps keep passing).
     import re
     pkg = re.search(r'__version__ = "([^"]+)"', (ROOT / "musegadget/__init__.py").read_text(encoding="utf-8")).group(1)
-    assert f'version = "{pkg}"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    # pyproject reads it from the package (dynamic), so the two cannot drift.
+    assert 'version = { attr = "musegadget.__version__" }' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert pkg != "0.2.14rc3" and pkg not in ("0.2.14rc1", "0.2.14rc2") and not pkg.startswith("0.2.13")

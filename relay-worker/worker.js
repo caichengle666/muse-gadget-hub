@@ -8,6 +8,10 @@
 //
 // Noise 帧端到端加密，这里只原样透传。HTTPS API 这一段在 Cloudflare 上解开 TLS，
 // 请求里带有设备令牌，所以本脚本不记录任何请求头或内容，也请不要自己加日志。
+//
+// 可选共享密钥：在 Worker 的环境变量（建议用 Secret）里设 RELAY_SECRET，则每个请求都必须带
+// 请求头 X-Relay-Secret: <同一值>，否则 401。不设则和以前一样不校验。
+// 注意：要客户端也会发这个头才能开，否则 hub 会连不上。
 
 const NOISE_ORIGIN = "https://hatch.metaaivm.com";
 
@@ -44,14 +48,41 @@ function pickHeaders(src) {
   return out;
 }
 
+function jsonError(status, error) {
+  return new Response(JSON.stringify({ error }), {
+    status, headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+// 定长比较：先各自 SHA-256 再逐字节异或，耗时与内容无关（也不泄露长度）。
+async function secretMatches(given, expected) {
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(given)),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
 function notFound() {
   return new Response("not found", { status: 404 });
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    const secret = env && env.RELAY_SECRET;
+    if (secret) {
+      const given = request.headers.get("x-relay-secret");
+      if (given === null || !(await secretMatches(given, String(secret)))) {
+        return jsonError(401, "unauthorized");
+      }
+    }
 
     // 1. HTTPS API
     const route = apiRoute(path);
@@ -62,7 +93,12 @@ export default {
       const target = route.origin + route.rest + url.search;
       const init = { method: request.method, headers: pickHeaders(request.headers), redirect: "manual" };
       if (request.method === "POST") init.body = await request.arrayBuffer();
-      const upstream = await fetch(target, init);
+      let upstream;
+      try {
+        upstream = await fetch(target, init);
+      } catch (_) {
+        return jsonError(502, "upstream unreachable");
+      }
       const headers = new Headers(upstream.headers);
       // 客户端只跟随指向中转自身的重定向：把指向上游的改写回来。
       const loc = headers.get("location");
@@ -87,7 +123,11 @@ export default {
         if (v !== null) headers.set(name, v);
       }
       // 上游握手的 401/403 等状态原样返回给客户端。
-      return fetch(NOISE_ORIGIN + path + url.search, { method: "GET", headers });
+      try {
+        return await fetch(NOISE_ORIGIN + path + url.search, { method: "GET", headers });
+      } catch (_) {
+        return jsonError(502, "upstream unreachable");
+      }
     }
 
     return notFound();
