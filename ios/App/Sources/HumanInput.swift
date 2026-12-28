@@ -86,7 +86,7 @@ final class HumanInput {
     }
 
     static func forced(_ params: [String: Any]) -> Bool {
-        if let b = params["force"] as? Bool { return b }
+        if let b = jsonBool(params["force"]) { return b }
         if let s = params["force"] as? String { return s.lowercased() == "true" || s == "1" }
         if let n = params["force"] as? Int { return n == 1 }
         return false

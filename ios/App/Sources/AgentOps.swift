@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import UIKit
 
@@ -97,7 +98,7 @@ extension Commands {
             guard let way, let last = way.last else { return nil }
             let sideways = abs(last.0 - ux) > 2 * abs(last.1 - uy)
             let ms = s(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
-            let fling = (params["fling"] as? Bool) ?? sideways
+            let fling = jsonBool(params["fling"]) ?? sideways
             var f: Finger = way.enumerated().map { i, p in (p.0, p.1, ms * Double(i) / Double(max(1, way.count - 1))) }
             if !fling { f.append((last.0, last.1, ms + 0.12)) }    // rests before lifting: stops where it ends
             return [f]
@@ -162,12 +163,13 @@ extension Commands {
         let action = (params["action"] as? String ?? "tap").lowercased()
         let fraction = (params["unit"] as? String)?.lowercased() == "fraction"
         var hit: [String: Any]?
-        if ["tap", "double", "long"].contains(action), (params["feedback"] as? Bool) ?? true,
+        if ["tap", "double", "long"].contains(action), jsonBool(params["feedback"]) ?? true,
            let x = number(params["x"]), let y = number(params["y"]), let (ux, uy) = unit(x, y, fraction: fraction) {
             hit = await hitInfo(ux, uy)
         }
-        let checkMoved = action == "swipe" && params["x"] == nil && params["direction"] != nil && ((params["check_moved"] as? Bool) ?? true)
-        if checkMoved { _ = await off { Bridge.screenshot(to: Bridge.supportDir.appendingPathComponent("muse-before.png")) } }
+        let checkMoved = action == "swipe" && params["x"] == nil && params["direction"] != nil && (jsonBool(params["check_moved"]) ?? true)
+        var before: String?
+        if checkMoved { before = (await takeShot()).r["digest"] as? String }
         var r = await touch(params)
         guard (r["ok"] as? Bool) == true else { return r }
         var p = r["payload"] as? [String: Any] ?? [:]
@@ -177,9 +179,12 @@ extension Commands {
         }
         if checkMoved {
             try? await Task.sleep(nanoseconds: 600_000_000)       // let the list settle
-            let after = await off { Bridge.screenshot(to: Bridge.supportDir.appendingPathComponent("muse-before.png")) }
+            let after = (await takeShot()).r
             if (after["ok"] as? Bool) == true {
-                let moved = (after["same_as_last"] as? Bool) != true
+                // Against this call's own before-shot (another screenshot may have come between).
+                let moved: Bool
+                if let b = before, let a = after["digest"] as? String { moved = a != b }
+                else { moved = (after["same_as_last"] as? Bool) != true }
                 p["moved"] = moved
                 if !moved { p["hint"] = "the screen did not change: the end of the list, or nothing there scrolls" }
             }
@@ -428,15 +433,20 @@ extension Commands {
 
     static var awakeUntil: Date?
     static var awakeTask: Task<Void, Never>?
+    /// Which keep_awake call is current: an older task, cancelled but still waking up
+    /// from its sleep, must not clear the state the newer call set.
+    static var awakeGeneration = 0
     static var awakeInfo: [String: Any] = [:]
     /// When any Muse command last came in (Accounts.run).
     static var lastCommandAt = Date()
     static let idleStop: TimeInterval = 120
 
     static func keepAwake(_ params: [String: Any]) async -> [String: Any] {
-        let on = (params["on"] as? Bool) ?? true
+        let on = jsonBool(params["on"]) ?? true
         awakeTask?.cancel()
         awakeTask = nil
+        awakeGeneration += 1
+        let generation = awakeGeneration
         guard on else {
             awakeUntil = nil
             return ok(["keep_awake": false])
@@ -446,7 +456,7 @@ extension Commands {
         let event = (params["event"] as? String ?? "brightness").lowercased()
         let events = ["brightness", "volume"]
         guard events.contains(event) else { return fail("event must be one of \(events.joined(separator: ", "))") }
-        let hold = (params["hold"] as? Bool) == true
+        let hold = jsonBool(params["hold"]) == true
         let until = Date().addingTimeInterval(minutes * 60)
         awakeUntil = until
         awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold]
@@ -463,11 +473,17 @@ extension Commands {
             while !Task.isCancelled, Date() < until {
                 if MGXCT.lockState() == 1 { EventLog.add("保持亮屏：手机已锁，停止"); break }
                 if hold || Date().timeIntervalSince(lastCommandAt) < idleStop {
+                    // Away from the end the level is at first: in the lower half up then
+                    // down, in the upper half down then up. Down then up at the lowest
+                    // step (volume 0, darkest) would leave it one step up for good, and
+                    // up then down at the top one step down.
+                    let level = event == "volume" ? Double(AVAudioSession.sharedInstance().outputVolume)
+                                                  : Double(UIScreen.main.brightness)
+                    let (up, down) = event == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
+                    let order = level <= 0.5 ? [up, down] : [down, up]
                     _ = await off { () -> [String: Any] in
-                        switch event {
-                        case "volume": _ = Bridge.button("volume-down"); return Bridge.button("volume-up")
-                        default: _ = Bridge.button("brightness-down"); return Bridge.button("brightness-up")
-                        }
+                        _ = Bridge.button(order[0])
+                        return Bridge.button(order[1])
                     }
                     sent += 1
                 } else {
@@ -477,7 +493,11 @@ extension Commands {
                 awakeInfo["skipped_idle"] = skipped
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
             }
-            awakeUntil = nil
+            // Only the current call's task clears it (a newer call owns the state now).
+            if awakeGeneration == generation {
+                awakeUntil = nil
+                awakeTask = nil
+            }
         }
         return ok(["keep_awake": true, "until_minutes": Int(minutes), "event": event,
                    "interval_s": Int(interval), "hold": hold,

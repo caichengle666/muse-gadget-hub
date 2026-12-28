@@ -236,7 +236,7 @@ enum Messages {
             chatText = nil
         }
         if let clear = params["clear"], !(clear is Bool) { return Commands.fail("clear must be true or false") }
-        let clearing = (params["clear"] as? Bool) == true
+        let clearing = jsonBool(params["clear"]) == true
         if chatText != nil, clearing { return Commands.fail("give chat or clear, not both") }
         let accounts = Accounts.shared
         let source = AccountContext.current ?? (accounts.primary.isEmpty ? Accounts.main : accounts.primary)

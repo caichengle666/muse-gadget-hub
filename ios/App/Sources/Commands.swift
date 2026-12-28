@@ -1,6 +1,17 @@
 import Foundation
 import UIKit
 
+/// A real JSON true / false: JSONSerialization gives an NSNumber backed by CFBoolean
+/// for those, and a plain NSNumber for 1 / 0, which `as? Bool` would also accept.
+/// nil for anything else (1, 0, "true").
+func jsonBool(_ v: Any?) -> Bool? {
+    guard let v, !(v is NSNull) else { return nil }
+    if let n = v as? NSNumber { return CFGetTypeID(n) == CFBooleanGetTypeID() ? n.boolValue : nil }
+    return nil
+}
+
+func isJSONBool(_ v: Any?) -> Bool { jsonBool(v) != nil }
+
 /// The commands Muse sees on this iPhone, named like the hub's Android gadget
 /// (screen.capture, input.touch, input.keyboard, clipboard.*), run through the
 /// Rust bridge: DVT screenshot and HID touch/keys over the phone's own
@@ -188,6 +199,8 @@ enum Commands {
     /// "inf" / "nan" fall back to the default instead of reaching a conversion.
     static func number(_ v: Any?) -> Double? {
         var d: Double?
+        // JSON true/false is an NSNumber too: not a number here (Python refuses bools).
+        if isJSONBool(v) { return nil }
         if let x = v as? Double { d = x }
         else if let i = v as? Int { d = Double(i) }
         else if let s = v as? String { d = Double(s) }
@@ -389,14 +402,31 @@ enum Commands {
         }
     }
 
-    static func capture(_ params: [String: Any], link: MuseLink) async -> [String: Any] {
-        let url = Bridge.supportDir.appendingPathComponent("muse-screen.png")
+    /// A screenshot in its own temporary file, read into memory and the file removed,
+    /// so calls at the same time (screen.capture, a trigger's or wait_auth's OCR) never
+    /// read another's frame or a half-written file. The bridge's reply and the image.
+    static func takeShot() async -> (r: [String: Any], image: CGImage?) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("muse-shot-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
         let r = await off { Bridge.screenshot(to: url) }
+        guard (r["ok"] as? Bool) == true, let data = try? Data(contentsOf: url),
+              let image = UIImage(data: data), let cg = image.cgImage else { return (r, nil) }
+        return (r, cg)
+    }
+
+    /// The digest of the last screenshot screen.capture gave Muse: skip_same compares
+    /// with that, not with the bridge's last shot (OCR, wait_auth, triggers and the
+    /// scroll check take screenshots Muse never saw).
+    static var lastCaptureDigest: String?
+
+    static func capture(_ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        let (r, shot) = await takeShot()
         if let e = bridgeError(r) { return e }
-        if (params["skip_same"] as? Bool) == true, (r["same_as_last"] as? Bool) == true, imageSize.width > 0 {
+        let digest = r["digest"] as? String
+        if jsonBool(params["skip_same"]) == true, let digest, digest == lastCaptureDigest, imageSize.width > 0 {
             return ok(["unchanged": true, "width": Int(imageSize.width), "height": Int(imageSize.height)])
         }
-        guard let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage else {
+        guard let cg = shot else {
             return fail("screenshot could not be read")
         }
         let maxWidth = clampInt(number(params["max_width"]), min: 160, max: 2000, default: 720)
@@ -428,9 +458,10 @@ enum Commands {
         if await link.uploadFile(path: path, data: jpeg, filename: "iphone-screen.jpg", mimeType: "image/jpeg") {
             payload["path"] = path
         }
-        if (params["inline"] as? Bool) ?? true, jpeg.count <= 170_000 {
+        if jsonBool(params["inline"]) ?? true, jpeg.count <= 170_000 {
             payload["image_base64"] = jpeg.base64EncodedString()
         }
+        lastCaptureDigest = digest
         return ok(payload)
     }
 
@@ -461,7 +492,7 @@ enum Commands {
             // lifts while moving, as a finger does. Up/down scrolls and stops.
             let sideways = dir == "left" || dir == "right"
             let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: sideways ? 180 : 400)
-            let flingX = (params["fling"] as? Bool) ?? sideways
+            let flingX = jsonBool(params["fling"]) ?? sideways
             var finger: Finger = [(x1, y1, 0), (x2, y2, Double(ms) / 1000)]
             if !flingX { finger.append((x2, y2, Double(ms) / 1000 + 0.12)) }
             if let r = await xctGesture([finger], name: "swipe", via: params["via"] as? String) {
@@ -470,7 +501,7 @@ enum Commands {
             if params["via"] as? String != "hid", params["via"] as? String != "xctest", let w = await wdaTouch("swipe", x1, y1, x2, y2, ms: Int(ms)) {
                 return (w["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "wda"]) : w
             }
-            let fling = (params["fling"] as? Bool) ?? sideways
+            let fling = jsonBool(params["fling"]) ?? sideways
             let r = await off { swipeHID(x1, y1, x2, y2, ms: ms, fling: fling) }
             return bridgeError(r) ?? ok(["swiped": dir])
         }
@@ -532,7 +563,7 @@ enum Commands {
             // Mostly sideways = a page turn: quick and flung, unless told otherwise.
             let sideways = abs(uex - ux) > 2 * abs(uey - uy)
             let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: sideways ? 180 : 400)
-            let fling = (params["fling"] as? Bool) ?? sideways
+            let fling = jsonBool(params["fling"]) ?? sideways
             let r = await off { swipeHID(ux, uy, uex, uey, ms: ms, fling: fling) }
             return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull()])
         default:
@@ -798,8 +829,8 @@ enum Commands {
                 if useXCT {
                     var opts = XCTSession.TypeOptions()
                     if let c = number(params["cps"]) { opts.cps = clampInt(c, min: 1, max: 60, default: 60) }
-                    if let b = params["slow"] as? Bool { opts.slow = b }
-                    if let b = params["soft_keys"] as? Bool { opts.softKeys = b }
+                    if let b = jsonBool(params["slow"]) { opts.slow = b }
+                    if let b = jsonBool(params["soft_keys"]) { opts.softKeys = b }
                     // Bounded: getting automation ready has its own limits; the typing
                     // itself gets a budget for its length. Past it the call answers
                     // (typing_timeout) and the link stays up; the XCTest call is left

@@ -262,6 +262,8 @@ actor XCTSession {
 
     /// Automation is on now (typing through XCTest costs nothing more).
     var writing: Bool { authorized && automation }
+    /// testmanagerd's sessions are held (reads work without starting anything).
+    var isOpen: Bool { authorized && !starting && !closing }
 
     /// What the last type() saw: the field's text before, the keyboard before
     /// and after (an app that ends editing when the keyboard hides drops text).
