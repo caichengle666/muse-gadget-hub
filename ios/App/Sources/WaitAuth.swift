@@ -6,7 +6,7 @@ import Foundation
 // waits. While it waits the person's touches are expected, not interference (no
 // human_input_started, nothing refused), and for 3 s after. It sends no input.
 //
-// What it watches, every ~1 s: the lock screen (SpringBoard's lock state), a system
+// What it watches, every ~0.25 s (each probe at most 3 s; OCR at most every 1.5 s): the lock screen (SpringBoard's lock state), a system
 // alert (the same reader as ui.alert), and, with text=, that text on screen (OCR).
 // resolved: gone (one of those was there and went away for 1 s), done (a sign of the
 // person (unlock, this app touched) and then quiet_s quiet with nothing showing),
@@ -30,11 +30,12 @@ extension Commands {
     private static func waitNumber(_ params: [String: Any], _ key: String, _ fallback: Double,
                                    _ low: Double, _ high: Double) -> Double? {
         guard let raw = params[key] else { return fallback }
+        // JSON true/false arrive as NSNumber and would pass as 1/0 (Python refuses bools).
+        if isJSONBool(raw) { return nil }
         let v: Double
         switch raw {
         case let n as Int: v = Double(n)
         case let n as Double: v = n
-        case is Bool: return nil
         case let n as NSNumber: v = n.doubleValue
         default: return nil
         }
@@ -42,24 +43,64 @@ extension Commands {
         return min(high, max(low, v))
     }
 
-    /// Something only the person clears is showing: true / false, nil when unknown.
-    private static func authShowing(text: String) async -> (showing: Bool?, kind: String) {
-        if MGXCT.lockState() == 1 { return (true, "lock_screen") }
-        var known = MGXCT.lockState() == 0
-        let alert = await uiAlert(["action": "get"])
-        if (alert["ok"] as? Bool) == true {
-            known = true
-            if let a = (alert["payload"] as? [String: Any])?["alert"], !(a is NSNull) { return (true, "alert") }
-        }
-        if !text.isEmpty {
-            let (lines, error) = await ocr(area: nil, fast: false)
-            if error == nil {
-                known = true
-                let want = squash(text)
-                if lines.contains(where: { squash($0.text).contains(want) }) { return (true, "text") }
+    /// The probes of one wait: each is bounded, a probe still running from an earlier
+    /// round is not started again, and OCR runs at most every 1.5 s (its last verdict
+    /// stands in between), as Python polls.
+    @MainActor final class AuthProbe {
+        let text: String
+        var alertTask: Task<[String: Any], Never>?
+        var ocrTask: Task<Bool?, Never>?
+        var ocrAt = Date.distantPast
+        var ocrVerdict: Bool?
+        init(text: String) { self.text = text }
+
+        /// Something only the person clears is showing: true / false, nil when unknown.
+        /// No probe waits past `limit` seconds.
+        func showing(limit: Double) async -> (showing: Bool?, kind: String) {
+            let lock = MGXCT.lockState()
+            if lock == 1 { return (true, "lock_screen") }
+            var known = lock == 0
+            let budget = max(0.1, min(3, limit))
+            // The alert reader needs the XCTest session: never open one from here (DDI
+            // download, authorize, 30 s session start); only read when it is already open.
+            if await XCTSession.shared.isOpen {
+                if alertTask == nil {
+                    alertTask = Task { @MainActor () -> [String: Any] in await Commands.uiAlert(["action": "get"]) }
+                }
+                if let t = alertTask, let alert = await withDeadline(budget, { await t.value }) {
+                    alertTask = nil
+                    if (alert["ok"] as? Bool) == true {
+                        known = true
+                        if let a = (alert["payload"] as? [String: Any])?["alert"], !(a is NSNull) { return (true, "alert") }
+                    }
+                }
             }
+            if !text.isEmpty {
+                if ocrTask == nil, Date().timeIntervalSince(ocrAt) >= 1.5 {
+                    let want = Commands.squash(text)
+                    ocrTask = Task { @MainActor () -> Bool? in
+                        let (lines, error) = await Commands.ocr(area: nil, fast: false)
+                        if error != nil { return nil }
+                        return lines.contains(where: { Commands.squash($0.text).contains(want) })
+                    }
+                }
+                if let t = ocrTask, let verdict = await withDeadline(budget, { await t.value }) {
+                    ocrTask = nil
+                    ocrAt = Date()
+                    ocrVerdict = verdict
+                }
+                if let v = ocrVerdict {
+                    known = true
+                    if v { return (true, "text") }
+                }
+            }
+            return (known ? false : nil, "")
         }
-        return (known ? false : nil, "")
+
+        func cancel() {
+            alertTask?.cancel()
+            ocrTask?.cancel()
+        }
     }
 
     static func waitAuth(_ params: [String: Any]) async -> [String: Any] {
@@ -82,11 +123,13 @@ extension Commands {
         var resolved = "timeout"
         var seen = false, seenKinds: Set<String> = [], absentSince: Date?
         var humanSeen = false
+        let probe = AuthProbe(text: text)
         while true {
             let now = Date()
-            if now.timeIntervalSince(start) >= timeout { break }
+            let remaining = timeout - now.timeIntervalSince(start)
+            if remaining <= 0 { break }
             if Task.isCancelled { resolved = "cancelled"; break }
-            let (showing, kind) = await authShowing(text: text)
+            let (showing, kind) = await probe.showing(limit: remaining)
             let present = showing == true
             if present { seen = true; seenKinds.insert(kind); absentSince = nil }
             else if seen, showing == false { absentSince = absentSince ?? Date() }
@@ -97,8 +140,9 @@ extension Commands {
                 resolved = "done"; break
             }
             if until == "gone", !seen, now2.timeIntervalSince(start) >= appear { resolved = "never_appeared"; break }
-            do { try await Task.sleep(nanoseconds: 700_000_000) } catch { resolved = "cancelled"; break }
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { resolved = "cancelled"; break }
         }
+        probe.cancel()
         human.endExempt(grace: 3)
         let waited = Int(Date().timeIntervalSince(start) * 1000)
         EventLog.add("等你操作结束：\(resolved)（\(waited / 1000) 秒）")
@@ -107,6 +151,8 @@ extension Commands {
         if !text.isEmpty { out["text"] = text; out["text_seen"] = seenKinds.contains("text") }
         if seenKinds.contains("lock_screen") { out["lock_screen_seen"] = true }
         if seenKinds.contains("alert") { out["alert_seen"] = true }
+        // The name the other hubs use (Windows UAC / lock screen, Android a system dialog).
+        if seenKinds.contains("lock_screen") || seenKinds.contains("alert") { out["secure_desktop_seen"] = true }
         switch resolved {
         case "timeout": out["hint"] = "the person did not finish in time: take a screenshot to see where it stands, then wait again or tell the user what is needed"
         case "never_appeared": out["hint"] = "nothing to wait for showed up: check the screen before going on"

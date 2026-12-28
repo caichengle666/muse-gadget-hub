@@ -82,6 +82,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// an app that has not answered an earlier read is not asked again until it
 /// does ("app_unresponsive: ..."). At most 3000 nodes.
 + (nullable NSDictionary *)treeOfPid:(int)pid timeout:(NSTimeInterval)timeout error:(NSString *_Nullable *_Nullable)error;
+/// The same with this read's own depth and children limits (-1 = the global
+/// setSnapshotDepth / setSnapshotMaxChildren, 0 = no limit), so a ui.tree with
+/// depth= never changes what a read running at the same time gets.
++ (nullable NSDictionary *)treeOfPid:(int)pid timeout:(NSTimeInterval)timeout depth:(int)depth maxChildren:(int)maxChildren error:(NSString *_Nullable *_Nullable)error NS_SWIFT_NAME(tree(ofPid:timeout:depth:maxChildren:error:));
 /// How the last event went out: "direct" (the record synthesized itself in
 /// this process) or "daemon" (through testmanagerd).
 + (NSString *)lastPath;

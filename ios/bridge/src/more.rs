@@ -16,7 +16,7 @@ use idevice::{IdeviceError, RsdService};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::{arg, conn, guarded, out, RT};
+use super::{arg, block_bounded, conn, ffi, guarded, out, RT};
 
 // ---- apps -------------------------------------------------------------------
 
@@ -79,6 +79,10 @@ async fn pids_of(svc: &mut AppServiceClient<Box<dyn idevice::ReadWrite>>, bundle
         .find(|a| a.bundle_identifier == bundle_id)
         .ok_or_else(|| format!("app not installed: {bundle_id}"))?;
     let base = app.path.trim_start_matches("file://").trim_end_matches('/').to_string();
+    // An empty path would make the prefix "/" and match every process.
+    if base.is_empty() {
+        return Err(format!("no bundle path for {bundle_id}: cannot tell its processes"));
+    }
     let procs = svc.list_processes().await.map_err(|e| format!("list processes: {e:?}"))?;
     Ok(procs
         .iter()
@@ -160,7 +164,10 @@ pub extern "C" fn mg_install(path: *const c_char) -> *mut c_char {
 
 /// The simulated location lasts while its DVT connection is open, so a task
 /// owns the connection and takes new coordinates (None = clear and close).
-static LOCATION: StdMutex<Option<mpsc::UnboundedSender<Option<(f64, f64)>>>> = StdMutex::new(None);
+/// With the task's own number, so an ending task clears only its own sender, never
+/// one a later mg_location_set put there.
+static LOCATION: StdMutex<Option<(u64, mpsc::UnboundedSender<Option<(f64, f64)>>)>> = StdMutex::new(None);
+static LOCATION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 async fn location_server() -> Result<RemoteServerClient<Box<dyn idevice::ReadWrite>>, String> {
     let mut guard = conn().await?;
@@ -177,6 +184,7 @@ async fn location_task(
     first: (f64, f64),
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
     mut rx: mpsc::UnboundedReceiver<Option<(f64, f64)>>,
+    id: u64,
 ) {
     let mut sim = match LocationSimulationClient::new(&mut server).await {
         Ok(s) => s,
@@ -203,31 +211,39 @@ async fn location_task(
             }
         }
     }
-    *LOCATION.lock().unwrap() = None;
+    let mut g = LOCATION.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().map(|(own, _)| *own == id).unwrap_or(false) {
+        *g = None;
+    }
 }
 
 /// Simulate a GPS position until mg_location_clear (or the tunnel drops).
 #[no_mangle]
 pub extern "C" fn mg_location_set(lat: f64, lon: f64) -> *mut c_char {
+    ffi(move || location_set(lat, lon))
+}
+
+fn location_set(lat: f64, lon: f64) -> *mut c_char {
     if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return out(json!({"ok": false, "error": "latitude must be -90..90 and longitude -180..180"}));
     }
-    if let Some(tx) = LOCATION.lock().unwrap().as_ref() {
+    if let Some((_, tx)) = LOCATION.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if tx.send(Some((lat, lon))).is_ok() {
             return out(json!({"ok": true, "lat": lat, "lon": lon}));
         }
     }
-    let server = match RT.block_on(location_server()) {
-        Ok(s) => s,
-        Err(e) => return out(json!({"ok": false, "error": e})),
+    let server = match block_bounded(Duration::from_secs(30), location_server()) {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) | Err(e) => return out(json!({"ok": false, "error": e})),
     };
     let (tx, rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    RT.spawn(location_task(server, (lat, lon), ready_tx, rx));
-    let r = RT.block_on(async { tokio::time::timeout(Duration::from_secs(20), ready_rx).await });
+    let id = LOCATION_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    RT.spawn(location_task(server, (lat, lon), ready_tx, rx, id));
+    let r = block_bounded(Duration::from_secs(20), ready_rx);
     match r {
         Ok(Ok(Ok(()))) => {
-            *LOCATION.lock().unwrap() = Some(tx);
+            *LOCATION.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tx));
             out(json!({"ok": true, "lat": lat, "lon": lon}))
         }
         Ok(Ok(Err(e))) => out(json!({"ok": false, "error": e})),
@@ -238,9 +254,9 @@ pub extern "C" fn mg_location_set(lat: f64, lon: f64) -> *mut c_char {
 /// Back to the real location.
 #[no_mangle]
 pub extern "C" fn mg_location_clear() -> *mut c_char {
-    let tx = LOCATION.lock().unwrap().take();
+    let tx = LOCATION.lock().unwrap_or_else(|e| e.into_inner()).take();
     match tx {
-        Some(tx) => {
+        Some((_, tx)) => {
             let _ = tx.send(None);
             out(json!({"ok": true, "was_simulating": true}))
         }
@@ -359,13 +375,17 @@ impl XCUITestListener for WdaListener {
 #[no_mangle]
 pub extern "C" fn mg_wda_start(bundle_id: *const c_char, port: u16) -> *mut c_char {
     let bundle_id = arg(bundle_id);
+    ffi(move || wda_start(bundle_id, port))
+}
+
+fn wda_start(bundle_id: String, port: u16) -> *mut c_char {
     let port = if port == 0 { 8100 } else { port };
     if let Some(w) = WDA.lock().unwrap().as_ref() {
         if w.task.as_ref().map(|t| !t.is_finished()).unwrap_or(false) {
             return out(json!({"ok": true, "already": true, "state": w.state, "bundle_id": w.bundle}));
         }
     }
-    let prep = RT.block_on(async {
+    let prep = block_bounded(Duration::from_secs(30), async {
         let mut guard = conn().await?;
         let c = guard.as_mut().unwrap();
         let mut ip = InstallationProxyClient::connect_rsd(&mut c.adapter, &mut c.handshake)
@@ -393,8 +413,8 @@ pub extern "C" fn mg_wda_start(bundle_id: *const c_char, port: u16) -> *mut c_ch
         Ok::<_, String>((cfg, major, c.adapter.clone(), c.handshake.clone()))
     });
     let (cfg, major, adapter, handshake) = match prep {
-        Ok(v) => v,
-        Err(e) => return out(json!({"ok": false, "error": e})),
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) | Err(e) => return out(json!({"ok": false, "error": e})),
     };
     *WDA.lock().unwrap() = Some(Wda { state: "starting".into(), bundle: bundle_id.clone(), error: None, log: Vec::new(), task: None });
     let task = RT.spawn(async move {
@@ -494,10 +514,14 @@ static XCT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Developer Disk Image and turns on automation mode in itself.
 #[no_mangle]
 pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
+    ffi(move || xct_authorize(pid))
+}
+
+fn xct_authorize(pid: u64) -> *mut c_char {
     if let Some(t) = XCT_HOLD.lock().unwrap().take() {
         t.abort();
     }
-    let prep = RT.block_on(async {
+    let prep = block_bounded(Duration::from_secs(30), async {
         let mut guard = conn().await?;
         let c = guard.as_mut().unwrap();
         let mut lockdown = idevice::lockdown::LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)
@@ -512,17 +536,15 @@ pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
         Ok::<_, String>((major, c.adapter.clone(), c.handshake.clone(), crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst)))
     });
     let (major, adapter, handshake, epoch) = match prep {
-        Ok(v) => v,
-        Err(e) => return out(json!({"ok": false, "error": e})),
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) | Err(e) => return out(json!({"ok": false, "error": e})),
     };
     let session = uuid::Uuid::new_v4();
-    let r = RT.block_on(async {
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            XCUITestService::self_session_on_rsd(adapter, handshake, major, pid, session),
-        )
-        .await
-    });
+    let r = match block_bounded(Duration::from_secs(30), XCUITestService::self_session_on_rsd(adapter, handshake, major, pid, session)) {
+        Ok(v) => Ok(v),
+        Err(e) if e.contains("panic") => return out(json!({"ok": false, "error": format!("authorize: {e}")})),
+        Err(_) => Err(()),
+    };
     match r {
         Ok(Ok(held)) => {
             let task = RT.spawn(async move {

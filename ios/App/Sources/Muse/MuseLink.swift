@@ -749,7 +749,9 @@ final class LinkSession {
         var framed = (message["params"] as? [String: Any]) ?? [:]
         // The Muse chat it came from, when Muse names it in the frame: carried in params
         // to Accounts.run, which takes it out and runs the command in ChatContext.
-        if let session = ChatContext.fromFrame(message) { framed[ChatContext.param] = session }
+        // An internal key, never one Muse could send itself: the frame's chat is read first.
+        framed.removeValue(forKey: ChatContext.frameParam)
+        if let session = ChatContext.fromFrame(message) { framed[ChatContext.frameParam] = session }
         let params = framed
         if command == "device.guide" {
             Task { try? await sendControl(["method": "link.result", "id": invokeId, "ok": true,

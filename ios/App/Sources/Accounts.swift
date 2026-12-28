@@ -15,9 +15,16 @@ enum ChatContext {
     /// Also accepted in params (taken out): "_chat" is the name message.send's chat= uses.
     static let params = ["_chat", "_session_id", "_chat_id"]
     static let frameKeys = ["session_id", "chat_session_id", "chat_id", "chat"]
+    /// Internal: the chat the link.invoke frame named, put in params by MuseLink and
+    /// read first, so the frame wins over params (Python control.invoke_session).
+    static let frameParam = "_mg_frame_session"
+    /// Every key Accounts.run takes out of params, in the order it believes them.
+    static let readOrder = [frameParam] + params
 
     static func clean(_ value: Any?) -> String? {
         var text: String
+        // A JSON true/false is an NSNumber and would read as 1/0.
+        if isJSONBool(value) { return nil }
         switch value {
         case let s as String: text = s
         case let n as Int: text = String(n)
@@ -286,7 +293,7 @@ final class Accounts: ObservableObject {
         Commands.lastCommandAt = Date()
         var params = params
         var session: String?
-        for key in ChatContext.params {
+        for key in ChatContext.readOrder {
             let value = params.removeValue(forKey: key)
             if session == nil { session = ChatContext.clean(value) }
         }

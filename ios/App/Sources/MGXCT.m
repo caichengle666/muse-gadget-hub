@@ -960,6 +960,26 @@ static NSDictionary *keyboardFocusIn(id snap, int depth) {
 }
 
 + (NSDictionary *)treeOfPid:(int)pid error:(NSString **)error {
+    return [MGXCT treeOfPid:pid depth:-1 maxChildren:-1 error:error];
+}
+
+/// This read's limits over the swizzled defaults (which carry the global ones).
+static id withLimits(id params, int depth, int maxChildren) {
+    if (depth < 0 && maxChildren < 0) return params;
+    NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:[params isKindOfClass:[NSDictionary class]] ? params : @{}];
+    if (depth > 0) m[@"maxDepth"] = @(depth);
+    else if (depth == 0) [m removeObjectForKey:@"maxDepth"];
+    if (maxChildren > 0) {
+        m[@"maxChildren"] = @(maxChildren);
+        m[@"maxArrayCount"] = @(maxChildren);
+    } else if (maxChildren == 0) {
+        [m removeObjectForKey:@"maxChildren"];
+        [m removeObjectForKey:@"maxArrayCount"];
+    }
+    return m.copy;
+}
+
++ (NSDictionary *)treeOfPid:(int)pid depth:(int)depth maxChildren:(int)maxChildren error:(NSString **)error {
     NSString *e = nil;
     @try {
         id el = elementFor(pid, &e);
@@ -967,7 +987,7 @@ static NSDictionary *keyboardFocusIn(id snap, int depth) {
         id ax = axClient();
         SEL rs = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:error:");
         if (![ax respondsToSelector:rs]) { if (error) *error = @"requestSnapshotForElement: missing"; return nil; }
-        id params = call0(ax, @"defaultParameters");
+        id params = withLimits(call0(ax, @"defaultParameters"), depth, maxChildren);
         NSError *err = nil;
         id result = ((id (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(ax, rs, el, snapshotAttributes(), params, &err);
         if (!result) { if (error) *error = err.localizedDescription ?: @"no snapshot"; return nil; }
@@ -995,6 +1015,10 @@ static NSDictionary *keyboardFocusIn(id snap, int depth) {
 static NSMutableSet<NSNumber *> *busyApps;
 
 + (NSDictionary *)treeOfPid:(int)pid timeout:(NSTimeInterval)timeout error:(NSString **)error {
+    return [MGXCT treeOfPid:pid timeout:timeout depth:-1 maxChildren:-1 error:error];
+}
+
++ (NSDictionary *)treeOfPid:(int)pid timeout:(NSTimeInterval)timeout depth:(int)depth maxChildren:(int)maxChildren error:(NSString **)error {
     NSNumber *key = @(pid);
     @synchronized ([MGXCT class]) {
         if (!busyApps) busyApps = [NSMutableSet set];
@@ -1011,7 +1035,7 @@ static NSMutableSet<NSNumber *> *busyApps;
     NSThread *t = [[NSThread alloc] initWithBlock:^{
         guardAssertions();
         NSString *e = nil;
-        NSDictionary *tree = [MGXCT treeOfPid:pid error:&e];
+        NSDictionary *tree = [MGXCT treeOfPid:pid depth:depth maxChildren:maxChildren error:&e];
         @synchronized (box) {
             if (tree) box[@"tree"] = tree;
             if (e) box[@"error"] = e;

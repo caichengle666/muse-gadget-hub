@@ -512,11 +512,18 @@ extension Commands {
     static var lastFrontHow: [String: Any] = [:]
 
     /// Seconds a tree read may take: SpringBoard (the home screen, with every
-    /// page and widget) answers slower than an app. ui.tree timeout_ms changes it.
-    static var treeTimeout: Double = 0
-    static func treeWait(_ bundle: String) -> Double {
-        if treeTimeout > 0 { return treeTimeout }
+    /// page and widget) answers slower than an app. ui.tree timeout_ms sets one read's.
+    static func treeWait(_ bundle: String, _ override: Double? = nil) -> Double {
+        if let override, override > 0 { return override }
         return bundle == "com.apple.springboard" ? 15 : 10
+    }
+
+    /// One tree read's own limits (ui.tree depth / max_children / timeout_ms), handed
+    /// down instead of set globally, so reads at the same time do not change each other's.
+    struct TreeLimits {
+        var depth: Int32 = -1          // -1 = the global setting
+        var maxChildren: Int32 = -1    // -1 = the global setting, 0 = no limit
+        var timeout: Double? = nil
     }
 
     /// testmanagerd refuses accessibility requests ("Not authorized for
@@ -532,16 +539,17 @@ extension Commands {
         e.localizedCaseInsensitiveContains("not authorized") || e.localizedCaseInsensitiveContains("authoriz")
     }
 
-    static func readTreeInProcess() async -> (nodes: [Node], error: String?) {
+    static func readTreeInProcess(_ limits: TreeLimits = TreeLimits()) async -> (nodes: [Node], error: String?) {
         if let e = await ensureInProcess() { return ([], e) }
         var bundle = await frontmostBundle()
         func readOnce(_ bundle: String) async -> [String: Any] {
             let pid = Int32(lastFrontPid)
-            let wait = treeWait(bundle)
+            let wait = treeWait(bundle, limits.timeout)
+            let (depth, children) = (limits.depth, limits.maxChildren)
             // Off the main thread: the read waits up to `wait` s.
             return await off {
                 var err: NSString?
-                if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
+                if let root = MGXCT.tree(ofPid: pid, timeout: wait, depth: depth, maxChildren: children, error: &err) { return ["root": root] }
                 return ["error": (err as String?) ?? "?"]
             }
         }
@@ -581,10 +589,10 @@ extension Commands {
     }
 
     /// Read the tree of the app in front. nil + error when WDA is not there.
-    static func readTree() async -> (nodes: [Node], error: String?) {
+    static func readTree(_ limits: TreeLimits = TreeLimits()) async -> (nodes: [Node], error: String?) {
         // Experiment first: inside this app, no WebDriverAgent needed.
         if UserDefaults.standard.object(forKey: "xct_inprocess") as? Bool ?? true {
-            let r = await readTreeInProcess()
+            let r = await readTreeInProcess(limits)
             if r.error == nil { return r }
             if await wdaRunner() == nil { return ([], "built-in tree (experiment) failed: \(r.error ?? "") ; and no WebDriverAgent installed") }
         }
@@ -761,18 +769,15 @@ extension Commands {
 
     static func uiTree(_ params: [String: Any]) async -> [String: Any] {
         // depth: how many levels the phone walks (default 30; deeper is slower).
-        let defaultDepth = MGXCT.snapshotDepth()
-        if let d = number(params["depth"]) { MGXCT.setSnapshotDepth(Int32(max(3, min(d, 200)))) }
-        let defaultChildren = MGXCT.snapshotMaxChildren()
-        MGXCT.setSnapshotMaxChildren(Int32(max(0, min(number(params["max_children"]) ?? 60, 5000))))
-        defer { MGXCT.setSnapshotMaxChildren(defaultChildren) }
-        if let t = number(params["timeout_ms"]) { treeTimeout = max(2, min(Double(t) / 1000, 60)) }
+        // This read's own limits (never the globals: another read may be running).
+        var limits = TreeLimits()
+        if let d = number(params["depth"]) { limits.depth = Int32(clampInt(d, min: 3, max: 200, default: 30)) }
+        limits.maxChildren = Int32(clampInt(number(params["max_children"]), min: 0, max: 5000, default: 60))
+        if let t = number(params["timeout_ms"]) { limits.timeout = max(2, min(t / 1000, 60)) }
         let started = Date()
-        let (nodes, error) = await readTree()
+        let (nodes, error) = await readTree(limits)
         let readMs = Int(Date().timeIntervalSince(started) * 1000)
-        let usedDepth = Int(MGXCT.snapshotDepth())
-        MGXCT.setSnapshotDepth(defaultDepth)
-        treeTimeout = 0
+        let usedDepth = limits.depth >= 0 ? Int(limits.depth) : Int(MGXCT.snapshotDepth())
         if let error {
             var r = treeError(error)
             r["read_ms"] = readMs
@@ -780,7 +785,7 @@ extension Commands {
             for (k, v) in lastFrontHow { r[k == "how" ? "front_by" : "active_apps"] = v }
             return r
         }
-        let all = (params["all"] as? Bool) ?? false
+        let all = jsonBool(params["all"]) ?? false
         let maxNodes = clampInt(number(params["max_nodes"]), min: 1, max: 2000, default: 300)
         lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
         var out: [[String: Any]] = []
@@ -796,11 +801,11 @@ extension Commands {
         var payload: [String: Any] = ["nodes": out, "count": out.count, "skipped": skipped,
                    "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
                    "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs,
-                   "max_children": Int(MGXCT.snapshotMaxChildren())]
+                   "max_children": Int(limits.maxChildren)]
         // A web view or a canvas: the tree has almost no text. Add what OCR reads, with
         // centers input.touch takes, so one call is enough.
-        let forceOcr = (params["ocr"] as? Bool) == true
-        if forceOcr || (!all && ((params["ocr_fallback"] as? Bool) ?? true) && thin(out)), let items = await ocrItems() {
+        let forceOcr = jsonBool(params["ocr"]) == true
+        if forceOcr || (!all && (jsonBool(params["ocr_fallback"]) ?? true) && thin(out)), let items = await ocrItems() {
             payload["ocr_items"] = items
             if !forceOcr { payload["hint"] = "the accessibility tree has almost no text here (web view or drawn UI): ocr_items are read from the screen; tap their center with input.touch" }
         }
@@ -816,12 +821,12 @@ extension Commands {
         if let t = p["desc"] as? String, !t.isEmpty, !contains(n.label, t) { return false }
         if let t = p["id"] as? String, !t.isEmpty, !contains(n.name, t) { return false }
         if let t = p["class_name"] as? String, !t.isEmpty, !contains(n.cls, t) { return false }
-        if (p["clickable"] as? Bool) == true, !n.actions.contains("click") { return false }
+        if jsonBool(p["clickable"]) == true, !n.actions.contains("click") { return false }
         return true
     }
 
     static func hasCriteria(_ p: [String: Any]) -> Bool {
-        ["text", "desc", "id", "class_name"].contains { !((p[$0] as? String) ?? "").isEmpty } || (p["clickable"] as? Bool) == true
+        ["text", "desc", "id", "class_name"].contains { !((p[$0] as? String) ?? "").isEmpty } || jsonBool(p["clickable"]) == true
     }
 
     static func uiFind(_ params: [String: Any]) async -> [String: Any] {
@@ -829,10 +834,10 @@ extension Commands {
         let (nodes, error) = await readTree()
         if let error { return treeError(error) }
         lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
-        let offscreen = (params["include_offscreen"] as? Bool) ?? false
+        let offscreen = jsonBool(params["include_offscreen"]) ?? false
         let maxN = clampInt(number(params["max"]), min: 1, max: 200, default: 20)
         let hits = nodes.filter { matches($0, params) && (offscreen || ($0.visible && onScreen($0.rect))) }
-        if hits.isEmpty, let t = params["text"] as? String, !t.isEmpty, (params["ocr_fallback"] as? Bool) ?? true,
+        if hits.isEmpty, let t = params["text"] as? String, !t.isEmpty, jsonBool(params["ocr_fallback"]) ?? true,
            let seen = await ocrItems(matching: t), !seen.isEmpty {
             return ok(["nodes": [], "element_count": 0, "ocr_matches": seen,
                        "hint": "no element has this text, but it is on screen (drawn by the app): tap an ocr_matches center with input.touch"])
@@ -877,7 +882,7 @@ extension Commands {
             r["reason"] = "stale"
             return (nil, r)
         }
-        let staleOK = (params["stale_ok"] as? Bool) ?? false
+        let staleOK = jsonBool(params["stale_ok"]) ?? false
         let same = nodes.filter { $0.cls == old.cls && $0.label == old.label && $0.name == old.name }
         let best = same.min { a, b in dist(a.rect, old.rect) < dist(b.rect, old.rect) }
         guard let now = best else {
@@ -963,7 +968,7 @@ extension Commands {
 
     static func uiWait(_ params: [String: Any]) async -> [String: Any] {
         let timeout = Double(clampInt(number(params["timeout_ms"]), min: 100, max: 120000, default: 10000)) / 1000
-        let gone = (params["gone"] as? Bool) ?? false
+        let gone = jsonBool(params["gone"]) ?? false
         let deadline = Date().addingTimeInterval(timeout)
         let started = Date()
         let ocrText = params["ocr_text"] as? String ?? ""
@@ -1012,10 +1017,9 @@ extension Commands {
 
     /// The screen now at full resolution; sets imageSize like screen.capture when unset.
     static func freshScreen() async -> (CGImage?, String?) {
-        let url = Bridge.supportDir.appendingPathComponent("muse-screen.png")
-        let r = await off { Bridge.screenshot(to: url) }
+        let (r, shot) = await takeShot()
         if let e = r["error"] as? String, (r["ok"] as? Bool) != true { return (nil, e) }
-        guard let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage else { return (nil, "screenshot could not be read") }
+        guard let cg = shot else { return (nil, "screenshot could not be read") }
         if imageSize.width <= 0 {
             let scale = min(1, 720 / CGFloat(cg.width))
             imageSize = CGSize(width: (CGFloat(cg.width) * scale).rounded(), height: (CGFloat(cg.height) * scale).rounded())
@@ -1084,7 +1088,7 @@ extension Commands {
     }
 
     static func screenOCR(_ params: [String: Any]) async -> [String: Any] {
-        let wantFast = (params["fast"] as? Bool) ?? false
+        let wantFast = jsonBool(params["fast"]) ?? false
         let needle = params["text"] as? String ?? ""
         // Vision's fast level reads Latin script only: Chinese always uses accurate.
         let r = await ocr(area: area(params), fast: wantFast && !needle.isEmpty && needle.allSatisfy { $0.isASCII })
@@ -1217,7 +1221,7 @@ extension Commands {
     static func findImage(_ params: [String: Any]) async -> [String: Any] {
         let dir = templateDir
         let saved = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".png") }.map { String($0.dropLast(4)) }.sorted()
-        if (params["list"] as? Bool) == true { return ok(["templates": saved]) }
+        if jsonBool(params["list"]) == true { return ok(["templates": saved]) }
         if let del = params["delete"] as? String {
             guard let name = safeName(del), saved.contains(name) else { return fail("no saved template \(del)") }
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(name + ".png"))
@@ -1292,7 +1296,7 @@ extension Commands {
 
     /// Wait for an expect condition. (point, error)
     static func expect(_ cond: [String: Any]) async -> (CGPoint?, String?) {
-        let gone = (cond["gone"] as? Bool) ?? false
+        let gone = jsonBool(cond["gone"]) ?? false
         let timeout = Double(clampInt(number(cond["timeout_ms"]), min: 0, max: 120000, default: 5000)) / 1000
         let deadline = Date().addingTimeInterval(timeout)
         while true {
@@ -1331,8 +1335,13 @@ extension Commands {
     /// Run the steps in order, each with its own outcome (one trace per run of a step);
     /// stop at the first that is not done. The whole: unknown when any step is unknown,
     /// else not_sent when one stopped it (steps after it did not run), else done.
-    static func runSteps(_ steps: [[String: Any]], matched: CGPoint? = nil, force: Bool = false) async -> [String: Any] {
+    /// Each step sent (each repeat) counts against the owner's action budget, so a
+    /// sequence or a trigger cannot do more than max_actions; `counted` sends were
+    /// already counted by the caller (input.sequence itself is one action in Accounts.run).
+    static func runSteps(_ steps: [[String: Any]], matched: CGPoint? = nil, force: Bool = false,
+                         counted: Int = 0, budgetName: String = "input.sequence") async -> [String: Any] {
         var done = 0
+        var sends = 0
         var results: [[String: Any]] = []
 
         func stopped(_ i: Int, _ outcome: String, _ reason: String, _ error: Any) -> [String: Any] {
@@ -1388,6 +1397,14 @@ extension Commands {
                                     "last_input_age_ms": age, "repeats_done": k])
                     return stopped(i, ActionOutcome.notSent, "human_interference", "someone is using this iPhone (\(age) ms ago)")
                 }
+                if what != "wait" {
+                    sends += 1
+                    if sends > counted, let over = budgetRefusal(budgetName) {
+                        let o = k > 0 ? ActionOutcome.unknown : ActionOutcome.notSent
+                        results.append(["index": i, "do": what, "outcome": o, "outcome_reason": "budget", "repeats_done": k])
+                        return stopped(i, o, "budget", over["error"] ?? "action budget used up")
+                    }
+                }
                 let trace = ActionTrace()
                 if what != "wait" { HumanInput.shared.actionBegan(account: AccountContext.current) }
                 let raw = await ActionTrace.$current.withValue(trace) {
@@ -1422,7 +1439,7 @@ extension Commands {
     static func sequence(_ params: [String: Any]) async -> [String: Any] {
         guard let steps = params["steps"] as? [[String: Any]], !steps.isEmpty else { return fail("steps (an array of step objects) is required") }
         guard steps.count <= 200 else { return fail("at most 200 steps") }
-        return await runSteps(steps, force: HumanInput.forced(params))
+        return await runSteps(steps, force: HumanInput.forced(params), counted: 1)
     }
 
     // MARK: - apps
@@ -1491,7 +1508,7 @@ extension Commands {
     }
 
     static func appList(_ params: [String: Any]) async -> [String: Any] {
-        let system = (params["system"] as? Bool) ?? true
+        let system = jsonBool(params["system"]) ?? true
         let (all, err) = await appsWithLabels(all: system)
         var apps = all
         if let err { return err }
@@ -1499,7 +1516,7 @@ extension Commands {
             apps = apps.filter { nameMatches($0, q) }
         }
         var running: Set<String> = []
-        if (params["running"] as? Bool) == true {
+        if jsonBool(params["running"]) == true {
             let pr = await off { Bridge.processes() }
             let paths = (pr["processes"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
             for a in apps {
@@ -1513,7 +1530,7 @@ extension Commands {
             var d: [String: Any] = ["package": a["bundle_id"] ?? "", "label": a["label"] ?? "", "version": a["version"] ?? ""]
             if let n = a["name"] as? String, n != (a["label"] as? String) { d["name"] = n }
             if (a["system"] as? Bool) == true { d["system"] = true }
-            if (params["running"] as? Bool) == true { d["running"] = running.contains(a["bundle_id"] as? String ?? "") }
+            if jsonBool(params["running"]) == true { d["running"] = running.contains(a["bundle_id"] as? String ?? "") }
             return d
         }.sorted { ($0["label"] as? String ?? "") < ($1["label"] as? String ?? "") }
         return ok(["apps": list, "count": list.count])
@@ -1565,7 +1582,7 @@ extension Commands {
         let (bundle, err) = await findApp(params)
         guard let bundle else { return err ?? fail("no app") }
         if let why = MuseGuard.refuseApp(bundle, "opening") { return guardFail(why) }
-        let restart = (params["restart"] as? Bool) ?? false
+        let restart = jsonBool(params["restart"]) ?? false
         let r = await off { Bridge.appLaunch(bundle, restart: restart) }
         if let e = bridgeError(r) { return e }
         // What the user called it opened it: next time that name goes straight here.
@@ -1727,7 +1744,7 @@ enum Triggers {
         let interval = Commands.clampInt(Commands.number(p["interval_ms"]), min: 500, max: 600000, default: 1500)
         let maxFires = Commands.clampInt(Commands.number(p["max_fires"]), min: 1, max: 10000, default: 1)
         let duration = Commands.clampInt(Commands.number(p["duration_ms"]), min: 1000, max: 86_400_000, default: 600000)
-        let gone = (p["gone"] as? Bool) ?? false
+        let gone = jsonBool(p["gone"]) ?? false
         let steps = p["steps"] as? [[String: Any]] ?? []
         item.task = Task { @MainActor in
             let end = Date().addingTimeInterval(Double(duration) / 1000)
@@ -1745,7 +1762,7 @@ enum Triggers {
                     if !steps.isEmpty, let why = Accounts.shared.claim(item.account) {
                         item.lastError = why
                     } else if !steps.isEmpty {
-                        let r = await Commands.runSteps(steps, matched: at)
+                        let r = await Commands.runSteps(steps, matched: at, budgetName: "trigger step")
                         if let pl = r["payload"] as? [String: Any], (pl["completed"] as? Bool) == false {
                             item.lastError = pl["error"] as? String ?? "steps stopped"
                         }
@@ -1757,7 +1774,7 @@ enum Triggers {
             }
             if item.state == "running" { item.state = Task.isCancelled ? "stopped" : "done" }
         }
-        if (p["wait"] as? Bool) == true, let task = item.task {
+        if jsonBool(p["wait"]) == true, let task = item.task {
             // The caller's time ran out (runBounded cancels it): stop the trigger too.
             await withTaskCancellationHandler {
                 await task.value

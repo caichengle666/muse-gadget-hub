@@ -36,7 +36,8 @@ final class Notices: ObservableObject {
     /// notice goes back there (its next reply, or that chat when feedback goes to the chat).
     func post(_ notice: [String: Any], text: String, account: String, session: String? = nil, link: MuseLink?) {
         var n = notice
-        n["at"] = ISO8601DateFormatter().string(from: Date())
+        let now = Date()
+        n["at"] = Self.stamp(now)
         var shown = n.merging(["account": account]) { a, _ in a }
         if let session { shown["session"] = session }
         recent.append(shown)
@@ -52,24 +53,36 @@ final class Notices: ObservableObject {
         }
         let key = QueueKey(account: account, session: session ?? "")
         var q = prune(queues[key] ?? [])
+        // _t: when it was last updated (kept out of replies), for age and order, as Python.
         if var last = q.last, last["event"] as? String == n["event"] as? String,
            last["source"] as? String == n["source"] as? String {
             last["count"] = ((last["count"] as? Int) ?? 1) + 1
             last["last_at"] = n["at"]
+            last["_t"] = now.timeIntervalSince1970
             q[q.count - 1] = last
         } else {
+            n["_t"] = now.timeIntervalSince1970
             q.append(n)
         }
         if q.count > Self.keep { q.removeFirst(q.count - Self.keep) }
         queues[key] = q
     }
 
+    /// Local time without a zone, as the Python hubs write it ("2026-12-28T11:52:03").
+    private static let stampFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f
+    }()
+    static func stamp(_ d: Date) -> String { stampFormat.string(from: d) }
+
     private func prune(_ q: [[String: Any]]) -> [[String: Any]] {
-        let f = ISO8601DateFormatter()
-        let now = Date()
+        let now = Date().timeIntervalSince1970
         return q.filter { n in
-            guard let s = (n["last_at"] ?? n["at"]) as? String, let d = f.date(from: s) else { return false }
-            return now.timeIntervalSince(d) < Self.maxAge
+            guard let t = n["_t"] as? Double else { return false }
+            return now - t < Self.maxAge
         }
     }
 
@@ -88,7 +101,9 @@ final class Notices: ObservableObject {
         for k in keys {
             if let found = queues.removeValue(forKey: k) { q += prune(found) }
         }
-        return q.sorted { (($0["at"] as? String) ?? "") < (($1["at"] as? String) ?? "") }
+        // Oldest last update first (Python sorts by _t), then without _t.
+        return q.sorted { (($0["_t"] as? Double) ?? 0) < (($1["_t"] as? Double) ?? 0) }
+            .map { $0.filter { $0.key != "_t" } }
     }
 
     /// A command reply with the waiting notices added (in the payload of a success, at
@@ -125,7 +140,9 @@ final class Notices: ObservableObject {
     ]
 
     func command(_ params: [String: Any]) -> [String: Any] {
-        if let c = params["chat"] as? Bool {
+        if let raw = params["chat"], !(raw is NSNull) {
+            // Only a real true / false (Python refuses anything else; 1 / 0 included).
+            guard let c = jsonBool(raw) else { return Commands.fail("chat must be true or false") }
             chat = c
             EventLog.add(c ? "操作反馈改为发到聊天（Muse 要求）" : "操作反馈改为只给 Muse（Muse 要求）")
         }
