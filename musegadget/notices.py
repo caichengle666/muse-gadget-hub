@@ -74,15 +74,18 @@ def _migrate(options) -> None:
     log.info("operation feedback setting moved to options.json (chat=%s)", bool(old.get("chat")))
 
 
-def set_chat(on: bool) -> None:
-    """Saved in options.json, what every switch shows."""
+def set_chat(on: bool) -> str | None:
+    """Saved in options.json, what every switch shows (and chat() reads). None when
+    saved; else why not (the switch keeps its old state)."""
     global _chat
     _chat = bool(on)
     try:
         from musegadget import options
         options.set("feedback.chat", _chat)
-    except Exception:
+    except Exception as exc:
         log.warning("feedback setting not saved", exc_info=True)
+        return str(exc) or type(exc).__name__
+    return None
 
 
 MAIN_NAMES = frozenset({"main", "default", "primary"})

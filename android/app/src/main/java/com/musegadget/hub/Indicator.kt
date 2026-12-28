@@ -62,6 +62,13 @@ object Indicator {
     @Volatile var degraded = ""
     private val capturing = AtomicInteger(0)
 
+    /**
+     * System.nanoTime() when [hiddenForCapture] hid the overlay, 0 when it is not hidden for one:
+     * a screen frame stamped before this may still show the indicator.
+     */
+    @Volatile var hiddenAtNanos = 0L
+        private set
+
     fun show(title: String, text: String): JSONObject {
         heading = title
         line = text
@@ -98,13 +105,24 @@ object Indicator {
     /** Runs [block] (a screenshot) with the overlay hidden, then shows it again. */
     fun <T> hiddenForCapture(block: () -> T): T {
         if (!attached) return block()
-        capturing.incrementAndGet()
+        val first = capturing.incrementAndGet() == 1
         try {
-            Bridged.onMain(main) { root?.visibility = View.INVISIBLE; true }
+            val shown = Bridged.onMain(main) {
+                val r = root
+                val was = r != null && r.visibility == View.VISIBLE
+                r?.visibility = View.INVISIBLE
+                was
+            }
+            // Frames composed before this moment may still show it (the capture fallback keeps
+            // a cached frame): ProjectionService waits for one stamped after it.
+            if (first && shown) hiddenAtNanos = System.nanoTime()
             Thread.sleep(HIDE_SETTLE_MS)        // a frame without it on screen
             return block()
         } finally {
-            if (capturing.decrementAndGet() == 0) main.post { root?.visibility = View.VISIBLE }
+            if (capturing.decrementAndGet() == 0) {
+                hiddenAtNanos = 0L
+                main.post { if (capturing.get() == 0) root?.visibility = View.VISIBLE }
+            }
         }
     }
 

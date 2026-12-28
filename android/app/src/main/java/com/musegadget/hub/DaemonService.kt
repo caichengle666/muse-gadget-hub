@@ -42,7 +42,7 @@ class DaemonService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopSelf()
+            leaveForeground()
             return START_NOT_STICKY
         }
         shown = try { initialState() } catch (e: Exception) {
@@ -54,7 +54,7 @@ class DaemonService : Service() {
         if (!startInForeground()) {
             if (worker?.isAlive != true) {
                 Alerts.restoreNeeded(this)
-                stopSelf()
+                leaveForeground()
                 return START_NOT_STICKY
             }
             return START_STICKY      // already running in the foreground from an earlier start
@@ -252,6 +252,22 @@ class DaemonService : Service() {
             Log.w(TAG, "plain foreground start refused too", e)
             false
         }
+    }
+
+    /**
+     * Stop without leaving a startForegroundService() unanswered (the system crashes a service
+     * that stops before calling startForeground): one last try with the barest notification,
+     * then out of the foreground and stopped. A refusal (background start on 12+) is logged.
+     */
+    private fun leaveForeground() {
+        try {
+            startForeground(Alerts.ID_DAEMON, builder().setContentTitle("Muse Gadget")
+                .setSmallIcon(R.drawable.ic_stat_muse).build())
+        } catch (e: Exception) {
+            Log.w(TAG, "minimal foreground start refused", e)
+        }
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (e: Exception) {}
+        stopSelf()
     }
 
     companion object {

@@ -116,6 +116,9 @@ object DeviceExtras {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var mock: DoubleArray? = null     // lat, lon, accuracy, altitude
 
+    /** A simulated location is being pushed now (location.set, not cleared since). */
+    val locationActive: Boolean get() = mock != null
+
     private fun providers(): List<String> {
         val out = mutableListOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
         if (Build.VERSION.SDK_INT >= 31) out.add(LocationManager.FUSED_PROVIDER)

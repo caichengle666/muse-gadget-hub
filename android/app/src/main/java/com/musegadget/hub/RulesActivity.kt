@@ -56,6 +56,8 @@ class RulesActivity : Activity() {
     private lateinit var commandRows: LinearLayout
 
     private var rules = JSONObject()
+    /** The rules text last put in the editor (null: none yet): different now means unsaved edits. */
+    private var loadedText: String? = null
     private var blocked: List<String> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -183,7 +185,20 @@ class RulesActivity : Activity() {
             else -> "生效中：${blocked.size} 个禁止的 App，${r.optInt("rules")} 条规则。"
         }
         rulesState.setTextColor(if (r.has("error") || problem.isNotEmpty()) Palette.BAD else Palette.SUB)
-        if (fillEditor) editor.setText(r.optString("text"))
+        if (paused && DeviceExtras.locationActive) {
+            // Paused: no mock location left pushing for an app Muse may no longer touch.
+            try { DeviceExtras.locationClear(this) } catch (e: Exception) {}
+        }
+        if (r.has("error")) return@py
+        val text = r.optString("text")
+        val current = editor.text.toString()
+        // Refill only an editor that holds what was last loaded (or nothing yet): edits the owner
+        // has not saved stay, and the card says so.
+        if (fillEditor && (current == (loadedText ?: "") || current == text)) editor.setText(text)
+        else if (fillEditor && current != text) {
+            rulesState.text = rulesState.text.toString() + "\n编辑框里有未保存的修改（没有被覆盖），点保存才生效。"
+        }
+        loadedText = text
     }
 
     private fun saveRules() {
@@ -194,6 +209,7 @@ class RulesActivity : Activity() {
                 rulesState.setTextColor(Palette.BAD)
             } else {
                 toast("已保存，下一条命令起生效")
+                loadedText = text          // what was saved is no longer an unsaved edit
                 loadRules(fillEditor = true)
             }
         }
@@ -226,12 +242,19 @@ class RulesActivity : Activity() {
             feedbackChat -> "已打开：操作反馈发到发起操作的那个聊天（Muse 注明了是哪个聊天时；没注明就只随回复）。"
             else -> "已关闭：只附在 Muse 的回复里，聊天里看不到。"
         }
+        feedbackState.setTextColor(if (r.has("error")) Palette.BAD else Palette.SUB)
         feedbackButton.text = if (feedbackChat) "关闭" else "打开"
     }
 
     private fun setFeedback(on: Boolean) {
         py({ Py.call("feedback_set", if (on) "true" else "false") }) { r ->
-            if (r.has("error")) toast("没有保存：" + r.optString("error")) else loadFeedback()
+            if (r.has("error")) {
+                toast("没有保存：" + r.optString("error"))
+                feedbackState.text = "没有保存：" + r.optString("error")
+                feedbackState.setTextColor(Palette.BAD)
+                feedbackChat = r.optBoolean("chat", feedbackChat)
+                feedbackButton.text = if (feedbackChat) "关闭" else "打开"
+            } else loadFeedback()
         }
     }
 
@@ -239,7 +262,11 @@ class RulesActivity : Activity() {
         if (rules.optString("problem").isNotEmpty()) { toast("请先改好或清空规则 JSON"); return }
         py({ Py.call("guard_set_paused", if (on) "true" else "false") }) { s ->
             if (s.has("error")) toast("没有保存：" + s.optString("error"))
-            else { toast(if (on) "已暂停，下一条命令起生效" else "已恢复"); loadRules(fillEditor = true) }
+            else {
+                if (on) try { DeviceExtras.locationClear(this) } catch (e: Exception) {}
+                toast(if (on) "已暂停，下一条命令起生效" else "已恢复")
+                loadRules(fillEditor = true)
+            }
         }
     }
 

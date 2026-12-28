@@ -74,10 +74,12 @@ class _LogcatHandler(logging.Handler):
             pass
 
 
-def setup(state_dir: str, proxy: str = "", relay: str | None = None) -> dict:
+def setup(state_dir: str, proxy: str = "", relay: str | None = None, probe: bool = True) -> dict:
     """Once at app start (and when the owner saves the network card): state dir, log
-    file, proxy pool, and the owner's relay (``relay``: the app's setting; None keeps
-    relay.txt in the state dir)."""
+    file, proxy pool, and the owner's relay (``relay``: the app's setting, "" for none;
+    None keeps relay.txt in the state dir). ``probe``: time several proxies now and
+    pick the fastest (up to seconds on the network); False at app start, which runs on
+    Android's main thread: the daemon's ``run`` picks one before connecting."""
     os.environ[config.STATE_DIR_ENV] = state_dir
     state = Path(state_dir)
     state.mkdir(parents=True, exist_ok=True)
@@ -97,7 +99,7 @@ def setup(state_dir: str, proxy: str = "", relay: str | None = None) -> dict:
     if not (proxy or "").strip():
         _use_android_proxy()
     try:
-        network.apply_proxy(proxy, state)
+        network.apply_proxy(proxy, state, probe=bool(probe))
     except network.ProxyError as exc:
         return {"error": str(exc)}
     try:
@@ -678,6 +680,11 @@ def run(display_name: str) -> dict:
     if not paired:
         return {"error": "not paired"}
     accounts_on = [name for name, _ in paired]
+    if len(network.pool()) > 1:
+        try:        # the app's setup left the pool untimed (main thread): pick the fastest here
+            network.choose()
+        except Exception:
+            log.exception("proxy timing failed; keeping the first proxy")
     primary = config.primary_account(state)
     primary = primary if primary in accounts_on else accounts_on[0]
     # The owner's 自定义命令 (exec or steps) and 拦截规则 (the app's rules, then guard.json's program).
@@ -873,8 +880,11 @@ def feedback() -> dict:
 def feedback_set(on: str) -> dict:
     """"true": operation feedback posted to the chat; "false": only on Muse's replies."""
     from musegadget import notices
-    notices.set_chat(str(on).lower() == "true")
-    return notices.status()
+    error = notices.set_chat(str(on).lower() == "true")
+    out = notices.status()
+    if error:
+        out["error"] = f"写入 options.json 失败：{error}"
+    return out
 
 
 def custom_commands() -> dict:

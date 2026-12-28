@@ -145,12 +145,13 @@ def normalize_relay(text: object) -> str:
 
 def read_relay(arg: str | None = None, base_dir: Path | None = None) -> str:
     """The relay setting in force, unvalidated: MUSEGADGET_RELAY when set (even empty),
-    else ``arg`` (the app's setting) when given, else relay.txt's first line."""
+    else ``arg`` (the app's setting) when given, "" (or blanks) meaning no relay, else
+    relay.txt's first line (``arg`` None: the PC programs, which have no setting)."""
     env = os.environ.get(RELAY_ENV)
     if env is not None:
         return env
-    if arg is not None and arg.strip():
-        return arg
+    if arg is not None:
+        return arg.strip()
     if base_dir is not None:
         try:
             text = (Path(base_dir) / RELAY_FILE).read_text(encoding="utf-8-sig")

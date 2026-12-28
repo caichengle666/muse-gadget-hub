@@ -70,7 +70,10 @@ def test_relay_file_beside_proxy(tmp_path):
 def test_app_setting_beats_file(tmp_path):
     (tmp_path / server_hosts.RELAY_FILE).write_text("file.example.com\n", encoding="utf-8")
     assert server_hosts.apply_relay("app.example.com", tmp_path) == "app.example.com"
-    assert server_hosts.apply_relay("", tmp_path) == "file.example.com"
+    # The app always passes its setting: emptied means no relay, not relay.txt's.
+    assert server_hosts.apply_relay("", tmp_path) == ""
+    assert server_hosts.apply_relay("  ", tmp_path) == ""
+    assert server_hosts.apply_relay(None, tmp_path) == "file.example.com"    # PC programs
 
 
 def test_env_overrides(tmp_path, monkeypatch):
@@ -300,3 +303,43 @@ def test_android_setup_and_status(state):
     out = droidapp.setup(str(state), "")
     assert "relay" not in out and "error" not in out
     assert "relay" not in droidapp.status()
+
+
+def test_android_setup_empty_relay_ignores_relay_txt(state):
+    """The app's emptied 中转 field means no relay, even with a relay.txt in the state dir."""
+    from musegadget.platforms.android import droidapp
+    state.mkdir(parents=True, exist_ok=True)
+    (state / server_hosts.RELAY_FILE).write_text("file.example.com\n", encoding="utf-8")
+    out = droidapp.setup(str(state), "", "")
+    assert "relay" not in out and server_hosts.relay() == ""
+    out = droidapp.setup(str(state), "")         # no setting passed: relay.txt as before
+    assert out.get("relay") == "file.example.com"
+    droidapp.setup(str(state), "", "")
+
+
+def test_android_setup_without_probe_times_nothing(state, monkeypatch):
+    """App start (main thread) loads the proxy pool without timing it."""
+    from musegadget.platforms.android import droidapp
+    timed = []
+    monkeypatch.setattr(network, "choose", lambda *a, **k: timed.append(1) or network.current())
+    out = droidapp.setup(str(state), "http://127.0.0.1:7891,http://127.0.0.1:7892", None, False)
+    assert "error" not in out and not timed
+    assert network.current() == "http://127.0.0.1:7891"
+    droidapp.setup(str(state), "http://127.0.0.1:7891,http://127.0.0.1:7892", None, True)
+    assert timed
+    network.apply_proxy("", probe=False)
+
+
+def test_feedback_set_reports_a_failed_save(state, monkeypatch):
+    from musegadget import notices, options
+    from musegadget.platforms.android import droidapp
+
+    def broken(key, value):
+        raise OSError("disk full")
+    with monkeypatch.context() as m:
+        m.setattr(options, "set", broken)
+        out = droidapp.feedback_set("true")
+    assert "disk full" in out["error"] and out["chat"] is False     # the switch shows what is saved
+    out = droidapp.feedback_set("true")
+    assert "error" not in out and out["chat"] is True
+    assert notices.set_chat(False) is None
