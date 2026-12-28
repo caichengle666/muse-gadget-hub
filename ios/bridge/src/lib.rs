@@ -483,7 +483,18 @@ pub extern "C" fn mg_pair_state() -> *mut c_char {
 
 // ---- tunnel ----------------------------------------------------------------
 
+/// Longest a tunnel open (pair-verify, TLS-PSK, RSD handshake) may take: a phone that
+/// stops answering half way would otherwise hold the CONN lock, and every call, forever.
+const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+
 async fn open_tunnel() -> Result<Conn, String> {
+    match tokio::time::timeout(TUNNEL_OPEN_TIMEOUT, open_tunnel_inner()).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("tunnel: no answer within {} s (is the loopback VPN on and the phone awake?)", TUNNEL_OPEN_TIMEOUT.as_secs())),
+    }
+}
+
+async fn open_tunnel_inner() -> Result<Conn, String> {
     let path = dir()?.join(PAIRING_FILE);
     RpPairingFile::read_from_file(&path)
         .await
@@ -729,20 +740,31 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
                 tries += 1;
                 if cached.is_none() {
                     reused = false;
-                    let mut server = idevice::dvt::remote_server::RemoteServerClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                    let mut server = tokio::time::timeout(
+                        SHOT_STEP_TIMEOUT,
+                        idevice::dvt::remote_server::RemoteServerClient::connect_rsd(&mut c.adapter, &mut c.handshake),
+                    )
+                    .await
+                    .map_err(|_| "DVT: connect timed out".to_string())?
+                    .map_err(|e| format!("DVT (is the Developer Disk Image mounted?): {e:?}"))?;
+                    tokio::time::timeout(SHOT_STEP_TIMEOUT, server.read_message(0))
                         .await
-                        .map_err(|e| format!("DVT (is the Developer Disk Image mounted?): {e:?}"))?;
-                    server.read_message(0).await.map_err(|e| format!("DVT: {e:?}"))?;
+                        .map_err(|_| "DVT: no first message (timed out)".to_string())?
+                        .map_err(|e| format!("DVT: {e:?}"))?;
                     *cached = Some((epoch, server));
                 }
                 let server = &mut cached.as_mut().unwrap().1;
-                let shot: Result<Vec<u8>, String> = async {
+                let shot: Result<Vec<u8>, String> = match tokio::time::timeout(SHOT_STEP_TIMEOUT, async {
                     let mut shot = idevice::dvt::screenshot::ScreenshotClient::new(server)
                         .await
                         .map_err(|e| format!("screenshot channel: {e:?}"))?;
                     shot.take_screenshot().await.map_err(|e| format!("screenshot: {e:?}"))
-                }
-                .await;
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err("screenshot: timed out".to_string()),
+                };
                 match shot {
                     Ok(png) => break (png, reused),
                     // A kept DVT connection that went stale: one fresh try.
@@ -772,6 +794,8 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
 /// costs a connect and a handshake each time), with the tunnel it was made on.
 static SHOT: Lazy<Mutex<Option<(u64, idevice::dvt::remote_server::RemoteServerClient<Box<dyn ReadWrite>>)>>> =
     Lazy::new(|| Mutex::new(None));
+/// Longest one DVT step of a screenshot (connect, first message, the shot) may take.
+const SHOT_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Hash of the last screenshot, to tell an unchanged screen.
 static LAST_SHOT: StdMutex<Option<u64>> = StdMutex::new(None);
 
@@ -1255,7 +1279,8 @@ pub extern "C" fn mg_tap(x: u16, y: u16) -> *mut c_char {
 /// Drag from (x1, y1) to (x2, y2) over about `ms` milliseconds.
 #[no_mangle]
 pub extern "C" fn mg_drag(x1: u16, y1: u16, x2: u16, y2: u16, ms: u32) -> *mut c_char {
-    guarded(touch(Gesture::Drag(x1, y1, x2, y2, ms)))
+    // Bounded like HoldDrag: a huge ms would hold the HID stream (and CONN) for hours.
+    guarded(touch(Gesture::Drag(x1, y1, x2, y2, ms.min(30_000))))
 }
 
 /// Two quick taps at (x, y), `gap_ms` apart (default 80 when 0).
