@@ -49,13 +49,15 @@ $DaemonArgs = "`"$Daemon`" --no-token-prompt"
 if ($Proxy) { $DaemonArgs += " --proxy `"$Proxy`"" }
 $Action = New-ScheduledTaskAction -Execute $Pythonw `
     -Argument $DaemonArgs -WorkingDirectory $Here
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+# Full DOMAIN\user name: a bare $env:USERNAME can resolve to the wrong account.
+$UserId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserId
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
     -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
     -MultipleInstances IgnoreNew -Hidden
-$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
+$Principal = New-ScheduledTaskPrincipal -UserId $UserId `
     -LogonType Interactive -RunLevel $(if ($Admin) { "Highest" } else { "Limited" })
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action `
@@ -63,7 +65,7 @@ Register-ScheduledTask -TaskName $TaskName -Action $Action `
     -Description "Windows musegadget daemon (windaemon.py)" `
     -Force | Out-Null
 
-Write-Host "Autostart installed: task '$TaskName' runs at logon of $env:USERNAME"
+Write-Host "Autostart installed: task '$TaskName' runs at logon of $UserId"
 Write-Host "  $Pythonw $DaemonArgs"
 Write-Host "Logs: $env:LOCALAPPDATA\MuseGadgetWin\windaemon.log"
 Write-Host "Remove with: powershell -ExecutionPolicy Bypass -File .\uninstall-autostart.ps1"
