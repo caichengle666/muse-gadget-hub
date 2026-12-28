@@ -71,6 +71,12 @@ pub(crate) static TUNNEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Pairing in progress: its state for mg_pair_state, and where a PIN goes.
 static PAIR_STATE: StdMutex<Value> = StdMutex::new(Value::Null);
 static PIN_TX: StdMutex<Option<oneshot::Sender<String>>> = StdMutex::new(None);
+/// Each pairing attempt's number: a task from an older attempt never writes the state.
+static PAIR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The running pairing task, aborted when a new attempt starts.
+static PAIR_TASK: StdMutex<Option<tokio::task::JoinHandle<()>>> = StdMutex::new(None);
+/// Longest the phone's code may take to be typed in (mg_pair_pin).
+const PIN_WAIT: Duration = Duration::from_secs(300);
 /// What happened on the wire during on-device pairing, oldest first (mg_pair_state "steps").
 static STEPS: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
 const HOST_IRK_FILE: &str = "host_alt_irk";
@@ -133,6 +139,26 @@ where
         Ok(Err(e)) => err(e),
         Err(_) => err("internal error (panic)"),
     })
+}
+
+/// `RT.block_on(f)` for FFI calls that cannot go through `guarded` whole: a panic
+/// becomes an error instead of unwinding into Swift (an abort), and a future that
+/// never finishes gives up after `limit` instead of blocking the caller forever.
+pub(crate) fn block_bounded<T>(limit: Duration, f: impl std::future::Future<Output = T>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| RT.block_on(tokio::time::timeout(limit, f)))) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(_)) => Err(format!("no answer within {} s", limit.as_secs())),
+        Err(_) => Err("internal error (panic)".to_string()),
+    }
+}
+
+/// The whole body of an FFI call that does not use `guarded`: a panic anywhere
+/// in it (a poisoned lock, an unexpected value) becomes an error, not an abort.
+pub(crate) fn ffi(f: impl FnOnce() -> *mut c_char) -> *mut c_char {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(p) => p,
+        Err(_) => out(err("internal error (panic)")),
+    }
 }
 
 fn dir() -> Result<PathBuf, String> {
@@ -216,18 +242,41 @@ fn set_pair_state(v: Value) {
     *PAIR_STATE.lock().unwrap() = v;
 }
 
+/// Set the state only while attempt `gen` is still the current one.
+fn set_pair_state_for(gen: u64, v: Value) {
+    let mut st = PAIR_STATE.lock().unwrap();
+    if PAIR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+        *st = v;
+    }
+}
+
+/// A new pairing attempt: stop the old one (its task and its PIN wait) and return its number.
+fn new_pair_attempt() -> u64 {
+    let gen = PAIR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if let Some(t) = PAIR_TASK.lock().unwrap().take() {
+        t.abort();
+    }
+    PIN_TX.lock().unwrap().take();
+    gen
+}
+
 /// Start pairing in the background; poll mg_pair_state. When it says
 /// "need_pin", the phone shows a code (Settings > Privacy & Security >
 /// Developer Mode): pass it to mg_pair_pin.
 #[no_mangle]
 pub extern "C" fn mg_pair_begin() -> *mut c_char {
+    ffi(pair_begin)
+}
+
+fn pair_begin() -> *mut c_char {
     let directory = match dir() {
         Ok(d) => d,
         Err(e) => return out(err(e)),
     };
-    set_pair_state(json!({"state": "connecting"}));
-    RT.spawn(async move {
-        let result = async {
+    let gen = new_pair_attempt();
+    set_pair_state_for(gen, json!({"state": "connecting"}));
+    let task = RT.spawn(async move {
+        let result = tokio::time::timeout(Duration::from_secs(600), async {
             let stream = tcp(rp_port()).await?;
             let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
             let mut file = RpPairingFile::generate(HOST_NAME);
@@ -244,11 +293,14 @@ pub extern "C" fn mg_pair_begin() -> *mut c_char {
             rpc.set_host_identity(idevice::remote_pairing::HostIdentity {
                 alt_irk: info.alt_irk, mac: info.mac, serial: info.serial.clone(), model: HOST_MODEL.to_string(),
             });
-            rpc.connect(&mut file, || async {
+            rpc.connect(&mut file, || async move {
                 let (tx, rx) = oneshot::channel();
-                *PIN_TX.lock().unwrap() = Some(tx);
-                set_pair_state(json!({"state": "need_pin"}));
-                rx.await.unwrap_or_default()
+                if PAIR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                    *PIN_TX.lock().unwrap() = Some(tx);
+                }
+                set_pair_state_for(gen, json!({"state": "need_pin"}));
+                // No code within PIN_WAIT: an empty one, so the attempt fails instead of hanging.
+                tokio::time::timeout(PIN_WAIT, rx).await.ok().and_then(|r| r.ok()).unwrap_or_default()
             })
             .await
             .map_err(|e| format!("pairing failed (port {}): {e:?}", rp_port()))?;
@@ -256,13 +308,15 @@ pub extern "C" fn mg_pair_begin() -> *mut c_char {
                 .await
                 .map_err(|e| format!("cannot save the pairing: {e:?}"))?;
             Ok::<(), String>(())
-        }
-        .await;
-        set_pair_state(match result {
+        })
+        .await
+        .unwrap_or_else(|_| Err("pairing did not finish within 10 minutes".to_string()));
+        set_pair_state_for(gen, match result {
             Ok(()) => json!({"state": "paired"}),
             Err(e) => json!({"state": "failed", "error": e}),
         });
     });
+    *PAIR_TASK.lock().unwrap() = Some(task);
     out(json!({"ok": true, "state": "connecting"}))
 }
 
@@ -273,22 +327,24 @@ pub extern "C" fn mg_pair_begin() -> *mut c_char {
 /// show (state `show_pin`). The phone connects to us and runs pair-setup.
 #[no_mangle]
 pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
+    let name = arg(name);
+    ffi(move || host_pair_begin(name))
+}
+
+fn host_pair_begin(name: String) -> *mut c_char {
     let directory = match dir() {
         Ok(d) => d,
         Err(e) => return out(err(e)),
     };
-    let name = {
-        let n = arg(name);
-        if n.trim().is_empty() { HOST_NAME.to_string() } else { n }
-    };
+    let name = if name.trim().is_empty() { HOST_NAME.to_string() } else { name };
     // Listen on IPv6 and IPv4 with the same port; the phone may use either.
-    let v6 = RT
-        .block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)))
-        .ok();
+    let v6 = block_bounded(Duration::from_secs(5), tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)))
+        .ok()
+        .and_then(|r| r.ok());
     let first_port = v6.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(0);
-    let v4 = RT
-        .block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), first_port)))
-        .ok();
+    let v4 = block_bounded(Duration::from_secs(5), tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), first_port)))
+        .ok()
+        .and_then(|r| r.ok());
     let port = match (&v6, &v4) {
         (Some(l), _) | (None, Some(l)) => match l.local_addr() {
             Ok(a) => a.port(),
@@ -314,9 +370,10 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
+    let gen = new_pair_attempt();
     STEPS.lock().unwrap().clear();
-    set_pair_state(json!({"state": "waiting"}));
-    RT.spawn(async move {
+    set_pair_state_for(gen, json!({"state": "waiting"}));
+    let task = RT.spawn(async move {
         let result = async {
             async fn one(l: &Option<tokio::net::TcpListener>) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
                 match l {
@@ -346,16 +403,27 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
                     Ok(Ok(a)) => a,
                 };
                 step(format!("connection from {}", accepted.1));
-                set_pair_state(json!({"state": "connected"}));
+                set_pair_state_for(gen, json!({"state": "connected"}));
                 let mut file = file.clone();
                 let mut stream = accepted.0;
                 let mut host = PairableHost::new(LogSock(RpPairingSocket::new_device(&mut stream)), info.clone());
-                let paired = host
-                    .accept(&mut file, |pin| async move {
+                // One connection may not hold the attempt past its deadline (a phone
+                // that stops answering half way, or a code never typed).
+                let paired = match tokio::time::timeout_at(
+                    deadline.max(tokio::time::Instant::now() + PIN_WAIT),
+                    host.accept(&mut file, |pin| async move {
                         step("code shown".to_string());
-                        set_pair_state(json!({"state": "show_pin", "pin": pin}));
-                    })
-                    .await;
+                        set_pair_state_for(gen, json!({"state": "show_pin", "pin": pin}));
+                    }),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        drop(host);
+                        return Err("the code was not entered in time".to_string());
+                    }
+                };
                 drop(host);
                 match paired {
                     Ok(peer) => {
@@ -382,22 +450,24 @@ pub extern "C" fn mg_host_pair_begin(name: *const c_char) -> *mut c_char {
                     Err(e) => {
                         last_error = format!("pairing failed: {e:?}");
                         step(last_error.clone());
-                        set_pair_state(json!({"state": "waiting", "error": last_error}));
+                        set_pair_state_for(gen, json!({"state": "waiting", "error": last_error}));
                     }
                 }
             }
         }
         .await;
-        set_pair_state(match result {
+        set_pair_state_for(gen, match result {
             Ok(()) => json!({"state": "paired"}),
             Err(e) => json!({"state": "failed", "error": e}),
         });
     });
+    *PAIR_TASK.lock().unwrap() = Some(task);
     out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
 }
 
 /// Listener behind the post-pairing advert (kept for the life of the app).
-static ADVERT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+/// Held while checking and binding, so two calls at once never start two listeners.
+static ADVERT_PORT: StdMutex<u16> = StdMutex::new(0);
 
 /// After pairing: what the app needs to keep advertising itself as the paired
 /// host, so it stays listed under Settings › Developer Mode › 配对设备 (the phone
@@ -406,17 +476,20 @@ static ADVERT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16:
 /// listener on the port closes any connection at once.
 #[no_mangle]
 pub extern "C" fn mg_host_advert(name: *const c_char) -> *mut c_char {
+    let name = arg(name);
+    ffi(move || host_advert(name))
+}
+
+fn host_advert(name: String) -> *mut c_char {
     let directory = match dir() {
         Ok(d) => d,
         Err(e) => return out(err(e)),
     };
-    let name = {
-        let n = arg(name);
-        if n.trim().is_empty() { HOST_NAME.to_string() } else { n }
-    };
-    let file = match RT.block_on(RpPairingFile::read_from_file(directory.join(PAIRING_FILE))) {
-        Ok(f) => f,
-        Err(_) => return out(err("not paired yet")),
+    let name = if name.trim().is_empty() { HOST_NAME.to_string() } else { name };
+    let file = match block_bounded(Duration::from_secs(5), RpPairingFile::read_from_file(directory.join(PAIRING_FILE))) {
+        Ok(Ok(f)) => f,
+        Ok(Err(_)) => return out(err("not paired yet")),
+        Err(e) => return out(err(format!("pairing file: {e}"))),
     };
     let irk = match std::fs::read(directory.join(HOST_IRK_FILE)) {
         Ok(b) if b.len() == 16 => b,
@@ -432,28 +505,36 @@ pub extern "C" fn mg_host_advert(name: *const c_char) -> *mut c_char {
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
-    use std::sync::atomic::Ordering;
-    let mut port = ADVERT_PORT.load(Ordering::SeqCst);
+    let mut advert = ADVERT_PORT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut port = *advert;
     if port == 0 {
-        let l = match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0))) {
-            Ok(l) => l,
-            Err(_) => match RT.block_on(tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))) {
-                Ok(l) => l,
+        let bind = |ip: IpAddr| block_bounded(Duration::from_secs(5), tokio::net::TcpListener::bind(SocketAddr::new(ip, 0)));
+        let l = match bind(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)) {
+            Ok(Ok(l)) => l,
+            _ => match bind(IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => return out(err(format!("cannot listen: {e}"))),
                 Err(e) => return out(err(format!("cannot listen: {e}"))),
             },
         };
         port = l.local_addr().map(|a| a.port()).unwrap_or(0);
-        ADVERT_PORT.store(port, Ordering::SeqCst);
+        if port == 0 {
+            return out(err("cannot listen: no port"));
+        }
+        *advert = port;
         RT.spawn(async move {
             loop {
                 // The phone may try pair-verify here; we only list ourselves, so
                 // close at once (as an offline Mac would) instead of leaving it waiting.
-                if let Ok((s, _)) = l.accept().await {
-                    drop(s);
+                match l.accept().await {
+                    Ok((s, _)) => drop(s),
+                    // Out of file descriptors and the like: do not spin on the error.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
                 }
             }
         });
     }
+    drop(advert);
     out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
 }
 
@@ -605,8 +686,11 @@ pub extern "C" fn mg_status() -> *mut c_char {
                 LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake),
             )
             .await;
-            let services_ok = service_summary(c)["missing"].as_array().map(|m| m.is_empty()).unwrap_or(false);
-            if let (Ok(Ok(mut lockdown)), true) = (probe, services_ok) {
+            // The tunnel answers: keep it, even when some developer services are
+            // missing (the Developer Disk Image not mounted yet). Reopening would not
+            // bring them back (mg_mount_ddi reopens after mounting) and would end the
+            // XCTest sessions and the kept HID stream made on it.
+            if let Ok(Ok(mut lockdown)) = probe {
                 let mut v = service_summary(c);
                 v["reopened"] = Value::Bool(false);
                 v["locked"] = locked(&mut lockdown).await;
@@ -786,7 +870,9 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
             same
         };
         tokio::fs::write(&path, &png).await.map_err(|e| format!("write: {e}"))?;
-        Ok(json!({"bytes": png.len(), "same_as_last": same, "reused_connection": reused}))
+        // digest: callers that need "unchanged since *my* last look" (screen.capture
+        // skip_same) keep their own, since any screenshot moves LAST_SHOT.
+        Ok(json!({"bytes": png.len(), "same_as_last": same, "digest": format!("{digest:016x}"), "reused_connection": reused}))
     })
 }
 
@@ -959,7 +1045,10 @@ fn now_ms() -> u64 { RT_START.elapsed().as_millis() as u64 }
 struct Seen {
     rtp_port: u16,
     rtcp_port: u16,
-    highest_seq: u32,
+    /// RFC 3550 A.1: the highest sequence number seen and how many times it wrapped.
+    max_seq: u16,
+    cycles: u32,
+    seq_started: bool,
     sr: Option<(SenderReport, std::time::Instant)>,
 }
 
@@ -982,7 +1071,22 @@ fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> Vec<tokio::task::JoinHa
                 }
             } else if dg.data.len() >= 4 {
                 st.rtp_port = dg.source_port;
-                st.highest_seq = u16::from_be_bytes([dg.data[2], dg.data[3]]) as u32;
+                let seq = u16::from_be_bytes([dg.data[2], dg.data[3]]);
+                if !st.seq_started {
+                    st.seq_started = true;
+                    st.max_seq = seq;
+                } else {
+                    // Ahead of max_seq (modulo 2^16, within half the space): newer. A
+                    // lower number then means the 16-bit counter wrapped. Late packets
+                    // (behind) leave it as it is.
+                    let delta = seq.wrapping_sub(st.max_seq);
+                    if delta != 0 && delta < 0x8000 {
+                        if seq < st.max_seq {
+                            st.cycles = st.cycles.wrapping_add(1 << 16);
+                        }
+                        st.max_seq = seq;
+                    }
+                }
             }
         }
     });
@@ -996,7 +1100,8 @@ fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> Vec<tokio::task::JoinHa
             let blocks: Vec<ReportBlock> = match st.sr {
                 Some((sr, at)) => vec![ReportBlock {
                     source_ssrc: sr.ssrc,
-                    highest_seq: st.highest_seq,
+                    // Extended highest sequence number: wrap count in the high 16 bits.
+                    highest_seq: st.cycles | st.max_seq as u32,
                     lsr: sr.ntp_middle,
                     dlsr: (at.elapsed().as_secs_f64() * 65536.0) as u32,
                     ..Default::default()
