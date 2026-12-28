@@ -144,8 +144,10 @@ where
 /// `RT.block_on(f)` for FFI calls that cannot go through `guarded` whole: a panic
 /// becomes an error instead of unwinding into Swift (an abort), and a future that
 /// never finishes gives up after `limit` instead of blocking the caller forever.
+/// The timeout is built inside the runtime: tokio::time::timeout outside it panics
+/// (no reactor), which made every caller (XCTest authorize, WDA, location, pairing) fail.
 pub(crate) fn block_bounded<T>(limit: Duration, f: impl std::future::Future<Output = T>) -> Result<T, String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| RT.block_on(tokio::time::timeout(limit, f)))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| RT.block_on(async move { tokio::time::timeout(limit, f).await }))) {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(_)) => Err(format!("no answer within {} s", limit.as_secs())),
         Err(_) => Err("internal error (panic)".to_string()),
