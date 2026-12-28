@@ -17,8 +17,9 @@ on:
         type: choice
         options: [macos-26-intel, macos-26]
 
+# Read-only by default; only the publish job (tags) may write releases.
 permissions:
-  contents: write
+  contents: read
 
 # A newer push to the same branch cancels the build still queued or running,
 # so pushes do not pile up waiting for a macOS runner. Tag builds never cancel.
@@ -34,6 +35,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Rust for iOS
         run: |
           rustup target add aarch64-apple-ios
@@ -104,8 +107,21 @@ jobs:
             ios/build/MuseGadget-unsigned.ipa
             ios/build/WebDriverAgent-unsigned.ipa
           retention-days: 14
-      - name: Publish (tag only)
-        if: startsWith(github.ref, 'refs/tags/ios-v')
+
+  publish:
+    # Tag builds only: the one job with write access, and it runs no build code.
+    needs: ipa
+    if: startsWith(github.ref, 'refs/tags/ios-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MuseGadget-unsigned
+          path: ios/build
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

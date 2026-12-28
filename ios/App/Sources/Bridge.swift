@@ -130,7 +130,8 @@ enum Bridge {
     }
     /// Several fingers: each stroke is [(t_ms, x 0-1, y 0-1)], one finger each.
     static func strokes(_ strokes: [[(Double, Double, Double)]]) -> [String: Any] {
-        let list = strokes.map { $0.map { [Int($0.0.rounded()), Int(unit($0.1)), Int(unit($0.2))] } }
+        // t clamped before Int(): a huge or non-finite time would trap (the bridge caps 30 s).
+        let list = strokes.map { $0.map { [strokeMs($0.0), Int(unit($0.1)), Int(unit($0.2))] } }
         let data = (try? JSONSerialization.data(withJSONObject: ["strokes": list])) ?? Data()
         let json = String(decoding: data, as: UTF8.self)
         return action() { mg_touch_strokes(json) }
@@ -155,11 +156,12 @@ enum Bridge {
     static func locationSet(_ lat: Double, _ lon: Double) -> [String: Any] { tunnel(repeatable: true) { mg_location_set(lat, lon) } }
     static func locationClear() -> [String: Any] { tunnel(repeatable: true) { mg_location_clear() } }
     static func syslog(seconds: Int, filter: String, max: Int) -> [String: Any] {
-        tunnel(repeatable: true) { mg_syslog(UInt32(seconds), filter, UInt32(max)) }
+        tunnel(repeatable: true) { mg_syslog(UInt32(Swift.max(0, Swift.min(seconds, 3600))), filter, UInt32(Swift.max(0, Swift.min(max, 100_000)))) }
     }
     static func wdaStart(_ bundle: String, port: UInt16) -> [String: Any] { tunnel(repeatable: false) { mg_wda_start(bundle, port) } }
     static func wdaState() -> [String: Any] { call { mg_wda_state() } }
     static func wdaStop() -> [String: Any] { call { mg_wda_stop() } }
 
-    static func unit(_ v: Double) -> UInt16 { UInt16(max(0, min(1, v)) * 65535) }
+    static func unit(_ v: Double) -> UInt16 { v.isFinite ? UInt16(max(0, min(1, v)) * 65535) : 0 }
+    static func strokeMs(_ t: Double) -> Int { t.isFinite ? Int(max(0, min(t, 30_000)).rounded()) : 0 }
 }

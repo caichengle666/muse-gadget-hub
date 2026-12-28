@@ -242,8 +242,8 @@ extension Commands {
             let r = await off { Bridge.locationClear() }
             return bridgeError(r) ?? ok(["cleared": true, "was_simulating": r["was_simulating"] ?? false])
         case "device.log":
-            let seconds = Int(number(params["seconds"]) ?? 5)
-            let maxLines = Int(number(params["max_lines"]) ?? 200)
+            let seconds = clampInt(number(params["seconds"]), min: 1, max: 30, default: 5)
+            let maxLines = clampInt(number(params["max_lines"]), min: 1, max: 2000, default: 200)
             let filter = params["filter"] as? String ?? ""
             let r = await off { Bridge.syslog(seconds: seconds, filter: filter, max: maxLines) }
             if let e = bridgeError(r) { return e }
@@ -781,7 +781,7 @@ extension Commands {
             return r
         }
         let all = (params["all"] as? Bool) ?? false
-        let maxNodes = max(1, min(Int(number(params["max_nodes"]) ?? 300), 2000))
+        let maxNodes = clampInt(number(params["max_nodes"]), min: 1, max: 2000, default: 300)
         lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
         var out: [[String: Any]] = []
         var skipped = 0
@@ -830,7 +830,7 @@ extension Commands {
         if let error { return treeError(error) }
         lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
         let offscreen = (params["include_offscreen"] as? Bool) ?? false
-        let maxN = max(1, min(Int(number(params["max"]) ?? 20), 200))
+        let maxN = clampInt(number(params["max"]), min: 1, max: 200, default: 20)
         let hits = nodes.filter { matches($0, params) && (offscreen || ($0.visible && onScreen($0.rect))) }
         if hits.isEmpty, let t = params["text"] as? String, !t.isEmpty, (params["ocr_fallback"] as? Bool) ?? true,
            let seen = await ocrItems(matching: t), !seen.isEmpty {
@@ -871,7 +871,7 @@ extension Commands {
             r["candidates"] = hits.prefix(5).map(describe)
             return (nil, r)
         }
-        guard let ref = number(params["ref"]).map({ Int($0) }) else { return (nil, fail("give ref or find_text")) }
+        guard let ref = number(params["ref"]).map({ clampInt($0, min: Int(Int32.min), max: Int(Int32.max), default: 0) }) else { return (nil, fail("give ref or find_text")) }
         guard let old = lastNodes[ref] else {
             var r = fail("unknown ref \(ref): call ui.tree or ui.find first")
             r["reason"] = "stale"
@@ -962,7 +962,7 @@ extension Commands {
     }
 
     static func uiWait(_ params: [String: Any]) async -> [String: Any] {
-        let timeout = Double(max(100, min(Int(number(params["timeout_ms"]) ?? 10000), 120000))) / 1000
+        let timeout = Double(clampInt(number(params["timeout_ms"]), min: 100, max: 120000, default: 10000)) / 1000
         let gone = (params["gone"] as? Bool) ?? false
         let deadline = Date().addingTimeInterval(timeout)
         let started = Date()
@@ -1003,7 +1003,8 @@ extension Commands {
                 r["reason"] = "timeout"
                 return r
             }
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            if Task.isCancelled { return cancelledFail() }
+            do { try await Task.sleep(nanoseconds: 400_000_000) } catch { return cancelledFail() }
         }
     }
 
@@ -1243,7 +1244,7 @@ extension Commands {
         }
         guard let tmpl = template else { return fail("give template_rect {x, y, width, height} or template (a saved name)") }
         let threshold = Float(max(0.3, min(number(params["threshold"]) ?? 0.8, 1)))
-        let maxM = max(1, min(Int(number(params["max_matches"]) ?? 5), 20))
+        let maxM = clampInt(number(params["max_matches"]), min: 1, max: 20, default: 5)
         let found = await Task.detached(priority: .userInitiated) { match(screen: screen, template: tmpl, threshold: threshold, maxMatches: maxM) }.value
         let list: [[String: Any]] = found.enumerated().map { i, m in
             ["ref": i + 1, "rect": ["x": Int(m.0.minX), "y": Int(m.0.minY), "width": Int(m.0.width), "height": Int(m.0.height)],
@@ -1292,14 +1293,15 @@ extension Commands {
     /// Wait for an expect condition. (point, error)
     static func expect(_ cond: [String: Any]) async -> (CGPoint?, String?) {
         let gone = (cond["gone"] as? Bool) ?? false
-        let timeout = Double(max(0, min(Int(number(cond["timeout_ms"]) ?? 5000), 120000))) / 1000
+        let timeout = Double(clampInt(number(cond["timeout_ms"]), min: 0, max: 120000, default: 5000)) / 1000
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             let (holds, at, err) = await check(cond)
             if let err { return (nil, err) }
             if holds != gone { return (at, nil) }
             if Date() >= deadline { return (nil, "expect not met within \(Int(timeout * 1000)) ms") }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            if Task.isCancelled { return (nil, "cancelled") }
+            do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return (nil, "cancelled") }
         }
     }
 
@@ -1318,8 +1320,8 @@ extension Commands {
         case "type":
             return await keyboard(["text": step["text"] ?? ""])
         case "wait":
-            let ms = max(0, min(Int(number(step["ms"]) ?? 500), 60000))
-            try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
+            let ms = clampInt(number(step["ms"]), min: 0, max: 60000, default: 500)
+            do { try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000) } catch { return cancelledFail() }
             return ok()
         default:
             return fail("step do must be tap, double, long, swipe, drag, key, type or wait")
@@ -1353,11 +1355,19 @@ extension Commands {
 
         for (i, step) in steps.enumerated() {
             let what = (step["do"] as? String ?? "").lowercased()
-            let repeats = max(1, min(Int(number(step["repeat"]) ?? 1), 100))
-            let gap = max(0, min(Int(number(step["gap_ms"]) ?? 0), 60000))
+            let repeats = clampInt(number(step["repeat"]), min: 1, max: 100, default: 1)
+            let gap = clampInt(number(step["gap_ms"]), min: 0, max: 60000, default: 0)
             var at = matched
+            if Task.isCancelled {
+                results.append(["index": i, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": "cancelled"])
+                return stopped(i, ActionOutcome.notSent, "cancelled", "cancelled: the call ran past its time limit or the trigger was stopped")
+            }
             if let cond = step["expect"] as? [String: Any] {
                 let (p, err) = await expect(cond)
+                if Task.isCancelled {
+                    results.append(["index": i, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": "cancelled"])
+                    return stopped(i, ActionOutcome.notSent, "cancelled", "cancelled: the call ran past its time limit or the trigger was stopped")
+                }
                 if let err {
                     results.append(["index": i, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": "expect_not_met"])
                     return stopped(i, ActionOutcome.notSent, "expect_not_met", err)
@@ -1367,6 +1377,12 @@ extension Commands {
             let here = at
             var stepReason = "sent"
             for k in 0..<repeats {
+                if Task.isCancelled {
+                    // Repeats already done went out: the step as a whole is unknown then.
+                    let o = k > 0 ? ActionOutcome.unknown : ActionOutcome.notSent
+                    results.append(["index": i, "do": what, "outcome": o, "outcome_reason": "cancelled", "repeats_done": k])
+                    return stopped(i, o, "cancelled", "cancelled: the call ran past its time limit or the trigger was stopped")
+                }
                 if what != "wait", let age = HumanInput.shared.blockingAge(force: force) {
                     results.append(["index": i, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": "human_interference",
                                     "last_input_age_ms": age, "repeats_done": k])
@@ -1389,7 +1405,8 @@ extension Commands {
                 }
                 if reason == "confirmed" { stepReason = reason }
                 if gap > 0 && (k < repeats - 1 || i < steps.count - 1) {
-                    try? await Task.sleep(nanoseconds: UInt64(gap) * 1_000_000)
+                    // Cancelled while waiting: the checks at the next repeat / step stop it.
+                    do { try await Task.sleep(nanoseconds: UInt64(gap) * 1_000_000) } catch {}
                 }
             }
             results.append(["index": i, "do": what, "outcome": ActionOutcome.done, "outcome_reason": what == "wait" ? "ok" : stepReason])
@@ -1707,9 +1724,9 @@ enum Triggers {
         items[id]?.task?.cancel()
         let item = Item(id: id, params: p, account: AccountContext.current)
         items[id] = item
-        let interval = max(500, min(Int(Commands.number(p["interval_ms"]) ?? 1500), 600000))
-        let maxFires = max(1, min(Int(Commands.number(p["max_fires"]) ?? 1), 10000))
-        let duration = max(1000, min(Int(Commands.number(p["duration_ms"]) ?? 600000), 86_400_000))
+        let interval = Commands.clampInt(Commands.number(p["interval_ms"]), min: 500, max: 600000, default: 1500)
+        let maxFires = Commands.clampInt(Commands.number(p["max_fires"]), min: 1, max: 10000, default: 1)
+        let duration = Commands.clampInt(Commands.number(p["duration_ms"]), min: 1000, max: 86_400_000, default: 600000)
         let gone = (p["gone"] as? Bool) ?? false
         let steps = p["steps"] as? [[String: Any]] ?? []
         item.task = Task { @MainActor in
@@ -1735,12 +1752,18 @@ enum Triggers {
                     }
                 }
                 wasHolding = now
-                try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000)
+                if Task.isCancelled { break }
+                do { try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000) } catch { break }
             }
             if item.state == "running" { item.state = Task.isCancelled ? "stopped" : "done" }
         }
-        if (p["wait"] as? Bool) == true {
-            await item.task?.value
+        if (p["wait"] as? Bool) == true, let task = item.task {
+            // The caller's time ran out (runBounded cancels it): stop the trigger too.
+            await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
             return Commands.ok(describe(item))
         }
         return Commands.ok(["trigger_id": id, "state": "running", "interval_ms": interval])
