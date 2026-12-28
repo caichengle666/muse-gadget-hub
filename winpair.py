@@ -37,7 +37,23 @@ from musegadget.pairing import PairingSession             # noqa: E402
 
 SETUP_WINDOW_S = 600
 HERE = Path(__file__).resolve().parent
-LOG_FILE = HERE / "winpair.log"
+# winpair.log lives in the state dir (the GUI's 清除日志 clears it there). Older
+# versions wrote it beside this script; that file is left alone (the GUI clears
+# both). LOG_FILE is resolved on first use, after --state-dir is applied.
+LEGACY_LOG_FILE = HERE / "winpair.log"
+LOG_FILE: Path | None = None
+
+
+def _log_path() -> Path:
+    global LOG_FILE
+    if LOG_FILE is None:
+        try:
+            state = config.state_dir()
+            state.mkdir(parents=True, exist_ok=True)
+            LOG_FILE = state / "winpair.log"
+        except Exception:
+            LOG_FILE = LEGACY_LOG_FILE
+    return LOG_FILE
 
 
 _log_file_ok = True
@@ -57,7 +73,7 @@ def log(msg: str) -> None:
     if not _log_file_ok:
         return
     try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
+        with open(_log_path(), "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
         _log_file_ok = False
@@ -197,6 +213,9 @@ def main(argv: list[str] | None = None) -> int:
         args.random_addr = True   # BD suffix name, bypass iOS GATT cache
         args.no_reset = True       # radio chip keeps driver-loaded firmware
 
+    if args.state_dir:
+        # Every module (identity, config, the winpair.log path) reads the state dir from here.
+        os.environ[config.STATE_DIR_ENV] = args.state_dir
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(name)s: %(message)s",
                         datefmt="%H:%M:%S", stream=sys.stdout)
     try:
@@ -208,9 +227,6 @@ def main(argv: list[str] | None = None) -> int:
     log(f"proxy: {network.shown(proxy) or '(none, direct)'}; "
         f"relay: {server_hosts.relay() or '(none, official servers)'}; online check: {network.is_online()}")
 
-    if args.state_dir:
-        # Every module (identity, config) reads the state dir from here.
-        os.environ[config.STATE_DIR_ENV] = args.state_dir
     state = config.state_dir()
     if args.account:
         try:

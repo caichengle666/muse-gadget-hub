@@ -20,14 +20,27 @@ function Test-Admin {
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# Not admin: reopen this script elevated on the same item; $false here.
+# Not admin: reopen this script elevated on the same item; $false here. When the
+# UAC prompt is cancelled (or elevation fails) nothing was started: say so, set
+# $script:AdminCancelled and still return $false, so callers skip their "done" message.
+$script:AdminCancelled = $false
+$ExitCancelled = 1223        # ERROR_CANCELLED: the control center shows "已取消"
 function Request-Admin([string]$Number, [switch]$Hidden) {
     if (Test-Admin) { return $true }
     $windowStyle = if ($Hidden) { "Hidden" } else { "Normal" }
-    Start-Process powershell -Verb RunAs -WindowStyle $windowStyle -ArgumentList @(
-        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", $Number)
+    try {
+        Start-Process powershell -Verb RunAs -WindowStyle $windowStyle -ErrorAction Stop -ArgumentList @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", $Number)
+    } catch {
+        $script:AdminCancelled = $true
+        Write-Host "已取消：没有获得管理员权限（UAC 被取消或拒绝），操作未执行。" -ForegroundColor Red
+        return $false
+    }
     return $false
 }
+
+# After Request-Admin handed the work to an elevated window (or was cancelled): end this one.
+function Exit-AfterAdmin { if ($script:AdminCancelled) { exit $ExitCancelled }; exit }
 
 function Get-Daemons {
     @(Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
@@ -654,7 +667,7 @@ function Remove-Autostart {
     $task = Get-AutostartTask
     if ($task -and $task.Principal.RunLevel -eq "Highest" -and -not (Test-Admin)) {
         if (-not (Request-Admin "autostart-remove" -Hidden)) {
-            Write-Host "已在管理员权限下卸载开机自启，几秒后生效。" -ForegroundColor Green
+            if (-not $script:AdminCancelled) { Write-Host "已在管理员权限下卸载开机自启，几秒后生效。" -ForegroundColor Green }
             return
         }
     }
@@ -792,12 +805,17 @@ function Invoke-TransferImport([string]$Account, [string[]]$Files, [switch]$Forc
 function Restart-Daemon {
     $task = Get-AutostartTask
     if ($task -and $task.Principal.RunLevel -eq "Highest" -and -not (Test-Admin)) {
-        if (-not (Request-Admin "daemon-restart" -Hidden)) { Write-Host "已在管理员权限下重启守护进程，几秒后上线。" -ForegroundColor Green; return }
+        if (-not (Request-Admin "daemon-restart" -Hidden)) {
+            if (-not $script:AdminCancelled) { Write-Host "已在管理员权限下重启守护进程，几秒后上线。" -ForegroundColor Green }
+            return
+        }
     }
     Stop-Daemons
     Start-Sleep -Seconds 1
     if ((Test-Running) -and -not (Test-Admin)) {
-        if (-not (Request-Admin "daemon-restart" -Hidden)) { Write-Host "已在管理员权限下重启守护进程，几秒后上线。" -ForegroundColor Green }
+        if (-not (Request-Admin "daemon-restart" -Hidden) -and -not $script:AdminCancelled) {
+            Write-Host "已在管理员权限下重启守护进程，几秒后上线。" -ForegroundColor Green
+        }
         return
     }
     Start-Daemon
@@ -1002,7 +1020,7 @@ function Invoke-Item([string]$Number) {
         }
         "7" { Set-DeviceNames }
         { $_ -in "8", "16", "start", "start-admin" } {
-            if (($Number -in @("16", "start-admin")) -and -not (Request-Admin $Number)) { exit }
+            if (($Number -in @("16", "start-admin")) -and -not (Request-Admin $Number)) { Exit-AfterAdmin }
             if (Test-Running) { Write-Host "守护进程已经在运行；为避免冲突，不会再启动一个实例。" -ForegroundColor Yellow; return }
             if (-not (Install-Deps)) { return }
             Write-Host "启动中，看到 registered with the Muse 即在线。Ctrl+C 停止。"
@@ -1016,7 +1034,7 @@ function Invoke-Item([string]$Number) {
             if ($how -eq "1") { Invoke-Autostart }
             elseif ($how -and $how -ne "2") { Write-Host "已取消。" }
             elseif (Request-Admin "autostart-admin" -Hidden) { Invoke-Autostart -Admin }
-            else { Write-Host "已在管理员权限下安装开机自启，几秒后生效（第一行状态会变成已安装）。" -ForegroundColor Green }
+            elseif (-not $script:AdminCancelled) { Write-Host "已在管理员权限下安装开机自启，几秒后生效（第一行状态会变成已安装）。" -ForegroundColor Green }
         }
         "11" { Remove-Autostart }
         "12" {
@@ -1041,17 +1059,17 @@ function Invoke-Item([string]$Number) {
         }
         "17" {
             if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console; return }
-            if (Request-Admin "17") { Connect-Console } else { exit }
+            if (Request-Admin "17") { Connect-Console } else { Exit-AfterAdmin }
         }
         "autostart" { Invoke-Autostart }
-        "autostart-admin" { if (Request-Admin "autostart-admin" -Hidden) { Invoke-Autostart -Admin } else { exit } }
+        "autostart-admin" { if (Request-Admin "autostart-admin" -Hidden) { Invoke-Autostart -Admin } else { Exit-AfterAdmin } }
         "autostart-remove" { Remove-Autostart }
         "daemon-start" { Start-Daemon }
         "daemon-stop" { Stop-Daemon }
         "daemon-restart" { Restart-Daemon }
         "rdp-confirmed" {
             if ([string]$env:SESSIONNAME -like "Console*") { Connect-Console -Confirmed; return }
-            if (Request-Admin "rdp-confirmed" -Hidden) { Connect-Console -Confirmed } else { exit }
+            if (Request-Admin "rdp-confirmed" -Hidden) { Connect-Console -Confirmed } else { Exit-AfterAdmin }
         }
         default { Write-Host "没有这个选项。" }
     }
@@ -1075,6 +1093,7 @@ if ($Item) {
     Invoke-Item $Item
     if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
     if ($Item -in $interactiveItems) { Read-Host "`n按回车关闭" | Out-Null }
+    if ($script:AdminCancelled) { exit $ExitCancelled }
     exit
 }
 

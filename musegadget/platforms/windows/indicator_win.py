@@ -682,9 +682,19 @@ class Overlay:
                 gdi32.DeleteDC(memdc)
                 self._free_frame()
                 raise OSError("CreateDIBSection failed")
-            old = gdi32.SelectObject(memdc, bitmap)
-            view = np.ctypeslib.as_array((ctypes.c_uint8 * (w_ * h_ * 4)).from_address(bits.value))
-            self.strips.append((strip, memdc, bitmap, old, view.reshape(h_, w_, 4)))
+            old = None
+            try:
+                old = gdi32.SelectObject(memdc, bitmap)
+                view = np.ctypeslib.as_array((ctypes.c_uint8 * (w_ * h_ * 4)).from_address(bits.value))
+                self.strips.append((strip, memdc, bitmap, old, view.reshape(h_, w_, 4)))
+            except Exception:
+                # Not in self.strips yet: _free_frame would not see it, so free it here.
+                if old:
+                    gdi32.SelectObject(memdc, old)
+                gdi32.DeleteObject(bitmap)
+                gdi32.DeleteDC(memdc)
+                self._free_frame()
+                raise
 
     def _paint_frame(self) -> None:
         """One animation step: the colours move on around the screen."""
@@ -769,6 +779,7 @@ class Overlay:
         memdc = gdi32.CreateCompatibleDC(None)
         text_font = self._font(round(TEXT_PX * scale))
         line = label(self.title, self.text)
+        old_font = old = bitmap = None
         try:
             old_font = gdi32.SelectObject(memdc, text_font)
             box = layout(self._extent(memdc, line), scale)
@@ -796,6 +807,14 @@ class Overlay:
             gdi32.SelectObject(memdc, old_font)
             self.surface = (memdc, bitmap, old, width, height)
         except Exception:
+            # Put the DC's own objects back before freeing ours, or the bitmap
+            # (still selected) and the DIB section leak on every failed render.
+            if old:
+                gdi32.SelectObject(memdc, old)
+            if old_font:
+                gdi32.SelectObject(memdc, old_font)
+            if bitmap:
+                gdi32.DeleteObject(bitmap)
             gdi32.DeleteDC(memdc)
             raise
         finally:
