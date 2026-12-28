@@ -332,15 +332,29 @@ def _cursor(d) -> dict:
     return {"x": p.root_x, "y": p.root_y}
 
 
-def _move(d, x: int, y: int) -> None:
+def _move(d, x: int, y: int, smooth: bool = True) -> None:
+    """Put the pointer on (x, y). With options.json mouse.smooth on (and ``smooth``)
+    it glides there first (musegadget.smoothmove, like Windows), each step Muse's
+    own input. A drag's own small steps pass smooth=False."""
+    from musegadget import smoothmove
+    glide = smoothmove.glide if smooth else (lambda *a, **k: 0)
     if xsession.is_seat(d):
+        # Wayland: the seat only knows where Muse last put the pointer; before
+        # the first move there is no start to glide from, so that one jumps.
+        if getattr(d, "pos", None) is not None:
+            glide(x, y, lambda: (d.pos["x"], d.pos["y"]), d.move)
         d.move(x, y)
         return
     from Xlib import X
     from Xlib.ext import xtest
+
+    def put(px: int, py: int) -> None:
+        xtest.fake_input(d, X.MotionNotify, x=int(px), y=int(py))
+        d.sync()
+
+    glide(x, y, lambda: (_cursor(d)["x"], _cursor(d)["y"]), put)
     outcome.sending()
-    xtest.fake_input(d, X.MotionNotify, x=int(x), y=int(y))
-    d.sync()
+    put(x, y)
 
 
 def _button(d, button: int, down: bool) -> None:
@@ -380,7 +394,8 @@ def _drag(d, button: int, x: int, y: int, end_x: int, end_y: int) -> None:
     time.sleep(DRAG_HOLD_S)
     try:
         for step in range(1, DRAG_STEPS + 1):
-            _move(d, x + (end_x - x) * step / DRAG_STEPS, y + (end_y - y) * step / DRAG_STEPS)
+            _move(d, x + (end_x - x) * step / DRAG_STEPS, y + (end_y - y) * step / DRAG_STEPS,
+                  smooth=False)
             time.sleep(DRAG_MOVE_S)
         time.sleep(DRAG_DWELL_S)
     finally:

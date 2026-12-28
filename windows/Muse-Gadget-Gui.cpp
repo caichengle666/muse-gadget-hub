@@ -446,6 +446,18 @@ bool ReadOption(const wchar_t* key, bool fallback) {
     const Json* value = root.get(key);
     return value && value->kind == Json::Boolean ? value->boolean : fallback;
 }
+// Older daemons (device.feedback before 0.2.17) kept the switch in feedback.json "chat";
+// notices.py moves it into options.json on its next read. Until then show that value, so
+// the checkbox never reads off while feedback still goes to the chat.
+bool LegacyFeedbackChat() {
+    Json root;
+    if (!ParseJsonFile(g_stateDir + L"\\feedback.json", root) || root.kind != Json::Object) return false;
+    const Json* value = root.get(L"chat");
+    if (!value) return false;
+    if (value->kind == Json::Boolean) return value->boolean;
+    if (value->kind == Json::Number) return value->number != 0;
+    return false;
+}
 double UnixNowSeconds() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 std::wstring ReadProjectVersion() {
     std::wstring text = ReadText(g_appDir + L"\\musegadget\\__init__.py");
@@ -1747,7 +1759,7 @@ int BuildSettings(HDC dc, int width) {
     // Operation hints: the on-screen indicator and smooth mouse moves (options.json)
     {
         const bool indicatorOn = ReadOption(L"indicator.enabled", true), smoothOn = ReadOption(L"mouse.smooth", false);
-        const bool feedbackOn = ReadOption(L"feedback.chat", false);
+        const bool feedbackOn = ReadOption(L"feedback.chat", LegacyFeedbackChat());
         const std::wstring indicatorLabel = L"Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）";
         const std::wstring smoothLabel = L"平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）";
         const std::wstring feedbackLabel = L"操作反馈发到发起操作的那个聊天（关闭时只随 Muse 下一条回复）";
@@ -2191,6 +2203,7 @@ DWORD WINAPI JobThread(LPVOID param) {
         WaitForSingleObject(pi.hProcess, INFINITE);
         GetExitCodeProcess(pi.hProcess, &result->exitCode);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        if (result->exitCode == ERROR_CANCELLED) break;   // UAC cancelled: do not prompt again for the next step
     }
     if (!PostMessageW(g_hwnd, kJobMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
     return 0;
@@ -4007,7 +4020,7 @@ void Dispatch(Action action) {
         case ACT_EDIT_PROXY: EditProxy(); break;
         case ACT_OPT_INDICATOR: ToggleOption(L"indicator.enabled", true, L"操作提示浮层"); break;
         case ACT_OPT_SMOOTH_MOUSE: ToggleOption(L"mouse.smooth", false, L"平滑移动鼠标"); break;
-        case ACT_OPT_FEEDBACK_CHAT: ToggleOption(L"feedback.chat", false, L"操作反馈发到聊天"); break;
+        case ACT_OPT_FEEDBACK_CHAT: ToggleOption(L"feedback.chat", LegacyFeedbackChat(), L"操作反馈发到聊天"); break;
         case ACT_ZADIG: {
             BtAdapter adapter;
             if (PrepareAdapter(adapter)) SetNotice(L"“" + adapter.name + L"”已是 WinUSB，可以配对。", NOTICE_SUCCESS);
@@ -4033,7 +4046,7 @@ void Dispatch(Action action) {
             break;
         case ACT_LOGS: OpenTextFile(g_logFile, L"尚无守护进程日志。启动守护进程后，运行日志会追加到此文件。\r\n", L"运行日志"); break;
         case ACT_ACTION_LOG: OpenTextFile(g_actionLogFile, L"尚无操作记录。控制中心在后台执行的操作会记录到此文件。\r\n", L"操作日志"); break;
-        case ACT_CLEAR_LOGS: ClearLog(g_logFile, {g_logFile + L".1", g_logFile + L".2", g_stateDir + L"\\winpair.log"}, L"运行日志"); break;
+        case ACT_CLEAR_LOGS: ClearLog(g_logFile, {g_logFile + L".1", g_logFile + L".2", g_stateDir + L"\\winpair.log", g_appDir + L"\\winpair.log"}, L"运行日志"); break;
         case ACT_CLEAR_ACTION_LOG: ClearLog(g_actionLogFile, {g_actionLogFile + L".old"}, L"操作日志"); break;
         case ACT_CLEAR_AI_CHAT: ClearAiChat(); break;
         case ACT_STATE_DIR: OpenFolder(g_stateDir); break;
@@ -4055,6 +4068,11 @@ void OnJobDone(std::unique_ptr<JobResult> result) {
     };
     if (!result->launched) {
         dropPending(); SetNotice(L"无法启动 Windows PowerShell，操作未执行。", NOTICE_ERROR, 15000);
+    } else if (result->exitCode == ERROR_CANCELLED && (result->action == ACT_TOGGLE || result->action == ACT_RESTART ||
+                                                        result->action == ACT_AUTOSTART_ADMIN || result->action == ACT_REMOVE_AUTOSTART || result->action == ACT_RDP)) {
+        // Muse-Gadget.ps1 exits 1223 when the UAC prompt was cancelled: nothing ran.
+        dropPending();
+        SetNotice(std::wstring(ActionName(result->action)) + L"已取消：没有获得管理员权限（UAC 被取消）。", NOTICE_WARNING, 15000);
     } else if (result->exitCode != 0 && (result->action == ACT_TOGGLE || result->action == ACT_RESTART || result->action == ACT_AUTOSTART ||
                                           result->action == ACT_AUTOSTART_ADMIN || result->action == ACT_REMOVE_AUTOSTART || result->action == ACT_RDP)) {
         dropPending();

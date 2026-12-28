@@ -518,7 +518,9 @@ def spawn_desktop(argv: list[str], env_extra: dict | None = None, cwd: str | Non
                     user.pw_name, user.pw_gid))
                 cwd = cwd or user.pw_dir
             except (KeyError, ImportError):
-                kwargs.update(user=uid)
+                # No passwd entry: drop root's groups too, or the program would
+                # run as the user but keep gid 0 and root's supplementary groups.
+                kwargs.update(user=uid, group=uid, extra_groups=[])
         else:
             uid = None
     env = desktop_env(uid)

@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from hci_transport import EP_ACL_IN, EP_EVENT_IN
+from hci_transport import EP_ACL_IN, EP_EVENT_IN, HciBridgeClosed
 
 AF_BLUETOOTH = 31
 BTPROTO_HCI = 1
@@ -125,27 +125,48 @@ class LinuxHciDevice:
         self._queues = {EP_EVENT_IN: queue.Queue(), EP_ACL_IN: queue.Queue()}
         self._send_lock = threading.Lock()
         self._closed = False
+        self.closed_reason = ""      # set when the socket ends; reads then raise HciBridgeClosed
         threading.Thread(target=self._reader, name="hci-reader", daemon=True).start()
 
+    def _mark_closed(self, reason: str) -> None:
+        """Remember why the HCI socket is gone and wake every blocked read."""
+        if self.closed_reason:
+            return
+        self.closed_reason = reason
+        for q in self._queues.values():
+            q.put(None)
+
     def _reader(self) -> None:
+        reason = "HCI socket closed"
         while not self._closed:
             try:
                 packet = self.sock.recv(4096)
             except OSError as exc:
-                if not self._closed:
-                    self.log(f"HCI socket closed: {exc}")
-                return
+                reason = f"HCI socket closed: {exc}"
+                break
             if not packet:
-                return
+                reason = "HCI socket closed (adapter gone?)"
+                break
             kind, body = packet[0], packet[1:]
             if kind == PKT_EVENT:
                 self._queues[EP_EVENT_IN].put(body)
             elif kind == PKT_ACL:
                 self._queues[EP_ACL_IN].put(body)
+        if self._closed:
+            reason = "HCI socket closed"
+        elif not self.closed_reason:
+            self.log(reason)
+        self._mark_closed(reason)
 
     def _send(self, kind: int, packet) -> int:
-        with self._send_lock:
-            self.sock.send(bytes([kind]) + bytes(packet))
+        if self.closed_reason:
+            raise HciBridgeClosed(self.closed_reason)
+        try:
+            with self._send_lock:
+                self.sock.send(bytes([kind]) + bytes(packet))
+        except OSError as exc:
+            self._mark_closed(f"HCI socket send failed: {exc}")
+            raise HciBridgeClosed(self.closed_reason) from exc
         return len(packet)
 
     def ctrl_transfer(self, bm_request_type, b_request, w_value, w_index, packet):
@@ -155,15 +176,23 @@ class LinuxHciDevice:
         return self._send(PKT_ACL, packet)
 
     def read(self, endpoint: int, size: int, timeout: int = 1000):
+        q = self._queues[endpoint]
         try:
-            return self._queues[endpoint].get(timeout=timeout / 1000)
+            item = q.get(timeout=timeout / 1000)
         except queue.Empty:
+            if self.closed_reason:
+                raise HciBridgeClosed(self.closed_reason) from None
             raise TimeoutError("timed out") from None
+        if item is None:                 # the closed marker: leave it for the next read
+            q.put(None)
+            raise HciBridgeClosed(self.closed_reason or "HCI socket closed")
+        return item
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._mark_closed("HCI socket closed")
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
