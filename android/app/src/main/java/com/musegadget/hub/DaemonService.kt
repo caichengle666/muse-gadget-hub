@@ -95,6 +95,15 @@ class DaemonService : Service() {
     private fun loop() {
         var delay = 5_000L
         while (!stopping) {
+            // A run from before a stop/restart may still be ending (its finally stops every
+            // trigger): starting beside it would connect each account twice and lose the new
+            // run's restored triggers. Wait for it, at most 10 s.
+            try {
+                val until = SystemClock.elapsedRealtime() + 10_000
+                while (!stopping && SystemClock.elapsedRealtime() < until &&
+                    (try { Py.raw("running")?.toBoolean() == true } catch (e: Exception) { false })) Thread.sleep(300)
+            } catch (e: InterruptedException) { break }
+            if (stopping) break
             val started = System.currentTimeMillis()
             try {
                 val result = Py.call("run", displayName())
@@ -178,6 +187,7 @@ class DaemonService : Service() {
         generation += 1
         alive = false
         try { Py.raw("stop") } catch (e: Exception) {}
+        try { DeviceExtras.locationClear(this) } catch (e: Exception) {}   // no mock location left pushing
         if (networkRegistered && Build.VERSION.SDK_INT >= 24) try {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(network)
         } catch (e: Exception) {}

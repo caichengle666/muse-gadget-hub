@@ -66,12 +66,18 @@ object ApkUpdate {
         // screen for our own update; otherwise the system still asks and InstallReceiver shows it.
         if (Build.VERSION.SDK_INT >= 31) params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
         val id = installer.createSession(params)
-        installer.openSession(id).use { session ->
-            apk.inputStream().use { input ->
-                session.openWrite("muse-gadget.apk", 0, apk.length()).use { out -> input.copyTo(out); session.fsync(out) }
+        try {
+            installer.openSession(id).use { session ->
+                apk.inputStream().use { input ->
+                    session.openWrite("muse-gadget.apk", 0, apk.length()).use { out -> input.copyTo(out); session.fsync(out) }
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                session.commit(PendingIntent.getBroadcast(c, id, Intent(c, InstallReceiver::class.java), flags).intentSender)
             }
-            val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-            session.commit(PendingIntent.getBroadcast(c, id, Intent(c, InstallReceiver::class.java), flags).intentSender)
+        } catch (e: Exception) {
+            // A failed write leaves the session open: abandon it, or they pile up to the system's limit.
+            try { installer.abandonSession(id) } catch (_: Exception) {}
+            throw e
         }
     }
 
