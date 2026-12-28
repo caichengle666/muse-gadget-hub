@@ -25,6 +25,7 @@ need no desktop are, plus (with an X11 desktop) ``ui.*``, ``screen.*``,
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -454,6 +455,10 @@ def powershell_argv(command: str, code_page: int | None = None) -> list[str]:
             "-ExecutionPolicy", "Bypass", "-Command", script]
 
 
+# True inside a command this executor is already running (code.run's call()).
+_NESTED: contextvars.ContextVar = contextvars.ContextVar("musegadget_nested_command", default=False)
+
+
 class Executor:
     """Runs Muse's commands as the user running the daemon."""
 
@@ -517,10 +522,18 @@ class Executor:
 
     def run(self, command: str, params: dict, timeout_ms: int | None = None) -> dict:
         started = time.monotonic()
-        with activity.command(command):     # in flight / last activity (auto-update waits)
-            result = self._run_command(command, params, timeout_ms)
+        # code.run's call() runs here too (its worker thread copies this context):
+        # only the outermost command's reply goes to Muse, so only it carries notices.
+        outer = not _NESTED.get()
+        token = _NESTED.set(True)
+        try:
+            with activity.command(command):     # in flight / last activity (auto-update waits)
+                result = self._run_command(command, params, timeout_ms)
+        finally:
+            _NESTED.reset(token)
         # Operation feedback waiting for this account (human_input_started) rides on the reply.
-        result = notices.attach(result, control.current(), control.chat_session())
+        if outer:
+            result = notices.attach(result, control.current(), control.chat_session())
         elapsed = int((time.monotonic() - started) * 1000)
         succeeded = bool(result.get("ok"))
         payload = result.get("payload")
@@ -557,7 +570,7 @@ class Executor:
         """``tracker`` is set for an action command: refusals before it is sent say not_sent."""
         started = time.monotonic()
         try:
-            refused = control.check(command)
+            refused = control.check(command, params)
             if refused:
                 log.info("%s %s", command, refused)
                 return _refused(error(refused), tracker, outcome.REFUSED)

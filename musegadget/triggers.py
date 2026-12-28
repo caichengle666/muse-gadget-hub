@@ -144,10 +144,11 @@ SPECS = {
         "timeout_ms": MAX_WAIT_MS + 30_000,
     },
     "trigger.list": {
-        "description": "Running and recently ended triggers: state, checks, fires, check time, last fires and last_error.",
+        "description": "Your running and recently ended triggers: state, checks, fires, check time, last fires and last_error.",
         "required": {},
         "optional": {
             "id": {"type": "string", "description": "Only this trigger."},
+            "all_accounts": {"type": "boolean", "description": "Primary account only: every account's triggers, not just yours."},
         },
     },
     "message.send": {
@@ -175,11 +176,12 @@ SPECS = {
         },
     },
     "trigger.stop": {
-        "description": "Stop a trigger (id) or all of them (all=true); returns their final state.",
+        "description": "Stop one of your triggers (id) or all of yours (all=true); returns their final state.",
         "required": {},
         "optional": {
             "id": {"type": "string", "description": "Trigger id from trigger.start."},
-            "all": {"type": "boolean", "description": "Stop every running trigger."},
+            "all": {"type": "boolean", "description": "Stop every running trigger of yours."},
+            "all_accounts": {"type": "boolean", "description": "Primary account only: act on every account's triggers."},
         },
     },
 }
@@ -1247,6 +1249,14 @@ def build(params: dict, condition=None, trigger_id: str | None = None,
             raise TriggerError("notify_chat must be a chat session id")
         if not notify_text:
             raise TriggerError("notify_chat needs notify")
+    if restoring:
+        # A kept trigger runs as the account that made it: once that account is
+        # deleted from this device it must never click, type or notify again.
+        creator = control.current()
+        if creator is not None and (control.deleted(creator) or (
+                _account_deleted(creator) and creator not in control.connected())):
+            raise AccountGone(f"account {creator}, which started it, is no longer on this device",
+                              creator=True)
     notify_account = params.get("notify_account")
     if notify_account not in (None, ""):
         if not notify_text:
@@ -1331,7 +1341,12 @@ def discard(trigger: "Trigger") -> None:
 
 
 class AccountGone(TriggerError):
-    """A kept trigger's notify_account was deleted: it ends for good."""
+    """A kept trigger's notify_account, or the account that started it, was
+    deleted: it ends for good."""
+
+    def __init__(self, message: str, creator: bool = False) -> None:
+        super().__init__(message)
+        self.creator = creator
 
 
 def _account_deleted(name: str) -> bool:
@@ -1431,44 +1446,67 @@ def start_kept(entry: dict, quiet: bool = False) -> Trigger:
     return trigger
 
 
+def _visible(params: dict):
+    """Which account's triggers the caller may see and stop: a test on the
+    creator account. Each account sees only its own; the primary account (or
+    a local caller with no account) sees every one with all_accounts=true."""
+    caller = control.current()
+    wide = params.get("all_accounts")
+    if wide not in (None, False) and not isinstance(wide, bool):
+        raise TriggerError("all_accounts must be true or false")
+    if caller is None:
+        return lambda owner: True
+    if wide:
+        if caller != control.primary():
+            raise TriggerError("all_accounts=true is for the primary account only")
+        return lambda owner: True
+    return lambda owner: owner in (caller, None)
+
+
 def list_triggers(params: dict) -> dict:
+    mine = _visible(params)
     with _lock:
-        found = list(_triggers.values())
+        found = [t for t in _triggers.values() if mine(t.account)]
+    ended = kept.ended_at_restore(mine)
     if params.get("id"):
         found = [t for t in found if t.id == params["id"]]
-        if not found and not any(e["id"] == params["id"] for e in kept.ended_at_restore()):
+        if not found and not any(e["id"] == params["id"] for e in ended):
             raise TriggerError(f"no trigger {params['id']!r}")
     out = {"triggers": [t.status() for t in found],
            "running": sum(t.state == "running" for t in found)}
-    gone = [e for e in kept.ended_at_restore() if not params.get("id") or e["id"] == params["id"]]
+    gone = [e for e in ended if not params.get("id") or e["id"] == params["id"]]
     if gone:
         out["ended_at_restart"] = gone
-    pending = [w for w in kept.waiting() if not params.get("id") or w["id"] == params["id"]]
+    pending = [w for w in kept.waiting(mine) if not params.get("id") or w["id"] == params["id"]]
     if pending:
         out["waiting"] = pending
     return out
 
 
 def stop(params: dict, reason: str = "trigger.stop") -> dict:
-    with _lock:
-        found = list(_triggers.values())
-    dropped, forgotten = [], []
     ending = reason == "trigger.stop"       # shutdown keeps kept triggers saved
+    # trigger.stop acts only on the caller's own triggers; shutdown on every one.
+    mine = _visible(params) if ending else (lambda owner: True)
+    with _lock:
+        found = [t for t in _triggers.values() if mine(t.account)]
+    dropped, forgotten = [], []
     if params.get("all"):
         found = [t for t in found if t.state == "running"]
         if ending:
-            dropped = [kept.drop(tid) for tid in kept.waiting_ids()]
+            dropped = [kept.drop(tid) for tid in kept.waiting_ids(mine)]
             # A kept trigger whose retry is starting right now is neither waiting
             # nor running yet: forget every saved one, so its start sees it gone
             # (kept._attempt) or the late check below stops it.
             done = {d["id"] for d in dropped if d}
             for entry in kept.load():
-                if entry.get("id") and entry["id"] not in done:
+                if entry.get("id") and entry["id"] not in done and mine(entry.get("account")):
                     kept.forget(entry["id"])
                     forgotten.append(entry["id"])
     elif params.get("id"):
         tid = params["id"]
         found = [t for t in found if t.id == tid]
+        if not found and ending and not mine(kept.owner(tid, default=None)):
+            raise TriggerError(f"no trigger {tid!r}")   # another account's: not shown
         saved = kept.is_saved(tid)
         held = kept.drop(tid) if ending else None   # cancels a pending retry, forgets it
         if ending and (saved or held or any(t.kept for t in found)):
@@ -1502,6 +1540,29 @@ def stop(params: dict, reason: str = "trigger.stop") -> dict:
         if trigger.thread is not None:
             trigger.thread.join(2)
     return {"stopped": [t.status() for t in found] + [d for d in dropped if d]}
+
+
+def stop_account(name: str) -> None:
+    """Account ``name`` was deleted on this device: stop its triggers for good
+    (kept ones are forgotten, so they never start again)."""
+    with _lock:
+        found = [t for t in _triggers.values() if t.account == name and t.state == "running"]
+    for tid in kept.waiting_ids(lambda owner: owner == name):
+        kept.drop(tid)
+    for entry in kept.load():
+        if entry.get("id") and entry.get("account") == name:
+            kept.forget(entry["id"])
+    for trigger in found:
+        trigger._end("stopped", "account_gone")
+        trigger.stop_event.set()
+    for trigger in found:
+        if trigger.thread is not None and trigger.thread is not threading.current_thread():
+            trigger.thread.join(2)
+    if found:
+        log.info("account %s was deleted: %d trigger(s) stopped", name, len(found))
+
+
+control.on_unregister(stop_account)
 
 
 def stop_all() -> None:

@@ -21,16 +21,15 @@ import threading
 import time
 from collections import deque
 
-from musegadget import msglog
+from musegadget import msglog, outcome
 
 log = logging.getLogger(__name__)
 
 HOLD_S = 60.0
-ACTIONS = frozenset({
-    "input.keyboard", "input.mouse", "input.sequence", "input.post",
-    "ui.act", "ui.window", "routine.run", "app.start",
-    "browser.input", "browser.navigate", "browser.dialog",
-})
+# Every command that changes the device (outcome.ACTION_COMMANDS: desktop, browser
+# and the Android commands), plus the iPhone's ui.scroll_to and location.clear
+# (iOS Accounts.swift), so every platform holds control for the same commands.
+ACTIONS = outcome.ACTION_COMMANDS | frozenset({"ui.scroll_to", "location.clear"})
 
 _account: contextvars.ContextVar = contextvars.ContextVar("musegadget_account", default=None)
 _lock = threading.Lock()
@@ -43,6 +42,8 @@ _primary: str | None = None
 _holder: str | None = None
 _until = 0.0
 _recent: dict[str, deque] = {}
+_deleted: set[str] = set()        # accounts unregistered (deleted) and not registered again
+_unregister_hooks: list = []      # called with the name after unregister (triggers.stop_account)
 _status_sink = None
 # Set by watch_accounts: whether an account is paired on this device now, so a
 # link coming up for one that is not registered (paired again after it was
@@ -54,6 +55,7 @@ clock = time.monotonic
 def register(name: str, primary: bool = False, note: str = "", muse_name: str = "") -> None:
     global _primary
     with _lock:
+        _deleted.discard(name)
         _connected.setdefault(name, False)
         if note:
             _notes[name] = note
@@ -71,6 +73,7 @@ def reset() -> None:
     _paired_check = None
     with _lock:
         _connected.clear()
+        _deleted.clear()
         _recent.clear()
         msglog.forget()
         _notes.clear()
@@ -150,12 +153,32 @@ def unregister(name: str) -> None:
             return
         for table in (_connected, _recent, _notes, _muse):
             table.pop(name, None)
+        _deleted.add(name)
         if _holder == name:
             _holder = None
         if _primary == name:
             _primary = None
         _refresh_shown()
+        hooks = list(_unregister_hooks)
     _publish()
+    for hook in hooks:      # e.g. its triggers stop and its kept ones are forgotten
+        try:
+            hook(name)
+        except Exception:
+            log.exception("account %s: cleanup after delete failed", name)
+
+
+def on_unregister(hook) -> None:
+    """Call ``hook(name)`` whenever an account is deleted on this device."""
+    with _lock:
+        if hook not in _unregister_hooks:
+            _unregister_hooks.append(hook)
+
+
+def deleted(name: str | None) -> bool:
+    """True when ``name`` was deleted on this device and not paired again."""
+    with _lock:
+        return name in _deleted
 
 
 def set_connected(name: str, connected: bool) -> None:
@@ -285,6 +308,10 @@ def claim(account: str | None) -> str:
     if account is None:
         return ""
     with _lock:
+        if account in _deleted:
+            # A deleted account (a trigger of it still running, a late command)
+            # never takes the mouse and keyboard.
+            return f"refused: account {account} was deleted from this device"
         if len(_connected) < 2:
             return ""
         now = clock()
@@ -300,9 +327,16 @@ def claim(account: str | None) -> str:
     return ""
 
 
-def check(command: str) -> str:
-    """Why ``command`` may not run now for the current account; empty when it may."""
-    return claim(current()) if command in ACTIONS else ""
+def check(command: str, params: dict | None = None) -> str:
+    """Why ``command`` may not run now for the current account; empty when it may.
+    With ``params``, a read-only use of an action command (ui.act get_text,
+    browser.tabs list, ui.alert get) takes no control."""
+    if command not in ACTIONS:
+        return ""
+    if params is not None and command in outcome.ACTION_COMMANDS \
+            and not outcome.is_action(command, params):
+        return ""
+    return claim(current())
 
 
 def connected() -> dict:
@@ -416,7 +450,7 @@ async def watch_accounts(state, names: list, follow_file: bool = True, poll_s: f
         for gone in [n for n in known if n not in paired and n in registered]:
             heir = config.next_account(live, gone, paired) if primary() == gone else ""
             log.info("account %s was deleted; it no longer connects", gone)
-            unregister(gone)
+            await asyncio.to_thread(unregister, gone)   # its triggers stop (joins)
             if heir:
                 log.info("primary account %s was deleted; %s is primary now", gone, heir)
                 set_primary(heir)

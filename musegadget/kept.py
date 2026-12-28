@@ -91,6 +91,23 @@ def remember(trigger_id: str, params: dict, account: str | None) -> None:
         _reserved.discard(trigger_id)
 
 
+def owner(trigger_id: str, default=None):
+    """The account that started kept trigger ``trigger_id`` (waiting or saved);
+    ``default`` when it is neither."""
+    with _lock:
+        held = _waiting.get(trigger_id)
+        if held is not None:
+            return held["entry"].get("account")
+        for entry in load():
+            if entry["id"] == trigger_id:
+                return entry.get("account")
+    return default
+
+
+def _all(_owner) -> bool:
+    return True
+
+
 def is_saved(trigger_id: str) -> bool:
     with _lock:
         return any(e["id"] == trigger_id for e in load())
@@ -177,7 +194,7 @@ def _attempt(entry: dict) -> None:
                 pass
             return
     except triggers.AccountGone as exc:
-        _gone_for_good(entry, str(exc))
+        _gone_for_good(entry, str(exc), getattr(exc, "creator", False))
     except Exception as exc:
         with _lock:
             fails = _failures[entry["id"]] = fails + 1
@@ -190,21 +207,23 @@ _ended: list = []           # kept triggers ended at restore, shown by trigger.l
 MAX_ENDED = 10
 
 
-def _gone_for_good(entry: dict, error: str) -> None:
-    """The trigger cannot run again (its notify_account was deleted): forget it,
-    show it in trigger.list and tell the account that made it."""
+def _gone_for_good(entry: dict, error: str, creator: bool = False) -> None:
+    """The trigger cannot run again (its notify_account, or with ``creator`` the
+    account that made it, was deleted): forget it, show it in trigger.list and
+    tell the account that made it, when that one is still here."""
     from musegadget import notify
     forget(entry["id"])
     params = entry.get("params", {})
+    because = "account deleted" if creator else "notify_account deleted"
     status = {"id": entry["id"], "when": params.get("when"), "state": "failed", "kept": True,
-              "ended_because": "notify_account deleted", "last_error": error}
+              "ended_because": because, "last_error": error}
     with _lock:
-        _ended[:] = (_ended + [status])[-MAX_ENDED:]
+        _ended[:] = (_ended + [(entry.get("account"), status)])[-MAX_ENDED:]
     log.warning("kept trigger %s ended: %s", entry["id"], error)
-    if params.get("notify"):
+    if params.get("notify") and not creator:    # nobody is left to tell when the creator is gone
         message = notify.compose(params["notify"], {
             "trigger": entry["id"], "when": params.get("when"), "state": "failed",
-            "ended_because": "notify_account deleted", "error": error})
+            "ended_because": because, "error": error})
         _tell(status, message, entry.get("account"), TELL_TRIES)
 
 
@@ -225,9 +244,10 @@ def _tell(status: dict, message: str, account: str | None, left: int) -> None:
     timer.start()
 
 
-def ended_at_restore() -> list[dict]:
+def ended_at_restore(visible=_all) -> list[dict]:
+    """Kept triggers that ended at restore, of the accounts ``visible(account)`` allows."""
     with _lock:
-        return [dict(s) for s in _ended]
+        return [dict(s) for account, s in _ended if visible(account)]
 
 
 def restore() -> int:
@@ -242,13 +262,13 @@ def restore() -> int:
     return len(entries)
 
 
-def waiting() -> list[dict]:
+def waiting(visible=_all) -> list[dict]:
     with _lock:
         now = clock()
         return [{"id": tid, "when": w["entry"]["params"].get("when"), "state": "waiting",
                  "kept": True, "last_error": w["error"],
                  "retry_in_s": max(0, round(w["due"] - now))}
-                for tid, w in _waiting.items()]
+                for tid, w in _waiting.items() if visible(w["entry"].get("account"))]
 
 
 def drop(trigger_id: str) -> dict | None:
@@ -263,9 +283,9 @@ def drop(trigger_id: str) -> dict | None:
             "state": "stopped", "kept": True, "ended_because": "trigger.stop"}
 
 
-def waiting_ids() -> list[str]:
+def waiting_ids(visible=_all) -> list[str]:
     with _lock:
-        return list(_waiting)
+        return [tid for tid, w in _waiting.items() if visible(w["entry"].get("account"))]
 
 
 def closed() -> bool:
