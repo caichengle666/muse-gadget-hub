@@ -150,27 +150,34 @@ def take(account: str | None, session: str | None = None) -> list:
 
 def attach(result: dict, account: str | None, session: str | None = None) -> dict:
     """``result`` with the waiting notices added: in the payload of a success, at the top
-    level of a failure. Nothing waits: ``result`` itself."""
+    level of a failure. With feedback to the chat on and this command's chat not named,
+    every reply also carries ``session_id_needed`` asking Muse for ``_chat`` (the command
+    itself is still carried out). Nothing to add: ``result`` itself."""
     if not isinstance(result, dict):
         return result
     q = take(account, session)
-    if not q:
+    extra = {}
+    if q:
+        extra["notices"] = q
+    if not session and chat():
+        # Feedback to the chat is on but this chat is unnamed: ask Muse for it, every time.
+        extra["session_id_needed"] = SESSION_ASK
+    if not extra:
         return result
     out = dict(result)
-    extra = {"notices": q}
-    if not session and chat():
-        # Feedback to the chat is on but this chat is unnamed: ask Muse for it.
-        extra["session_id_needed"] = SESSION_ASK
     payload = out.get("payload")
     if out.get("ok") and isinstance(payload, dict):
         out["payload"] = {**payload, **extra}
+    elif out.get("ok") and payload is None:
+        out["payload"] = extra
     else:
         out.update(extra)
     return out
 
 
 SESSION_ASK = ("operation feedback to the chat is on, but this command did not say which chat it came "
-               "from, so the feedback above was kept for you instead of posted: pass _chat=<this chat's "
+               "from (it was still carried out), so operation feedback is kept in replies instead of posted: "
+               "pass _chat=<this chat's "
                "session id, the same id message.send chat= takes; \"main\" for the main chat> in params "
                "of your next commands and it goes to this chat only")
 

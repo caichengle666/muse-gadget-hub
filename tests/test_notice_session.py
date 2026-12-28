@@ -187,3 +187,18 @@ def test_a_plain_chat_param_is_the_commands_own():
     """message.send / message.inbox / device.feedback take chat=: never taken as the origin."""
     session, out = control.invoke_session({}, {"chat": "their-chat", "text": "hi"})
     assert session is None and out == {"chat": "their-chat", "text": "hi"}
+
+
+def test_ask_for_chat_on_every_unnamed_reply_even_with_nothing_waiting():
+    """The switch is on and the command names no chat: the reply asks for _chat even when no
+    feedback waits, and the command's own result is kept (not refused)."""
+    notices.set_chat(True)
+    r = notices.attach({"ok": True, "payload": {"x": 1}}, "acc")
+    assert r["payload"]["x"] == 1 and "notices" not in r["payload"]
+    assert "_chat=" in r["payload"]["session_id_needed"]
+    r = notices.attach({"ok": False, "error": "x"}, "acc")
+    assert r["error"] == "x" and "session_id_needed" in r
+    r = notices.attach({"ok": True, "payload": {"x": 1}}, "acc", "side-1")
+    assert r == {"ok": True, "payload": {"x": 1}}                 # named: nothing to ask
+    r = notices.attach({"ok": True, "payload": {}}, "acc", "main")
+    assert "session_id_needed" not in r["payload"]

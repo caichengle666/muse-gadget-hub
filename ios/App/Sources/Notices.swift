@@ -13,7 +13,7 @@ final class Notices: ObservableObject {
     static let chatKey = "feedback_chat"
     static let keep = 10
     static let maxAge: TimeInterval = 300
-    static let sessionAsk = "operation feedback to the chat is on, but this command did not say which chat it came from, so the feedback above was kept for you instead of posted: pass _chat=<this chat's session id, the same id message.send chat= takes; \"main\" for the main chat> in params of your next commands and it goes to this chat only"
+    static let sessionAsk = "operation feedback to the chat is on, but this command did not say which chat it came from (it was still carried out), so operation feedback is kept in replies instead of posted: pass _chat=<this chat's session id, the same id message.send chat= takes; \"main\" for the main chat> in params of your next commands and it goes to this chat only"
 
     /// Send operation feedback to the chat (default off).
     @Published var chat: Bool = UserDefaults.standard.bool(forKey: Notices.chatKey) {
@@ -95,11 +95,13 @@ final class Notices: ObservableObject {
     /// the top level of a failure). Nothing waits: the reply as it was.
     func attach(_ r: [String: Any], account: String, session: String? = nil) -> [String: Any] {
         let q = take(account, session: session)
-        guard !q.isEmpty else { return r }
-        var out = r
-        var extra: [String: Any] = ["notices": q]
-        // Feedback to the chat is on but this chat is unnamed: ask Muse for it.
+        var extra: [String: Any] = [:]
+        if !q.isEmpty { extra["notices"] = q }
+        // Feedback to the chat is on but this chat is unnamed: ask Muse for it on every
+        // reply (the command itself is still carried out).
         if chat, (session ?? "").isEmpty { extra["session_id_needed"] = Self.sessionAsk }
+        guard !extra.isEmpty else { return r }
+        var out = r
         if (r["ok"] as? Bool) == true {
             var p = r["payload"] as? [String: Any] ?? [:]
             for (k, v) in extra { p[k] = v }
