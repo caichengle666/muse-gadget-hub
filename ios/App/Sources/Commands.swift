@@ -677,12 +677,18 @@ enum Commands {
     /// (WebDriverAgent found the same): press it through XCTest for 0.5 s; when
     /// that is refused or the phone stays unlocked 1.5 s later, over HID for
     /// 0.5 s; each time wait for SpringBoard to say locked.
+    /// A sleep that a cancelled caller (runBounded after its timeout) does not cut
+    /// short: lock checks, paste-then-restore and WDA start must keep their timing.
+    static func steadySleep(_ ns: UInt64) async {
+        await Task.detached { try? await Task.sleep(nanoseconds: ns) }.value
+    }
+
     static func pressLock() async -> [String: Any] {
         if MGXCT.lockState() == 1 { return ok(["locked": true, "lock_via": "already"]) }
         func waitLocked(_ seconds: Double) async -> Int32 {
             var st = MGXCT.lockState()
             for _ in 0..<Int(seconds * 5) where st != 1 {
-                try? await Task.sleep(nanoseconds: 200_000_000)
+                await Commands.steadySleep(200_000_000)
                 st = MGXCT.lockState()
             }
             return st
@@ -805,7 +811,7 @@ enum Commands {
                 // Paste (any language, not touched by the input method), then put
                 // back what the pasteboard held, as Pinky does.
                 let r = await off { Bridge.key("paste") }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                await Commands.steadySleep(500_000_000)
                 await restorePasteboard()
                 if let e = bridgeError(r) { return e }
                 done.append("pasted")

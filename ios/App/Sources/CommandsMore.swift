@@ -358,7 +358,8 @@ extension Commands {
         if (r["ok"] as? Bool) != true { return "WebDriverAgent did not start: \(r["error"] ?? "unknown")" }
         let deadline = Date().addingTimeInterval(45)
         while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            if Task.isCancelled { return "cancelled" }
+            await Commands.steadySleep(500_000_000)
             if await wdaAlive() { return nil }
             let s = await off { Bridge.wdaState() }
             if (s["state"] as? String) == "stopped" {
@@ -1775,12 +1776,8 @@ enum Triggers {
             if item.state == "running" { item.state = Task.isCancelled ? "stopped" : "done" }
         }
         if jsonBool(p["wait"]) == true, let task = item.task {
-            // The caller's time ran out (runBounded cancels it): stop the trigger too.
-            await withTaskCancellationHandler {
-                await task.value
-            } onCancel: {
-                task.cancel()
-            }
+            // If the caller's time runs out the trigger keeps running (trigger.stop ends it).
+            await task.value
             return Commands.ok(describe(item))
         }
         return Commands.ok(["trigger_id": id, "state": "running", "interval_ms": interval])

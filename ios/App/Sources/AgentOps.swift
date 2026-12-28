@@ -480,7 +480,8 @@ extension Commands {
                     let level = event == "volume" ? Double(AVAudioSession.sharedInstance().outputVolume)
                                                   : Double(UIScreen.main.brightness)
                     let (up, down) = event == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
-                    let order = level <= 0.5 ? [up, down] : [down, up]
+                    // Volume keeps down then up: outputVolume can be stale without an active audio session.
+                    let order = event == "volume" ? [down, up] : (level <= 0.5 ? [up, down] : [down, up])
                     _ = await off { () -> [String: Any] in
                         _ = Bridge.button(order[0])
                         return Bridge.button(order[1])

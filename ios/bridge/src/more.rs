@@ -232,7 +232,7 @@ fn location_set(lat: f64, lon: f64) -> *mut c_char {
             return out(json!({"ok": true, "lat": lat, "lon": lon}));
         }
     }
-    let server = match block_bounded(Duration::from_secs(30), location_server()) {
+    let server = match block_bounded(Duration::from_secs(90), location_server()) {
         Ok(Ok(s)) => s,
         Ok(Err(e)) | Err(e) => return out(json!({"ok": false, "error": e})),
     };
@@ -385,7 +385,7 @@ fn wda_start(bundle_id: String, port: u16) -> *mut c_char {
             return out(json!({"ok": true, "already": true, "state": w.state, "bundle_id": w.bundle}));
         }
     }
-    let prep = block_bounded(Duration::from_secs(30), async {
+    let prep = block_bounded(Duration::from_secs(90), async {
         let mut guard = conn().await?;
         let c = guard.as_mut().unwrap();
         let mut ip = InstallationProxyClient::connect_rsd(&mut c.adapter, &mut c.handshake)
@@ -521,7 +521,7 @@ fn xct_authorize(pid: u64) -> *mut c_char {
     if let Some(t) = XCT_HOLD.lock().unwrap().take() {
         t.abort();
     }
-    let prep = block_bounded(Duration::from_secs(30), async {
+    let prep = block_bounded(Duration::from_secs(90), async {
         let mut guard = conn().await?;
         let c = guard.as_mut().unwrap();
         let mut lockdown = idevice::lockdown::LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)

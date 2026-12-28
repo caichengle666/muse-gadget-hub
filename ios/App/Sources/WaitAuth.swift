@@ -49,6 +49,7 @@ extension Commands {
     @MainActor final class AuthProbe {
         let text: String
         var alertTask: Task<[String: Any], Never>?
+        var sessionKick: Task<Void, Never>?
         var ocrTask: Task<Bool?, Never>?
         var ocrAt = Date.distantPast
         var ocrVerdict: Bool?
@@ -63,6 +64,10 @@ extension Commands {
             let budget = max(0.1, min(3, limit))
             // The alert reader needs the XCTest session: never open one from here (DDI
             // download, authorize, 30 s session start); only read when it is already open.
+            if !(await XCTSession.shared.isOpen), sessionKick == nil {
+                // Open the session in the background (as uiAlert did before), never waiting on it.
+                sessionKick = Task { @MainActor in _ = await XCTSession.shared.ready(.read) }
+            }
             if await XCTSession.shared.isOpen {
                 if alertTask == nil {
                     alertTask = Task { @MainActor () -> [String: Any] in await Commands.uiAlert(["action": "get"]) }

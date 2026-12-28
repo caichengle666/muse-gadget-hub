@@ -692,12 +692,17 @@ pub extern "C" fn mg_status() -> *mut c_char {
             // missing (the Developer Disk Image not mounted yet). Reopening would not
             // bring them back (mg_mount_ddi reopens after mounting) and would end the
             // XCTest sessions and the kept HID stream made on it.
+            // Keep it only when nothing is missing: right after mg_mount_ddi the new
+            // tunnel's service list can still lack HID/appservice, and reopening is
+            // what brings them in (the pre-0.2.18 behaviour, device-proven).
             if let Ok(Ok(mut lockdown)) = probe {
+              if service_summary(c)["missing"].as_array().map(|m| m.is_empty()).unwrap_or(true) {
                 let mut v = service_summary(c);
                 v["reopened"] = Value::Bool(false);
                 v["locked"] = locked(&mut lockdown).await;
                 v["hid_stream"] = Value::Bool(KEPT.lock().await.is_some() && stream_alive());
                 return Ok(v);
+              }
             }
         }
         drop_conn().await;
