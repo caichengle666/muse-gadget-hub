@@ -143,6 +143,7 @@ enum SoftKeys {
         if current.isEmpty { return "the on-screen keyboard did not come back" }
         var typed = 0
         for c in text {
+            if Task.isCancelled { return "cancelled after \(typed) characters" }
             if Date() >= until { return "out of time after \(typed) characters" }
             var done = false
             var toggles = 0

@@ -210,13 +210,14 @@ extension Commands {
         guard hasCriteria(params) || !ocrText.isEmpty else { return fail("give text, desc, id, class_name or ocr_text") }
         let dir = (params["direction"] as? String ?? "up").lowercased()
         guard ["up", "down", "left", "right"].contains(dir) else { return fail("direction must be up, down, left or right") }
-        let most = max(1, min(Int(number(params["max_swipes"]) ?? 10), 30))
+        let most = clampInt(number(params["max_swipes"]), min: 1, max: 30, default: 10)
         // The end of the list: what is on screen (texts and their places) is the same as
         // before the last swipe. A screenshot compare is not enough here: at the end iOS
         // bounces and flashes the scroll bar, so the pixels change though nothing new shows.
         var lastSeen: String?
         var same = 0
         for swipes in 0...most {
+            if Task.isCancelled { return cancelledFail() }
             var seen = ""
             if !ocrText.isEmpty {
                 let (lines, error) = await ocr(area: nil, fast: false)
@@ -251,7 +252,7 @@ extension Commands {
             let r = await agentTouch(["action": "swipe", "direction": dir, "via": params["via"] ?? NSNull(),
                                       "feedback": false, "check_moved": false])
             if (r["ok"] as? Bool) != true { return r }
-            try? await Task.sleep(nanoseconds: 500_000_000)       // let the list settle
+            do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return cancelledFail() }      // let the list settle
         }
         var f = fail("not found after \(most) swipes")
         f["reason"] = "not_found"

@@ -184,12 +184,38 @@ enum Commands {
     static let escapeKeys: Set<String> = ["home", "lock", "wake", "power", "volume-up", "volume-down", "mute",
                                           "play-pause", "next-track", "prev-track", "media-stop"]
 
+    /// A finite number from a JSON value (or a numeric string); nil otherwise, so
+    /// "inf" / "nan" fall back to the default instead of reaching a conversion.
     static func number(_ v: Any?) -> Double? {
-        if let d = v as? Double { return d }
-        if let i = v as? Int { return Double(i) }
-        if let s = v as? String { return Double(s) }
-        if let n = v as? NSNumber { return n.doubleValue }
-        return nil
+        var d: Double?
+        if let x = v as? Double { d = x }
+        else if let i = v as? Int { d = Double(i) }
+        else if let s = v as? String { d = Double(s) }
+        else if let n = v as? NSNumber { d = n.doubleValue }
+        guard let d, d.isFinite else { return nil }
+        return d
+    }
+
+    /// A parameter as an Int in lo...hi, clamped while still a Double (Int(1e20),
+    /// Int(.infinity) or Int(.nan) would trap). nil / not finite = the default.
+    nonisolated static func clampInt(_ v: Double?, min lo: Int, max hi: Int, default d: Int) -> Int {
+        let x: Double
+        if let v, v.isFinite { x = v } else { x = Double(d) }
+        return Int(Swift.max(Double(lo), Swift.min(x, Double(hi))))
+    }
+
+    /// The same for UInt32 (a negative or huge Double would trap in UInt32()).
+    nonisolated static func clampU32(_ v: Double?, min lo: UInt32 = 0, max hi: UInt32, default d: UInt32) -> UInt32 {
+        let x: Double
+        if let v, v.isFinite { x = v } else { x = Double(d) }
+        return UInt32(Swift.max(Double(lo), Swift.min(x, Double(hi))))
+    }
+
+    /// A call stopped part way (its time ran out, or trigger.stop): nothing more was done.
+    static func cancelledFail() -> [String: Any] {
+        var r = fail("cancelled: the call ran past its time limit or was stopped; nothing more was done after that point")
+        r["reason"] = "cancelled"
+        return r
     }
 
     /// Run a command, answering before Muse's own timeout for it (timeout_ms in
@@ -235,6 +261,9 @@ enum Commands {
         }
         if let r { return r }
         stuckCalls[command] = started
+        // Stop the work that is still running: loops check Task.isCancelled and stop
+        // between steps, so a late input.sequence / trigger step does not go on acting.
+        inner.cancel()
         let late = inner
         Task { @MainActor in
             _ = await late.value
@@ -255,7 +284,7 @@ enum Commands {
         case "input.keyboard": return await keyboard(params)
         case "input.xctest":
             if let n = number(params["idle_close_s"]) {
-                UserDefaults.standard.set(max(0, Int(n)), forKey: XCTSession.idleKey)
+                UserDefaults.standard.set(clampInt(n, min: 0, max: 31_536_000, default: 0), forKey: XCTSession.idleKey)
                 await XCTSession.shared.rewatch()
             }
             switch params["action"] as? String ?? "status" {
@@ -370,8 +399,8 @@ enum Commands {
         guard let image = UIImage(contentsOfFile: url.path), let cg = image.cgImage else {
             return fail("screenshot could not be read")
         }
-        let maxWidth = max(160, min(Int(number(params["max_width"]) ?? 720), 2000))
-        let quality = max(10, min(Int(number(params["quality"]) ?? 60), 95))
+        let maxWidth = clampInt(number(params["max_width"]), min: 160, max: 2000, default: 720)
+        let quality = clampInt(number(params["quality"]), min: 10, max: 95, default: 60)
         let srcW = CGFloat(cg.width), srcH = CGFloat(cg.height)
         let scale = min(1, CGFloat(maxWidth) / srcW)
         let size = CGSize(width: (srcW * scale).rounded(), height: (srcH * scale).rounded())
@@ -431,7 +460,7 @@ enum Commands {
             // Left/right turns pages (home screen, photos, tabs): a quick flick that
             // lifts while moving, as a finger does. Up/down scrolls and stops.
             let sideways = dir == "left" || dir == "right"
-            let ms = UInt32(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
+            let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: sideways ? 180 : 400)
             let flingX = (params["fling"] as? Bool) ?? sideways
             var finger: Finger = [(x1, y1, 0), (x2, y2, Double(ms) / 1000)]
             if !flingX { finger.append((x2, y2, Double(ms) / 1000 + 0.12)) }
@@ -470,7 +499,7 @@ enum Commands {
             var ex: Double? = nil, ey: Double? = nil
             if let a = number(params["end_x"]), let b = number(params["end_y"]), let (c, d) = unit(a, b, fraction: fraction) { ex = c; ey = d }
             let defMs = action == "long" ? 800 : (action == "drag" ? 800 : 400)
-            if let r = await wdaTouch(action, ux, uy, ex, ey, ms: Int(number(params["duration_ms"]) ?? Double(defMs))) {
+            if let r = await wdaTouch(action, ux, uy, ex, ey, ms: clampInt(number(params["duration_ms"]), min: 0, max: 30_000, default: defMs)) {
                 if (r["ok"] as? Bool) != true { return r }
                 return ok(["tapped": [x, y], "action": action, "via": "wda"])
             }
@@ -482,19 +511,19 @@ enum Commands {
         case "double":
             // Both taps in one screen session, 80 ms apart: two separate taps were
             // about a second apart and read as two single taps.
-            let gap = UInt32(max(30, min(number(params["gap_ms"]) ?? 80, 400)))
+            let gap = clampU32(number(params["gap_ms"]), min: 30, max: 400, default: 80)
             let r = await off { Bridge.doubleTap(ux, uy, gapMs: gap) }
             return bridgeError(r) ?? ok(["double_tapped": [x, y]])
         case "long":
-            let ms = UInt32(number(params["duration_ms"]) ?? 800)
+            let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: 800)
             let r = await off { Bridge.drag(ux, uy, ux, uy, ms: ms) }
             return bridgeError(r) ?? ok(["long_pressed": [x, y]])
         case "drag":
             guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
-            let moveMs = UInt32(number(params["duration_ms"]) ?? 800)
-            let holdMs = UInt32(number(params["hold_ms"]) ?? 600)
-            let endMs = UInt32(number(params["end_hold_ms"]) ?? 1000)
+            let moveMs = clampU32(number(params["duration_ms"]), max: 30_000, default: 800)
+            let holdMs = clampU32(number(params["hold_ms"]), max: 30_000, default: 600)
+            let endMs = clampU32(number(params["end_hold_ms"]), max: 30_000, default: 1000)
             let r = await off { Bridge.holdDrag(ux, uy, uex, uey, moveMs: moveMs, holdMs: holdMs, endMs: endMs) }
             return bridgeError(r) ?? ok(["dragged": [x, y, ex, ey], "hold_ms": Int(holdMs), "end_hold_ms": Int(endMs)])
         case "swipe":
@@ -502,7 +531,7 @@ enum Commands {
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
             // Mostly sideways = a page turn: quick and flung, unless told otherwise.
             let sideways = abs(uex - ux) > 2 * abs(uey - uy)
-            let ms = UInt32(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
+            let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: sideways ? 180 : 400)
             let fling = (params["fling"] as? Bool) ?? sideways
             let r = await off { swipeHID(ux, uy, uex, uey, ms: ms, fling: fling) }
             return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull()])
@@ -600,7 +629,7 @@ enum Commands {
                     return fail("each point is {x, y, t_ms} (or [x, y, t_ms]); call screen.capture first or pass unit=fraction")
                 }
                 if let last = pts.last, t < last.0 { return fail("t_ms must not go back within a finger") }
-                pts.append((max(0, t), ux, uy))
+                pts.append((max(0, min(t, 30_000)), ux, uy))      // the bridge plays at most 30 s
             }
             if pts.isEmpty { return fail("a finger has no points") }
             strokes.append(pts)
@@ -768,7 +797,7 @@ enum Commands {
                 }
                 if useXCT {
                     var opts = XCTSession.TypeOptions()
-                    if let c = number(params["cps"]) { opts.cps = max(1, min(Int(c), 60)) }
+                    if let c = number(params["cps"]) { opts.cps = clampInt(c, min: 1, max: 60, default: 60) }
                     if let b = params["slow"] as? Bool { opts.slow = b }
                     if let b = params["soft_keys"] as? Bool { opts.softKeys = b }
                     // Bounded: getting automation ready has its own limits; the typing

@@ -103,7 +103,7 @@ actor XCTSession {
         // One start at a time (XCTest opens its daemon session once per process):
         // a second caller waits for the first, then uses what it set up.
         var waited = 0
-        while (starting || closing) && waited < 900 {
+        while (starting || closing) && waited < 900 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
             waited += 1
         }

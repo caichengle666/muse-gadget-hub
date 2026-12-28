@@ -97,7 +97,7 @@ extension Commands {
                 resolved = "done"; break
             }
             if until == "gone", !seen, now2.timeIntervalSince(start) >= appear { resolved = "never_appeared"; break }
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            do { try await Task.sleep(nanoseconds: 700_000_000) } catch { resolved = "cancelled"; break }
         }
         human.endExempt(grace: 3)
         let waited = Int(Date().timeIntervalSince(start) * 1000)
