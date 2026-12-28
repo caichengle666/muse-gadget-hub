@@ -664,7 +664,7 @@ def pair_stop() -> None:
 
 def run(display_name: str) -> dict:
     """Connect every paired account until ``stop``; blocks (the app's service thread)."""
-    from musegadget import commands, guard, kept, triggers
+    from musegadget import commands, guard, kept, triggers, waitauth
     from musegadget.executor import Executor
     from musegadget.platforms.android import droidcustom, droidguard
     from musegadget.service import Service
@@ -718,6 +718,7 @@ def run(display_name: str) -> dict:
             return {"stopped": True}
         loop = asyncio.new_event_loop()
         _run.update(loop=loop, services=services)
+    waitauth.reopen()
     kept.restore()              # trigger.start keep=true ones from last time
     from musegadget import crashreport
     try:
@@ -726,6 +727,7 @@ def run(display_name: str) -> dict:
         with crashreport.watch_run(crashreport.run_version(), state):
             loop.run_until_complete(_run_all(services, state, accounts_on))
     finally:
+        waitauth.cancel()       # a wait_auth still running must not outlive this run
         triggers.stop_all()
         with _lock:
             if _run.get("loop") is loop:    # never the entry of a run started after this one

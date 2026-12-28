@@ -45,7 +45,12 @@ DEFAULT_QUIET_S, DEFAULT_APPEAR_S = 3.0, 10.0
 MAX_REASON = 40
 
 clock = time.monotonic
-_cancel = threading.Event()
+# One Event per running wait, so a cancel is never undone by a wait that starts
+# after it (no shared Event cleared at each start); _closing: the daemon is
+# shutting down, and a wait that starts now ends at once.
+_waits_lock = threading.Lock()
+_waits: set = set()
+_closing = False
 
 
 class WaitAuthError(Exception):
@@ -136,39 +141,18 @@ def _number(params, key, default, low, high) -> float:
 TEXT_EVERY_S = 1.5              # OCR is the slow probe
 
 
-def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
-         probe_text=text_present, sleep=time.sleep) -> dict:
-    until = str(params.get("until") or "auto").lower()
-    if until not in ("auto", "gone", "done"):
-        raise WaitAuthError("until must be auto, gone or done")
-    timeout = _number(params, "timeout_s", DEFAULT_TIMEOUT_S, 1, MAX_TIMEOUT_S)
-    quiet = _number(params, "quiet_s", DEFAULT_QUIET_S, 1, 60)
-    appear = _number(params, "appear_s", DEFAULT_APPEAR_S, 1, MAX_TIMEOUT_S)
-    window = str(params.get("window") or "").strip()
-    text = str(params.get("text") or "").strip()
-    reason = _clean_reason(params.get("reason")) or "需要你来操作"
-    if until == "gone" and not window and not text and probe_secure() is None:
-        raise WaitAuthError("until=gone needs window= or text= here (no prompt to watch on this platform)")
-
-    start = clock()
-    seen_target = False
-    window_seen = False
-    text_seen = False
-    text_state = None
-    text_at = None
-    absent_since = None
-    human_seen = False
-    secure_seen = False
+def _watch(start, until, timeout, quiet, appear, window, text, cancelled,
+           probe_secure, probe_window, probe_text, sleep, reason):
+    """The wait itself: (resolved, human_seen, secure_seen, window_seen, text_seen)."""
+    seen_target = window_seen = text_seen = human_seen = secure_seen = False
+    text_state = text_at = absent_since = None
     resolved = "timeout"
-    _cancel.clear()
-    log.info("wait_auth: waiting for the person (%s; until=%s%s, up to %.0f s)", reason, until,
-             f", window={window!r}" if window else "", timeout)
     with humaninput.exempt(f"wait_auth: {reason}"), indicator.waiting(reason):
         while True:
             now = clock()
             if now - start >= timeout:
                 break
-            if _cancel.is_set():
+            if cancelled.is_set():
                 resolved = "cancelled"
                 break
             secure = probe_secure()
@@ -197,7 +181,42 @@ def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
             if until == "gone" and not seen_target and now - start >= appear:
                 resolved = "never_appeared"
                 break
-            sleep(POLL_S)
+            if sleep is time.sleep:
+                cancelled.wait(POLL_S)      # a cancel ends the poll at once
+            else:
+                sleep(POLL_S)
+    return resolved, human_seen, secure_seen, window_seen, text_seen
+
+
+def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
+         probe_text=text_present, sleep=time.sleep) -> dict:
+    until = str(params.get("until") or "auto").lower()
+    if until not in ("auto", "gone", "done"):
+        raise WaitAuthError("until must be auto, gone or done")
+    timeout = _number(params, "timeout_s", DEFAULT_TIMEOUT_S, 1, MAX_TIMEOUT_S)
+    quiet = _number(params, "quiet_s", DEFAULT_QUIET_S, 1, 60)
+    appear = _number(params, "appear_s", DEFAULT_APPEAR_S, 1, MAX_TIMEOUT_S)
+    window = str(params.get("window") or "").strip()
+    text = str(params.get("text") or "").strip()
+    reason = _clean_reason(params.get("reason")) or "需要你来操作"
+    if until == "gone" and not window and not text and probe_secure() is None:
+        raise WaitAuthError("until=gone needs window= or text= here (no prompt to watch on this platform)")
+
+    start = clock()
+    cancelled = threading.Event()
+    with _waits_lock:
+        if _closing:
+            cancelled.set()     # shutting down: this wait ends at once
+        _waits.add(cancelled)
+    log.info("wait_auth: waiting for the person (%s; until=%s%s, up to %.0f s)", reason, until,
+             f", window={window!r}" if window else "", timeout)
+    try:
+        resolved, human_seen, secure_seen, window_seen, text_seen = _watch(
+            start, until, timeout, quiet, appear, window, text, cancelled,
+            probe_secure, probe_window, probe_text, sleep, reason)
+    finally:
+        with _waits_lock:
+            _waits.discard(cancelled)
     humaninput.exempt_for(AFTER_EXEMPT_S, "wait_auth just ended")
     waited = int((clock() - start) * 1000)
     log.info("wait_auth: %s after %d ms (person %s)", resolved, waited, "seen" if human_seen else "not seen")
@@ -222,8 +241,20 @@ def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
 
 
 def cancel() -> None:
-    """Stop a running wait (the daemon shutting down)."""
-    _cancel.set()
+    """The daemon is shutting down: end every running wait now, and any that
+    starts before reopen() (a command thread the interpreter would join)."""
+    global _closing
+    with _waits_lock:
+        _closing = True
+        for event in _waits:
+            event.set()
+
+
+def reopen() -> None:
+    """The daemon starts (again, in the same process on Android): waits run."""
+    global _closing
+    with _waits_lock:
+        _closing = False
 
 
 SPECS = {

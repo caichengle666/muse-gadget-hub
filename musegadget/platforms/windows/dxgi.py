@@ -262,7 +262,7 @@ class Duplicator:
                 raise NoImageYet()
             return self.last
         if hr == ACCESS_LOST:
-            raise _Lost()
+            raise _Lost("desktop duplication access lost (DXGI_ERROR_ACCESS_LOST)")
         self._check(hr, "AcquireNextFrame")
         try:
             # LastPresentTime 0: only the mouse moved and the desktop image
@@ -318,5 +318,7 @@ class Duplicator:
         self.duplication = None
 
 
-class _Lost(Exception):
-    pass
+class _Lost(DxgiError):
+    """Access to the duplication was lost (mode change, lock screen, UAC desktop).
+    A DxgiError, so a second loss right after duplicating again is handled by the
+    callers' DxgiError fallback, not raised as an unknown exception."""

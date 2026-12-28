@@ -104,7 +104,7 @@ if __name__ == "__main__" and recover_interrupted_update(early_state_dir(sys.arg
 
 from musegadget import (__version__, autoupdate, capabilities, commands, config, control,  # noqa: E402
                         crashreport, host, kept, guard, identity, msglog, network, server_hosts,
-                        triggers, updater)
+                        triggers, updater, waitauth)
 from musegadget.platforms.windows import session  # noqa: E402
 from musegadget.executor import Executor  # noqa: E402
 from musegadget.screen import set_dpi_aware  # noqa: E402
@@ -268,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     # idle lock after it) blacks out captures and blocks input. Set to 0 to allow.
     if session.keep_awake_wanted() and session.keep_awake():
         log.info("keeping the display awake (%s=0 to allow sleep)", session.KEEP_AWAKE_ENV)
+    waitauth.reopen()
     kept.restore()              # trigger.start keep=true ones from last time
     autoupdate.start()          # newest final release, checked in the background (idle only)
     try:
@@ -279,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         log.info("stopped")
     finally:
+        waitauth.cancel()       # a wait_auth in a command thread would hold the exit up to 600 s
         autoupdate.stop()
         triggers.stop_all()     # let go of any key a trigger still holds
         if session.awake():

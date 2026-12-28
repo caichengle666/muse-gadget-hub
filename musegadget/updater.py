@@ -741,7 +741,8 @@ def helper_failed(exc: Exception) -> str:
 
 def _exit_process() -> None:
     try:
-        from musegadget import triggers
+        from musegadget import triggers, waitauth
+        waitauth.cancel()
         triggers.stop_all()
     finally:
         logging.shutdown()

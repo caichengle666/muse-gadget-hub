@@ -355,6 +355,7 @@ class Indicator:
             if not self.enabled():
                 # Turned off in options.json (the GUI): close what an earlier show started.
                 backend, self._backend = self._backend, None
+                self._shown = ""    # nothing is on screen: turned on again, the same text shows
                 if backend is not None:
                     self._safely(backend.close)
                 return

@@ -178,6 +178,20 @@ def chunk_bytes(request: dict) -> bytes:
     return base64.b64decode(data_b64 or "", validate=True)
 
 
+def _open_partial(partial: str, flags: int) -> int:
+    """Open the partial file, never through a symlink on POSIX: the daemon may run
+    as root and write into a directory others can write to, where a symlink put
+    at the partial's name would aim the write (and the chmod) at another file."""
+    if os.name != "nt":
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(partial, flags, 0o600)
+    except OSError as exc:
+        if os.name != "nt" and exc.errno == errno.ELOOP:
+            raise FileOpError(f"{partial} is a symlink; refusing to write through it") from None
+        raise
+
+
 def write(request: dict) -> dict:
     path = _require_absolute(request.get("path"))
     offset = int(request.get("offset") or 0)
@@ -190,12 +204,12 @@ def write(request: dict) -> dict:
             os.makedirs(os.path.dirname(path), exist_ok=True)
         # Keep the content private while it arrives: the final mode, which
         # may be wider, is applied just before the rename.
-        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = _open_partial(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
         if hasattr(os, "fchmod"):  # not on Windows
             os.fchmod(fd, 0o600)  # a partial left by an earlier write keeps its mode
     else:
         try:
-            fd = os.open(partial, os.O_WRONLY)
+            fd = _open_partial(partial, os.O_WRONLY)
         except FileNotFoundError:
             raise FileOpError("no write in progress; start at offset 0") from None
     with os.fdopen(fd, "wb") as f:
@@ -208,7 +222,7 @@ def write(request: dict) -> dict:
         return {"path": path, "received": written, "complete": False}
 
     digest = hashlib.sha256()
-    with open(partial, "rb") as f:
+    with os.fdopen(_open_partial(partial, os.O_RDONLY), "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             digest.update(block)
     expected = request.get("sha256")
@@ -228,7 +242,12 @@ def write(request: dict) -> dict:
             umask = os.umask(0)
             os.umask(umask)
             mode = 0o644 & ~umask
-        os.chmod(partial, mode)
+        # On the file itself, never through a symlink put in its place.
+        fd = _open_partial(partial, os.O_RDONLY)
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
     if request.get("overwrite", True):
         os.replace(partial, path)
     else:

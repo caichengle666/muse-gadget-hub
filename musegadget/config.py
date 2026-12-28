@@ -177,12 +177,12 @@ def set_account_note(name: str, note: str, root: Path | None = None) -> dict:
     if name != MAIN_ACCOUNT and not _ACCOUNT_RE.fullmatch(name or ""):
         raise ValueError("an account name is 1-32 letters, digits, - or _")
     note = check_note(note)
-    notes = account_notes(root)
-    if note:
-        notes[name] = note
-    else:
-        notes.pop(name, None)
-    with owner_lock(root):
+    with owner_lock(root):      # read, change and write as one: two notes set at once both stay
+        notes = account_notes(root)
+        if note:
+            notes[name] = note
+        else:
+            notes.pop(name, None)
         save_json(NOTES_FILE, notes, root)
     return notes
 
@@ -331,7 +331,12 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
     created = not path.exists()
     tmp = directory / f".{name}.{secrets.token_hex(8)}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        # Private from the start (not the umask's 0644): the replace keeps the
+        # temp file's mode, so every save, not only the first, stays 0600.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if os.name != "nt":
+                os.fchmod(f.fileno(), 0o600)
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
@@ -341,6 +346,9 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
             os.unlink(tmp)
         raise
     _sync_dir(directory)
+    if os.name != "nt":     # cheap on POSIX: every time (a file copied in keeps its own mode)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
     _restrict_acl_once(path, created)
     # A file replaced from a temp file takes the folder's ACL, and the folder may
     # predate this program (--state-dir): restrict the folder too, once.
@@ -399,16 +407,19 @@ def set_inbox_chat(name: str, chat: str | None, root: Path | None = None) -> Non
 
 @contextlib.contextmanager
 def owner_lock(directory: Path | None = None):
-    """Held while a pairing is saved: thread lock + msvcrt file lock."""
+    """Held while a pairing (or another owner file) is saved: a thread lock plus a
+    file lock other processes (token_wizard, the menu's transfer import, the
+    control center) take too: msvcrt on Windows, flock elsewhere. A file lock
+    that cannot be had raises OSError; the save never goes ahead without it."""
     directory = directory or state_dir()
     _make_dir(directory)
     with _thread_lock:
-        fd = os.open(directory / OWNER_LOCK_FILE, os.O_RDWR | os.O_CREAT)
+        fd = os.open(directory / OWNER_LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             if os.name == "nt":
                 import msvcrt
-                with contextlib.suppress(OSError):
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                # LK_LOCK retries for about 10 s, then raises: never go on unlocked.
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
                 try:
                     yield
                 finally:
@@ -416,7 +427,13 @@ def owner_lock(directory: Path | None = None):
                         os.lseek(fd, 0, os.SEEK_SET)
                         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             else:
-                yield
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 

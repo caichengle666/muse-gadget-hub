@@ -274,9 +274,16 @@ def _send_report(entry: dict) -> None:
             notices.post(detail, entry["account"], session)
             return
         from musegadget import notify
-        # Chat on: only the chat the action came from ("main" is the main chat).
-        notify.send(notify.compose(text, detail), chat=notices.chat_target(session),
-                    account=entry["account"])
+        # Chat on: only the chat the action came from ("main" is the main chat). When
+        # it cannot go now (link down, not registered) or Muse refuses it, it rides on
+        # the next reply instead, as on the iPhone.
+        account = entry["account"]
+
+        def keep(_error=None) -> None:
+            notices.post(detail, account, session)
+        if not notify.send(notify.compose(text, detail), on_error=keep,
+                           chat=notices.chat_target(session), account=account):
+            keep()
     except Exception:
         log.debug("human_input_started not reported", exc_info=True)
 

@@ -27,6 +27,7 @@ DEFAULTS = {
 }
 
 _lock = threading.Lock()
+_write_lock = threading.Lock()      # set(): read-modify-write in this process
 _cache: dict = {"mtime": None, "path": None, "data": {}}
 
 
@@ -71,11 +72,20 @@ def set(key: str, value) -> dict:   # noqa: A001 - options.set reads naturally
     """Save one option (kept across restarts); the whole options dict back."""
     if key not in DEFAULTS:
         raise KeyError(key)
-    data = dict(_load())
-    data[key] = value
-    config.save_json(FILE, data)
-    with _lock:
-        _cache.update(mtime=None, path=None, data={})
+    # Read, change and write as one (this process: _write_lock; other processes such
+    # as the console menu: the owner file lock), reading the file itself rather than
+    # the cache, so two options set at once both stay.
+    with _write_lock, config.owner_lock():
+        try:
+            data = config.load_json(FILE) or {}
+        except (OSError, ValueError) as exc:
+            log.warning("%s unreadable, starting from defaults: %s", FILE, exc)
+            data = {}
+        data = dict(data) if isinstance(data, dict) else {}
+        data[key] = value
+        config.save_json(FILE, data)
+        with _lock:
+            _cache.update(mtime=None, path=None, data={})
     return data
 
 

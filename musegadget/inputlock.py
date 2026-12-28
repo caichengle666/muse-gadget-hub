@@ -88,7 +88,11 @@ def needs_lock(command: str, params: dict | None) -> bool:
     if command.startswith("input.") or command == "routine.run":
         return True
     if command == "ui.act":
-        return str((params or {}).get("action") or "").lower() in UI_ACT_INPUT
+        params = params or {}
+        action = params.get("action")
+        if action in (None, "") and params.get("find_text") not in (None, ""):
+            action = "click"        # find_text with no action clicks (uia_actions, xatspi)
+        return str(action or "").lower() in UI_ACT_INPUT
     return False
 
 
