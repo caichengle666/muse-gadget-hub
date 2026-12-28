@@ -2,7 +2,8 @@ name: iOS
 
 # Unsigned IPA of the iOS gadget (ios/). Sign it yourself (Sideloadly, AltStore,
 # SideStore...). A push to feat/ios that touches ios/ builds it as an artifact;
-# a tag ios-vX.Y.Z publishes it as a prerelease asset MuseGadget-unsigned.ipa.
+# a tag ios-vX.Y.Z publishes it as a prerelease asset MuseGadget-unsigned.ipa;
+# release.yml calls it (workflow_call) so every vX.Y.Z release also carries the IPAs.
 
 on:
   push:
@@ -16,6 +17,12 @@ on:
         default: macos-26-intel
         type: choice
         options: [macos-26-intel, macos-26]
+  # release.yml calls this on a vX.Y.Z tag so the IPAs ship in the same release.
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: macos-26-intel
 
 # Read-only by default; only the publish job (tags) may write releases.
 permissions:
