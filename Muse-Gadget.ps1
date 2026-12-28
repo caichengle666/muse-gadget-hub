@@ -612,7 +612,7 @@ function Stop-Daemon {
     }
     Stop-Daemons
     Start-Sleep -Seconds 1
-    if (Test-Running -and -not (Test-Admin)) {
+    if ((Test-Running) -and -not (Test-Admin)) {
         [void](Request-Admin "daemon-stop" -Hidden)
         return
     }
@@ -647,6 +647,19 @@ function Invoke-Autostart([switch]$Admin) {
     Stop-Daemons
     $script = Join-Path $Here "install-autostart.ps1"
     if ($Admin) { & $script -Admin -StartNow } else { & $script -StartNow }
+}
+
+function Remove-Autostart {
+    # An admin-mode task (RunLevel Highest) can only be stopped/unregistered elevated.
+    $task = Get-AutostartTask
+    if ($task -and $task.Principal.RunLevel -eq "Highest" -and -not (Test-Admin)) {
+        if (-not (Request-Admin "autostart-remove" -Hidden)) {
+            Write-Host "已在管理员权限下卸载开机自启，几秒后生效。" -ForegroundColor Green
+            return
+        }
+    }
+    & (Join-Path $Here "uninstall-autostart.ps1")
+    Stop-Daemons
 }
 
 # 远程桌面（RDP）会话一断开，桌面就不再绘制：截图全黑、输入无效。
@@ -983,7 +996,7 @@ function Invoke-Item([string]$Number) {
             $text = (Read-Host "$($view.label) 的备注，现在是 $now（最多 32 字；直接回车 = 不变，输入 - = 删除）").Trim()
             if (-not $text) { Write-Host "没有改。"; return }
             if ($text -eq "-") { $text = "" }
-            $result = python -m musegadget.transfer --account $view.name note --text $text
+            $result = python -m musegadget.transfer --account $view.name note "--text=$text"
             if ($LASTEXITCODE -eq 0) { Write-Host "已保存，守护进程在运行的话几秒内显示。" -ForegroundColor Green }
             else { Write-Host "没保存：$result" -ForegroundColor Red }
         }
@@ -993,7 +1006,7 @@ function Invoke-Item([string]$Number) {
             if (Test-Running) { Write-Host "守护进程已经在运行；为避免冲突，不会再启动一个实例。" -ForegroundColor Yellow; return }
             if (-not (Install-Deps)) { return }
             Write-Host "启动中，看到 registered with the Muse 即在线。Ctrl+C 停止。"
-            python windaemon.py --no-token-prompt
+            python (Join-Path $Here "windaemon.py") --no-token-prompt
         }
         "9" { Switch-Daemon }
         "10" {
@@ -1005,7 +1018,7 @@ function Invoke-Item([string]$Number) {
             elseif (Request-Admin "autostart-admin" -Hidden) { Invoke-Autostart -Admin }
             else { Write-Host "已在管理员权限下安装开机自启，几秒后生效（第一行状态会变成已安装）。" -ForegroundColor Green }
         }
-        "11" { & (Join-Path $Here "uninstall-autostart.ps1") }
+        "11" { Remove-Autostart }
         "12" {
             if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 -Encoding UTF8 }
             else { Write-Host "还没有日志（守护进程运行后才有）：$LogFile" }
@@ -1032,7 +1045,7 @@ function Invoke-Item([string]$Number) {
         }
         "autostart" { Invoke-Autostart }
         "autostart-admin" { if (Request-Admin "autostart-admin" -Hidden) { Invoke-Autostart -Admin } else { exit } }
-        "autostart-remove" { & (Join-Path $Here "uninstall-autostart.ps1") }
+        "autostart-remove" { Remove-Autostart }
         "daemon-start" { Start-Daemon }
         "daemon-stop" { Stop-Daemon }
         "daemon-restart" { Restart-Daemon }
