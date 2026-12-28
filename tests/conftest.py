@@ -38,3 +38,12 @@ def no_wayland_session():
     wsession.set_for_tests(wsession.Session())
     yield
     wsession.forget()
+
+
+@pytest.fixture(autouse=True)
+def waitauth_open():
+    """A test that runs a daemon's exit path cancels wait_auth process-wide; the next starts open."""
+    from musegadget import waitauth
+    waitauth.reopen()
+    yield
+    waitauth.reopen()
