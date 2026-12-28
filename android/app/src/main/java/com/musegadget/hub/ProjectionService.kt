@@ -39,6 +39,8 @@ class ProjectionService : Service() {
     /** The newest frame, copied out of the ImageReader as soon as it arrives (the Image is
      *  closed at once). A static screen produces no new frames, so this is what is on screen. */
     @Volatile private var latest: Bitmap? = null
+    /** System.nanoTime() base: when [latest] was composed (its image timestamp, else when it was read). */
+    @Volatile private var latestAt = 0L
     private var lastConvertMs = 0L
     private var drainPending = false
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -164,7 +166,11 @@ class ProjectionService : Service() {
         val image = try { source.acquireLatestImage() } catch (e: Exception) { null } ?: return
         lastConvertMs = now
         try {
-            latest = toBitmap(image)
+            val bitmap = toBitmap(image)
+            val read = System.nanoTime()
+            val ts = image.timestamp      // SurfaceFlinger's monotonic clock, System.nanoTime()'s base
+            latestAt = if (ts > 0 && Math.abs(read - ts) < 10_000_000_000L) minOf(ts, read) else read
+            latest = bitmap
         } catch (e: Exception) {
             android.util.Log.w(TAG, "frame copy failed", e)
         } finally {
@@ -176,14 +182,46 @@ class ProjectionService : Service() {
         val plane = img.planes.firstOrNull() ?: throw BridgeError("screen frame has no image plane")
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
-        val paddedWidth = rowStride / pixelStride
-        val padded = Bitmap.createBitmap(paddedWidth, img.height, Bitmap.Config.ARGB_8888)
-        padded.copyPixelsFromBuffer(plane.buffer)
-        val w = minOf(img.width, padded.width)
-        if (w == padded.width) return padded
-        val cropped = Bitmap.createBitmap(padded, 0, 0, w, padded.height)
-        if (cropped !== padded) padded.recycle()
-        return cropped
+        val w = img.width
+        val h = img.height
+        val buffer = plane.buffer
+        // Fast path: rows padded all the way to the buffer's end, one bulk copy.
+        if (pixelStride == 4 && rowStride % 4 == 0 && buffer.remaining() >= rowStride * h) {
+            val padded = Bitmap.createBitmap(rowStride / 4, h, Bitmap.Config.ARGB_8888)
+            padded.copyPixelsFromBuffer(buffer)
+            if (padded.width == w) return padded
+            val cropped = Bitmap.createBitmap(padded, 0, 0, minOf(w, padded.width), h)
+            if (cropped !== padded) padded.recycle()
+            return cropped
+        }
+        // Some devices leave the last row unpadded (buffer shorter than rowStride * height), or
+        // use another pixel stride: copy row by row, pixel by pixel when the stride is not 4.
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val tight = java.nio.ByteBuffer.allocate(w * h * 4)
+        val row = ByteArray(w * 4)
+        val base = buffer.position()
+        val limit = buffer.limit()
+        for (y in 0 until h) {
+            val start = base + y * rowStride
+            java.util.Arrays.fill(row, 0.toByte())
+            if (pixelStride == 4) {
+                val n = minOf(row.size, limit - start)
+                if (n > 0) {
+                    buffer.position(start)
+                    buffer.get(row, 0, n)
+                }
+            } else {
+                for (x in 0 until w) {
+                    val at = start + x * pixelStride
+                    for (k in 0 until 4) if (at + k < limit) row[x * 4 + k] = buffer.get(at + k)
+                }
+            }
+            tight.put(row)
+        }
+        buffer.position(base)
+        tight.rewind()
+        out.copyPixelsFromBuffer(tight)
+        return out
     }
 
     /** New size (rotation / resize): a matching ImageReader and VirtualDisplay size. */
@@ -218,6 +256,18 @@ class ProjectionService : Service() {
             if (!contentVisible) throw BridgeError(HIDDEN)
             Thread.sleep(50)
             frame = latest
+        }
+        // The indicator was hidden for this capture: a frame from before that may still show it.
+        // Wait (bounded) for one composed after the hide; past the bound use the newest there is.
+        val hidAt = Indicator.hiddenAtNanos
+        if (frame != null && hidAt != 0L && latestAt < hidAt) {
+            val until = System.currentTimeMillis() + FRESH_WAIT_MS
+            while (latestAt < hidAt && System.currentTimeMillis() < until) {
+                if (reader == null) throw BridgeError("screen capture session ended")
+                if (!contentVisible) throw BridgeError(HIDDEN)
+                Thread.sleep(20)
+            }
+            frame = latest ?: frame
         }
         // Content hidden during the wait clears `latest`: say so instead of a generic timeout.
         if (!contentVisible) throw BridgeError(HIDDEN)
@@ -331,6 +381,7 @@ class ProjectionService : Service() {
         private const val CHANNEL = "projection"
         private const val NOTIFICATION_ID = Alerts.ID_PROJECTION
         private const val FRAME_EVERY_MS = 250L
+        private const val FRESH_WAIT_MS = 500L
         private const val EXTRA_RESULT_CODE = "projection_result_code"
         private const val EXTRA_RESULT_DATA = "projection_result_data"
 

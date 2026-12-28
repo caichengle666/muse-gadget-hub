@@ -27,7 +27,9 @@ class App : Application() {
         })
         installCrashNote(stateDir(this))
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
-        Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this))
+        // On the main thread, so it must stay quick: the proxy pool is loaded but not timed
+        // (that is network work, seconds with several proxies); the daemon's run picks one.
+        Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this), false)
     }
 
     companion object {

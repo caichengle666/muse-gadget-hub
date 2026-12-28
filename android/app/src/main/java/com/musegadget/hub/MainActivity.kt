@@ -172,16 +172,22 @@ class MainActivity : Activity() {
         token = ui.field("粘贴 SDK 令牌", password = true)
         ui.add(acct, token)
         ui.add(acct, ui.primary("保存令牌") {
-            val r = Py.call("save_token", account.text.toString().trim(), token.text.toString())
-            toast(if (r.has("error")) "令牌不对：${r.getString("error")}" else "已保存")
-            if (!r.has("error")) token.setText("")
+            val name = account.text.toString().trim()
+            val pasted = token.text.toString()
+            py({ Py.call("save_token", name, pasted) }) { r ->
+                toast(if (r.has("error")) "令牌不对：${r.optString("error")}" else "已保存")
+                if (!r.has("error") && token.text.toString() == pasted) token.setText("")
+            }
         }, 12)
         // The owner's note on the account above, shown beside its name (notes.json, shared with the PC).
         val note = ui.field("账号备注（可选，最多 32 字，留空删除）")
         ui.add(acct, note, 14)
         ui.add(acct, ui.secondary("保存备注") {
-            val r = Py.call("set_note", account.text.toString().trim(), note.text.toString())
-            toast(if (r.has("error")) "没保存：${r.getString("error")}" else "已保存")
+            val name = account.text.toString().trim()
+            val text = note.text.toString()
+            py({ Py.call("set_note", name, text) }) { r ->
+                toast(if (r.has("error")) "没保存：${r.optString("error")}" else "已保存")
+            }
         }, 8)
         // Network: one card, two side-by-side toggles (代理 / 中转) choosing which input shows.
         // Both values are kept and saved together; with both set the relay goes through the proxy.
@@ -301,34 +307,45 @@ class MainActivity : Activity() {
         sections["外观"] = appearance(col)
 
         val dev = ui.card(col, null, "设备名称", "Muse 里显示的名字。留空用默认，保存后自动重新上线。")
-        val saved = try { Py.call("device") } catch (e: Exception) { JSONObject() }
-        val names = saved.optJSONObject("saved") ?: JSONObject()
         ui.add(dev, ui.text("显示名称（中文可以，最多 64 字）", 12f, Palette.SUB), 14)
-        val displayName = ui.field("${Build.MANUFACTURER} ${Build.MODEL}").apply { setText(names.optString("display_name")) }
+        val displayName = ui.field("${Build.MANUFACTURER} ${Build.MODEL}")
         ui.add(dev, displayName, 8)
         ui.add(dev, ui.text("型号 ID（小写字母、数字、-）", 12f, Palette.SUB), 14)
-        val modelId = ui.field(saved.optString("model_id")).apply { setText(names.optString("model_id")) }
+        val modelId = ui.field("")
         ui.add(dev, modelId, 8)
         ui.add(dev, ui.text("型号名称（只能英文）", 12f, Palette.SUB), 14)
-        val modelName = ui.field(saved.optString("model_name")).apply { setText(names.optString("model_name")) }
+        val modelName = ui.field("")
         ui.add(dev, modelName, 8)
+        // Read off the main thread; a field the owner already typed into (or restored) is kept.
+        py({ Py.call("device") }) { saved ->
+            val names = saved.optJSONObject("saved") ?: JSONObject()
+            modelId.hint = saved.optString("model_id")
+            modelName.hint = saved.optString("model_name")
+            if (displayName.text.isEmpty()) displayName.setText(names.optString("display_name"))
+            if (modelId.text.isEmpty()) modelId.setText(names.optString("model_id"))
+            if (modelName.text.isEmpty()) modelName.setText(names.optString("model_name"))
+        }
         ui.add(dev, ui.primary("保存设备名称") {
-            val r = Py.call("save_device", displayName.text.toString(), modelId.text.toString(), modelName.text.toString())
-            if (r.has("error")) {
-                val e = r.getString("error")
-                toast(when {
-                    e.startsWith("display_name") -> "显示名称最多 64 字，不能换行"
-                    e.startsWith("model_id") -> "型号 ID 只能用小写字母、数字和 -"
-                    e.startsWith("model_name") -> "型号名称只能用英文字符，不能有引号和反斜杠"
-                    else -> "没保存：$e"
-                })
-                return@primary
+            val shownName = displayName.text.toString()
+            val id = modelId.text.toString()
+            val model = modelName.text.toString()
+            py({ Py.call("save_device", shownName, id, model) }) { r ->
+                if (r.has("error")) {
+                    val e = r.optString("error")
+                    toast(when {
+                        e.startsWith("display_name") -> "显示名称最多 64 字，不能换行"
+                        e.startsWith("model_id") -> "型号 ID 只能用小写字母、数字和 -"
+                        e.startsWith("model_name") -> "型号名称只能用英文字符，不能有引号和反斜杠"
+                        else -> "没保存：$e"
+                    })
+                    return@py
+                }
+                if (Prefs.wantRunning(this)) {
+                    DaemonService.stop(this)
+                    main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
+                    toast("已保存，正在重新上线")
+                } else toast("已保存，下次上线生效")
             }
-            if (Prefs.wantRunning(this)) {
-                DaemonService.stop(this)
-                main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
-                toast("已保存，正在重新上线")
-            } else toast("已保存，下次上线生效")
         }, 12)
 
         val upd = ui.card(col, null, "更新", "从 GitHub 正式发布的版本更新，装的时候系统会让你确认。")
@@ -1259,28 +1276,33 @@ class MainActivity : Activity() {
             pendingExportAccount = null
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) {
-                try {
+                py({
                     val r = Py.call("export_file", acct, kind)
                     if (r.has("error")) throw IllegalStateException(r.optString("error"))
                     val text = r.optString("text")
                     if (text.isEmpty()) throw IllegalStateException("没有可导出的内容")
                     contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
                         ?: throw IllegalStateException("无法打开所选位置")
-                    if (kind == "pairing") offerStopAfterExport(acct) else toast("凭据文件已导出")
-                } catch (e: Exception) { toast("导出失败：${e.message}") }
+                    JSONObject()
+                }) { r ->
+                    if (r.has("error")) toast("导出失败：${r.optString("error")}")
+                    else if (kind == "pairing") offerStopAfterExport(acct) else toast("凭据文件已导出")
+                }
             }
             return
         }
         if (requestCode != IMPORT_REQUEST || resultCode != RESULT_OK || data == null) return
         val uris = data.clipData?.let { c -> (0 until c.itemCount).map { c.getItemAt(it).uri } } ?: listOfNotNull(data.data)
         val acct = account.text.toString().trim()
-        val texts = uris.map { uri ->
-            try {
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readNBytesCompat(65536) } ?: ByteArray(0)
-                decodeText(bytes)
-            } catch (e: Exception) { null }
+        background.post {
+            val texts = uris.map { uri ->
+                try {
+                    val bytes = contentResolver.openInputStream(uri)?.use { it.readNBytesCompat(65536) } ?: ByteArray(0)
+                    decodeText(bytes)
+                } catch (e: Exception) { null }
+            }
+            main.post { if (!isFinishing && !isDestroyed) importTexts(acct, texts, force = false) }
         }
-        importTexts(acct, texts, force = false)
     }
 
     /**
@@ -1289,14 +1311,23 @@ class MainActivity : Activity() {
      * with force from the dialog ("导入旧配对（覆盖）").
      */
     private fun importTexts(acct: String, texts: List<String?>, force: Boolean) {
+        // Python reads and writes the files on the background thread; the result shows here after.
+        background.post {
+            val results = texts.map { text ->
+                try {
+                    if (text == null) JSONObject().put("error", "读取失败")
+                    else Py.call("import_file", acct, text, force)
+                } catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
+            }
+            main.post { if (!isFinishing && !isDestroyed) importDone(acct, texts, force, results) }
+        }
+    }
+
+    private fun importDone(acct: String, texts: List<String?>, force: Boolean, results: List<JSONObject>) {
         var gotPairing = false; var gotToken = false
         val problems = mutableListOf<String>()
         val older = mutableListOf<String>()
-        for (text in texts) {
-            val r = try {
-                if (text == null) JSONObject().put("error", "读取失败")
-                else Py.call("import_file", acct, text, force)
-            } catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
+        for ((text, r) in texts.zip(results)) {
             when (r.optString("imported")) {
                 "pairing" -> gotPairing = true
                 "token" -> gotToken = true
@@ -1414,20 +1445,22 @@ class MainActivity : Activity() {
     }
 
     /** Export without a picker: write into our own folder, which adb can pull. */
-    private fun exportToFolder(acct: String, kind: String) {
-        try {
-            val r = Py.call("export_file", acct, kind)
-            if (r.has("error")) throw IllegalStateException(r.optString("error"))
-            val text = r.optString("text")
-            if (text.isEmpty()) throw IllegalStateException("没有可导出的内容")
-            val dir = getExternalFilesDir("export") ?: throw IllegalStateException("本机没有可用的外部存储")
-            val file = File(dir, r.optString("filename").ifEmpty { if (kind == "pairing") "pairing.json" else "sdk_token" })
-            file.writeText(text, Charsets.UTF_8)
-            AlertDialog.Builder(this).setTitle("已导出到文件夹")
-                .setMessage("这台设备没有文件选择器，文件写到了：\n${file.absolutePath}\n\n用 adb 取出：\n" +
-                    "adb pull ${file.absolutePath}\n\n取出后请删掉设备上的这份。")
-                .setPositiveButton("好") { _, _ -> if (kind == "pairing") offerStopAfterExport(acct) }.show()
-        } catch (e: Exception) { toast("导出失败：${e.message}") }
+    private fun exportToFolder(acct: String, kind: String) = py({
+        val r = Py.call("export_file", acct, kind)
+        if (r.has("error")) throw IllegalStateException(r.optString("error"))
+        val text = r.optString("text")
+        if (text.isEmpty()) throw IllegalStateException("没有可导出的内容")
+        val dir = getExternalFilesDir("export") ?: throw IllegalStateException("本机没有可用的外部存储")
+        val file = File(dir, r.optString("filename").ifEmpty { if (kind == "pairing") "pairing.json" else "sdk_token" })
+        file.writeText(text, Charsets.UTF_8)
+        JSONObject().put("path", file.absolutePath)
+    }) { done ->
+        if (done.has("error")) { toast("导出失败：${done.optString("error")}"); return@py }
+        val file = File(done.optString("path"))
+        AlertDialog.Builder(this).setTitle("已导出到文件夹")
+            .setMessage("这台设备没有文件选择器，文件写到了：\n${file.absolutePath}\n\n用 adb 取出：\n" +
+                "adb pull ${file.absolutePath}\n\n取出后请删掉设备上的这份。")
+            .setPositiveButton("好") { _, _ -> if (kind == "pairing") offerStopAfterExport(acct) }.show()
     }
 
     /** A file saved on Windows may be UTF-16 (PowerShell) or carry a BOM. */
@@ -1445,10 +1478,12 @@ class MainActivity : Activity() {
     }
 
     private fun confirmExport(kind: String) {
-        val result = try { Py.call("export_file", account.text.toString().trim(), kind) }
-            catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
-        if (result.has("error")) { toast(result.optString("error")); return }
         val acct = account.text.toString().trim()
+        py({ Py.call("export_file", acct, kind) }) { result -> confirmExport(kind, acct, result) }
+    }
+
+    private fun confirmExport(kind: String, acct: String, result: JSONObject) {
+        if (result.has("error")) { toast(result.optString("error").ifEmpty { "读取失败" }); return }
         val request = if (kind == "pairing") EXPORT_PAIRING_REQUEST else EXPORT_TOKEN_REQUEST
         val warning = if (kind == "pairing")
             "pairing.json 含此账号的访问凭据，可代表该配对设备连接。导出后请妥善保管；同一份配对不能在两台设备同时在线。"
@@ -1483,13 +1518,14 @@ class MainActivity : Activity() {
                 "可以现在停掉本机的“$label”：\n\n· 忘记本机配对：删除本机这份配对（令牌保留），之后本机不再用它上线；" +
                 "要再用需重新导入或配对。\n· 只停后台服务：本机所有账号下线，随时可以再点“启动上线”。")
             .setPositiveButton("忘记本机配对") { _, _ ->
-                val r = try { Py.call("forget", acct) } catch (e: Exception) { JSONObject().put("error", e.message) }
-                if (r.has("error")) { toast("没能删除：${r.optString("error")}"); return@setPositiveButton }
-                toast("已删除本机的“$label”配对")
-                if (Prefs.wantRunning(this)) {
-                    DaemonService.stop(this)
-                    main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
-                } else refresh()
+                py({ Py.call("forget", acct) }) { r ->
+                    if (r.has("error")) { toast("没能删除：${r.optString("error")}"); return@py }
+                    toast("已删除本机的“$label”配对")
+                    if (Prefs.wantRunning(this)) {
+                        DaemonService.stop(this)
+                        main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
+                    } else refresh()
+                }
             }
             .setNeutralButton("只停后台服务") { _, _ ->
                 DaemonService.stop(this)
@@ -1651,6 +1687,18 @@ class MainActivity : Activity() {
     }
 
     private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+
+    /**
+     * Runs [work] (Python calls, file writes) on the background thread, never the main one (the
+     * daemon holds the GIL at times), and hands its answer, or the error as {"error": ...}, to
+     * [done] on the main thread while this screen is still there.
+     */
+    private fun py(work: () -> JSONObject, done: (JSONObject) -> Unit) {
+        background.post {
+            val out = try { work() } catch (e: Exception) { JSONObject().put("error", e.message ?: e.javaClass.simpleName) }
+            main.post { if (!isFinishing && !isDestroyed) done(out) }
+        }
+    }
 
     /** Show the proxy input (false) or the relay input (true) in the network card. */
     private fun selectNet(relayOn: Boolean) {

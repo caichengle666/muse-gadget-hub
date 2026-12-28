@@ -162,7 +162,9 @@ def test_clipboard_get_serialized():
 def test_projection_rechecks_visibility_after_wait():
     src = _src("ProjectionService.kt")
     cap = src[src.index("private fun capture()"):src.index("fun screenshot(")]
-    assert cap.count("if (!contentVisible) throw BridgeError(HIDDEN)") == 3
+    assert cap.count("if (!contentVisible) throw BridgeError(HIDDEN)") >= 3
+    # the last check comes after every wait (the first frame, a frame newer than the indicator's hide)
+    assert cap.rindex("if (!contentVisible) throw BridgeError(HIDDEN)") > cap.rindex("Thread.sleep(")
 
 
 def test_gui_spawns_with_explicit_handle_list():
