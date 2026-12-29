@@ -37,6 +37,7 @@ final class ActionTrace: @unchecked Sendable {
         lock.lock()
         sentFlag = true
         lock.unlock()
+        AwakeGate.shared.noteInput() // input reached the phone (keep-awake waits on it)
     }
 
     static let threadKey = "MuseGadget.ActionTrace"

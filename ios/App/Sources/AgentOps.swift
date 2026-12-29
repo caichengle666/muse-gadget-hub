@@ -20,8 +20,8 @@ import UIKit
 //  7. App names resolved by score (exact > prefix > contains) over Home Screen names,
 //     Apple's apps in English/Chinese/Japanese/Korean, and names that opened before.
 //  8. Read-only commands retry once after a dropped connection; device.selftest.
-//  9. device.keep_awake (a non-keyboard event every interval_s, paused while Muse is
-//     idle) and the wake key.
+//  9. device.keep_awake (a non-keyboard event only after interval_s with no input,
+//     paused while Muse is idle), automatic while the AI acts, and the wake key.
 // 10. An action budget per rolling window, set by the owner in guard.json.
 extension Commands {
 
@@ -431,25 +431,72 @@ extension Commands {
 
     // MARK: 9. keep awake
 
+    /// Manual keep-awake's end (nil in auto mode or when off).
     static var awakeUntil: Date?
+    /// "manual" (device.keep_awake), "auto" (started by an action command) or nil.
+    static var awakeMode: String?
     static var awakeTask: Task<Void, Never>?
-    /// Which keep_awake call is current: an older task, cancelled but still waking up
-    /// from its sleep, must not clear the state the newer call set.
+    /// Which loop is current: an older task, cancelled but still waking up from its
+    /// sleep, must not clear the state the newer one set.
     static var awakeGeneration = 0
     static var awakeInfo: [String: Any] = [:]
     /// When any Muse command last came in (Accounts.run).
     static var lastCommandAt = Date()
     static let idleStop: TimeInterval = 120
+    /// Auto mode: a pulse once nothing reached the phone for this long, safely under
+    /// the shortest Auto-Lock (30 s).
+    static let autoPulseEvery: TimeInterval = 20
+    /// How often the loop looks (it sends only when a pulse is due).
+    static let awakeTick: UInt64 = 5_000_000_000
+    /// device.keep_awake on=false also keeps auto mode off until then (10 minutes).
+    static var autoAwakeOffUntil = Date.distantPast
+    static let autoAwakeOffFor: TimeInterval = 600
+    /// Actions that send nothing to the screen do not start auto mode.
+    static let autoAwakeSkip: Set<String> = ["location.set", "location.clear", "app.install", "app.uninstall", "clipboard.set"]
 
-    static func keepAwake(_ params: [String: Any]) async -> [String: Any] {
-        let on = jsonBool(params["on"]) ?? true
+    /// Auto mode (Accounts.runInner, before an action runs): make sure a keep-awake
+    /// loop runs while the AI operates. Never on a locked phone, never over a manual
+    /// keep_awake (that one wins), not within 10 minutes of keep_awake on=false.
+    static func ensureAutoAwake(_ command: String) {
+        guard !autoAwakeSkip.contains(command), awakeTask == nil, Date() >= autoAwakeOffUntil,
+              MGXCT.lockState() != 1 else { return }
+        // The action is about to send input: no pulse before it lands.
+        AwakeGate.shared.noteInput()
+        startAwake(mode: "auto", until: nil, interval: autoPulseEvery, event: "brightness", hold: false)
+        EventLog.add("自动保持亮屏：AI 开始操作，已开启（2 分钟没有命令或锁屏即停）")
+    }
+
+    static func stopAwake() {
         awakeTask?.cancel()
         awakeTask = nil
         awakeGeneration += 1
-        let generation = awakeGeneration
+        awakeUntil = nil
+        awakeMode = nil
+    }
+
+    /// The keep_awake entry of device.health.
+    static func awakeReport() -> Any {
+        guard let mode = awakeMode else {
+            let left = autoAwakeOffUntil.timeIntervalSinceNow
+            if left > 0 { return ["mode": "off", "auto_off_minutes_left": Int(ceil(left / 60))] as [String: Any] }
+            return NSNull()
+        }
+        var r = awakeInfo
+        r["mode"] = mode
+        if let u = awakeUntil { r["minutes_left"] = Int(u.timeIntervalSinceNow / 60) }
+        return r
+    }
+
+    static func keepAwake(_ params: [String: Any]) async -> [String: Any] {
+        for key in ["on", "hold"] where params[key] != nil && !(params[key] is NSNull) && !isJSONBool(params[key]) {
+            return fail("\(key) must be true or false")
+        }
+        let on = jsonBool(params["on"]) ?? true
         guard on else {
-            awakeUntil = nil
-            return ok(["keep_awake": false])
+            stopAwake()
+            autoAwakeOffUntil = Date().addingTimeInterval(autoAwakeOffFor)
+            EventLog.add("保持亮屏：已关闭（自动模式 10 分钟内不再开启）")
+            return ok(["keep_awake": false, "auto_off_minutes": Int(autoAwakeOffFor / 60)])
         }
         let minutes = max(1, min(number(params["minutes"]) ?? 30, 240))
         let interval = max(10, min(number(params["interval_s"]) ?? 50, 290))
@@ -457,52 +504,81 @@ extension Commands {
         let events = ["brightness", "volume"]
         guard events.contains(event) else { return fail("event must be one of \(events.joined(separator: ", "))") }
         let hold = jsonBool(params["hold"]) == true
-        let until = Date().addingTimeInterval(minutes * 60)
-        awakeUntil = until
-        awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold]
+        autoAwakeOffUntil = .distantPast
         lastCommandAt = Date()
-        // A user-activity event every interval_s resets the auto-lock timer, like a
-        // person touching the phone: a brightness (default) or volume key, sent down then
-        // up so nothing changes in the end. Both are consumer keys, not keyboard keys, so
-        // the owner's text field never sees them (a keyboard key such as F13 popped the
-        // paste menu; the bare consumer usage did not count as activity; device test
-        // 2026-12-27). Skipped while Muse has sent nothing for 2 min unless hold=true.
-        // Never wakes a locked phone: once the owner locks it, keep-awake stops.
-        awakeTask = Task { @MainActor in
-            var sent = 0, skipped = 0
-            while !Task.isCancelled, Date() < until {
-                if MGXCT.lockState() == 1 { EventLog.add("保持亮屏：手机已锁，停止"); break }
-                if hold || Date().timeIntervalSince(lastCommandAt) < idleStop {
-                    // Away from the end the level is at first: in the lower half up then
-                    // down, in the upper half down then up. Down then up at the lowest
-                    // step (volume 0, darkest) would leave it one step up for good, and
-                    // up then down at the top one step down.
-                    let level = event == "volume" ? Double(AVAudioSession.sharedInstance().outputVolume)
-                                                  : Double(UIScreen.main.brightness)
-                    let (up, down) = event == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
-                    // Volume keeps down then up: outputVolume can be stale without an active audio session.
-                    let order = event == "volume" ? [down, up] : (level <= 0.5 ? [up, down] : [down, up])
-                    _ = await off { () -> [String: Any] in
-                        _ = Bridge.button(order[0])
-                        return Bridge.button(order[1])
+        startAwake(mode: "manual", until: Date().addingTimeInterval(minutes * 60), interval: interval, event: event, hold: hold)
+        return ok(["keep_awake": true, "mode": "manual", "until_minutes": Int(minutes), "event": event,
+                   "interval_s": Int(interval), "hold": hold,
+                   "note": "an event only after interval_s with no input; keep it ~10 s under Auto-Lock. Without this call it runs by itself while you act (auto)."])
+    }
+
+    /// One keep-awake loop (manual or auto). Every 5 s it looks; it sends a user-activity
+    /// event only when nothing reached the phone for `interval` s (AwakeGate.lastInput:
+    /// touches, keys, buttons, typing, the AI's own brightness/volume keys), so while
+    /// the AI operates nothing is sent at all. The event is a brightness (default) or
+    /// volume key pressed both ways so nothing changes in the end. Both are consumer
+    /// keys, not keyboard keys, so the owner's text field never sees them (a keyboard
+    /// key such as F13 popped the paste menu; the bare consumer usage did not count as
+    /// activity; device test 2026-12-27). The two presses never interleave with a
+    /// button/key command (AwakeGate), and none goes out for 10 s after the AI's own
+    /// brightness/volume key. Auto stops after 2 min with no command; manual pauses
+    /// then unless hold. Never wakes a locked phone: once it is locked, the loop stops.
+    static func startAwake(mode: String, until: Date?, interval: TimeInterval, event: String, hold: Bool) {
+        awakeTask?.cancel()
+        awakeGeneration += 1
+        let generation = awakeGeneration
+        awakeMode = mode
+        awakeUntil = until
+        awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold, "sent": 0, "skipped": 0]
+        // Detached: the loop must not carry the starting action's trace or account.
+        awakeTask = Task.detached { @MainActor in
+            var sent = 0, skipped = 0, idle = 0
+            var why = ""
+            while !Task.isCancelled {
+                if let until, Date() >= until { break }
+                if MGXCT.lockState() == 1 { why = mode == "auto" ? "自动保持亮屏：手机已锁，停止" : "保持亮屏：手机已锁，停止"; break }
+                let idleNow = !hold && Date().timeIntervalSince(lastCommandAt) >= idleStop
+                if idleNow && mode == "auto" { why = "自动保持亮屏：2 分钟没有命令，停止"; break }
+                if Date().timeIntervalSince(AwakeGate.shared.lastInput) >= interval {
+                    if idleNow {
+                        idle += 1
+                    } else if await XCTSession.shared.inUse {
+                        skipped += 1 // XCTest typing or an event under way
+                    } else {
+                        // Away from the end the level is at first: in the lower half up then
+                        // down, in the upper half down then up. Down then up at the lowest
+                        // step (volume 0, darkest) would leave it one step up for good, and
+                        // up then down at the top one step down.
+                        let level = event == "volume" ? Double(AVAudioSession.sharedInstance().outputVolume)
+                                                      : Double(UIScreen.main.brightness)
+                        let (up, down) = event == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
+                        // Volume keeps down then up: outputVolume can be stale without an active audio session.
+                        let order = event == "volume" ? [down, up] : (level <= 0.5 ? [up, down] : [down, up])
+                        let r = await off { Bridge.pulse(order) ?? ["skipped": true] }
+                        if r["skipped"] != nil {
+                            skipped += 1
+                        } else {
+                            sent += 1
+                            if awakeGeneration == generation, (r["ok"] as? Bool) != true {
+                                awakeInfo["last_error"] = r["error"] ?? "failed"
+                            }
+                        }
                     }
-                    sent += 1
-                } else {
-                    skipped += 1
                 }
+                guard awakeGeneration == generation else { return }
                 awakeInfo["sent"] = sent
-                awakeInfo["skipped_idle"] = skipped
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                awakeInfo["skipped"] = skipped
+                if mode == "manual" { awakeInfo["skipped_idle"] = idle }
+                try? await Task.sleep(nanoseconds: awakeTick)
             }
-            // Only the current call's task clears it (a newer call owns the state now).
+            // Only the current loop clears it (a newer one owns the state now).
             if awakeGeneration == generation {
                 awakeUntil = nil
+                awakeMode = nil
                 awakeTask = nil
+                if !why.isEmpty { EventLog.add(why) }
             }
         }
-        return ok(["keep_awake": true, "until_minutes": Int(minutes), "event": event,
-                   "interval_s": Int(interval), "hold": hold,
-                   "note": "set interval_s about 10 s under the phone's Auto-Lock (30 s lock: 20). event: brightness (default) or volume."])
     }
 
     // MARK: 10. action budget
@@ -558,14 +634,14 @@ extension Commands {
         d["device.feedback"] = Notices.spec
         d["device.wait_auth"] = waitAuthSpec
         d["device.keep_awake"] = [
-            "description": "Keep the iPhone from auto-locking while you work (an event with no effect every interval_s, paused while you send nothing for 2 min); stops by itself after minutes or when the owner locks the phone. Never unlocks.",
+            "description": "Keeps the iPhone from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no command or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks.",
             "required": [String: Any](),
             "optional": [
-                "on": ["type": "boolean", "description": "Default true; false stops it."],
+                "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
-                "interval_s": ["type": "number", "description": "Seconds between events, 10-290. Default 50; keep it ~10 s under the phone's Auto-Lock."],
-                "event": ["type": "string", "description": "brightness (default: brightness down then up) or volume (volume down then up). Neither disturbs typing; net change none."],
-                "hold": ["type": "boolean", "description": "Keep sending even when you send no command for 2 min (a long wait). Default false: paused while you are idle."],
+                "interval_s": ["type": "number", "description": "Event after this many s with no input, 10-290. Default 50; keep it ~10 s under Auto-Lock."],
+                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed."],
+                "hold": ["type": "boolean", "description": "Keep going when you send no command for 2 min (a long wait). Default false."],
             ],
         ] as [String: Any]
         return d
@@ -608,5 +684,65 @@ extension Commands {
         case "device.wait_auth": return await waitAuth(params)
         default: return nil
         }
+    }
+}
+
+/// Keep-awake's view of input (any thread): when input last reached the phone, and a
+/// lock so a keep-awake pulse (two quick presses) never interleaves with a button/key
+/// command: a pulse is skipped while one is in flight, and one waits (up to 3 s) for
+/// a pulse under way. After the AI's own brightness/volume key no pulse for 10 s.
+final class AwakeGate: @unchecked Sendable {
+    static let shared = AwakeGate()
+    private let cond = NSCondition()
+    private var last = Date()
+    private var quietUntil = Date.distantPast
+    private var inFlight = 0
+    private var pulsing = false
+
+    var lastInput: Date {
+        cond.lock()
+        defer { cond.unlock() }
+        return last
+    }
+
+    func noteInput() {
+        cond.lock()
+        last = Date()
+        cond.unlock()
+    }
+
+    /// A button / key / typing call over HID (blocking, on a work thread).
+    func input(quiet: Bool = false, _ body: () -> [String: Any]) -> [String: Any] {
+        cond.lock()
+        let deadline = Date().addingTimeInterval(3)
+        while pulsing, cond.wait(until: deadline) {}
+        inFlight += 1
+        cond.unlock()
+        let r = body()
+        cond.lock()
+        inFlight -= 1
+        last = Date()
+        if quiet { quietUntil = last.addingTimeInterval(10) }
+        cond.broadcast()
+        cond.unlock()
+        return r
+    }
+
+    /// A keep-awake pulse; nil = skipped (a button/key in flight, or quiet after the AI's own key).
+    func pulse(_ body: () -> [String: Any]) -> [String: Any]? {
+        cond.lock()
+        if pulsing || inFlight > 0 || Date() < quietUntil {
+            cond.unlock()
+            return nil
+        }
+        pulsing = true
+        cond.unlock()
+        let r = body()
+        cond.lock()
+        pulsing = false
+        if (r["ok"] as? Bool) == true { last = Date() }
+        cond.broadcast()
+        cond.unlock()
+        return r
     }
 }

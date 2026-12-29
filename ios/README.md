@@ -39,7 +39,7 @@ English summary at the end.
 - 操作反馈：点按回复带 `hit`（点到的控件类型、文字、ref；`empty=true` 表示点在空白处）；按方向滑动回复带 `moved`（画面变没变，没变多半是到底了）。`ui.scroll_to` 一直滑到某个控件或文字出现，到底就停。
 - 界面树更快：`ui.tree` 默认每个元素最多读 60 个子元素（`max_children`，0 = 不限），长列表也在一秒内；控件几乎没文字时（网页、游戏）自动附上 `ocr_items`；`ui.find` 找不到控件但屏幕上有这段文字时返回 `ocr_matches`。
 - 卡住不排队：一个 XCTest 调用超时还没回来时，后面的界面命令立即回 `busy` 并说明是哪个卡住（`device.health` 的 `stuck_calls`），截图和点按不受影响。只读命令（截图、读树、OCR 等）遇到连接断开会自动重连重试一次（回复带 `retried`）。
-- 自检和亮屏：`device.selftest` 逐层检查（服务、磁盘镜像、截图、XCTest、前台 App、界面树、OCR、命中测试），不碰屏幕；`device.keep_awake` 让手机在操作期间不自动锁屏（默认 30 分钟，手机被锁就停，从不解锁）；`input.keyboard keys=wake` 点亮黑屏的锁屏。
+- 自检和亮屏：`device.selftest` 逐层检查（服务、磁盘镜像、截图、XCTest、前台 App、界面树、OCR、命中测试），不碰屏幕；`device.keep_awake` 让手机在操作期间不自动锁屏：AI 一开始操作就自动开启（20 秒没有任何输入才点一下亮度，净变化为零；2 分钟没有命令或手机被锁就停，从不解锁），手动调用可设时长/事件/hold（默认 30 分钟），`on=false` 关掉并让自动模式 10 分钟内不再开启；`input.keyboard keys=wake` 点亮黑屏的锁屏。
 - 打字和按键（`input.keyboard`）：英文 / 数字随时可用；中文和 emoji 需要开启「中文打字」。打字最多等几十秒：手机没回应时直接报错（`typing_timeout` / `busy`），连接不断，也不会重复打字。`cps` 调打字速度（默认每秒 12 字，丢字时调低），`slow=false` 不单独慢打第一个字；输入框打字时失去焦点（键盘收起）会报 `field_dropped_focus`，英文会改点屏幕键盘（`soft_keys=false` 关闭，从不按发送 / 回车）。`input.xctest` 可查看 / 开启 / 关闭中文打字，`idle_close_s` 设空闲自动停止秒数（默认 90，0 = 不停）。
 - 动作串和触发器：`input.sequence`、`trigger.start` / `trigger.stop` / `trigger.list`。
 - 下载大文件：`file.download url=...（或 urls=[分卷...]） dest=...` 在后台下载到本 App 的文件夹（相对路径放进「文件 › 我的 iPhone › Muse Gadget」），立即回 `job_id`；`file.download_status` 看进度（字节、速度、走中转还是直连），`file.download_cancel` 停止并删掉半成品。Muse 官方 `/files/` 链接在设了中转时走中转；断了再用同样参数调用会用 Range 续传，`sha256` 对上才出现目标文件；超过 24 小时没续传的 `.part` 在 App 启动时删掉。下载期间 App 要留在前台或保持后台保活，iOS 挂起 App 时下载会暂停。
