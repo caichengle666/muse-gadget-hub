@@ -69,11 +69,18 @@ jobs:
           lines = ocr.build_lines(mvision.read(img), 1.0, {"left": 0, "top": 0})
           print("vision:", [(l["text"], l["rect"]) for l in lines])
           assert any("Gadget" in l["text"] for l in lines), lines
+          # The indicator's rainbow frame renders with the real Quartz.
+          strip, frame = mindicator.edge_frames(((0, 0), (1440, 900)))[0]
+          image = mindicator.strip_image(strip, 0.1, Quartz)
+          assert Quartz.CGImageGetWidth(image) == 1440, image
+          print("edge frame:", frame)
           PY
       - name: Build app and dmg
         run: bash macos/app/build-dmg.sh
         env:
           PYTHON: python
+          MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}           # one fixed certificate: permissions survive updates
+          MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Muse-Gadget-macos-${{ matrix.arch }}

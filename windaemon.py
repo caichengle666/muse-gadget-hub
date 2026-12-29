@@ -253,6 +253,16 @@ def main(argv: list[str] | None = None) -> int:
     log.info("commands run as %s via %s; Ctrl+C to stop",
              os.environ.get("USERNAME") or os.environ.get("USER") or "current user",
              "PowerShell" if host.WINDOWS else "bash")
+    if host.MACOS:      # what this very process may do (the rights belong to the app's signature)
+        try:
+            from musegadget.platforms.macos import macsession
+            facts = macsession.facts()
+            log.info("macOS permissions for %s: screen_recording=%s accessibility=%s",
+                     facts.get("process"), facts.get("screen_recording"), facts.get("accessibility"))
+            if facts.get("fix"):
+                log.warning("%s", facts["fix"])
+        except Exception:
+            log.debug("macOS permission check failed", exc_info=True)
     executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
                         guard=guard.load(state))
     try:        # a person at the mouse/keyboard: Muse's actions wait (own thread, never fails startup)

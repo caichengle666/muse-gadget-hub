@@ -952,3 +952,17 @@ def test_mac_native_ocr_reads_the_gadgets_own_capture(mac, monkeypatch):
     assert save["rect"]["left"] == 200 and save["rect"]["top"] == 180 and save["rect"]["height"] == 20
     cjk = out["lines"][0]["words"]
     assert [w["text"] for w in cjk] == ["文", "件", "编", "辑"]
+
+
+def test_mac_indicator_edges_cover_the_screen_like_windows():
+    from musegadget.platforms.macos import mindicator
+    edges = mindicator.edge_frames(((0, 0), (1440, 900)))
+    assert len(edges) == 4
+    frames = [f for _s, f in edges]
+    g = edges[0][0]["h"]
+    assert frames[0] == (0, 900 - g, 1440, g)          # top strip: at the top in AppKit's flipped y
+    assert frames[1] == (0, 0, 1440, g)                # bottom
+    assert frames[2][0] == 1440 - g and frames[3][0] == 0
+    from musegadget import indicator_draw
+    px = indicator_draw.rainbow_strip(edges[0][0], 0.25)
+    assert px.shape == (g, 1440, 4) and px[0, :, 3].max() > 200

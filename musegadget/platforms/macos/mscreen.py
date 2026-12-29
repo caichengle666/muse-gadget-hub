@@ -130,6 +130,9 @@ def capture(params: dict, grab=None) -> dict:
         "scale": round(scale, 6),
         "quality": quality_used,
         "backend": "mss-quartz",
+        **({"warning": "Screen Recording is off for " + macsession.permission_owner() +
+                       ": other programs' windows come out blank (only the desktop and menu bar). "
+                       + macsession.PERMISSION_HINT} if allowed is False else {}),
         "monitor": monitor,
         "origin": {"x": rect["left"], "y": rect["top"]},
         "source_width": rect["width"],

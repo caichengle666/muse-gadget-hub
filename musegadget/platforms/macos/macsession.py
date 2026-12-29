@@ -8,6 +8,7 @@ and input.mouse takes points back.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -164,4 +165,21 @@ def facts() -> dict:
         value = probe()
         if value is not None:
             out[key] = value
+    out["process"] = permission_owner()
+    if out.get("screen_recording") is False or out.get("accessibility") is False:
+        out["fix"] = PERMISSION_HINT
     return out
+
+
+PERMISSION_HINT = ("System Settings > Privacy & Security > Screen Recording (and Accessibility): "
+                   "remove Muse Gadget with -, add it again with +, then quit and reopen it. "
+                   "These rights belong to the app's signature, so a build signed differently "
+                   "needs them again even if the list shows it switched on.")
+
+
+def permission_owner() -> str:
+    """The program macOS checks permissions for: the app bundle when frozen, else python."""
+    import sys
+    exe = os.environ.get("MUSEGADGET_APP") or sys.executable
+    marker = ".app/Contents/MacOS/"
+    return exe.split(marker)[0] + ".app" if marker in exe else exe

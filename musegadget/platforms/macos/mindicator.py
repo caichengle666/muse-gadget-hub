@@ -1,5 +1,7 @@
-"""The Mac indicator: "Muse 正在操作 · <what>" in a pill at the bottom centre of
-the screen while Muse acts, in its own child process (as on Windows).
+"""The Mac indicator, as on Windows: a rainbow glow flowing around the edges of the
+screen and "Muse 正在操作 · <what>" in a pill at the bottom centre while Muse acts,
+drawn by its own child process. The glow is indicator_draw's (the same picture as
+Windows), four click-through windows repainted at 20 fps.
 
 Daemon side, ``MacIndicator`` (indicator.py's backend): starts
 ``<python or the app> -m musegadget.platforms.macos.mindicator --parent <pid>``
@@ -36,6 +38,7 @@ RESTART_WINDOW_S = 600.0
 ACK_WAIT_S = 0.5
 PILL_HEIGHT = 34
 BOTTOM_GAP = 90
+ANIM_S = 0.05               # the rainbow frame repaints at 20 fps while shown
 
 
 def child_argv(parent: int) -> list[str]:
@@ -151,6 +154,29 @@ class MacIndicator:
         self.visible = False
 
 
+def edge_frames(screen_frame) -> list[tuple[dict, tuple[float, float, float, float]]]:
+    """indicator_draw's four edge strips (the same rainbow glow as on Windows) of a screen
+    in points, each with its window frame in AppKit coordinates (origin bottom left)."""
+    from musegadget import indicator_draw
+    (sx, sy), (sw, sh) = screen_frame
+    out = []
+    for strip in indicator_draw.edge_strips(int(sw), int(sh), 1.0):
+        out.append((strip, (sx + strip["x"], sy + sh - strip["y"] - strip["h"], strip["w"], strip["h"])))
+    return out
+
+
+def strip_image(strip: dict, phase: float, quartz):
+    """One strip's premultiplied BGRA pixels as a CGImage."""
+    from musegadget import indicator_draw
+    pixels = indicator_draw.rainbow_strip(strip, phase)
+    h, w = pixels.shape[:2]
+    data = pixels.tobytes()
+    provider = quartz.CGDataProviderCreateWithData(None, data, len(data), None)
+    info = quartz.kCGImageAlphaPremultipliedFirst | quartz.kCGBitmapByteOrder32Little
+    return quartz.CGImageCreate(w, h, 8, 32, w * 4, quartz.CGColorSpaceCreateDeviceRGB(), info,
+                                provider, None, False, quartz.kCGRenderingIntentDefault)
+
+
 def pill_frame(screen_frame, text_width: float) -> tuple[float, float, float, float]:
     """(x, y, width, height) in AppKit coordinates (origin bottom left) of the pill."""
     (sx, sy), (sw, _sh) = screen_frame
@@ -163,6 +189,7 @@ def pill_frame(screen_frame, text_width: float) -> tuple[float, float, float, fl
 def main(argv: list[str]) -> int:
     parent = int(argv[argv.index("--parent") + 1]) if "--parent" in argv else 0
     import AppKit
+    import Quartz
     from PyObjCTools import AppHelper
 
     app = AppKit.NSApplication.sharedApplication()
@@ -189,7 +216,66 @@ def main(argv: list[str]) -> int:
     label.setFont_(AppKit.NSFont.systemFontOfSize_weight_(14, AppKit.NSFontWeightMedium))
     plate.addSubview_(label)
     window.setContentView_(plate)
-    state = {"text": "", "shown": False}
+    state = {"text": "", "shown": False, "edges": [], "began": time.monotonic()}
+
+    def edge_window(frame):
+        (x, y, w, h) = frame
+        win = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            ((x, y), (w, h)), style, AppKit.NSBackingStoreBuffered, False)
+        win.setOpaque_(False)
+        win.setBackgroundColor_(AppKit.NSColor.clearColor())
+        win.setLevel_(AppKit.NSStatusWindowLevel)
+        win.setIgnoresMouseEvents_(True)
+        win.setHasShadow_(False)
+        win.setSharingType_(AppKit.NSWindowSharingNone)
+        win.setCollectionBehavior_(window.collectionBehavior())
+        view = AppKit.NSView.alloc().initWithFrame_(((0, 0), (w, h)))
+        view.setWantsLayer_(True)
+        win.setContentView_(view)
+        return win, view.layer()
+
+    def build_edges() -> None:
+        for win, _layer, _strip in state["edges"]:
+            win.orderOut_(None)
+        screen = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
+        f = screen.frame()
+        state["edges"] = []
+        for strip, frame in edge_frames(((f.origin.x, f.origin.y), (f.size.width, f.size.height))):
+            win, layer = edge_window(frame)
+            state["edges"].append((win, layer, strip))
+        state["screen"] = (f.origin.x, f.origin.y, f.size.width, f.size.height)
+
+    def paint() -> None:
+        from musegadget import indicator_draw
+        phase = -((time.monotonic() - state["began"]) / indicator_draw.RAINBOW_PERIOD_S) % 1.0
+        Quartz.CATransaction.begin()
+        Quartz.CATransaction.setDisableActions_(True)
+        for _win, layer, strip in state["edges"]:
+            layer.setContents_(strip_image(strip, phase, Quartz))
+        Quartz.CATransaction.commit()
+
+    def tick() -> None:
+        if not state["shown"]:
+            return
+        try:
+            paint()
+        except Exception:
+            log.debug("rainbow frame failed", exc_info=True)
+            return
+        AppHelper.callLater(ANIM_S, tick)
+
+    def show_edges() -> None:
+        screen = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
+        f = screen.frame()
+        if not state["edges"] or state.get("screen") != (f.origin.x, f.origin.y, f.size.width, f.size.height):
+            build_edges()
+        paint()
+        for win, _layer, _strip in state["edges"]:
+            win.orderFrontRegardless()
+
+    def hide_edges() -> None:
+        for win, _layer, _strip in state["edges"]:
+            win.orderOut_(None)
 
     def place() -> None:
         screen = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
@@ -207,16 +293,22 @@ def main(argv: list[str]) -> int:
             state["text"] = f"● {message.get('title') or 'Muse 正在操作'} · {message.get('text') or ''}"
             label.setStringValue_(state["text"])
             place()
-            window.orderFrontRegardless()
-            state["shown"] = True
+            show_edges()
+            window.orderFrontRegardless()       # the pill above the frame
+            if not state["shown"]:
+                state["shown"] = True
+                AppHelper.callLater(ANIM_S, tick)
         elif cmd == "hide":
             window.orderOut_(None)
+            hide_edges()
             state["shown"] = False
         elif cmd == "hide_now":
             window.orderOut_(None)
+            hide_edges()
             print(json.dumps({"event": "ack", "seq": message.get("seq")}), flush=True)
         elif cmd == "restore":
             if state["shown"]:
+                show_edges()
                 window.orderFrontRegardless()
         elif cmd == "quit":
             AppHelper.stopEventLoop()

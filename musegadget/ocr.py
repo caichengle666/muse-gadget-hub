@@ -909,6 +909,17 @@ def check_memory() -> None:
     engine()
 
 
+def mac_capture_warning() -> str | None:
+    """On a Mac without Screen Recording, OCR only sees the menu bar: say so in the result."""
+    if not host.MACOS:
+        return None
+    from musegadget.platforms.macos import macsession
+    if macsession.screen_recording() is False:
+        return ("Screen Recording is off for " + macsession.permission_owner() + ": windows read as "
+                "blank, only the menu bar and desktop have text. " + macsession.PERMISSION_HINT)
+    return None
+
+
 def _mac_vision(rgb, return_word_box=True):
     """engine()'s stand-in on a Mac: Apple Vision on the picture the Gadget captured."""
     from musegadget.platforms.macos import mvision
@@ -1374,7 +1385,12 @@ def ocr(params: dict) -> dict:
     add_refs(result["lines"], find)
     result["area"] = rect
     result.update(timing)
-    if _engine_info.get("engine"):
+    if native_mac():
+        result["inference"] = "apple-vision"
+        warning = mac_capture_warning()
+        if warning:
+            result["warning"] = warning
+    elif _engine_info.get("engine"):
         result["inference"] = _engine_info["engine"]
     return result
 
