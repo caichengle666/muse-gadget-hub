@@ -386,11 +386,15 @@ final class AutoUnlock: ObservableObject {
         }
         if MGXCT.lockState() == 0 { return .unlocked }
         steps.append(pad == true ? "pad_seen" : (pad == nil ? "pad_unchecked (no OCR)" : "pad_not_seen"))
+        // Clear anything left in the pad first (a half-typed code from before).
+        if pad == true { await clearTyped(code.count, steps: &steps, label: "cleared_before") }
         let t = await Commands.off { Bridge.type(code) }
         if (t["ok"] as? Bool) != true {
             // Part may have gone in: counts as a failed attempt, never retyped blindly.
             steps.append("type failed")
-            return await waitUnlocked() ? .unlocked : .stillLocked("typing failed: \((t["error"] as? String) ?? "failed")", padSeen: pad == true)
+            if await waitUnlocked() { return .unlocked }
+            await clearTyped(code.count + 1, steps: &steps, label: "cleared")
+            return .stillLocked("typing failed: \((t["error"] as? String) ?? "failed")", padSeen: pad == true)
         }
         if let skipped = t["skipped"] as? Int, skipped > 0 {
             steps.append("typed (some keys skipped)")
@@ -402,10 +406,25 @@ final class AutoUnlock: ObservableObject {
             steps.append("return")
         }
         if await waitUnlocked() { return .unlocked }
+        // Still locked: take back what was typed (backspace), so no digit stays in the
+        // pad or in whatever field took a blind try.
+        await clearTyped(code.count + 1, steps: &steps, label: "cleared")
         if pad != true {
             return .stillLocked(pad == false ? "passcode pad not seen on screen (typed blind)" : "not accepted (pad not checked, no OCR)", padSeen: false)
         }
         return .stillLocked("wrong passcode or not accepted", padSeen: true)
+    }
+
+    /// Backspace `n` times (the 退回 key), unless the phone unlocked meanwhile.
+    private func clearTyped(_ n: Int, steps: inout [String], label: String) async {
+        if MGXCT.lockState() == 0 { return }
+        for _ in 0..<max(1, n) {
+            if Commands.bridgeError(await Commands.off { Bridge.key("backspace") }) != nil {
+                steps.append("\(label) (backspace failed)")
+                return
+            }
+        }
+        steps.append(label)
     }
 
     /// Up to 3 s for SpringBoard to say unlocked.
