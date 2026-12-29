@@ -40,6 +40,7 @@ enum Bridge {
     static func action(appCall: Bool = false, _ body: () -> UnsafeMutablePointer<CChar>?) -> [String: Any] {
         let r = tunnel(repeatable: false, body)
         ActionTrace.noteBridge(r, appCall: appCall)
+        if !appCall, (r["ok"] as? Bool) == true { AwakeGate.shared.noteInput() }
         return r
     }
 
@@ -138,9 +139,24 @@ enum Bridge {
     }
     static func hidConfig(_ json: String) -> [String: Any] { call { mg_hid_config(json) } }
     static func hidSurfaces() -> [String: Any] { tunnel(repeatable: true) { mg_hid_surfaces() } }
-    static func button(_ name: String) -> [String: Any] { action() { mg_button(name) } }
-    static func type(_ text: String) -> [String: Any] { action() { mg_type(text) } }
-    static func key(_ name: String) -> [String: Any] { action() { mg_key(name) } }
+    static func button(_ name: String) -> [String: Any] {
+        let own = name.hasPrefix("brightness-") || name.hasPrefix("volume-")
+        return AwakeGate.shared.input(quiet: own) { action() { mg_button(name) } }
+    }
+    static func type(_ text: String) -> [String: Any] { AwakeGate.shared.input { action() { mg_type(text) } } }
+    static func key(_ name: String) -> [String: Any] { AwakeGate.shared.input { action() { mg_key(name) } } }
+    /// Keep-awake: these buttons in a row, never between a button/key command's presses;
+    /// nil = skipped. Not an action (no trace, never repeated).
+    static func pulse(_ names: [String]) -> [String: Any]? {
+        AwakeGate.shared.pulse {
+            var r: [String: Any] = ["ok": false, "error": "no buttons"]
+            for name in names {
+                r = tunnel(repeatable: false) { mg_button(name) }
+                if (r["ok"] as? Bool) != true { break }
+            }
+            return r
+        }
+    }
 
     static func apps(all: Bool) -> [String: Any] { tunnel(repeatable: true) { mg_apps(all ? 1 : 0) } }
     static func appNames() -> [String: Any] { tunnel(repeatable: true) { mg_app_names() } }

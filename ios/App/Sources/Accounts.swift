@@ -317,9 +317,14 @@ final class Accounts: ObservableObject {
                 r["reason"] = "control_held"
                 return r
             }
-            return await AccountContext.$current.withValue(account) {
+            // The AI is acting: keep the phone from auto-locking meanwhile (auto keep-awake).
+            Commands.ensureAutoAwake(command)
+            let r = await AccountContext.$current.withValue(account) {
                 await Commands.runBounded(command, params, link: link)
             }
+            // XCTest gestures and typing end here: count their end as input too.
+            if ActionTrace.current?.sent == true { AwakeGate.shared.noteInput() }
+            return r
         }
     }
 
