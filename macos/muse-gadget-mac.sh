@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Muse Gadget macOS 菜单：和 Linux 菜单（muse-gadget.sh）同样的编号和功能。
-# ./muse-gadget-mac.sh <数字> 直接执行某一项（1-15）。以当前登录用户运行（不是 root）：
-# macOS 只允许登录用户的会话截屏和模拟键鼠。只有配对（1、2）要 sudo，用来接管 USB 蓝牙适配器。
+# ./macos/muse-gadget-mac.sh <数字> 直接执行某一项（1-15）。以当前登录用户运行（不是 root）：
+# macOS 只允许登录用户的会话截屏和模拟键鼠。配对默认用 Mac 自带蓝牙（不用 sudo）；用 USB 蓝牙适配器时才要 sudo。
 set -u
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # the program folder (macos/ is inside it)
 cd "$HERE" || exit 1
 STATE="${MUSEGADGET_STATE_DIR:-$HOME/Library/Application Support/MuseGadget}"
 if [ "$(id -u)" -eq 0 ]; then
@@ -34,7 +34,7 @@ ensure_deps() {
         echo "正在建立 Python 环境..."
         python3 -m venv "$VENV" || { echo "建环境失败，看上面的报错。"; return 1; }
     fi
-    if ! "$PY" -c "import cryptography, websockets, mss, PIL, numpy, python_socks, Quartz, AppKit, ApplicationServices, usb" 2>/dev/null; then
+    if ! "$PY" -c "import cryptography, websockets, mss, PIL, numpy, python_socks, Quartz, AppKit, ApplicationServices, CoreBluetooth" 2>/dev/null; then
         echo "正在安装依赖..."
         "$PY" -m pip install -q --disable-pip-version-check -r "$HERE/requirements.txt" || {
             echo "依赖安装失败，看上面的报错。"
@@ -102,22 +102,22 @@ stop_daemon() {
 }
 
 # 配对时把蓝牙从 BlueZ 手里借来，配完还回去。
-# 配对要 sudo：libusb 接管插在 Mac 上的 USB 蓝牙适配器（Mac 自带蓝牙不能用）。配完把状态目录还给当前用户。
+# 配对：默认用 Mac 自带蓝牙（CoreBluetooth，不用 sudo）；MUSEGADGET_USB=1 时用 USB 适配器（要 sudo）。
 pair() {
     ensure_deps || return
     echo ""
-    echo "Mac 自带蓝牙不能用来配对，请插一个 USB 蓝牙适配器（CSR8510、TP-Link UB500、RTL8761B 等）。"
-    echo "第一次用先执行一次：sudo nvram bluetoothHostControllerSwitchBehavior=never，再拔插适配器。"
-    echo "没有适配器：在别的电脑/手机上配对，再用 3 导入配对。"
-    echo ""
     echo "手机 Muse App - 添加设备 - 点 MuseGadget-XXXXXX。要求确认时在这里按回车。"
-    echo "国内直连不通时，先选 14 填中转域名或代理，再来配对。"
+    echo "第一次会请求「蓝牙」权限，请允许。国内直连不通时，先选 14 填中转域名或代理，再来配对。"
     echo ""
     mkdir -p "$STATE"
-    local code=0
-    sudo MUSEGADGET_STATE_DIR="$STATE" "$PY" "$HERE/winpair.py" --random-addr "$@" || code=$?
-    sudo chown -R "$(id -u):$(id -g)" "$STATE" 2>/dev/null
-    return $code
+    if [ "${MUSEGADGET_USB:-0}" = "1" ]; then
+        local code=0
+        echo "用 USB 蓝牙适配器配对（先执行过一次 sudo nvram bluetoothHostControllerSwitchBehavior=never）。"
+        sudo MUSEGADGET_STATE_DIR="$STATE" "$PY" "$HERE/winpair.py" --random-addr "$@" || code=$?
+        sudo chown -R "$(id -u):$(id -g)" "$STATE" 2>/dev/null
+        return $code
+    fi
+    MUSEGADGET_STATE_DIR="$STATE" "$PY" "$HERE/macos/macpair.py" "$@"
 }
 
 install_autostart() {

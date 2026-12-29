@@ -31,7 +31,8 @@ ROOT = Path(__file__).resolve().parent.parent
 EXCLUDE_DIRS = ("android/", "windows/", ".github/", "tools/", "ios/", "docs/", "tests/")
 EXCLUDE_FILES = {".gitignore", "install.ps1", "install.sh"}   # one-line installers, fetched from main
 WINDOWS_ONLY = re.compile(r"(\.ps1|\.bat|\.exe)$", re.I)
-LINUX_ONLY = {"muse-gadget.sh", "muse-gadget-mac.sh"}   # muse-gadget-mac.sh: the Mac menu (Linux zip)
+LINUX_ONLY = {"muse-gadget.sh"}
+MAC_DIR = "macos/"           # the Mac menu, pairing and app build: in the Linux zip only (Macs take it)
 REQUIRED = ("windaemon.py", "musegadget/__init__.py", "musegadget/update_helper.py", "requirements.txt",
             "fonts/NotoSansSC-Bold.otf", "fonts/OFL.txt")
 FONT_SHA256 = "c6cb5a93abaa9edc8ee7463b7ebb7f42d618d40e6ed2f7a5371c97b0b64767c0"   # NotoSansSC-Bold.otf, noto-cjk Sans2.004
@@ -132,7 +133,7 @@ def build(out: Path, gui: Path | None, zadig: Path | None, require_extras: bool)
     if sha256(ROOT / FONT_NAME) != FONT_SHA256:
         raise SystemExit(f"{FONT_NAME} does not match the pinned sha256")
     out.mkdir(parents=True, exist_ok=True)
-    windows = [(n, ROOT / n) for n in names if n not in LINUX_ONLY]
+    windows = [(n, ROOT / n) for n in names if n not in LINUX_ONLY and not n.startswith(MAC_DIR)]
     if gui is not None:
         windows.append(("Muse-Gadget-Gui.exe", gui))
     if zadig is not None:

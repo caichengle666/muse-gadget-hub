@@ -436,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
                       "Windows Bluetooth back, uninstall the adapter in Device "
                       "Manager with 'delete the driver' ticked, then reboot.")
             elif sys.platform == "darwin":
-                print("Next: ./muse-gadget-mac.sh, item 10 (autostart) or 8, to go online. "
+                print("Next: ./macos/muse-gadget-mac.sh, item 10 (autostart) or 8, to go online. "
                       "The USB Bluetooth adapter is not needed any more: unplug it.")
             else:
                 print("Next: ./muse-gadget.sh, item 10 (autostart) or 8, to go online. "

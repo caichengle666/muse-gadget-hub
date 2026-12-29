@@ -547,3 +547,121 @@ def test_mac_guide(monkeypatch):
     monkeypatch.setattr(host, "MACOS", True)
     guide = device_guide.default_guide()
     assert guide.startswith("# Mac gadget") and len(guide.encode("utf-8")) <= device_guide.MAX_BYTES
+
+
+# --- pairing over the Mac's own Bluetooth ------------------------------------------
+
+def test_ble_database_matches_android_order():
+    from musegadget.platforms.macos import mble
+    services = [s for s, _ in mble.database("MuseGadget-ABC123", "node", "1.0.0")]
+    assert services[0] == mble.SETUP_SERVICE and services[3] == mble.MG_SERVICE
+    assert mble.u16(0x180F) in services and len(services) == 8
+    chars = {uuid: value for uuid, _props, value in mble.database("n", "node1", "1.0.0")[1][1]}
+    assert b'"node":"node1"' in chars[mble.FACTORY_DEVINFO]
+
+
+def test_ble_helpers():
+    from musegadget.platforms.macos import mble
+    assert mble.canonical("180f") == mble.u16(0x180F)
+    assert mble.canonical(mble.SETUP_RX.lower()) == mble.SETUP_RX
+    assert mble.assemble([("A", 0, b"he"), ("A", 2, b"llo"), ("B", 0, b"x")]) == {"A": b"hello", "B": b"x"}
+    with pytest.raises(ValueError):
+        mble.assemble([("A", 5000, b"x")])
+    assert len(mble.mg_control_answers(bytes([10]))) == 3 and mble.mg_control_answers(b"\x01") == []
+
+
+def test_peripheral_reads_writes_and_disconnect():
+    import threading
+    from musegadget.platforms.macos import mble
+    got, gone = [], threading.Event()
+    p = mble.Peripheral("MuseGadget-X", "node", "1.0.0", on_setup_write=got.append,
+                        on_disconnect=gone.set, log_line=lambda m: None)
+    p.values[mble.SETUP_TX] = b"abcdef"
+    assert p.handle_read(mble.SETUP_TX, 2) == (mble.ATT_SUCCESS, b"cdef")
+    assert p.handle_read(mble.SETUP_TX, 9)[0] == mble.ATT_INVALID_OFFSET
+    assert p.handle_writes([(mble.SETUP_RX, 0, b"{\"a\""), (mble.SETUP_RX, 4, b":1}")]) == mble.ATT_SUCCESS
+    for _ in range(50):
+        if got:
+            break
+        import time
+        time.sleep(0.01)
+    assert got == [b'{"a":1}']
+
+    class Central:
+        def maximumUpdateValueLength(self):
+            return 182
+    p.manager = types.SimpleNamespace(stopAdvertising=lambda: None)
+    p._seen(Central())
+    assert p.connected and p.mtu() == 185
+    p.unsubscribed(mble.SETUP_TX)
+    assert gone.is_set() and not p.connected
+
+
+def test_pairing_run_wires_setup_controller(tmp_path, monkeypatch):
+    from musegadget.platforms.macos import mpair
+
+    class FakePeripheral:
+        def __init__(self, name, node_id, firmware, on_setup_write, on_disconnect, log_line):
+            self.name, self.node_id = name, node_id
+            self.write, self.opened, self.served, self.adverts, self.rotations = on_setup_write, 0, 0, [], 0
+
+        def open(self, pump=None):
+            self.opened += 1
+
+        def serve(self, pump=None):
+            self.served += 1
+
+        def advertise(self, setup_turn=True):
+            self.adverts.append(setup_turn)
+
+        def rotate(self):
+            self.rotations += 1
+
+        def mtu(self):
+            return 185
+
+        def send_packets(self, packets):
+            pass
+
+        def disconnect(self, delay):
+            pass
+
+        def stop(self):
+            pass
+
+    run = mpair.PairingRun(tmp_path / "state", "mgst_" + "a" * 43, peripheral_factory=FakePeripheral,
+                           log_line=lambda m: None)
+    name = run.start()
+    assert name.startswith("MuseGadget") and run.peripheral.opened == run.peripheral.served == 1
+    assert run.peripheral.adverts == [True] and run.phase == "waiting"
+    assert (tmp_path / "state" / "identity.json").is_file()
+    assert run.wait(timeout=0.05, pump=lambda s: None, tick=0.01) is False
+    assert run.peripheral.rotations >= 1
+    run.stop()
+
+
+def test_launcher_copies_program_once(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT))
+    from macos.app import launcher
+    src = tmp_path / "bundle"
+    (src / "musegadget").mkdir(parents=True)
+    (src / "musegadget" / "__init__.py").write_text('__version__ = "9.9.9"\n')
+    (src / "windaemon.py").write_text("print('hi')\n")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    dest = tmp_path / "program"
+    assert launcher.ensure_program(src, dest) == dest
+    assert (dest / "windaemon.py").is_file() and launcher.bundled_version(dest) == "9.9.9"
+    (dest / "proxy.txt").write_text("socks5://x:1\n")
+    (dest / "windaemon.py").write_text("changed\n")
+    launcher.ensure_program(src, dest)                    # same version: left alone
+    assert (dest / "windaemon.py").read_text() == "changed\n" and (dest / "proxy.txt").exists()
+
+
+def test_autostart_plist():
+    import plistlib
+    sys.path.insert(0, str(ROOT))
+    from macos.app import menubar
+    data = plistlib.loads(menubar.autostart_plist(["/Applications/Muse Gadget.app/Contents/MacOS/Muse Gadget",
+                                                   "--daemon"], Path("/tmp/s")))
+    assert data["Label"] == menubar.LABEL and data["ProgramArguments"][1] == "--daemon"
+    assert data["KeepAlive"] == {"SuccessfulExit": False}

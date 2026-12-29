@@ -1,0 +1,68 @@
+# -*- mode: python ; coding: utf-8 -*-
+# PyInstaller spec for Muse Gadget.app (macos/app/build-dmg.sh runs it).
+import os
+
+from PyInstaller.utils.hooks import collect_all, collect_submodules
+
+ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
+VERSION = "0.0.0"
+with open(os.path.join(ROOT, "musegadget", "__init__.py"), encoding="utf-8") as f:
+    for line in f:
+        if line.startswith("__version__"):
+            VERSION = line.split("=", 1)[1].strip().strip("\"'")
+
+datas, binaries, hidden = [], [], []
+for package in ("cryptography", "websockets", "mss", "PIL", "numpy", "psutil", "python_socks", "rumps",
+                "objc", "Foundation", "AppKit", "Quartz", "CoreBluetooth", "ApplicationServices",
+                "HIServices", "usb", "libusb_package"):
+    try:
+        d, b, h = collect_all(package)
+    except Exception as exc:            # optional on this machine
+        print(f"spec: {package} not collected ({exc})")
+        continue
+    datas += d
+    binaries += b
+    hidden += h
+hidden += collect_submodules("musegadget") + collect_submodules("macos")
+hidden += ["windaemon", "winpair", "token_wizard", "gatt", "hci_transport", "hci_linux", "hcibridge"]
+
+# The program itself, copied out of the app on first start (launcher.ensure_program).
+for item in ("windaemon.py", "winpair.py", "token_wizard.py", "gatt.py", "hci_transport.py", "hci_linux.py",
+             "hcibridge.py", "requirements.txt", "musegadget", "macos", "fonts", "relay-worker", "examples",
+             "README.md", "LICENSE", "NOTICE"):
+    path = os.path.join(ROOT, item)
+    if os.path.exists(path):
+        datas.append((path, os.path.join("program", item) if os.path.isdir(path) else "program"))
+
+a = Analysis(
+    [os.path.join(SPECPATH, "launcher.py")],
+    pathex=[ROOT],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hidden,
+    excludes=["tkinter", "pytest", "comtypes", "Xlib"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Muse Gadget", console=False,
+          argv_emulation=False, codesign_identity=None, entitlements_file=None)
+coll = COLLECT(exe, a.binaries, a.datas, name="Muse Gadget")
+app = BUNDLE(
+    coll,
+    name="Muse Gadget.app",
+    icon=os.path.join(SPECPATH, "MuseGadget.icns") if os.path.exists(os.path.join(SPECPATH, "MuseGadget.icns")) else None,
+    bundle_identifier="com.musegadget.hub",
+    version=VERSION,
+    info_plist={
+        "CFBundleName": "Muse Gadget",
+        "CFBundleDisplayName": "Muse Gadget",
+        "CFBundleShortVersionString": VERSION,
+        "CFBundleVersion": VERSION,
+        "LSUIElement": True,                      # menu bar only, no Dock icon
+        "LSMinimumSystemVersion": "12.0",
+        "NSHighResolutionCapable": True,
+        "NSBluetoothAlwaysUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
+        "NSBluetoothPeripheralUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
+        "NSAppleEventsUsageDescription": "Muse Gadget arranges windows (System Events) when Muse asks.",
+    },
+)

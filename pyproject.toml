@@ -16,7 +16,8 @@ dependencies = ['pyusb; sys_platform == "win32" or sys_platform == "darwin"',
                 'python-xlib; sys_platform == "linux"',
                 'pyobjc-framework-Quartz; sys_platform == "darwin"',
                 'pyobjc-framework-ApplicationServices; sys_platform == "darwin"',
-                'pyobjc-framework-Cocoa; sys_platform == "darwin"']
+                'pyobjc-framework-Cocoa; sys_platform == "darwin"',
+                'pyobjc-framework-CoreBluetooth; sys_platform == "darwin"']
 
 [project.optional-dependencies]
 # screen.ocr and text triggers (PaddleOCR models on onnxruntime, ~240 MB);
