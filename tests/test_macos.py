@@ -4,6 +4,7 @@ what is posted, listed and run, without a Mac."""
 from __future__ import annotations
 
 import ast
+import json
 import os
 import sys
 import types
@@ -227,7 +228,10 @@ def test_mac_command_sets():
     for name in ("input.sequence", "routine.run", "screen.ocr", "screen.find_image", "ui.tree", "ui.find",
                  "ui.act", "browser.start", "trigger.start"):
         assert name in desktop, name
-    assert "input.post" not in desktop and "device.indicator" not in desktop
+    for name in ("input.post", "device.indicator", "device.wait_auth", "ui.wait", "ui.element_at"):
+        assert name in desktop, name
+    assert set(executor.handlers(False, desktop=True, macos=True)) >= set(desktop) - {"device.health", "device.diagnose", "system.run", "code.run",
+                                                                                   "file.read", "file.write", "file.list"}
     assert "force" in desktop["input.mouse"]["optional"]      # a person's input holds Muse back
 
 
@@ -668,3 +672,165 @@ def test_autostart_plist():
                                                    "--daemon"], Path("/tmp/s")))
     assert data["Label"] == menubar.LABEL and data["ProgramArguments"][1] == "--daemon"
     assert data["KeepAlive"] == {"SuccessfulExit": False}
+
+
+# --- input.sequence, input.post, ui.* (Accessibility), indicator, observe on a Mac ------
+
+def _post_to_pid(q):
+    q.to_pid = []
+    q.CGEventPostToPid = lambda pid, ev: q.to_pid.append((pid, ev))
+
+
+def test_mac_sequence_runs_keys_and_clicks(mac):
+    from musegadget import sequence
+    steps = sequence.parse_steps([{"do": "key", "keys": "cmd+s"}, {"do": "click", "x": 30, "y": 40},
+                                  {"do": "type", "text": "hi"}])
+    runner = sequence.make_runner()
+    from musegadget.platforms.macos import msteps
+    assert isinstance(runner, msteps.MacRunner)
+    runner.run(steps)
+    keys = [(e["code"], e["down"]) for e in mac.posted if e.get("kind") == "key" and "text" not in e]
+    assert keys[:4] == [(55, True), (1, True), (1, False), (55, False)]
+    downs = [e for e in mac.posted if e.get("kind") == "mouse" and e["type"] == mac.kCGEventLeftMouseDown]
+    assert downs and downs[0]["at"] == (30.0, 40.0)
+    assert "".join(e["text"] for e in mac.posted if e.get("text") and e["down"]) == "hi"
+
+
+def test_mac_sequence_releases_held_keys(mac):
+    from musegadget import sequence
+    from musegadget.platforms.macos import msteps
+    runner = msteps.MacRunner()
+    runner.run(sequence.parse_steps([{"do": "key_down", "keys": "shift"}]))      # the run ends holding it
+    assert runner.held_keys == [] and "key shift" in runner.released
+    assert mac.posted[0] == {"kind": "key", "code": 56, "down": True, "flags": 0x20000}
+    assert mac.posted[-1] == {"kind": "key", "code": 56, "down": False, "flags": 0}
+
+
+def test_mac_post_keys_and_text_go_to_the_program(mac, monkeypatch):
+    _post_to_pid(mac)
+    from musegadget.platforms.macos import macsession, mpost
+    monkeypatch.setattr(macsession, "screen_recording", lambda: False)
+    out = mpost.post({"action": "keys", "window": "Safari", "keys": "cmd+l"})
+    assert out["window"]["pid"] == 200 and out["pressed"] == "cmd+l"
+    assert [(p, e["code"], e["down"]) for p, e in mac.to_pid] == [
+        (200, 55, True), (200, 37, True), (200, 37, False), (200, 55, False)]
+    assert mac.posted == []                         # nothing went to the real keyboard
+    mac.to_pid.clear()
+    mpost.post({"action": "text", "window": "Safari", "text": "好a"})
+    assert [e.get("text") for _p, e in mac.to_pid if e["down"]] == ["好", "a"]
+
+
+def test_mac_post_click_defaults_to_the_window_centre(mac, monkeypatch):
+    _post_to_pid(mac)
+    from musegadget.platforms.macos import macsession, mpost
+    monkeypatch.setattr(macsession, "screen_recording", lambda: False)
+    out = mpost.post({"action": "click", "window": "notes.txt"})
+    assert (out["x"], out["y"]) == (400, 300)
+    assert [e["type"] for _p, e in mac.to_pid] == [mac.kCGEventLeftMouseDown, mac.kCGEventLeftMouseUp]
+    assert mac.cursor == (10.0, 20.0)               # the real pointer never moved
+
+
+class _El:
+    def __init__(self, role, title="", kids=(), rect=(0, 0, 10, 10), value=None):
+        self.a = {"AXRole": role, "AXTitle": title, "AXChildren": list(kids),
+                  "AXPosition": ("pt", rect[0], rect[1]), "AXSize": ("sz", rect[2], rect[3])}
+        if value is not None:
+            self.a["AXValue"] = value
+        self.pressed = 0
+        for kid in kids:
+            kid.a["AXParent"] = self
+
+
+def _fake_ax(window):
+    ax = types.ModuleType("ApplicationServices")
+    ax.kAXValueCGPointType, ax.kAXValueCGSizeType = "pt", "sz"
+    app = types.SimpleNamespace(a={"AXWindows": [window], "AXFocusedWindow": window})
+
+    def copy(el, name, _none):
+        return (0, el.a[name]) if name in el.a else (-25212, None)
+    ax.AXUIElementCopyAttributeValue = copy
+    ax.AXUIElementCreateApplication = lambda pid: app
+    ax.AXValueGetValue = lambda v, kind, _n: (True, _Point(v[1], v[2]) if kind == "pt" else _Size(v[1], v[2]))
+    ax.AXUIElementCopyActionNames = lambda el, _n: (0, ["AXPress"])
+
+    def perform(el, action):
+        el.pressed += 1
+        return 0
+    ax.AXUIElementPerformAction = perform
+
+    def set_attr(el, name, value):
+        el.a[name] = value
+        return 0
+    ax.AXUIElementSetAttributeValue = set_attr
+    return ax
+
+
+def test_mac_ui_find_and_act_press_a_button(mac, monkeypatch):
+    ok = _El("AXButton", "OK", rect=(120, 150, 60, 24))
+    field = _El("AXTextField", "", rect=(120, 120, 200, 22), value="old")
+    window = _El("AXWindow", "notes.txt", [field, _El("AXGroup", "", [ok])])
+    monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(window))
+    from musegadget import executor
+    from musegadget.platforms.macos import maccess
+    found = maccess.find({"name": "ok", "role": "button"})
+    assert found["count"] == 1 and found["elements"][0]["rect"] == {"left": 120, "top": 150, "width": 60, "height": 24}
+    ref = found["elements"][0]["ref"]
+    out = maccess.act({"action": "click", "ref": ref})
+    assert ok.pressed == 1 and out["ref"] == ref
+    tree = maccess.tree({})
+    assert [e["role"] for e in tree["elements"]] == ["AXWindow", "AXTextField", "AXGroup", "AXButton"]
+    fref = tree["elements"][1]["ref"]
+    maccess.act({"action": "set_value", "ref": fref, "text": "new"})
+    assert field.a["AXValue"] == "new"
+    assert maccess.ref_point(ref) == (150, 162)
+    assert "ui.wait" in executor.handlers(False, desktop=True, macos=True)
+
+
+def test_mac_ref_goes_stale_when_the_element_changes(mac, monkeypatch):
+    ok = _El("AXButton", "OK", rect=(120, 150, 60, 24))
+    window = _El("AXWindow", "notes.txt", [ok])
+    monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(window))
+    from musegadget.platforms.macos import maccess
+    ref = maccess.find({"name": "OK"})["elements"][0]["ref"]
+    ok.a["AXTitle"] = "Cancel"
+    with pytest.raises(maccess.MacError, match="stale"):
+        maccess.act({"action": "click", "ref": ref})
+
+
+def test_mac_ui_wait_for_a_window(mac):
+    from musegadget.platforms.macos import maccess
+    out = maccess.wait({"window": "Apple", "timeout_ms": 100}, sleep=lambda s: None)
+    assert out["ok"] and out["matched"]["kind"] == "window" and out["matched"]["exe"] == "Safari"
+    with pytest.raises(maccess.MacError, match="timed out"):
+        maccess.wait({"window": "nothing-here", "timeout_ms": 0}, sleep=lambda s: None)
+
+
+def test_mac_indicator_backend_and_child_protocol(mac, monkeypatch):
+    from musegadget import indicator
+    from musegadget.platforms.macos import macsession, mindicator
+    monkeypatch.setattr(macsession, "desktop", lambda: True)
+    assert isinstance(indicator.platform_backend(), mindicator.MacIndicator)
+    sent = []
+
+    class Proc:
+        stdout = ()
+
+        def __init__(self):
+            self.stdin = types.SimpleNamespace(write=sent.append, flush=lambda: None)
+
+        def poll(self):
+            return None
+    argv = []
+    backend = mindicator.MacIndicator(spawn=lambda a: argv.append(a) or Proc())
+    backend.show("点击「OK」")
+    backend.hide()
+    assert argv[0][1:3] == ["-m", "musegadget.platforms.macos.mindicator"]
+    assert [json.loads(line)["cmd"] for line in sent] == ["show", "hide"]
+    assert mindicator.pill_frame(((0, 0), (1440, 805)), 200) == (598.0, 90, 244, 34)
+
+
+def test_mac_observe_parse_uses_the_window(mac):
+    from musegadget.platforms.macos import mobserve
+    options = mobserve.parse({"window": "notes.txt", "settle_ms": 100})
+    assert options["area"] == {"left": 100, "top": 100, "width": 600, "height": 400}
+    assert options["settle_s"] == 0.1

@@ -42,7 +42,7 @@ from musegadget import (__version__, activity, apps, autoupdate, clipboard, host
                         screen, sequence, triggers, updater, waitauth)
 from musegadget.platforms.android import droid, droidcmds, droidextra, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
-from musegadget.platforms.macos import maccess, macsession, mapps, minput, mscreen, msteps, mwindows
+from musegadget.platforms.macos import maccess, macsession, mapps, minput, mpost, mscreen, msteps, mwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
 from musegadget.guard import Guard
@@ -296,7 +296,8 @@ MACOS_SPECS = {
     "file.read": {**WINDOWS_SPECS["file.read"], "required": {
         "path": {"type": "string", "description": "Absolute path, e.g. /Users/name/file.txt."}}},
 }
-_MAC_DESKTOP_MODULES = (mwindows, mscreen, minput, msteps, maccess, mapps, clipboard, routines, browser)
+_MAC_DESKTOP_MODULES = (mwindows, mscreen, minput, msteps, maccess, mpost, mapps, clipboard, routines, browser,
+                        indicator, waitauth)
 MACOS_DESKTOP_SPECS = dict(MACOS_SPECS)
 for _module in _MAC_DESKTOP_MODULES:
     MACOS_DESKTOP_SPECS.update(_module.SPECS)
@@ -1015,7 +1016,8 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         pass
     health["human_input"] = humaninput.status()     # a person using the mouse/keyboard/touch now
     health["feedback"] = notices.status()           # operation feedback: chat or replies only
-    if windows or android or "device.indicator" in LINUX_DESKTOP_SPECS and xsession.desktop():
+    if windows or android or ("device.indicator" in LINUX_DESKTOP_SPECS and
+                              (macsession.desktop() if host.MACOS else xsession.desktop())):
         health["indicator"] = indicator.status()    # the on-screen overlay: on/off/degraded
     health.update(control.health())
     for account in health.get("accounts") or ():

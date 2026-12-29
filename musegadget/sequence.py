@@ -585,8 +585,11 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
     scale, ox, oy = params.get("scale"), params.get("origin_x") or 0, params.get("origin_y") or 0
     observe_module = observe
     if params.get("observe") and host.MACOS:
-        raise InputError("observe is not supported on macOS yet; use screen.capture after the steps")
-    if params.get("observe") and not host.WINDOWS:
+        from musegadget.platforms.macos import macsession, mobserve
+        if not macsession.desktop():
+            raise InputError("observe needs the Mac's desktop session; use screen.capture after the steps")
+        observe_module = mobserve
+    elif params.get("observe") and not host.WINDOWS:
         from musegadget.platforms.linux import xsession, xobserve
         if not xsession.desktop():
             raise InputError("observe needs a Linux X11 desktop; use screen.capture after the steps")

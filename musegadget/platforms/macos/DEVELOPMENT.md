@@ -6,6 +6,13 @@
 - `mscreen.py`：screen.capture，mss 截取指定区域；Retina 图先缩到「点」，所以 scale/origin 直接喂给 input.mouse。
 - `minput.py`：input.mouse / input.keyboard，CGEvent 发到 HID tap；文字用 `CGEventKeyboardSetUnicodeString`（任何语言、不受键盘布局影响）；媒体键用 NSEvent systemDefined。组合键名：cmd（command/super/win/meta）、option（alt/opt）、ctrl、shift、fn。
 - `mapps.py`：app.start，`open -a` / `open` / 直接运行命令行程序，等前台窗口变化。
+- `msteps.py`：input.sequence / routine.* 的 Mac 执行器（`MacRunner`，键名转 macOS 键码，结束时松开所有按住的键和按钮）。
+- `mwatch.py`：触发器用的窗口查找、窗口事件、剪贴板（`NSPasteboard.changeCount`）、区域/图片截取。
+- `maccess.py`：ui.tree / ui.find / ui.act / ui.wait / ui.element_at，AXUIElement 控件树；ref 记住 pid + 从窗口起的子节点下标路径，角色、名字或位置（>8 点）变了就判为过期（stale_ok 可强行用）。也给触发器的 element 条件和 observe 的文字快照用。
+- `mpost.py`：input.post，`CGEventPostToPid` 发给目标程序，不切前台、不动真实鼠标；verify 比较窗口截图前后。很多程序在后台不响应鼠标事件，键盘和文字一般可以。
+- `mobserve.py`：input.sequence 的 observe（区域截图直到画面稳定，返回变化区域图片和新出现的控件文字）。
+- `mindicator.py`：device.indicator 浮层，子进程里的无边框 NSWindow（状态栏层级、点击穿透、所有桌面空间、NSWindowSharingNone 不进截图）。
+- `mble.py` / `mpair.py`：Mac 自带蓝牙（CoreBluetooth 外设模式）配对。
 - `mhuman.py`：人类输入感知，轮询 `CGEventSourceSecondsSinceLastEventType`，Muse 自己发送的输入窗口内忽略。
 
 ## 和其它平台的接线
@@ -24,12 +31,9 @@
 ## 测试
 - `tests/test_macos.py` 用假 Quartz/AppKit 模块在任何系统上跑；`python -m pytest tests/test_macos.py -q`。
 
-## 还没做（和 Windows/Linux 的差距）
-- ui.tree / ui.find / ui.act 与 ref（要接 AXUIElement 控件树）。
-- input.sequence / routine.*、input.post。
-- screen.ocr、screen.find_image、像素/窗口/画面类触发器。
-- browser.*（需要找 mac 上的 Chrome/Edge 路径）。
-- device.indicator 屏幕浮层（现在是空实现）。
+## 和 Windows/Linux 的差别
+- 命令都有了。screen.ocr / find_image 用同一套 OCR、模板匹配；browser.* 在 /Applications 和 ~/Applications 找 Chrome、Edge、Chromium、Brave。
+- 没在真机上验证过（开发环境没有 Mac）：CoreBluetooth 配对、AX 动作、后台输入的实际兼容性要实机确认。
 
 ## 已知坑
 - 必须给「终端」或运行守护进程的 python 勾选「辅助功能」和「录屏与系统录音」，否则键鼠事件被系统丢弃、截图只有壁纸、窗口标题为空。改完要重启守护进程。

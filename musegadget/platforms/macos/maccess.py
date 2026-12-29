@@ -67,6 +67,36 @@ SPECS = {
             "stale_ok": {"type": "boolean", "description": "Act on the ref's live element even if it changed."},
         },
     },
+    "ui.wait": {
+        "description": ("Wait until one condition holds (or, with gone=true, stops holding): a Mac UI "
+                        "element (name/role, optionally inside window), a window (window alone: title "
+                        "substring, id or program), or ocr_text on screen. Returns ok, waited_ms, gone, "
+                        "matched {kind: element/window/text, ...}. Errors on timeout."),
+        "required": {},
+        "optional": {
+            "window": {"type": "string", "description": "Alone: wait for a window whose title contains this. With name/role: the window to search."},
+            "name": {"type": "string", "description": "Element name substring."},
+            "role": {"type": "string", "description": "AX role."},
+            "control_type": {"type": "string", "description": "Same as role."},
+            "exact": {"type": "boolean", "description": "Require an exact name match."},
+            "ocr_text": {"type": "string", "description": "Wait for this text in OCR of the screen (checked about once a second)."},
+            "x": {"type": "integer", "description": "ocr_text area: left (with y, width, height)."},
+            "y": {"type": "integer", "description": "ocr_text area: top."},
+            "width": {"type": "integer", "description": "ocr_text area: width."},
+            "height": {"type": "integer", "description": "ocr_text area: height."},
+            "gone": {"type": "boolean", "description": "Wait for the condition to go away instead."},
+            "timeout_ms": {"type": "integer", "description": "Default 10000, max 60000."},
+        },
+        "timeout_ms": 65_000,
+    },
+    "ui.element_at": {
+        "description": "Read the Mac UI element at a screen point (Accessibility), with a ref.",
+        "required": {"x": {"type": "number", "description": "Screen or screenshot X."},
+                     "y": {"type": "number", "description": "Screen or screenshot Y."}},
+        "optional": {"scale": {"type": "number", "description": "screen.capture scale."},
+                     "origin_x": {"type": "integer", "description": "screen.capture origin X."},
+                     "origin_y": {"type": "integer", "description": "screen.capture origin Y."}},
+    },
 }
 
 
@@ -397,4 +427,117 @@ class ElementFinder:
         return {"name": p.get("name", ""), "control_type": p.get("role", ""), "center": center}
 
 
-OPERATIONS = {"ui.tree": tree, "ui.find": find, "ui.act": act}
+def element_at(params: dict) -> dict:
+    from musegadget.raw_input import InputError, to_screen_point
+    ax = _ax()
+    macsession.need_accessibility("ui.element_at")
+    try:
+        x, y = to_screen_point(params.get("x"), params.get("y"), params.get("scale"),
+                               params.get("origin_x") or 0, params.get("origin_y") or 0)
+    except InputError as exc:
+        raise MacError(str(exc)) from None
+    system = ax.AXUIElementCreateSystemWide()
+    err, el = ax.AXUIElementCopyElementAtPosition(system, float(x), float(y), None)
+    if err != 0 or el is None:
+        return {"x": x, "y": y, "element": None, "reason": "no_element"}
+    p = props(el, ax)
+    # Its path from its window, so the ref can be found again.
+    path, node = [], el
+    for _ in range(MAX_DEPTH + 5):
+        parent = attr(node, "AXParent", ax)
+        if parent is None or str(attr(node, "AXRole", ax) or "") == "AXWindow":
+            break
+        siblings = children(parent, ax)
+        index = next((i for i, kid in enumerate(siblings) if kid == node), None)
+        if index is None:
+            path = None
+            break
+        path.insert(0, index)
+        node = parent
+    try:
+        err, pid = ax.AXUIElementGetPid(el, None)
+    except Exception:
+        err, pid = 1, 0
+    if path is not None and err == 0 and str(attr(node, "AXRole", ax) or "") == "AXWindow":
+        p["ref"] = _remember(p, int(pid), (_window_index(int(pid), node, ax), *path))
+    return {"x": x, "y": y, "element": p}
+
+
+def text_snapshot(area: dict) -> list[dict]:
+    """The texts (names and values) of the front window's elements inside ``area``, for observe."""
+    ax = _ax()
+    win, _pid, _window = root({}, ax)
+    out: list[dict] = []
+    l, t = area["left"], area["top"]
+    r, b = l + area["width"], t + area["height"]
+
+    def go(el, depth):
+        if depth > 12 or len(out) >= 300:
+            return
+        p = props(el, ax)
+        rect = p.get("rect")
+        text = p.get("value") if isinstance(p.get("value"), str) else p.get("name")
+        if text and rect and rect["left"] < r and rect["left"] + rect["width"] > l \
+                and rect["top"] < b and rect["top"] + rect["height"] > t:
+            out.append({"text": str(text)[:300], "rect": rect, "role": p.get("role")})
+        for kid in children(el, ax):
+            go(kid, depth + 1)
+    go(win, 0)
+    return out
+
+
+def wait(params: dict, sleep=time.sleep, clock=time.monotonic) -> dict:
+    try:
+        timeout = max(0, min(int(params.get("timeout_ms") or 10000), 60000)) / 1000
+    except (TypeError, ValueError):
+        raise MacError("timeout_ms must be a number") from None
+    gone = bool(params.get("gone"))
+    element = params.get("name") or params.get("role") or params.get("control_type")
+    if params.get("ocr_text"):
+        kind = "text"
+    elif element:
+        kind = "element"
+    elif params.get("window"):
+        kind = "window"
+    else:
+        raise MacError("give name/role (an element), window, or ocr_text")
+
+    def look():
+        if kind == "element":
+            found = ElementFinder(params)()
+            return found and {"kind": "element", **found}
+        if kind == "window":
+            from musegadget import winalias
+            hits = winalias.match_windows([{**w, "hwnd": w["id"]} for w in mwindows._list()], str(params["window"]))
+            return hits and {"kind": "window", "title": hits[0]["title"], "exe": hits[0].get("exe", ""),
+                             "hwnd": hits[0]["id"]}
+        from musegadget import ocr
+        area = {k: params[k] for k in ("x", "y", "width", "height") if params.get(k) is not None}
+        query = {"region": [area["x"], area["y"], area["width"], area["height"]]} if len(area) == 4 else {}
+        result = ocr.ocr(query)
+        needle = "".join(str(params["ocr_text"]).split()).casefold()
+        for line in result.get("lines") or []:
+            if needle in "".join(str(line.get("text") or "").split()).casefold():
+                return {"kind": "text", "text": line.get("text"), "rect": line.get("rect")}
+        return None
+
+    began = clock()
+    was_present = False
+    interval = 1.0 if kind == "text" else 0.25
+    while True:
+        hit = look()
+        was_present = was_present or bool(hit)
+        if bool(hit) != gone:
+            out = {"ok": True, "waited_ms": int((clock() - began) * 1000), "gone": gone}
+            if gone:
+                out["was_present"] = was_present
+            else:
+                out["matched"] = hit
+            return out
+        if clock() - began >= timeout:
+            raise MacError(f"timed out after {int(timeout * 1000)} ms waiting for the {kind}"
+                           f"{' to go' if gone else ''}")
+        sleep(interval)
+
+
+OPERATIONS = {"ui.tree": tree, "ui.find": find, "ui.act": act, "ui.wait": wait, "ui.element_at": element_at}
