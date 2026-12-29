@@ -10,7 +10,7 @@ import Foundation
 enum FileDownloads {
     /// Official hosts of Muse public file links (the relay forwards /files/... to https://muse.ai/files/...).
     static let officialFileHosts: Set<String> = ["muse.ai", "api.muse.ai"]
-    static let defaultMaxBytes: Int64 = 50 * 1024 * 1024 * 1024
+    static let defaultMaxBytes: Int64 = 50 * 1_000_000_000   // 50 GB, as on the desktop
     static let keepFinished = 20
 
     struct Params: Sendable {
@@ -140,7 +140,7 @@ enum FileDownloads {
     /// nil when `remaining` more bytes fit with 10% to spare and 1 GB left over.
     static func spaceError(_ remaining: Int64, in dir: URL) -> String? {
         guard remaining > 0, let free = freeBytes(dir) else { return nil }
-        let need = max(remaining + remaining / 10, remaining + (1 << 30))
+        let need = max(remaining + remaining / 10, remaining + 1_000_000_000)
         return free >= need ? nil : "not enough space: need \(need) bytes free (download + 10%, keeping 1 GB), have \(free)"
     }
 
