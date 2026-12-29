@@ -443,6 +443,12 @@ extension Commands {
     /// When any Muse command last came in (Accounts.run).
     static var lastCommandAt = Date()
     static let idleStop: TimeInterval = 120
+    /// When an action command (one that starts auto mode) last came in. Auto mode
+    /// counts its idle time from this and real input only: screenshots, ui.tree and
+    /// health polls do not keep it alive.
+    static var lastActionAt = Date.distantPast
+    /// Auto mode stops 30 min after the last action whatever else goes on.
+    static let autoCap: TimeInterval = 1800
     /// Auto mode: a pulse once nothing reached the phone for this long, safely under
     /// the shortest Auto-Lock (30 s).
     static let autoPulseEvery: TimeInterval = 20
@@ -458,12 +464,13 @@ extension Commands {
     /// loop runs while the AI operates. Never on a locked phone, never over a manual
     /// keep_awake (that one wins), not within 10 minutes of keep_awake on=false.
     static func ensureAutoAwake(_ command: String) {
-        guard !autoAwakeSkip.contains(command), awakeTask == nil, Date() >= autoAwakeOffUntil,
-              MGXCT.lockState() != 1 else { return }
+        guard !autoAwakeSkip.contains(command) else { return }
+        lastActionAt = Date()
+        guard awakeTask == nil, Date() >= autoAwakeOffUntil, MGXCT.lockState() != 1 else { return }
         // The action is about to send input: no pulse before it lands.
         AwakeGate.shared.noteInput()
         startAwake(mode: "auto", until: nil, interval: autoPulseEvery, event: "brightness", hold: false)
-        EventLog.add("自动保持亮屏：AI 开始操作，已开启（2 分钟没有命令或锁屏即停）")
+        EventLog.add("自动保持亮屏：AI 开始操作，已开启（2 分钟没有操作或锁屏即停）")
     }
 
     static func stopAwake() {
@@ -521,7 +528,8 @@ extension Commands {
     /// key such as F13 popped the paste menu; the bare consumer usage did not count as
     /// activity; device test 2026-12-27). The two presses never interleave with a
     /// button/key command (AwakeGate), and none goes out for 10 s after the AI's own
-    /// brightness/volume key. Auto stops after 2 min with no command; manual pauses
+    /// brightness/volume key. Auto stops after 2 min with no action command and no real
+    /// input (reads and health polls do not count) or 30 min after the last action; manual pauses
     /// then unless hold. Never wakes a locked phone: once it is locked, the loop stops.
     static func startAwake(mode: String, until: Date?, interval: TimeInterval, event: String, hold: Bool) {
         awakeTask?.cancel()
@@ -537,8 +545,14 @@ extension Commands {
             while !Task.isCancelled {
                 if let until, Date() >= until { break }
                 if MGXCT.lockState() == 1 { why = mode == "auto" ? "自动保持亮屏：手机已锁，停止" : "保持亮屏：手机已锁，停止"; break }
-                let idleNow = !hold && Date().timeIntervalSince(lastCommandAt) >= idleStop
-                if idleNow && mode == "auto" { why = "自动保持亮屏：2 分钟没有命令，停止"; break }
+                // Manual: idle = no command at all for 2 min. Auto: no action command and no
+                // real input (pulses do not count) for 2 min, or 30 min since the last action.
+                let since = mode == "auto" ? max(lastActionAt, AwakeGate.shared.lastRealInput) : lastCommandAt
+                let idleNow = !hold && Date().timeIntervalSince(since) >= idleStop
+                if mode == "auto" {
+                    if idleNow { why = "自动保持亮屏：2 分钟没有操作，停止"; break }
+                    if Date().timeIntervalSince(lastActionAt) >= autoCap { why = "自动保持亮屏：距上次操作已 30 分钟，停止"; break }
+                }
                 if Date().timeIntervalSince(AwakeGate.shared.lastInput) >= interval {
                     if idleNow {
                         idle += 1
@@ -634,7 +648,7 @@ extension Commands {
         d["device.feedback"] = Notices.spec
         d["device.wait_auth"] = waitAuthSpec
         d["device.keep_awake"] = [
-            "description": "Keeps the iPhone from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no command or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks.",
+            "description": "Keeps the iPhone from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no action (reads do not count), 30 min after the last action, or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks.",
             "required": [String: Any](),
             "optional": [
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
@@ -695,6 +709,8 @@ final class AwakeGate: @unchecked Sendable {
     static let shared = AwakeGate()
     private let cond = NSCondition()
     private var last = Date()
+    /// Like `last` but never moved by a keep-awake pulse: real input only.
+    private var real = Date.distantPast
     private var quietUntil = Date.distantPast
     private var inFlight = 0
     private var pulsing = false
@@ -705,9 +721,16 @@ final class AwakeGate: @unchecked Sendable {
         return last
     }
 
+    var lastRealInput: Date {
+        cond.lock()
+        defer { cond.unlock() }
+        return real
+    }
+
     func noteInput() {
         cond.lock()
         last = Date()
+        real = last
         cond.unlock()
     }
 
@@ -722,6 +745,7 @@ final class AwakeGate: @unchecked Sendable {
         cond.lock()
         inFlight -= 1
         last = Date()
+        real = last
         if quiet { quietUntil = last.addingTimeInterval(10) }
         cond.broadcast()
         cond.unlock()
