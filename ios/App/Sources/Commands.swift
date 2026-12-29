@@ -685,7 +685,10 @@ enum Commands {
     }
 
     static func pressLock() async -> [String: Any] {
-        if MGXCT.lockState() == 1 { return ok(["locked": true, "lock_via": "already"]) }
+        if MGXCT.lockState() == 1 {
+            return ok(["locked": true, "already_locked": true, "lock_via": "already",
+                       "outcome": ActionOutcome.done, "outcome_reason": "already_locked"])
+        }
         func waitLocked(_ seconds: Double) async -> Int32 {
             var st = MGXCT.lockState()
             for _ in 0..<Int(seconds * 5) where st != 1 {
@@ -707,17 +710,28 @@ enum Commands {
                 ("xctest_event", { MGXCT.deviceEventPage(0x0C, usage: 0x30, duration: 0.5) }),
             ]
             for (name, way) in ways {
+                // An earlier way with no answer in time may still have locked it.
+                if !tried.isEmpty || !notes.isEmpty, await waitLocked(0.6) == 1 {
+                    return ok(["locked": true, "lock_via": tried.last ?? name, "xctest": notes.joined(separator: "; "),
+                               "outcome": ActionOutcome.done, "outcome_reason": "confirmed"])
+                }
                 if let e = await offText(way) { notes.append("\(name) refused: \(e)"); continue }
                 tried.append(name)
                 ActionTrace.mark()
                 let st = await waitLocked(1.5)
-                if st == 1 { return ok(["locked": true, "lock_via": name]) }
-                if st < 0 { return ok(["locked": NSNull(), "lock_via": name, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
+                if st == 1 { return ok(["locked": true, "lock_via": name, "outcome": ActionOutcome.done, "outcome_reason": "confirmed"]) }
+                if st < 0 { return ok(["locked": NSNull(), "lock_via": name, "note": "按了锁屏键，但读不到锁屏状态：请截图确认",
+                                     "outcome": ActionOutcome.unknown, "outcome_reason": "lock_state_unreadable"]) }
                 notes.append("\(name) sent, phone did not lock")
             }
             xct = notes.joined(separator: "; ")
         }
-        // 2. The same button over HID, 0.5 s.
+        // 2. The same button over HID, 0.5 s (unless an XCTest press with no answer
+        //    in time locked it after all).
+        if await waitLocked(0.6) == 1 {
+            return ok(["locked": true, "lock_via": tried.last ?? "xctest", "xctest": xct,
+                       "outcome": ActionOutcome.done, "outcome_reason": "confirmed"])
+        }
         let r = await off { Bridge.button("lock") }
         if let e = bridgeError(r) {
             var f = e
@@ -726,10 +740,12 @@ enum Commands {
         }
         tried.append("hid")
         let st = await waitLocked(2)
-        if st == 1 { return ok(["locked": true, "lock_via": "hid", "xctest": xct]) }
-        if st < 0 { return ok(["locked": NSNull(), "lock_via": "hid", "xctest": xct, "note": "按了锁屏键，但读不到锁屏状态：请截图确认"]) }
+        if st == 1 { return ok(["locked": true, "lock_via": "hid", "xctest": xct, "outcome": ActionOutcome.done, "outcome_reason": "confirmed"]) }
+        if st < 0 { return ok(["locked": NSNull(), "lock_via": "hid", "xctest": xct, "note": "按了锁屏键，但读不到锁屏状态：请截图确认",
+                                     "outcome": ActionOutcome.unknown, "outcome_reason": "lock_state_unreadable"]) }
         var f = fail("pressed the lock button (\(tried.joined(separator: " then "))) but the phone did not lock; XCTest: \(xct)")
         f["reason"] = "not_locked"
+        f["locked"] = st == 0 ? false : NSNull()
         f["lock_via"] = tried
         f["xctest"] = xct
         return f

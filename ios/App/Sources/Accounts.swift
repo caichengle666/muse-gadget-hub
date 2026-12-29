@@ -66,7 +66,7 @@ final class Accounts: ObservableObject {
     static let actions: Set<String> = [
         "input.touch", "input.keyboard", "input.sequence", "ui.act", "ui.scroll_to", "app.start", "app.stop",
         "app.install", "app.uninstall", "clipboard.set", "location.set", "location.clear",
-        "device.unlock",
+        "device.lock", "device.unlock",
     ]
 
     /// Accounts on this phone (a pairing or an SDK token): main first, then by name.

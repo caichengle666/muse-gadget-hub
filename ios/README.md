@@ -102,6 +102,7 @@ English summary at the end.
 - 打开「允许 AI 解锁」后，Muse 调 `device.unlock`（不带密码）：点亮屏幕、调出密码键盘、用键盘输入保存的密码，再看锁屏状态。没锁时直接回 `already_unlocked`。
 - 每次最多试 2 次；连续 2 次没解开（不论分几次调用）就自动关掉开关并通知，Muse 不能再打开，要你在这里确认密码后重新打开。解开一次失败次数清零。
 - Muse 也能用 `device.unlock_enable on=true/false` 开关它（没保存密码时打不开），每次都会记进运行记录并通知你。
+- 锁屏用 `device.lock`（或 `input.keyboard keys=lock`）：先走 XCTest（主线程按锁屏键，再试 testmanagerd 的设备事件），不行再走 HID；只有 SpringBoard 读到已锁才算成功，已锁时回 `already_locked`。
 - 手机重启后要先手动解锁一次，iOS 才让 App 读到密码。拦截规则的「禁止的命令」和动作预算同样管这两个命令；`device.health` 的 `auto_unlock` 显示状态和上次结果。
 
 ## 已知限制

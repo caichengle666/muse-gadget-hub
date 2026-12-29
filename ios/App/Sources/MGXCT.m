@@ -116,6 +116,7 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
 }
 
 static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(^work)(void));
+static NSString *onMainThread(NSTimeInterval timeout, NSString *(^work)(void));
 
 // MARK: failures with no test running (after WebDriverAgent's FBFailureProofTestCase)
 //
@@ -377,22 +378,50 @@ static pid_t pidOnScreen(id proxy) {
 }
 
 + (NSString *)deviceEventPage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration {
-    return onOwnThread(duration + 5, @"MGXCT.deviceEvent", ^NSString *{
-        Class c = NSClassFromString(@"XCDeviceEvent");
-        SEL f = NSSelectorFromString(@"deviceEventWithPage:usage:duration:");
-        if (!c || ![c respondsToSelector:f]) return @"this iOS has no XCDeviceEvent";
-        id ev = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(c, f, page, usage, duration);
+    Class c = NSClassFromString(@"XCDeviceEvent");
+    SEL f = NSSelectorFromString(@"deviceEventWithPage:usage:duration:");
+    if (!c || ![c respondsToSelector:f]) return @"this iOS has no XCDeviceEvent";
+    id ev = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(c, f, page, usage, duration);
+    if (!ev) return @"XCDeviceEvent: none";
+    // 1. testmanagerd directly (what XCUIDevice sends underneath): no test
+    //    observer, so no main-thread rule, and the reply comes as a completion.
+    NSString *first = nil;
+    id proxy = [MGXCT sessionOpened] ? call0([MGXCT daemonSession], @"daemonProxy") : nil;
+    SEL d = NSSelectorFromString(@"_XCT_performDeviceEvent:completion:");
+    if (!proxy) {
+        first = @"daemon proxy: none";
+    } else if (![proxy respondsToSelector:d]) {
+        first = @"daemon has no _XCT_performDeviceEvent:";
+    } else {
+        first = onOwnThread(duration + 5, @"MGXCT.deviceEvent", ^NSString *{
+            return waitFor(duration + 4, ^(void (^done)(NSString *)) {
+                ((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(proxy, d, ev, ^(NSError *e) {
+                    done(e ? (e.localizedDescription ?: @"refused") : nil);
+                });
+            });
+        });
+        if (!first) return nil;
+        // No answer in time: it may still have gone out; do not press it again.
+        if ([first hasPrefix:@"unknown:"]) return [@"daemon: " stringByAppendingString:first];
+    }
+    // 2. XCUIDevice.performDeviceEvent: registers a test observer, which XCTest
+    //    allows on the main thread only (NSInternalInconsistencyException
+    //    addTestObserver otherwise, seen 2026-12-29 on iOS 27.2.1).
+    NSString *second = onMainThread(duration + 5, ^NSString *{
         id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
         SEL p = NSSelectorFromString(@"performDeviceEvent:error:");
-        if (!ev || ![device respondsToSelector:p]) return @"XCUIDevice cannot send device events";
+        if (![device respondsToSelector:p]) return @"XCUIDevice cannot send device events";
         NSError *e = nil;
         BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(device, p, ev, &e);
         return ok && !e ? nil : (e.localizedDescription ?: @"refused");
     });
+    return second ? [NSString stringWithFormat:@"daemon: %@; XCUIDevice: %@", first, second] : nil;
 }
 
 + (NSString *)pressLockButton {
-    return onOwnThread(6, @"MGXCT.pressLock", ^NSString *{
+    // XCUIDevice registers a test observer for the press, which XCTest allows on
+    // the main thread only (WebDriverAgent calls it from the main queue).
+    return onMainThread(6, ^NSString *{
         id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
         // WebDriverAgent's fb_lockScreen: XCUIDevice's private pressLockButton.
         for (NSString *name in @[@"pressLockButton", @"_pressLockButton"]) {
@@ -498,6 +527,37 @@ static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(
     [t start];
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
         return [NSString stringWithFormat:@"unknown: no answer within %.0f s", timeout];
+    }
+    @synchronized ([MGXCT class]) { return result; }
+}
+
+/// Run `work` on the main thread (XCTest calls that register test observers must),
+/// waiting at most `timeout` s. A failure XCTest raises there is swallowed by
+/// mgRaise (lastSwallowed) instead of aborting: it comes back as the error.
+static NSString *onMainThread(NSTimeInterval timeout, NSString *(^work)(void)) {
+    __block NSString *result = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    void (^run)(void) = ^{
+        guardAssertions();
+        NSString *before;
+        @synchronized ([MGXCT class]) { before = lastSwallowed; }
+        NSString *r = nil;
+        @try { r = work(); } @catch (NSException *e) { r = describeException(e); }
+        if (!r) {
+            @synchronized ([MGXCT class]) {
+                if (lastSwallowed != before && lastSwallowed.length) r = lastSwallowed;
+            }
+        }
+        @synchronized ([MGXCT class]) { result = r; }
+        dispatch_semaphore_signal(sem);
+    };
+    if ([NSThread isMainThread]) {
+        run();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), run);
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+            return [NSString stringWithFormat:@"unknown: no answer within %.0f s (main thread)", timeout];
+        }
     }
     @synchronized ([MGXCT class]) { return result; }
 }

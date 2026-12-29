@@ -210,6 +210,10 @@ extension Commands {
             "description": "Model, iOS version, name, battery, storage, screen size, low power mode, locked.",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 15000,
         ] as [String: Any]
+        d["device.lock"] = [
+            "description": "Lock the iPhone (the side button: XCTest, then HID) and check SpringBoard's lock state; success only when it reads locked. Already locked: already_locked.",
+            "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
+        ] as [String: Any]
         d["device.unlock"] = AutoUnlock.unlockSpec
         d["device.unlock_enable"] = AutoUnlock.enableSpec
         return d.merging(fileSpecs) { a, _ in a }
@@ -251,6 +255,7 @@ extension Commands {
             if let e = bridgeError(r) { return e }
             return ok(["lines": r["lines"] ?? [], "scanned": r["scanned"] ?? 0, "truncated": r["truncated"] ?? false])
         case "device.info": return await deviceInfo()
+        case "device.lock": return await pressLock()
         case "device.unlock": return await AutoUnlock.shared.unlockCommand(params)
         case "device.unlock_enable": return AutoUnlock.shared.enableCommand(params)
         case "file.download": return await fileDownload(params)
