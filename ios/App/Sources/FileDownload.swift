@@ -90,7 +90,7 @@ enum FileDownloads {
         }
         var p = root
         for comp in path.dropFirst(root.count + 1).split(separator: "/") {
-            p += "/" + comp
+            p += "/" + String(comp)
             var st = stat()
             guard lstat(p, &st) == 0 else { break }
             if (st.st_mode & S_IFMT) == S_IFLNK { return (nil, "dest path goes through a symlink: \(p)") }
@@ -288,7 +288,7 @@ final class DownloadJob: @unchecked Sendable {
     /// Open dest.part (no symlinks), keep it only when the sidecar names the same download.
     private func openPart() throws {
         let fresh = DownloadSidecar(urls: p.urls, size: p.size, sha256: p.sha256,
-                                    volumes: p.urls.map { _ in .init(etag: nil, lastModified: nil, bytes: 0, done: false) })
+                                    volumes: p.urls.map { _ in DownloadSidecar.Volume(etag: nil, lastModified: nil, bytes: 0, done: false) })
         let old = (try? Data(contentsOf: sidecarURL)).flatMap { try? JSONDecoder().decode(DownloadSidecar.self, from: $0) }
         if let old, old.urls == p.urls, old.size == p.size, old.sha256 == p.sha256, old.volumes.count == p.urls.count {
             side = old
@@ -301,11 +301,11 @@ final class DownloadJob: @unchecked Sendable {
         let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         fh = h
         FileDownloads.register(part.path, true)
-        let len = Int64(try h.seekToEnd())
+        var len = Int64(try h.seekToEnd())
         // Done volumes come first; what follows them belongs to the current one.
-        let i = side.volumes.firstIndex { !$0.done } ?? side.volumes.count
+        var i = side.volumes.firstIndex { !$0.done } ?? side.volumes.count
         base = side.volumes.prefix(i).reduce(0) { $0 + $1.bytes }
-        if len < base { return try reset() }
+        if len < base { try reset(); len = 0; i = 0 }
         cur = len - base
         hasher = SHA256()
         try hashPart(upTo: base)
@@ -321,7 +321,7 @@ final class DownloadJob: @unchecked Sendable {
     }
 
     private func reset() throws {
-        side.volumes = p.urls.map { _ in .init(etag: nil, lastModified: nil, bytes: 0, done: false) }
+        side.volumes = p.urls.map { _ in DownloadSidecar.Volume(etag: nil, lastModified: nil, bytes: 0, done: false) }
         try fh?.truncate(atOffset: 0)
         try fh?.seek(toOffset: 0)
         base = 0; cur = 0; hasher = SHA256(); volHasher = hasher
