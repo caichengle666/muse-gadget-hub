@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TLS context (Windows port).
+"""TLS context (Windows port; Android and macOS fill an empty CA list from the system).
 
 The Linux SDK audits the system trust store for distrusted roots; on
 Windows the OS store is managed by Windows itself, so this port uses the
@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import ssl
+import sys
 import threading
 import warnings
 
@@ -55,10 +56,20 @@ class TrustStoreError(Exception):
     pass
 
 
+def _fill_empty_store(context: ssl.SSLContext) -> None:
+    """OpenSSL found no CA list of its own: Android keeps its roots in a folder;
+    a Mac in its keychains (python.org's Python and the app bundle ship none)."""
+    if context.cert_store_stats().get("x509_ca"):
+        return
+    if sys.platform == "darwin":
+        _load_mac_roots(context)
+    else:
+        _load_android_roots(context)    # an Android app: OpenSSL has no default store there
+
+
 def client_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
-    if not context.cert_store_stats().get("x509_ca"):
-        _load_android_roots(context)    # an Android app: OpenSSL has no default store there
+    _fill_empty_store(context)
     dropped, cadata = _audited(context)
     if dropped and cadata:
         # The CA list holds a compromised root: trust the same list without it.
@@ -73,8 +84,7 @@ def compromised_in_store() -> list[str]:
     client_context() leaves out), for device.diagnose; [] when none."""
     try:
         context = ssl.create_default_context()
-        if not context.cert_store_stats().get("x509_ca"):
-            _load_android_roots(context)
+        _fill_empty_store(context)
         return list(_audited(context)[0])
     except Exception:
         return []
@@ -177,3 +187,48 @@ def _load_android_roots(context: ssl.SSLContext, dirs=ANDROID_CA_DIRS) -> int:
     if pem:
         context.load_verify_locations(cadata="\n".join(pem))
     return len(pem)
+
+
+MAC_KEYCHAINS = ("/System/Library/Keychains/SystemRootCertificates.keychain",   # Apple's roots
+                 "/Library/Keychains/System.keychain")                          # added by the admin / MDM
+_mac_pem: str | None = None
+
+
+def _mac_roots_pem(run=None) -> str:
+    """Every certificate in the Mac's system keychains, as PEM (``security``, no new dependency)."""
+    global _mac_pem
+    if _mac_pem is not None and run is None:
+        return _mac_pem
+    import subprocess
+    real = run is None
+    run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=20).stdout)
+    pem = []
+    for keychain in MAC_KEYCHAINS:
+        if real and not os.path.exists(keychain):
+            continue
+        try:
+            pem.append(run(["/usr/bin/security", "find-certificate", "-a", "-p", keychain]) or "")
+        except Exception as exc:
+            log.warning("could not read %s: %s", keychain, type(exc).__name__)
+    text = "\n".join(p for p in pem if "BEGIN CERTIFICATE" in p)
+    if real:
+        _mac_pem = text
+    return text
+
+
+def _load_mac_roots(context: ssl.SSLContext, run=None) -> int:
+    pem = _mac_roots_pem(run)
+    if not pem:
+        log.warning("no CA certificates found in the macOS keychains; TLS will fail")
+        return 0
+    loaded = 0
+    for block in pem.split("-----END CERTIFICATE-----"):
+        start = block.find("-----BEGIN CERTIFICATE-----")
+        if start < 0:
+            continue
+        try:                                # one bad entry never drops the rest
+            context.load_verify_locations(cadata=block[start:] + "-----END CERTIFICATE-----\n")
+            loaded += 1
+        except ssl.SSLError:
+            continue
+    return loaded

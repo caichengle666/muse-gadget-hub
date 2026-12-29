@@ -834,3 +834,26 @@ def test_mac_observe_parse_uses_the_window(mac):
     options = mobserve.parse({"window": "notes.txt", "settle_ms": 100})
     assert options["area"] == {"left": 100, "top": 100, "width": 600, "height": 400}
     assert options["settle_s"] == 0.1
+
+
+def test_mac_tls_fills_an_empty_ca_list_from_the_keychains(monkeypatch):
+    import ssl
+    from musegadget import tls
+    bundle = "/etc/ssl/certs/ca-certificates.crt"
+    if not os.path.exists(bundle):
+        pytest.skip("no system CA bundle to stand in for the keychain")
+    pem = open(bundle).read()
+    asked = []
+
+    def security(argv):
+        asked.append(argv[-1])
+        return pem if "SystemRoot" in argv[-1] else "garbage -----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    assert tls._load_mac_roots(context, run=security) > 50
+    assert asked == list(tls.MAC_KEYCHAINS)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    loaded = []
+    monkeypatch.setattr(tls, "_load_mac_roots", lambda c: loaded.append(c))
+    empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls._fill_empty_store(empty)
+    assert loaded == [empty]
