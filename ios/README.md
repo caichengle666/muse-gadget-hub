@@ -94,10 +94,20 @@ English summary at the end.
 
 电脑版的 `exec`、`timeout_ms` 会保留但不用：iPhone 不能运行检查程序，`commands` 里列出的命令直接拒绝。它防的是误操作，不防故意绕过。
 
+## 自动解锁
+
+「设置 › 自动解锁」可以让 Muse 帮你解开锁屏（默认关）：
+
+- 在这里输入锁屏密码点「保存密码」。密码只存在本机钥匙串（本机专用，不同步 iCloud），不写进设置、文件、运行记录，也不会发给 Muse。「删除密码」会同时关掉开关。
+- 打开「允许 AI 解锁」后，Muse 调 `device.unlock`（不带密码）：点亮屏幕、调出密码键盘、用键盘输入保存的密码，再看锁屏状态。没锁时直接回 `already_unlocked`。
+- 每次最多试 2 次；连续 2 次没解开（不论分几次调用）就自动关掉开关并通知，Muse 不能再打开，要你在这里确认密码后重新打开。解开一次失败次数清零。
+- Muse 也能用 `device.unlock_enable on=true/false` 开关它（没保存密码时打不开），每次都会记进运行记录并通知你。
+- 手机重启后要先手动解锁一次，iOS 才让 App 读到密码。拦截规则的「禁止的命令」和动作预算同样管这两个命令；`device.health` 的 `auto_unlock` 显示状态和上次结果。
+
 ## 已知限制
 
-- **要解锁**：手机锁屏时只能操作锁屏界面，要操作 App 得先解锁。
-- **系统密码要自己输**：锁屏密码、Apple ID 密码这类系统密码框，Muse 不代输。
+- **要解锁**：手机锁屏时只能操作锁屏界面，要操作 App 得先解锁（可以打开「自动解锁」让 Muse 用你保存的密码解锁）。
+- **系统密码要自己输**：Apple ID 密码这类系统密码框，Muse 不代输；锁屏密码只在你打开「自动解锁」后由 App 自己输入。
 - **剪贴板 / 粘贴**：iOS 只让前台 App 用剪贴板。Muse Gadget 在后台时 `clipboard.*` 会直接报错说明原因；英文 / 数字改为逐键输入（如果当前是中文输入法，会变成拼音候选，先切到英文键盘），中文请开启「中文打字」。
 - **没有选中输入框时不打字**：会返回 `reason=no_focus`，先点一下输入框。打完字后屏幕键盘可能有十几秒不弹出，属正常现象。
 - **打字没回应时**：返回 `typing_timeout` 或 `busy`，文字可能已经部分打进去，请截图确认后再补；一直这样就 `input.xctest action=stop` 再 `start`，或把 App 划掉重开。
@@ -124,6 +134,7 @@ Turns the iPhone into a Muse gadget that controls itself, no computer needed.
 - **Several Muse accounts**, a primary account and a 60 s control lock, notes, import / export through the Files app (same files as the PC and Android hubs), and a chat view.
 - **Relay and proxy:** Muse › 中转 takes your own relay domain (see `relay-worker/`); Muse › 网络代理 takes a proxy written like the PC's `proxy.txt` (`http://`, `https://`, `socks5://`, optional `user:pass@`, or `direct`) for the Muse connection.
 - **Interception rules (Settings › 拦截规则):** blocked apps (never opened, installed, uninstalled, touched or typed into while in front), blocked link prefixes and blocked commands, stored as a desktop-style `guard.json` (no checking program on iPhone: listed commands are refused).
-- **Known limits:** unlock the phone first; you type system passwords yourself; the clipboard works only while the app is in front; no shell, file commands, routines or custom commands; reopen the app after a swipe-kill or reboot; update by sideloading the new ipa.
+- **Auto-unlock (Settings › 自动解锁, off by default):** the owner saves the lock-screen passcode (Keychain, this device only); with 「允许 AI 解锁」 on, `device.unlock` (no passcode parameter) wakes the screen, types it and checks the lock state; 2 failures in a row turn it off until the owner turns it on again. `device.unlock_enable on=` toggles it; the owner is told.
+- **Known limits:** unlock the phone first (or use auto-unlock); you type system passwords yourself; the clipboard works only while the app is in front; no shell, file commands, routines or custom commands; reopen the app after a swipe-kill or reboot; update by sideloading the new ipa.
 
 Third-party notices: [NOTICE](NOTICE).

@@ -372,6 +372,7 @@ enum Commands {
             p["feedback"] = Notices.shared.health()
             p["action_budget"] = budgetReport()
             p["keep_awake"] = awakeReport()
+            p["auto_unlock"] = AutoUnlock.shared.health()
             p["touch_route"] = await XCTSession.shared.writing ? "xctest" : (await wdaAlive() ? "wda" : "hid")
             return ok(p)
         case "message.send": return await Messages.send(params)
