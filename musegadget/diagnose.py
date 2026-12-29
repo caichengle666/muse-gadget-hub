@@ -171,7 +171,7 @@ def _state_dir(add) -> None:
     probe = Path(root) / f".diagnose.{os.getpid()}.tmp"
     try:
         root.mkdir(parents=True, exist_ok=True)
-        probe.write_text("ok", encoding="ascii")
+        probe.write_bytes(b"ok")
         probe.unlink()
         add("state_dir", "ok", "state folder is writable")
     except OSError as exc:

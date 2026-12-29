@@ -21,13 +21,22 @@ VENV="$HERE/.venv"
 PY="$VENV/bin/python"
 DAEMON="$HERE/windaemon.py"
 
+# Muse Gadget.app carries its own Python 3.12 and every dependency: with no Python 3.10+
+# on this Mac (macOS ships 3.9), the menu runs the program with the app instead.
+APP_RUNTIME=""
+for app in "/Applications/Muse Gadget.app" "$HOME/Applications/Muse Gadget.app"; do
+    [ -x "$app/Contents/MacOS/Muse Gadget" ] && { APP_RUNTIME="$app/Contents/MacOS/Muse Gadget"; break; }
+done
+
 ensure_deps() {
-    if ! command -v python3 >/dev/null 2>&1; then
-        echo "没找到 python3。装法：xcode-select --install，或 brew install python@3.12"
-        return 1
-    fi
     if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
-        echo "需要 Python 3.10 或更新（现在是 $(python3 --version 2>&1)）：brew install python@3.12"
+        if [ -n "$APP_RUNTIME" ]; then
+            PY="$APP_RUNTIME"       # runs windaemon.py / macpair.py like python would
+            mac_hints
+            return 0
+        fi
+        echo "需要 Python 3.10 或更新（现在是 $(python3 --version 2>&1 || echo 没有)）。"
+        echo "最简单：装 Muse Gadget.app（自带 Python）；或 brew install python@3.12"
         return 1
     fi
     if [ ! -x "$PY" ]; then

@@ -24,6 +24,7 @@ for package in ("cryptography", "websockets", "mss", "PIL", "numpy", "psutil", "
     binaries += b
     hidden += h
 hidden += collect_submodules("musegadget") + collect_submodules("macos")
+hidden += collect_submodules("encodings")       # every codec (diagnose's LookupError: one was missing)
 hidden += ["windaemon", "winpair", "token_wizard", "gatt", "hci_transport", "hci_linux", "hcibridge"]
 
 # The program itself, copied out of the app on first start (launcher.ensure_program).
