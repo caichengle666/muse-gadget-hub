@@ -297,7 +297,7 @@ def area_of(params: dict, find_window=None) -> dict | None:
 def _find_window(params: dict) -> dict:
     if host.WINDOWS:
         return winmgr.find_window(params)
-    from musegadget.platforms.linux import xwatch
+    xwatch = _watch()
     return xwatch.find_window(params)
 
 
@@ -305,7 +305,7 @@ def _area_reader(left: int, top: int, width: int, height: int):
     """Reads one screen area as BGRA: DXGI/GDI on Windows, X11 on Linux."""
     if host.WINDOWS:
         return pixels.AreaReader(left, top, width, height)
-    from musegadget.platforms.linux import xwatch
+    xwatch = _watch()
     return xwatch.AreaReader(left, top, width, height)
 
 
@@ -470,6 +470,9 @@ class Element:
         if not any(k in self.criteria for k in ("name", "role", "automation_id", "class_name")):
             raise TriggerError("element needs name, control_type/role, automation_id or class_name")
         self.gone = bool(params.get("gone"))
+        if find is None and host.MACOS:
+            from musegadget.platforms.macos import maccess
+            find = maccess.ElementFinder(self.criteria)
         if find is None:
             from musegadget.platforms.linux import xatspi
             state = xatspi.availability()
@@ -527,7 +530,7 @@ class Window:
         self.title = str(params["window"])
         self.gone = bool(params.get("gone"))
         if find is None and not host.WINDOWS:
-            from musegadget.platforms.linux import xwatch
+            xwatch = _watch()
             find = xwatch.WindowFinder()
             self.close = find.close
         self.find = find or winmgr.find_windows
@@ -626,7 +629,7 @@ class Image:
     @staticmethod
     def _screen() -> dict:
         if not host.WINDOWS:
-            from musegadget.platforms.linux import xwatch
+            xwatch = _watch()
             return xwatch.screen_rect()
         rect = raw_input._virtual_rect()
         return {"left": rect["left"], "top": rect["top"],
@@ -667,7 +670,7 @@ def _picture_grab():
     """How image cuts template_rect from the screen (None: imagefind's own)."""
     if host.WINDOWS:
         return None
-    from musegadget.platforms.linux import xwatch
+    xwatch = _watch()
     return xwatch.grab_picture
 
 
@@ -797,7 +800,7 @@ class Clipboard(_Event):
         self.needle = params.get("text") or None
         try:
             if watch is None and not host.WINDOWS:
-                from musegadget.platforms.linux import xwatch
+                xwatch = _watch()
                 watch = xwatch.ClipboardWatch()
                 self.close = watch.close
             self.watch = watch or events.ClipboardWatch()
@@ -825,7 +828,7 @@ class WindowEvent(_Event):
         self.exe = params.get("exe") or None
         self.class_name = params.get("class_name") or None
         if hub is None and not host.WINDOWS:
-            from musegadget.platforms.linux import xwatch
+            xwatch = _watch()
             hub = xwatch.WindowEvents()
             describe = describe or hub.describe
         self.describe = describe or winmgr.describe
@@ -1376,8 +1379,21 @@ def _device_name() -> str:
 
 
 def _x_desktop() -> bool:
+    """A desktop to read and act on: X11/Wayland on Linux, the GUI session on a Mac."""
+    if host.MACOS:
+        from musegadget.platforms.macos import macsession
+        return macsession.desktop()
     from musegadget.platforms.linux import xsession
     return xsession.desktop()
+
+
+def _watch():
+    """The screen/window/clipboard readers of this computer (Linux xwatch, Mac mwatch)."""
+    if host.MACOS:
+        from musegadget.platforms.macos import mwatch
+        return mwatch
+    from musegadget.platforms.linux import xwatch
+    return xwatch
 
 
 def _launch(trigger: Trigger) -> None:

@@ -31,7 +31,7 @@ import re
 import time
 from pathlib import Path
 
-from musegadget import config, refs, screen
+from musegadget import config, host, refs, screen
 from musegadget.platforms.linux.xsession import XError
 
 TEMPLATES_DIR = "templates"
@@ -425,7 +425,13 @@ def _grab_area(params: dict):
 
 
 def x_grab(rect: dict):
-    """template_rect on a Linux X11 desktop."""
+    """template_rect on a Linux X11 desktop (or a Mac)."""
+    if host.MACOS:
+        from musegadget.platforms.macos import macsession, mwatch
+        try:
+            return mwatch.grab_picture(rect)
+        except (macsession.MacError, screen.ScreenError) as exc:
+            raise ImageError(str(exc)) from None
     from musegadget.platforms.linux import xwatch
     try:
         return xwatch.grab_picture(rect)
@@ -434,7 +440,13 @@ def x_grab(rect: dict):
 
 
 def x_grab_area(params: dict):
-    """The search area on a Linux X11 desktop (mss, else X GetImage)."""
+    """The search area on a Linux X11 desktop (mss, else X GetImage), or a Mac."""
+    if host.MACOS:
+        from musegadget.platforms.macos import macsession, mwatch
+        try:
+            return mwatch.grab_area(params)
+        except (macsession.MacError, screen.ScreenError) as exc:
+            raise ImageError(str(exc)) from None
     from musegadget.platforms.linux import xscreen
     try:
         return xscreen.grab_image(params)

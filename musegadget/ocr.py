@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 
-from musegadget import deadline, ocr_layout, refs, screen
+from musegadget import deadline, host, ocr_layout, refs, screen
 
 log = logging.getLogger(__name__)
 
@@ -1078,6 +1078,13 @@ def grab(area: dict):
         try:
             image, rect, _backend, _monitor = screen.grab_image(area)
         except screen.ScreenError as exc:
+            raise OcrError(str(exc)) from None
+        return image, rect
+    if host.MACOS:
+        from musegadget.platforms.macos import macsession, mscreen
+        try:
+            image, rect = mscreen.grab_image(area)
+        except (macsession.MacError, screen.ScreenError) as exc:
             raise OcrError(str(exc)) from None
         return image, rect
     from musegadget.platforms.linux import xscreen, xsession
