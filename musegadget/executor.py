@@ -550,12 +550,14 @@ class Executor:
                      timeout_ms: int | None = None) -> dict:
         """Run one command; an action's result always carries its outcome."""
         if not outcome.is_action(command, params):
+            indicator.touch()       # the AI is still at work: keep a lingering overlay up
             return self._run_one(command, params, timeout_ms, None)
         force = params.get("force") is True
         if command not in FORCE_IS_HANDLER_PARAM:
             params = {k: v for k, v in params.items() if k != "force"}
         humaninput.engaged(control.current(), session=control.chat_session())
-        # The on-screen indicator: shown at this action's first send, hidden 2 s after the last.
+        # The on-screen indicator: shown at this action's first send, hidden 15 s after the last
+        # (other commands in between, such as screenshots, restart that wait).
         shown = indicator.begin(command, params)
         try:
             with outcome.tracking() as tracker, humaninput.bypass(force), \

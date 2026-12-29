@@ -102,7 +102,7 @@ def test_hides_two_seconds_after_the_last_action(ind):
     act(ind)
     assert not hides(ind)
     timer = FakeTimer.made[-1]
-    assert timer.delay == indicator.HIDE_DELAY_S == 2.0 and timer.started
+    assert timer.delay == indicator.HIDE_DELAY_S == 15.0 and timer.started
     timer.fire()
     assert hides(ind) == [("hide",)]
     assert ind.status()["visible"] is False
@@ -491,3 +491,20 @@ def test_edge_strips_cover_the_border_once_and_flow_as_a_rainbow():
         assert np.abs(fast.astype(int) - slow).max() <= 1
     big = indicator_win.edge_strips(400, 240, 2.0)
     assert big[0]["h"] > top["h"]                               # scales with DPI
+
+
+def test_a_screenshot_between_steps_restarts_the_hide_wait(ind):
+    act(ind)
+    first = FakeTimer.made[-1]
+    ind.touch()                         # e.g. screen.capture while the AI looks
+    assert first.cancelled
+    second = FakeTimer.made[-1]
+    assert second is not first and second.started and not hides(ind)
+    second.fire()
+    assert hides(ind) == [("hide",)]
+
+
+def test_touch_does_nothing_when_nothing_is_shown(ind):
+    made = len(FakeTimer.made)
+    ind.touch()
+    assert len(FakeTimer.made) == made

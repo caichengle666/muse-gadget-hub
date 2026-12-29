@@ -18,6 +18,9 @@ When it shows and hides:
   before sending (guard, a person using the PC, bad params) shows nothing.
 - When the last running action ends, it hides ``HIDE_DELAY_S`` later; an action
   starting meanwhile cancels that, so a run of actions keeps one steady overlay.
+  Any other command meanwhile (the AI's screen.capture / ui.tree between steps)
+  restarts that wait (``touch``), so the overlay stays while the AI is still
+  looking and thinking, and goes once it has been quiet for ``HIDE_DELAY_S``.
 - The text names the command and its target (control name, window title, app),
   never what is typed: typing reads "输入文本（N 字）".
 - ``indicator.enabled`` (options.json, default on) off: no backend is ever
@@ -43,7 +46,7 @@ log = logging.getLogger(__name__)
 
 TITLE = "Muse 正在操作"
 WAIT_TITLE = "Muse 在等你"          # device.wait_auth: the person's turn
-HIDE_DELAY_S = 2.0
+HIDE_DELAY_S = 15.0                 # AI think time between steps is often 5-15 s
 MAX_NAME = 32
 OPTION = "indicator.enabled"
 
@@ -376,14 +379,24 @@ class Indicator:
                     self._pending = ""
                 return
             self._pending = ""
-            self._cancel_timer()
-            timer = self._timer_factory(HIDE_DELAY_S, self._hide_if_idle)
-            try:
-                timer.daemon = True
-            except AttributeError:
-                pass
-            self._timer = timer
-            timer.start()
+            self._start_hide_timer()
+
+    def touch(self) -> None:
+        """A non-action command while the overlay lingers: start its hide wait again."""
+        with self._lock:
+            if self._active or not self._shown or self._timer is None:
+                return
+            self._start_hide_timer()
+
+    def _start_hide_timer(self) -> None:
+        self._cancel_timer()
+        timer = self._timer_factory(HIDE_DELAY_S, self._hide_if_idle)
+        try:
+            timer.daemon = True
+        except AttributeError:
+            pass
+        self._timer = timer
+        timer.start()
 
     @contextlib.contextmanager
     def waiting(self, reason: str):
@@ -520,6 +533,11 @@ def begin(command: str, params: dict | None) -> bool:
 def end(token: bool) -> None:
     with contextlib.suppress(Exception):
         _default.end(token)
+
+
+def touch() -> None:
+    with contextlib.suppress(Exception):
+        _default.touch()
 
 
 def _on_sending() -> None:
