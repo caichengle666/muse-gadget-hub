@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: macos-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   dmg:
     strategy:
