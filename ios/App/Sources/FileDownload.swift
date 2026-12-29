@@ -8,8 +8,8 @@ import Foundation
 /// appears once it is complete (and its sha256 matches when given).
 /// Official Muse /files/ links go through the owner's relay when one is set.
 enum FileDownloads {
-    /// The official host whose /files/... the relay worker forwards.
-    static let officialFileHost = "api.muse.ai"
+    /// Official hosts of Muse public file links (the relay forwards /files/... to https://muse.ai/files/...).
+    static let officialFileHosts: Set<String> = ["muse.ai", "api.muse.ai"]
     static let defaultMaxBytes: Int64 = 50 * 1024 * 1024 * 1024
     static let keepFinished = 20
 
@@ -61,7 +61,7 @@ enum FileDownloads {
     static func routes(_ link: URL) -> [(url: URL, via: String)] {
         var out: [(url: URL, via: String)] = []
         let relay = MuseServerHosts.relay
-        if !relay.isEmpty, link.host?.lowercased() == officialFileHost, link.port == nil || link.port == 443,
+        if !relay.isEmpty, officialFileHosts.contains(link.host?.lowercased() ?? ""), link.port == nil || link.port == 443,
            link.path.hasPrefix("/files/"), var c = URLComponents(url: link, resolvingAgainstBaseURL: false) {
             let parts = relay.split(separator: ":", maxSplits: 1).map(String.init)
             c.host = parts[0]
