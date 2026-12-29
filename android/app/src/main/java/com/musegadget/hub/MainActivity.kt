@@ -333,7 +333,12 @@ class MainActivity : Activity() {
             val shownName = displayName.text.toString()
             val id = modelId.text.toString()
             val model = modelName.text.toString()
-            py({ Py.call("save_device", shownName, id, model) }) { r ->
+            val wasRunning = Prefs.wantRunning(this)
+            py({
+                Py.call("save_device", shownName, id, model).also { r ->
+                    if (!r.has("error") && wasRunning) DaemonService.restart(applicationContext)
+                }
+            }) { r ->
                 if (r.has("error")) {
                     val e = r.optString("error")
                     toast(when {
@@ -344,10 +349,9 @@ class MainActivity : Activity() {
                     })
                     return@py
                 }
-                if (Prefs.wantRunning(this)) {
-                    DaemonService.stop(this)
-                    main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
+                if (wasRunning) {
                     toast("已保存，正在重新上线")
+                    main.postDelayed({ if (!isFinishing && !isDestroyed) refresh() }, 2000)
                 } else toast("已保存，下次上线生效")
             }
         }, 12)
@@ -454,20 +458,19 @@ class MainActivity : Activity() {
 
     /** Stop the daemon and start it again (all accounts go offline for a moment). */
     private fun restartDaemon(message: String) {
-        DaemonService.stop(this)
         recoveryStartFailed = false
         toast(message)
-        // The old run must end before the new one starts: two runs side by side would connect
-        // every account twice and the old one's cleanup would stop the new one's triggers.
-        Thread({
-            val until = SystemClock.elapsedRealtime() + 10_000
-            try {
-                Thread.sleep(1500)
-                while (SystemClock.elapsedRealtime() < until &&
-                    (try { Py.raw("running")?.toBoolean() == true } catch (e: Exception) { false })) Thread.sleep(300)
-            } catch (e: InterruptedException) {}
-            main.post { requestDaemonStart(reportFailure = true); if (!isFinishing && !isDestroyed) refresh() }
-        }, "muse-restart").start()
+        // The old run must end before the new one starts (DaemonService.restart waits): two runs
+        // side by side would connect every account twice. It finishes even if this screen closes.
+        DaemonService.restart(this) { ok -> afterRestart(ok) }
+    }
+
+    private fun afterRestart(ok: Boolean) {
+        lastRecoveryAttemptMs = SystemClock.elapsedRealtime()
+        recoveryStartFailed = !ok
+        if (isFinishing || isDestroyed) return
+        if (!ok) toast("系统拦截了后台服务启动。请检查电池限制和厂商自启动设置。")
+        refresh()
     }
 
     /** Accounts waiting to retry try at once (network_up); a stopped daemon is started instead. */
@@ -1357,8 +1360,7 @@ class MainActivity : Activity() {
         dialog.show()
         android.util.Log.i("MuseGadget", "import into ${if (acct.isEmpty()) "main" else acct}: files=${texts.size} force=${force} pairing=${gotPairing} token=${gotToken} problems=${problems.distinct()}")
         if (gotPairing || gotToken) {
-            if (Prefs.wantRunning(this)) DaemonService.stop(this)
-            main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
+            if (Prefs.wantRunning(this)) DaemonService.restart(this) { ok -> afterRestart(ok) }
         }
         refresh()
     }
@@ -1522,13 +1524,15 @@ class MainActivity : Activity() {
                 "可以现在停掉本机的“$label”：\n\n· 忘记本机配对：删除本机这份配对（令牌保留），之后本机不再用它上线；" +
                 "要再用需重新导入或配对。\n· 只停后台服务：本机所有账号下线，随时可以再点“启动上线”。")
             .setPositiveButton("忘记本机配对") { _, _ ->
-                py({ Py.call("forget", acct) }) { r ->
+                val wasRunning = Prefs.wantRunning(this)
+                py({
+                    Py.call("forget", acct).also { r ->
+                        if (!r.has("error") && wasRunning) DaemonService.restart(applicationContext)
+                    }
+                }) { r ->
                     if (r.has("error")) { toast("没能删除：${r.optString("error")}"); return@py }
                     toast("已删除本机的“$label”配对")
-                    if (Prefs.wantRunning(this)) {
-                        DaemonService.stop(this)
-                        main.postDelayed({ requestDaemonStart(reportFailure = true); refresh() }, 1500)
-                    } else refresh()
+                    main.postDelayed({ if (!isFinishing && !isDestroyed) refresh() }, 2000)
                 }
             }
             .setNeutralButton("只停后台服务") { _, _ ->

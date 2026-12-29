@@ -344,6 +344,30 @@ class DaemonService : Service() {
             if (!ok) Alerts.restoreNeeded(c)
         }
 
+        /**
+         * Stop, wait for the old Python run to end, then start again. Runs on the application
+         * context and its own thread, so it finishes even if the screen that asked is closed
+         * (rotated, backed out) in between. If Android refuses the start, the owner gets the
+         * tap-to-restore notification instead of a daemon that silently stays off.
+         */
+        fun restart(c: Context, done: ((Boolean) -> Unit)? = null) {
+            val app = c.applicationContext
+            stop(app)
+            Thread({
+                val until = SystemClock.elapsedRealtime() + 10_000
+                try {
+                    Thread.sleep(1500)
+                    while (SystemClock.elapsedRealtime() < until &&
+                        (try { Py.raw("running")?.toBoolean() == true } catch (e: Exception) { false })) Thread.sleep(300)
+                } catch (e: InterruptedException) {}
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    val ok = try { start(app) } catch (e: Exception) { false }
+                    if (!ok) Alerts.restoreNeeded(app)
+                    done?.invoke(ok)
+                }
+            }, "muse-restart").start()
+        }
+
         fun stop(c: Context) {
             Prefs.setWantRunning(c, false)
             val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager

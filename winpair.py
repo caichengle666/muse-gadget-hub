@@ -439,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("Next: ./muse-gadget.sh, item 10 (autostart) or 8, to go online. "
                       "Bluetooth is back with BlueZ and not needed any more.")
             return 0
-        print("\nSetup window closed without pairing. Check winpair.log; "
+        print(f"\nSetup window closed without pairing. Check {_log_path()}; "
               "common causes: app not tapping the device, proxy unreachable, "
               "or no SDK token in the state dir.")
         return 1

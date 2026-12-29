@@ -963,7 +963,7 @@ function Invoke-Item([string]$Number) {
             if ($LASTEXITCODE -eq 0) {
                 Write-Host "`n配对成功。接下来选 10 安装开机自启，或选 8 先手动启动。" -ForegroundColor Green
             } else {
-                Write-Host "`n配对失败，把上面的输出或 winpair.log 发给我。" -ForegroundColor Red
+                Write-Host "`n配对失败，把上面的输出或 $(Join-Path $StateDir 'winpair.log') 发给我。" -ForegroundColor Red
             }
         }
         "2" {

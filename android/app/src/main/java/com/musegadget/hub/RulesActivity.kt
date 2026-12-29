@@ -469,19 +469,9 @@ class RulesActivity : Activity() {
 
     /** As 常用操作's 重启守护: the old run ends before the new one starts (commands load at start). */
     private fun restartDaemon() {
-        DaemonService.stop(this)
         toast("正在重启守护")
-        Thread({
-            val until = SystemClock.elapsedRealtime() + 10_000
-            try {
-                Thread.sleep(1500)
-                while (SystemClock.elapsedRealtime() < until &&
-                    (try { Py.raw("running")?.toBoolean() == true } catch (e: Exception) { false })) Thread.sleep(300)
-            } catch (e: InterruptedException) {}
-            main.post {
-                val started = try { DaemonService.start(this) } catch (e: Exception) { false }
-                if (!started) toast("系统拦截了后台服务启动。请检查电池限制和厂商自启动设置。")
-            }
-        }, "muse-restart").start()
+        DaemonService.restart(this) { ok ->
+            if (!ok && !isFinishing && !isDestroyed) toast("系统拦截了后台服务启动。请检查电池限制和厂商自启动设置。")
+        }
     }
 }
