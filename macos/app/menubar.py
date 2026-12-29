@@ -24,6 +24,7 @@ SETTINGS = {
     "screen": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     "bluetooth": "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth",
 }
+DASHBOARD_ITEM = "打开控制面板"          # the control window (dashboard.py), first in the menu
 
 
 def _state() -> Path:
@@ -69,7 +70,25 @@ def launchctl(*args: str) -> int:
         return 1
 
 
-def run(program: Path) -> None:
+def install_reopen(app_class, handler) -> bool:
+    """Finder/Dock opening the app again while it runs: show the window
+    (applicationShouldHandleReopen:hasVisibleWindows: on rumps' delegate class)."""
+    try:
+        import objc
+
+        def reopen(self, _app, _visible):
+            handler()
+            return True
+        objc.classAddMethods(app_class, [objc.selector(
+            reopen, selector=b"applicationShouldHandleReopen:hasVisibleWindows:", signature=b"Z@:@Z")])
+        return True
+    except Exception:
+        return False
+
+
+def run(program: Path, show_window: bool = True) -> None:
+    """The menu bar app; ``show_window``: open the control window once it is up
+    (started from Finder / the Dock, not with --menubar)."""
     import rumps
     from musegadget import config, transfer
     from musegadget.platforms.macos import macsession
@@ -77,14 +96,21 @@ def run(program: Path) -> None:
     class App(rumps.App):
         def __init__(self) -> None:
             super().__init__("Muse Gadget", title="◎", quit_button=None)
+            self.program = program
             self.child: subprocess.Popen | None = None
             self.pairing = None
             self.asked_confirm = False
+            self.pair_start_after = True      # restart the daemon once a pairing succeeds
+            self.pair_ui = False              # the control window shows the pairing (its own 确认配对)
+            self.pair_result = ""             # "paired", or why the last pairing stopped
+            self.dashboard = None
             self.status_item = rumps.MenuItem("…")
             self.daemon_item = rumps.MenuItem("启动守护进程", callback=self.toggle_daemon)
             self.login_item = rumps.MenuItem("登录时自动运行", callback=self.toggle_login)
             self.menu = [
-                self.status_item, None,
+                self.status_item,
+                rumps.MenuItem(DASHBOARD_ITEM, callback=lambda _: self.open_dashboard()),
+                None,
                 rumps.MenuItem("配对（Mac 自带蓝牙）…", callback=self.pair),
                 rumps.MenuItem("再配对一个 Muse 账号…", callback=self.pair_account),
                 rumps.MenuItem("设置 SDK token…", callback=self.set_token),
@@ -104,9 +130,29 @@ def run(program: Path) -> None:
             ]
             self.timer = rumps.Timer(self.refresh, 2)
             self.timer.start()
+            self.first_open = rumps.Timer(self._open_at_launch, 0.5)
+            if show_window:
+                self.first_open.start()
             self.refresh(None)
             if config.accounts(_state()) and not daemon_pids():
                 self.start_daemon()
+
+        # -- control window ----------------------------------------------------
+        def _open_at_launch(self, sender) -> None:
+            sender.stop()
+            self.open_dashboard()
+
+        def open_dashboard(self) -> None:
+            try:
+                if self.dashboard is None:
+                    from macos.app import dashboard
+                    self.dashboard = dashboard.Dashboard(self)
+                self.dashboard.show()
+            except Exception as exc:            # never take the menu bar app down with it
+                rumps.alert("控制面板打不开", f"{type(exc).__name__}: {exc}")
+
+        def state_dir(self) -> Path:
+            return _state()
 
         # -- status ------------------------------------------------------------
         def refresh(self, _sender) -> None:
@@ -122,15 +168,19 @@ def run(program: Path) -> None:
             self.title = "●" if running else "◎"
             self.daemon_item.title = "停止守护进程" if running else "启动守护进程"
             self.login_item.state = PLIST.exists()
-            if phase == "confirm" and not self.asked_confirm:
+            if phase == "confirm" and not self.asked_confirm and not self.pair_ui:
                 self.asked_confirm = True
                 if rumps.alert("确认配对", "Muse App 要求在设备上确认。确认把这台 Mac 配对到你的 Muse 账号吗？",
                                ok="确认", cancel="取消") == 1:
                     self.pairing.confirm()
             if phase == "paired":
                 self.pairing = None
-                rumps.notification("Muse Gadget", "配对成功", "守护进程正在启动，几秒后上线。")
-                self.restart_daemon()
+                self.pair_result = "paired"
+                if self.pair_start_after:
+                    rumps.notification("Muse Gadget", "配对成功", "守护进程正在启动，几秒后上线。")
+                    threading.Thread(target=self.restart_daemon, daemon=True).start()
+                else:
+                    rumps.notification("Muse Gadget", "配对成功", "启动守护进程后账号即可上线。")
 
         # -- pairing -----------------------------------------------------------
         def _token(self, state: Path) -> str | None:
@@ -153,23 +203,42 @@ def run(program: Path) -> None:
             token = self._token(state)
             if not token:
                 return
-            from musegadget.platforms.macos import mble, mpair
-            run_ = mpair.PairingRun(state, token, log_line=lambda m: None)
             try:
-                name = run_.start(pump=mble.pump_run_loop)   # main thread: let CoreBluetooth answer
-            except (mble.BleError, Exception) as exc:
+                name = self.begin_pairing(state, token)
+            except Exception as exc:
                 rumps.alert("蓝牙", str(exc))
                 return
-            self.pairing, self.asked_confirm = run_, False
             rumps.alert("开始配对", f"打开手机 Muse App → 添加设备，点「{name}」。\n10 分钟内有效。")
+
+        def begin_pairing(self, state: Path, token: str, log_line=lambda m: None, ui: bool = False,
+                          start_after: bool = True) -> str:
+            """Start one pairing on the main thread (CoreBluetooth answers on its run loop);
+            the advertised name. ``ui``: the control window asks for the confirmation."""
+            if self.pairing is not None:
+                raise RuntimeError("上一次配对还没结束。")
+            from musegadget.platforms.macos import mble, mpair
+            run_ = mpair.PairingRun(state, token, log_line=log_line)
+            name = run_.start(pump=mble.pump_run_loop)
+            self.pairing, self.asked_confirm, self.pair_ui = run_, False, ui
+            self.pair_start_after, self.pair_result = start_after, ""
 
             def wait() -> None:
                 ok = run_.wait()
                 run_.stop()
                 if not ok and self.pairing is run_:
+                    self.pair_result = run_.failed or "超时，可以再试一次。"     # before pairing goes
                     self.pairing = None
-                    rumps.notification("Muse Gadget", "配对没有完成", run_.failed or "超时，可以再试一次。")
+                    rumps.notification("Muse Gadget", "配对没有完成", self.pair_result)
             threading.Thread(target=wait, daemon=True).start()
+            return name
+
+        def cancel_pairing(self) -> None:
+            run_ = self.pairing
+            if run_ is not None:
+                run_.phase = "cancelled"
+                run_.done.set()             # wait() returns; the pairing is stopped there
+                self.pair_result = "已取消配对。"
+                self.pairing = None
 
         def pair_account(self, _sender) -> None:
             reply = rumps.Window("给这个账号起个名字（字母、数字、- 或 _，如 work）", "再配对一个 Muse 账号",
@@ -236,6 +305,14 @@ def run(program: Path) -> None:
             else:
                 self.start_daemon()
 
+        def launch_daemon(self) -> None:
+            """Start the daemon: through launchd when the login item is installed, else as a child."""
+            if PLIST.exists():
+                launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
+                launchctl("kickstart", f"gui/{os.getuid()}/{LABEL}")
+            else:
+                self.start_daemon()
+
         def toggle_daemon(self, _sender) -> None:
             if daemon_pids():
                 self.stop_daemon()
@@ -251,14 +328,28 @@ def run(program: Path) -> None:
 
         def toggle_login(self, _sender) -> None:
             if PLIST.exists():
-                launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
-                PLIST.unlink()
+                self.remove_login()
             else:
-                self.stop_daemon()
-                PLIST.parent.mkdir(parents=True, exist_ok=True)
-                PLIST.write_bytes(autostart_plist(daemon_argv(), _state()))
-                launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
+                self.install_login()
             self.refresh(None)
+
+        def install_login(self) -> int:
+            """The launchd user agent (登录自启); launchctl's exit code."""
+            self.stop_daemon()
+            PLIST.parent.mkdir(parents=True, exist_ok=True)
+            PLIST.write_bytes(autostart_plist(daemon_argv(), _state()))
+            return launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
+
+        def remove_login(self) -> int:
+            code = launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
+            try:
+                PLIST.unlink()
+            except FileNotFoundError:
+                pass
+            return code
+
+        def login_installed(self) -> bool:
+            return PLIST.exists()
 
         def show_log(self, _sender) -> None:
             log = _state() / "windaemon.log"
@@ -315,4 +406,10 @@ def run(program: Path) -> None:
         def quit(self, _sender) -> None:
             rumps.quit_application()
 
-    App().run()
+    app = App()
+    try:                                    # rumps' NSApplication delegate class
+        from rumps import rumps as rumps_impl
+        install_reopen(rumps_impl.NSApp, app.open_dashboard)
+    except Exception:
+        pass
+    app.run()

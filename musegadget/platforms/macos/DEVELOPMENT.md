@@ -24,12 +24,24 @@
 - `device_guide.MAC_GUIDE`；`device.health` 里 `mac_desktop` 给出权限状态，`_mac_facts` 读 sysctl。
 - `winpair.py`：mac 走 libusb（和 Windows 一样的 pyusb 路径），需要 USB 蓝牙适配器和 sudo。
 
+## 控制面板（Muse Gadget.app 的窗口）
+- `macos/app/dashboard.py`：原生 AppKit 窗口，功能、文字和 Windows 的 `windows/Muse-Gadget-Gui.cpp` 一致。侧栏四页：
+  - **设备总览**：主题色渐变的状态卡（守护进程状态、在线账号数、键鼠控制者；启动/停止、重启、刷新；网络代理 + 测速 + 中转、守护进程 PID + 已运行时长、最近心跳），账号卡（主账号/辅助账号、备注、实时在线），每个账号的最近命令，**权限**卡（录屏与系统录音、辅助功能、蓝牙的实时状态，「请求」和「打开设置」分别打开 `x-apple.systempreferences:…Privacy_ScreenCapture / Privacy_Accessibility / Privacy_Bluetooth`，显示 `macsession.permission_owner()`），对话预览。
+  - **对话**：`ai-chat.json` 里本机账号之间的消息，会话列表（全部 + 每对账号）、全部里按账号筛选、未读数（`ui-theme.ini` 的 `[chat] seen:<key>`，和 Windows 同一规则）、「以下为新消息」、清空、返回。
+  - **账号管理**：配对主账号 / 添加账号（Mac 自带蓝牙，`menubar.App.begin_pairing` → `mpair.PairingRun`，输出流到窗口底部的输出面板，手机要求确认时点「确认配对」），导入配对（多选文件）/ 粘贴导入 / 导出配对（可选导出后本机停用），删除账号（主账号自动交给下一个），账号备注，设置主账号，修改设备名称。导入导出删除都走 `musegadget.transfer`。
+  - **设置**：外观（深色/浅色/跟随系统 + 紫蓝粉红橙绿棕石墨，存 `ui-theme.ini`），启动方式（launchd 用户代理安装/卸载、终端里前台启动），网络代理与中转（`proxy.txt` / `relay.txt`，校验和提示文字与 Windows 相同，含 Cloudflare Worker 部署说明与复制代码），操作提示（`options.json` 的 indicator.enabled、mouse.smooth、feedback.chat），日志与文件（运行日志 `windaemon.log`、操作日志 `gui-actions.log`、状态目录、命令目录），高级（终端里打开 `muse-gadget-mac.sh` 数字菜单、退出）。
+- `macos/app/dashboard_state.py`：不依赖 AppKit 的部分——读状态目录（`control-status.json`、`daemon-status.json`、`ai-chat.json`、`muse.json`、`notes.json`、`primary.txt`），状态文字、时长、代理标签、账号角色、对话会话和未读、各表单校验和中文提示、写文件。Linux 上由 `tests/test_mac_dashboard.py` 测试（窗口本身用假 AppKit 把每一页画一遍）。
+- 状态每 2 秒在后台线程读一次，主线程重画；有待定操作或配对中时 0.7 秒一次。启动/停止/重启守护进程在后台线程执行，输出和随后 20 秒的 `windaemon.log` / `app-daemon.log` / `launchd.log` 新行显示在输出面板，同时记到操作日志。
+- 打开方式：菜单栏「打开控制面板」；从 Finder / 程序坞打开 app 时自动打开（`launcher.py` 无参数；`--menubar` 只启动菜单栏）；app 已在运行时再点程序坞图标也会打开（给 rumps 的 delegate 加 `applicationShouldHandleReopen:hasVisibleWindows:`）。窗口打开时 app 出现在程序坞（`NSApplicationActivationPolicyRegular`），关掉窗口回到只在菜单栏（Accessory）。
+- 和 Windows 不同、刻意没做的：计划任务/管理员自启 → launchd 用户代理；Zadig / WinUSB / 恢复蓝牙驱动 → 不需要（CoreBluetooth）；远程桌面切换、管理员前台启动 → 没有对应概念；HCI Reset 选项 → Mac 自带蓝牙没有。代理和中转在一个表单里上下排列（Windows 是两个标签页）。
+
 ## 构建与安装
 - 菜单：`muse-gadget-mac.sh`（编号和 Linux 菜单一致；10 = launchd 用户代理 `~/Library/LaunchAgents/com.musegadget.daemon.plist`）。
 - 发版：mac 用 linux zip（`muse-gadget-mac.sh` 也打进 linux zip）。
 
 ## 测试
 - `tests/test_macos.py` 用假 Quartz/AppKit 模块在任何系统上跑；`python -m pytest tests/test_macos.py -q`。
+- `tests/test_mac_dashboard.py`：控制面板的数据、校验、菜单栏新菜单项，和用假 AppKit 画出的每一页。CI 的 macOS 任务在真 pyobjc 环境里导入这三个模块；窗口本身（`dashboard._classes()` 之后的 AppKit 调用）还没在真机上跑过。
 
 ## 和 Windows/Linux 的差别
 - 命令都有了。screen.ocr / find_image 用同一套 OCR、模板匹配；browser.* 在 /Applications 和 ~/Applications 找 Chrome、Edge、Chromium、Brave。

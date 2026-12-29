@@ -6,7 +6,8 @@ The app carries a Python runtime with every dependency and a copy of the program
 (proxy.txt, relay.txt, commands) and where it runs from, exactly as from a zip.
 
 How it is started:
-    Muse Gadget                    the menu bar app (no arguments)
+    Muse Gadget                    the menu bar app and its control window (no arguments)
+    Muse Gadget --menubar          the menu bar app only (the window opens from its menu)
     Muse Gadget --daemon [args]    the daemon (windaemon.py), e.g. from launchd
     Muse Gadget --pair [args]      pairing on the command line (macos/macpair.py)
     Muse Gadget <script.py> [args] run a program script (the daemon restarting itself)
@@ -110,7 +111,7 @@ def main(argv: list[str]) -> int:
         run_script(Path(argv[0]), argv[1:])
         return 0
     from macos.app import menubar
-    menubar.run(program)
+    menubar.run(program, show_window=argv[:1] != ["--menubar"])
     return 0
 
 

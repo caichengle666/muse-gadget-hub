@@ -50,6 +50,7 @@ jobs:
           from PyObjCTools import AppHelper
           from musegadget import executor
           from musegadget.platforms.macos import maccess, mindicator, mobserve, mpost, msteps, mwatch
+          from macos.app import dashboard, dashboard_state, menubar
           for name in ("AXUIElementCreateSystemWide", "AXUIElementCopyElementAtPosition", "AXUIElementGetPid",
                        "AXValueGetValue", "kAXValueCGPointType"):
               assert hasattr(ax, name), name
