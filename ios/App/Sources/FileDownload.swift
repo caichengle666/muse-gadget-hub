@@ -76,17 +76,19 @@ enum FileDownloads {
 
     static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
 
-    /// dest inside this app's container (relative = under Documents), no "..", no symlink on the way.
+    /// dest inside this app's Documents folder (relative = under Documents), no "..", no symlink on the way.
     static func resolveDest(_ raw: String) -> (url: URL?, error: String?) {
         if raw.isEmpty || raw.contains("\0") || raw.hasSuffix("/") { return (nil, "dest must be a file path") }
         let url = (raw.hasPrefix("/") ? URL(fileURLWithPath: raw) : documents.appendingPathComponent(raw)).standardizedFileURL
         if url.pathComponents.contains("..") { return (nil, "dest must not contain ..") }
-        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
-        var roots = [home]
-        if let r = realpath(home, nil) { roots.append(String(cString: r)); free(r) }
+        // Documents only: Library/Application Support holds guard.json, pairings and the
+        // passcode-free settings; Muse may never write over its own rules.
+        let docs = documents.standardizedFileURL.path
+        var roots = [docs]
+        if let r = realpath(docs, nil) { roots.append(String(cString: r)); free(r) }
         let path = url.path
         guard let root = roots.first(where: { path.hasPrefix($0 + "/") }) else {
-            return (nil, "dest must be inside this app's folder (a relative path goes to Documents)")
+            return (nil, "dest must be inside the app's Documents folder (a relative path goes there)")
         }
         var p = root
         for comp in path.dropFirst(root.count + 1).split(separator: "/") {
@@ -565,8 +567,8 @@ extension Commands {
     static var fileSpecs: [String: Any] {
         var d: [String: Any] = [:]
         d["file.download"] = [
-            "description": "Download a large file from an https link into this app's folder, as a background job: answers job_id and state running at once (or the final result when it finishes within wait_ms). Official Muse /files/ links go through the owner's relay when one is set, else direct. Writes dest.part and resumes it with Range when called again with the same urls; dest only appears when complete (and its sha256 matches). Several urls are volumes joined into one file.",
-            "required": ["dest": ["type": "string", "description": "Target path: relative = under this app's Documents folder (Files app › On My iPhone › Muse Gadget); absolute must be inside this app's folder."]],
+            "description": "Download a large file from an https link into this app's Documents folder, as a background job: answers job_id and state running at once (or the final result when it finishes within wait_ms). Official Muse /files/ links go through the owner's relay when one is set, else direct. Writes dest.part and resumes it with Range when called again with the same urls; dest only appears when complete (and its sha256 matches). Several urls are volumes joined into one file.",
+            "required": ["dest": ["type": "string", "description": "Target path: relative = under this app's Documents folder (Files app › On My iPhone › Muse Gadget); absolute must be inside Documents."]],
             "optional": [
                 "url": ["type": "string", "description": "https link (url or urls is required)."],
                 "urls": ["type": "array", "description": "https links of the volumes, downloaded in order and joined into one file."],

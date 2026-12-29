@@ -187,7 +187,7 @@ def parse_params(params: dict) -> dict:
         raise DownloadError(f"at most {MAX_URLS} urls")
     urls = [_check_url(u) for u in urls]
     try:
-        dest = fileops._require_absolute(params.get("dest"))
+        dest = fileops.require_writable(params.get("dest"))
     except fileops.FileOpError:
         raise DownloadError("dest must be an absolute path") from None
     if dest.endswith(("/", "\\")) or os.path.basename(dest) in ("", ".", ".."):

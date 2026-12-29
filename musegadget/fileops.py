@@ -69,6 +69,31 @@ def _require_absolute(path: object) -> str:
     return path
 
 
+def _protected_roots() -> list[str]:
+    """Folders Muse may never write into: the state dir (guard.json, pairings, tokens)
+    and the program's own code. Writing there would let it rewrite its own rules."""
+    roots = []
+    try:
+        from musegadget import config
+        roots.append(str(config.state_dir()))
+    except Exception:
+        pass
+    roots.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # program dir
+    return [os.path.normcase(os.path.realpath(r)) for r in roots if r]
+
+
+def require_writable(path: object) -> str:
+    """An absolute path outside the protected folders (resolved through symlinks)."""
+    path = _require_absolute(path)
+    head, tail = os.path.split(os.path.abspath(path))
+    real = os.path.normcase(os.path.join(os.path.realpath(head), tail))
+    for root in _protected_roots():
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            raise FileOpError("refused: Muse may not write into the gadget's own folders "
+                              "(its rules, pairings and code)")
+    return path
+
+
 def _publish_without_link(partial: str, path: str) -> None:
     """Rename partial to path, refusing an existing entry, without link().
 
@@ -194,7 +219,7 @@ def _open_partial(partial: str, flags: int) -> int:
 
 
 def write(request: dict) -> dict:
-    path = _require_absolute(request.get("path"))
+    path = require_writable(request.get("path"))
     offset = int(request.get("offset") or 0)
     data = chunk_bytes(request)
     if len(data) > MAX_CHUNK_BYTES:
