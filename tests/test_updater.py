@@ -922,3 +922,28 @@ def test_owner_network_files_survive_update_and_android_names_rate_limit():
     assert {"proxy.txt", "relay.txt"} <= updater.KEEP
     kt = (Path(__file__).resolve().parent.parent / "android/app/src/main/java/com/musegadget/hub/ApkUpdate.kt").read_text(encoding="utf-8")
     assert kt.index('"rate limit" in e') < kt.index('"none of" in e')
+
+
+def test_folders_older_full_packages_shipped_are_removed(state_dir, tmp_path, monkeypatch):
+    program = make_program(tmp_path)
+    for rel in ("android/app/build.gradle", "ios/README.md", "docs/a.md", "windows/x.cpp",
+                "tests/old_test.py", "examples/guard.ps1"):
+        (program / rel).parent.mkdir(parents=True, exist_ok=True)
+        (program / rel).write_text("old")
+    monkeypatch.setattr(updater, "program_dir", lambda: program)
+    monkeypatch.setattr(updater, "__version__", "0.1.0")
+    updater.update({}, get=fake_get(make_zip(RELEASE_FILES)), run=ok_run, restart=lambda h: None)
+    for d in ("android", "ios", "docs", "windows", "tests"):
+        assert not (program / d).exists(), d
+    assert (program / "examples/guard.ps1").exists()      # not a retired folder
+
+
+def test_retired_folders_stay_in_a_git_checkout(state_dir, tmp_path, monkeypatch):
+    program = make_program(tmp_path)
+    (program / ".git").mkdir()
+    (program / "android").mkdir()
+    (program / "android/x.kt").write_text("mine")
+    monkeypatch.setattr(updater, "program_dir", lambda: program)
+    monkeypatch.setattr(updater, "__version__", "0.1.0")
+    updater.update({}, get=fake_get(make_zip(RELEASE_FILES)), run=ok_run, restart=lambda h: None)
+    assert (program / "android/x.kt").read_text() == "mine"

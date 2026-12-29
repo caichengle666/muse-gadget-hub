@@ -71,6 +71,10 @@ API = "https://api.github.com/repos/{repo}/releases/{which}"
 STATE_FILE = "update.json"
 WORK_DIR = "update"
 MANAGED_DIRS = ("musegadget", "tests")     # stale files here are removed
+# Folders older full packages shipped and the platform zips no longer carry (sources of
+# other artifacts, docs): removed on update (backed up like any stale file). Never in a
+# git checkout, where they are the user's working tree.
+RETIRED_DIRS = ("android", "ios", "docs", "windows", "tools", ".github")
 KEEP = {"proxy.txt", "relay.txt"}           # never written, even if a zip had it
 MAX_DOWNLOAD = 200 * 1024 * 1024
 CONFIRM_S = update_helper.CONFIRM_S         # the new version, while it runs, has this long
@@ -428,8 +432,9 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
         except OSError:
             pass
     new = set(names)
+    managed = MANAGED_DIRS if (program / ".git").exists() else MANAGED_DIRS + RETIRED_DIRS
     stale = [p.relative_to(program).as_posix()
-             for d in MANAGED_DIRS if (program / d).is_dir()
+             for d in managed if (program / d).is_dir()
              for p in (program / d).rglob("*")
              if p.is_file() and "__pycache__" not in p.parts
              and p.relative_to(program).as_posix() not in new]
@@ -462,6 +467,7 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
             update_helper.backup_file(program / rel, backup, rel)
             step = "remove"
             (program / rel).unlink()
+        _prune_empty_dirs(program, managed)
     except Exception as exc:
         problems = update_helper.restore(record)
         what = current or getattr(exc, "filename", None) or "a file"
@@ -474,6 +480,23 @@ def apply(staging: Path, names: list[str], program: Path, backup: Path,
         _write_state(failed)
         raise UpdateError(reason) from None
     return created, skipped
+
+
+def _prune_empty_dirs(program: Path, dirs) -> None:
+    """Folders left empty by the stale-file removal (a retired folder goes whole)."""
+    for d in dirs:
+        root = program / d
+        if d == "musegadget" or not root.is_dir():     # the running package keeps its folders
+            continue
+        for sub in sorted((p for p in root.rglob("*") if p.is_dir()), key=lambda p: len(p.parts),
+                          reverse=True) + [root]:
+            if sub.name == "__pycache__":
+                shutil.rmtree(sub, ignore_errors=True)
+                continue
+            try:
+                sub.rmdir()         # only when empty
+            except OSError:
+                pass
 
 
 def restore_outcome(problems: list[str]) -> str:
