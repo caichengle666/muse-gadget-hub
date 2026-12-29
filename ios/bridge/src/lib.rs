@@ -164,7 +164,7 @@ pub(crate) fn ffi(f: impl FnOnce() -> *mut c_char) -> *mut c_char {
 }
 
 fn dir() -> Result<PathBuf, String> {
-    DIR.lock().unwrap().clone().ok_or_else(|| "mg_init was not called".to_string())
+    DIR.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| "mg_init was not called".to_string())
 }
 
 /// The one route: the loopback VPN (LocalDevVPN / Shadowrocket / Loon) points
@@ -198,7 +198,7 @@ pub extern "C" fn mg_init(directory: *const c_char) -> *mut c_char {
     let d = PathBuf::from(arg(directory));
     let _ = std::fs::create_dir_all(&d);
     let paired = d.join(PAIRING_FILE).exists();
-    *DIR.lock().unwrap() = Some(d);
+    *DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
     out(json!({"ok": true, "paired": paired}))
 }
 
@@ -241,12 +241,12 @@ fn host_identity(directory: &std::path::Path, info: &mut PairableHostInfo) {
 // ---- pairing ---------------------------------------------------------------
 
 fn set_pair_state(v: Value) {
-    *PAIR_STATE.lock().unwrap() = v;
+    *PAIR_STATE.lock().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
 /// Set the state only while attempt `gen` is still the current one.
 fn set_pair_state_for(gen: u64, v: Value) {
-    let mut st = PAIR_STATE.lock().unwrap();
+    let mut st = PAIR_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if PAIR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
         *st = v;
     }
@@ -255,10 +255,10 @@ fn set_pair_state_for(gen: u64, v: Value) {
 /// A new pairing attempt: stop the old one (its task and its PIN wait) and return its number.
 fn new_pair_attempt() -> u64 {
     let gen = PAIR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    if let Some(t) = PAIR_TASK.lock().unwrap().take() {
+    if let Some(t) = PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() {
         t.abort();
     }
-    PIN_TX.lock().unwrap().take();
+    PIN_TX.lock().unwrap_or_else(|e| e.into_inner()).take();
     gen
 }
 
@@ -298,7 +298,7 @@ fn pair_begin() -> *mut c_char {
             rpc.connect(&mut file, || async move {
                 let (tx, rx) = oneshot::channel();
                 if PAIR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                    *PIN_TX.lock().unwrap() = Some(tx);
+                    *PIN_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
                 }
                 set_pair_state_for(gen, json!({"state": "need_pin"}));
                 // No code within PIN_WAIT: an empty one, so the attempt fails instead of hanging.
@@ -318,7 +318,7 @@ fn pair_begin() -> *mut c_char {
             Err(e) => json!({"state": "failed", "error": e}),
         });
     });
-    *PAIR_TASK.lock().unwrap() = Some(task);
+    *PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     out(json!({"ok": true, "state": "connecting"}))
 }
 
@@ -373,7 +373,7 @@ fn host_pair_begin(name: String) -> *mut c_char {
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
     let gen = new_pair_attempt();
-    STEPS.lock().unwrap().clear();
+    STEPS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     set_pair_state_for(gen, json!({"state": "waiting"}));
     let task = RT.spawn(async move {
         let result = async {
@@ -463,7 +463,7 @@ fn host_pair_begin(name: String) -> *mut c_char {
             Err(e) => json!({"state": "failed", "error": e}),
         });
     });
-    *PAIR_TASK.lock().unwrap() = Some(task);
+    *PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
 }
 
@@ -543,7 +543,7 @@ fn host_advert(name: String) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn mg_pair_pin(pin: *const c_char) -> *mut c_char {
     let pin = arg(pin).trim().to_string();
-    match PIN_TX.lock().unwrap().take() {
+    match PIN_TX.lock().unwrap_or_else(|e| e.into_inner()).take() {
         Some(tx) => {
             let _ = tx.send(pin);
             set_pair_state(json!({"state": "verifying"}));
@@ -555,11 +555,11 @@ pub extern "C" fn mg_pair_pin(pin: *const c_char) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn mg_pair_state() -> *mut c_char {
-    let mut v = PAIR_STATE.lock().unwrap().clone();
+    let mut v = PAIR_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if v.is_null() {
         v = json!({"state": "idle"});
     }
-    v["steps"] = json!(*STEPS.lock().unwrap());
+    v["steps"] = json!(*STEPS.lock().unwrap_or_else(|e| e.into_inner()));
     v["ok"] = Value::Bool(true);
     out(v)
 }
@@ -871,7 +871,7 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
         png.hash(&mut hasher);
         let digest = hasher.finish();
         let same = {
-            let mut last = LAST_SHOT.lock().unwrap();
+            let mut last = LAST_SHOT.lock().unwrap_or_else(|e| e.into_inner());
             let same = *last == Some(digest);
             *last = Some(digest);
             same
@@ -910,10 +910,10 @@ static HID_CFG: Lazy<StdMutex<Value>> = Lazy::new(|| StdMutex::new(json!({
 /// The stream kept up between gestures when keep_stream is on.
 static KEPT: Lazy<Mutex<Option<Stream>>> = Lazy::new(|| Mutex::new(None));
 
-fn cfg_str(k: &str) -> String { HID_CFG.lock().unwrap()[k].as_str().unwrap_or("").to_string() }
-fn cfg_u64(k: &str) -> u64 { HID_CFG.lock().unwrap()[k].as_u64().unwrap_or(0) }
+fn cfg_str(k: &str) -> String { HID_CFG.lock().unwrap_or_else(|e| e.into_inner())[k].as_str().unwrap_or("").to_string() }
+fn cfg_u64(k: &str) -> u64 { HID_CFG.lock().unwrap_or_else(|e| e.into_inner())[k].as_u64().unwrap_or(0) }
 fn gate_kept() -> bool { cfg_bool("keep_stream") }
-fn cfg_bool(k: &str) -> bool { HID_CFG.lock().unwrap()[k].as_bool().unwrap_or(false) }
+fn cfg_bool(k: &str) -> bool { HID_CFG.lock().unwrap_or_else(|e| e.into_inner())[k].as_bool().unwrap_or(false) }
 
 /// Merge a JSON object into the HID tunables; "{}" just reads them.
 #[no_mangle]
@@ -921,7 +921,7 @@ pub extern "C" fn mg_hid_config(json_in: *const c_char) -> *mut c_char {
     let text = arg(json_in);
     let patch: Value = serde_json::from_str(if text.is_empty() { "{}" } else { &text }).unwrap_or(json!({}));
     {
-        let mut c = HID_CFG.lock().unwrap();
+        let mut c = HID_CFG.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(dst), Some(src)) = (c.as_object_mut(), patch.as_object()) {
             for (k, v) in src { if dst.contains_key(k) { dst.insert(k.clone(), v.clone()); } }
         }
@@ -931,7 +931,7 @@ pub extern "C" fn mg_hid_config(json_in: *const c_char) -> *mut c_char {
         if !keep {
             if let Some(s) = KEPT.lock().await.take() { close_stream(s).await; }
         }
-        Ok(json!({"config": HID_CFG.lock().unwrap().clone(), "stream_kept": KEPT.lock().await.is_some()}))
+        Ok(json!({"config": HID_CFG.lock().unwrap_or_else(|e| e.into_inner()).clone(), "stream_kept": KEPT.lock().await.is_some()}))
     })
 }
 
@@ -1070,7 +1070,7 @@ fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> Vec<tokio::task::JoinHa
     let reader = RT.spawn(async move {
         while let Ok(dg) = rs.recv().await {
             LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-            let mut st = rseen.lock().unwrap();
+            let mut st = rseen.lock().unwrap_or_else(|e| e.into_inner());
             if is_rtcp(&dg.data) {
                 st.rtcp_port = dg.source_port;
                 if let Some(sr) = SenderReport::parse_first(&dg.data) {
@@ -1101,7 +1101,7 @@ fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> Vec<tokio::task::JoinHa
     let reporter = RT.spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let st = *seen.lock().unwrap();
+            let st = *seen.lock().unwrap_or_else(|e| e.into_inner());
             let port = if st.rtcp_port != 0 { st.rtcp_port } else { st.rtp_port };
             if port == 0 { continue; }
             let blocks: Vec<ReportBlock> = match st.sr {
@@ -1637,7 +1637,7 @@ pub extern "C" fn mg_key(name: *const c_char) -> *mut c_char {
 // ---- pairing wire log -------------------------------------------------------
 
 fn step(s: String) {
-    let mut steps = STEPS.lock().unwrap();
+    let mut steps = STEPS.lock().unwrap_or_else(|e| e.into_inner());
     if steps.len() < 100 {
         steps.push(s);
     }

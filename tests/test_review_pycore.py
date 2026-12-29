@@ -310,3 +310,19 @@ def test_file_write_never_follows_a_symlinked_partial(tmp_path):
     with pytest.raises(fileops.FileOpError, match="symlink"):
         fileops.write({"path": str(target), "offset": 0, "text": "hi", "final": True})
     assert victim.read_text() == "keep"
+
+
+def test_kill_children_ends_a_running_system_run_at_shutdown():
+    import sys, threading, time
+    from musegadget import executor
+    out = {}
+    t = threading.Thread(target=lambda: out.update(r=executor.run_child(
+        [sys.executable, "-c", "import time; time.sleep(60)"], ".", 60)))
+    t.start()
+    for _ in range(100):
+        if executor._children:
+            break
+        time.sleep(0.05)
+    executor.kill_children()
+    t.join(15)
+    assert not t.is_alive() and not executor._children

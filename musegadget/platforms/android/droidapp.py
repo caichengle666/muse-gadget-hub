@@ -747,6 +747,8 @@ def run(display_name: str) -> dict:
     finally:
         waitauth.cancel()       # a wait_auth still running must not outlive this run
         triggers.stop_all()
+        from musegadget import executor as executor_mod
+        executor_mod.kill_children()    # nor a system.run (its pool thread would wait up to 600 s)
         with _lock:
             if _run.get("loop") is loop:    # never the entry of a run started after this one
                 _run.clear()

@@ -335,7 +335,7 @@ struct Wda {
 static WDA: StdMutex<Option<Wda>> = StdMutex::new(None);
 
 fn wda_note(f: impl FnOnce(&mut Wda)) {
-    if let Some(w) = WDA.lock().unwrap().as_mut() {
+    if let Some(w) = WDA.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         f(w);
     }
 }
@@ -380,7 +380,7 @@ pub extern "C" fn mg_wda_start(bundle_id: *const c_char, port: u16) -> *mut c_ch
 
 fn wda_start(bundle_id: String, port: u16) -> *mut c_char {
     let port = if port == 0 { 8100 } else { port };
-    if let Some(w) = WDA.lock().unwrap().as_ref() {
+    if let Some(w) = WDA.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if w.task.as_ref().map(|t| !t.is_finished()).unwrap_or(false) {
             return out(json!({"ok": true, "already": true, "state": w.state, "bundle_id": w.bundle}));
         }
@@ -416,7 +416,7 @@ fn wda_start(bundle_id: String, port: u16) -> *mut c_char {
         Ok(Ok(v)) => v,
         Ok(Err(e)) | Err(e) => return out(json!({"ok": false, "error": e})),
     };
-    *WDA.lock().unwrap() = Some(Wda { state: "starting".into(), bundle: bundle_id.clone(), error: None, log: Vec::new(), task: None });
+    *WDA.lock().unwrap_or_else(|e| e.into_inner()) = Some(Wda { state: "starting".into(), bundle: bundle_id.clone(), error: None, log: Vec::new(), task: None });
     let task = RT.spawn(async move {
         let mut listener = WdaListener;
         let r = XCUITestService::run_on_rsd(adapter, handshake, major, cfg, &mut listener, None).await;
@@ -436,7 +436,7 @@ fn wda_start(bundle_id: String, port: u16) -> *mut c_char {
 /// {"state": none|starting|running|stopped, "bundle_id", "error", "log": [...]}
 #[no_mangle]
 pub extern "C" fn mg_wda_state() -> *mut c_char {
-    let g = WDA.lock().unwrap();
+    let g = WDA.lock().unwrap_or_else(|e| e.into_inner());
     out(match g.as_ref() {
         None => json!({"ok": true, "state": "none"}),
         Some(w) => {
@@ -454,7 +454,7 @@ pub extern "C" fn mg_wda_state() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn mg_wda_stop() -> *mut c_char {
-    let mut g = WDA.lock().unwrap();
+    let mut g = WDA.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(w) = g.as_mut() {
         if let Some(t) = w.task.take() {
             t.abort();
@@ -518,7 +518,7 @@ pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
 }
 
 fn xct_authorize(pid: u64) -> *mut c_char {
-    if let Some(t) = XCT_HOLD.lock().unwrap().take() {
+    if let Some(t) = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).take() {
         t.abort();
     }
     let prep = block_bounded(Duration::from_secs(90), async {
@@ -553,7 +553,7 @@ fn xct_authorize(pid: u64) -> *mut c_char {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                 }
             });
-            *XCT_HOLD.lock().unwrap() = Some(task);
+            *XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
             XCT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
             out(json!({"ok": true, "pid": pid, "ios": major, "session": session.to_string().to_uppercase()}))
         }
@@ -566,7 +566,7 @@ fn xct_authorize(pid: u64) -> *mut c_char {
 /// in use (a reopened tunnel means testmanagerd ended them).
 #[no_mangle]
 pub extern "C" fn mg_xct_state() -> *mut c_char {
-    let held = XCT_HOLD.lock().unwrap().as_ref().map(|t| !t.is_finished()).unwrap_or(false);
+    let held = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| !t.is_finished()).unwrap_or(false);
     let now = crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let same = XCT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == now;
     out(json!({"ok": true, "held": held, "current": held && same}))
@@ -574,6 +574,6 @@ pub extern "C" fn mg_xct_state() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn mg_xct_release() -> *mut c_char {
-    let had = XCT_HOLD.lock().unwrap().take().map(|t| t.abort()).is_some();
+    let had = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).take().map(|t| t.abort()).is_some();
     out(json!({"ok": true, "released": had}))
 }

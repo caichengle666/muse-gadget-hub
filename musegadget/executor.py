@@ -33,6 +33,7 @@ import platform
 import shutil
 import socket
 import subprocess
+import threading
 import time
 
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
@@ -756,6 +757,20 @@ class Executor:
             return error(str(exc) or type(exc).__name__)
 
 
+_children: set = set()             # system.run / guard children still running
+_children_lock = threading.Lock()
+
+
+def kill_children() -> None:
+    """At shutdown: end every system.run still running (its tree), so the pool
+    thread waiting on it returns now instead of at its timeout (up to 600 s)."""
+    with _children_lock:
+        running = list(_children)
+    for proc in running:
+        with contextlib.suppress(Exception):
+            _kill_tree(proc)
+
+
 def run_child(argv: list, cwd: str, timeout_s: float,
               stdin: bytes | None = None) -> tuple[bytes, bytes, int | None, bool]:
     """Run ``argv`` without a window. Returns stdout, stderr, exit code, timed out.
@@ -775,6 +790,8 @@ def run_child(argv: list, cwd: str, timeout_s: float,
         start_new_session=os.name != "nt",
     )
     timed_out = False
+    with _children_lock:
+        _children.add(proc)
     try:
         stdout, stderr = proc.communicate(input=stdin, timeout=timeout_s)
     except subprocess.TimeoutExpired:
@@ -786,6 +803,9 @@ def run_child(argv: list, cwd: str, timeout_s: float,
             # A grandchild still holds the pipes open, so reading them
             # again would block forever: report without the output.
             stdout, stderr = b"", "output lost: a child process kept the pipes open".encode()
+    finally:
+        with _children_lock:
+            _children.discard(proc)
     return stdout or b"", stderr or b"", proc.returncode, timed_out
 
 

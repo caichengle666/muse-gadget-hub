@@ -744,6 +744,8 @@ def _exit_process() -> None:
         from musegadget import triggers, waitauth
         waitauth.cancel()
         triggers.stop_all()
+        from musegadget import executor
+        executor.kill_children()        # no system.run left behind as an orphan
     finally:
         logging.shutdown()
         os._exit(0)
