@@ -29,7 +29,11 @@ class App : Application() {
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         // On the main thread, so it must stay quick: the proxy pool is loaded but not timed
         // (that is network work, seconds with several proxies); the daemon's run picks one.
-        Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this), false)
+        // Relay not set in the app: null keeps relay.txt in the state dir (as before 0.2.18).
+        Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this).ifEmpty { null }, false)
+        // Time the proxies off the main thread, so pairing / update checks before the
+        // daemon runs use the fastest one too (setup above only loaded the pool).
+        Thread({ runCatching { Py.call("pick_proxy") } }, "mg-pick-proxy").start()
     }
 
     companion object {

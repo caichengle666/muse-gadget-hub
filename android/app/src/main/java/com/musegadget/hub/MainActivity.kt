@@ -317,7 +317,10 @@ class MainActivity : Activity() {
         val modelName = ui.field("")
         ui.add(dev, modelName, 8)
         // Read off the main thread; a field the owner already typed into (or restored) is kept.
+        // Save waits for it: saving the empty fields first would wipe the saved names.
+        var devLoaded = false
         py({ Py.call("device") }) { saved ->
+            devLoaded = true
             val names = saved.optJSONObject("saved") ?: JSONObject()
             modelId.hint = saved.optString("model_id")
             modelName.hint = saved.optString("model_name")
@@ -326,6 +329,7 @@ class MainActivity : Activity() {
             if (modelName.text.isEmpty()) modelName.setText(names.optString("model_name"))
         }
         ui.add(dev, ui.primary("保存设备名称") {
+            if (!devLoaded) { toast("还在读取已保存的名称，稍等一下再保存"); return@primary }
             val shownName = displayName.text.toString()
             val id = modelId.text.toString()
             val model = modelName.text.toString()

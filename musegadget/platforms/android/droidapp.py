@@ -74,6 +74,17 @@ class _LogcatHandler(logging.Handler):
             pass
 
 
+def pick_proxy() -> dict:
+    """App start, on a background thread: time the proxy pool and pick the fastest
+    (setup on the main thread only loads it)."""
+    try:
+        if len(network.pool()) > 1:
+            network.choose()
+    except Exception as exc:     # network trouble: the first proxy stays in use
+        return {"error": str(exc)}
+    return {"ok": True}
+
+
 def setup(state_dir: str, proxy: str = "", relay: str | None = None, probe: bool = True) -> dict:
     """Once at app start (and when the owner saves the network card): state dir, log
     file, proxy pool, and the owner's relay (``relay``: the app's setting, "" for none;
