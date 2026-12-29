@@ -334,11 +334,10 @@ class MainActivity : Activity() {
             val id = modelId.text.toString()
             val model = modelName.text.toString()
             val wasRunning = Prefs.wantRunning(this)
-            py({
-                Py.call("save_device", shownName, id, model).also { r ->
-                    if (!r.has("error") && wasRunning) DaemonService.restart(applicationContext)
-                }
-            }) { r ->
+            py({ Py.call("save_device", shownName, id, model).also { r ->
+                // Decided here, off the screen: a closed screen skips the callback, not the restart.
+                if (!r.has("error") && wasRunning) DaemonService.restart(applicationContext)
+            } }) { r ->
                 if (r.has("error")) {
                     val e = r.optString("error")
                     toast(when {
