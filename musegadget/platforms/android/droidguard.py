@@ -35,9 +35,10 @@ the file changes, so an edit in the app holds from the next command::
   ``com.tencent.mm`` to be reminded whenever WeChat is on screen).
 - ``rules``: each refuses what matches all of its parts: ``commands`` (names,
   ``*`` wildcards; default every command), ``when_app`` (an app in front),
-  ``package`` (app.start of it), ``path`` (file.* under it, or system.run /
-  code.run mentioning it), ``deletes_in`` (system.run / code.run deleting
-  there, file.write replacing a file there), ``contains`` / ``regex`` (text in
+  ``package`` (app.start of it), ``path`` (file.* under it, file.download's
+  dest included, or system.run / code.run mentioning it), ``deletes_in``
+  (system.run / code.run deleting there, file.write / file.download replacing
+  a file there), ``contains`` / ``regex`` (text in
   any parameter). ``reason`` is what Muse is told.
 
 Checked where the input is sent (touch, keys, ui.act, app.start), so trigger
@@ -420,13 +421,22 @@ class Check:
         return ""
 
 
+def _file_target(c: Check):
+    """The path a file.* command works on: path, or file.download's dest."""
+    if not c.command.startswith("file."):
+        return None
+    if c.command == "file.download":
+        return c.params.get("dest")
+    return c.params.get("path")
+
+
 def _rule_hits(rule: Rule, c: Check) -> bool:
     if rule.commands and not any(fnmatch.fnmatchcase(c.command, p) for p in rule.commands):
         return False
     if rule.package and not (c.command == "app.start" and _app_matches(c.start_package, rule.package)):
         return False
     if rule.path:
-        target = c.params.get("path") if c.command.startswith("file.") else None
+        target = _file_target(c)
         if isinstance(target, str) and target:
             if not any(_under(target, p) for p in rule.path):
                 return False
@@ -437,8 +447,8 @@ def _rule_hits(rule: Rule, c: Check) -> bool:
         if code:
             if not (_DELETE.search(code) and any(_mentions(code, p) for p in rule.deletes_in)):
                 return False
-        elif c.command == "file.write":
-            target = str(c.params.get("path") or "")
+        elif c.command in ("file.write", "file.download"):
+            target = str(_file_target(c) or "")
             if not (target and any(_under(target, p) for p in rule.deletes_in) and os.path.exists(target)):
                 return False
         else:

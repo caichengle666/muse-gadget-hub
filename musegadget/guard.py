@@ -5,7 +5,8 @@
     {"exec": ["%LOCALAPPDATA%\\\\MuseGadgetWin\\\\guard.ps1"], "commands": ["system.run", "file.write"]}
 
 Before each listed command (``"*"`` = every command; default ``system.run``,
-``file.write`` and ``code.run``) the daemon runs ``exec`` with ``{"command", "params"}``
+``file.write`` and ``code.run``; a listed ``file.write`` covers ``file.download``
+too, whose ``params`` name the file as ``dest``) the daemon runs ``exec`` with ``{"command", "params"}``
 as JSON on stdin. Exit 0 lets the command run; any other exit refuses it,
 with the program's last output line as the reason. A guard that cannot be
 read, started or answered within ``timeout_ms`` (default 5000) refuses:
@@ -29,6 +30,7 @@ log = logging.getLogger(__name__)
 FILE_NAME = "guard.json"
 DEFAULT_COMMANDS = ("system.run", "file.write", "code.run")
 DEFAULT_TIMEOUT_MS = 5000
+WRITES_LIKE_FILE_WRITE = frozenset({"file.download"})
 MAX_TIMEOUT_MS = 60_000
 _KEYS = {"exec", "commands", "timeout_ms"}
 
@@ -41,7 +43,9 @@ class Guard:
     problem: str = ""          # guard.json is broken: refuse what it would check
 
     def covers(self, command: str) -> bool:
-        return "*" in self.commands or command in self.commands
+        # file.download writes a file too: a guard on file.write checks it as well.
+        return ("*" in self.commands or command in self.commands
+                or (command in WRITES_LIKE_FILE_WRITE and "file.write" in self.commands))
 
     def request(self, command: str, params: dict) -> bytes:
         return json.dumps({"command": command, "params": params}).encode()

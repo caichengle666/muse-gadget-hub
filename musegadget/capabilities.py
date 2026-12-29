@@ -24,6 +24,13 @@ _SMTO_ABORTIFHUNG = 0x2
 
 def read() -> dict:
     out: dict = {"local_time": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+    try:        # file.download jobs still running (file.download_status lists them)
+        from musegadget import download
+        running = download.running_count()
+        if running:
+            out["downloads_running"] = running
+    except Exception as exc:
+        log.debug("capabilities.downloads: %s", exc)
     from musegadget import host
     if host.ANDROID:
         from musegadget.platforms.android import droid

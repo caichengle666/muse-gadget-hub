@@ -675,6 +675,15 @@ def pair_stop() -> None:
 # The daemon
 # ---------------------------------------------------------------------------
 
+def _clean_downloads() -> None:
+    """file.download's partial files untouched for a day (its own registry only)."""
+    try:
+        from musegadget import download
+        download.cleanup_stale()
+    except Exception:
+        log.exception("could not clean old partial downloads")
+
+
 def run(display_name: str) -> dict:
     """Connect every paired account until ``stop``; blocks (the app's service thread)."""
     from musegadget import commands, guard, kept, triggers, waitauth
@@ -686,6 +695,7 @@ def run(display_name: str) -> dict:
         stops_at_start = _stops
     state = config.state_dir()
     msglog.use_dir(state)       # AI 对话 (ai-chat.json), kept across restarts
+    _clean_downloads()
     paired = [(name, d) for name, d in config.accounts(state)
               if config.pairing_problem(config.load_json(config.PAIRING_FILE, d)) is None]
     if not paired:

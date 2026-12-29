@@ -5,13 +5,18 @@
 //   POST https://<中转>/api/device_token/refresh    -> https://api.muse.ai/device_token/refresh
 //   同上两条的旧地址：https://<中转>/hatch-api/...    -> https://hatch-api.meta.ai/...
 //   WS   wss://<中转>/v1/noise?vm_id=...             -> wss://hatch.metaaivm.com/v1/noise?vm_id=...
+//   GET/HEAD https://<中转>/files/<路径>?<参数>       -> https://api.muse.ai/files/<路径>?<参数>
+//        （公开文件链接，给 file.download 下载大文件：Range 断点续传、流式转发不缓冲、
+//         只跟随 https 重定向、去掉 Set-Cookie、不走 Cloudflare 缓存）
 //
 // Noise 帧端到端加密，这里只原样透传。HTTPS API 这一段在 Cloudflare 上解开 TLS，
 // 请求里带有设备令牌，所以本脚本不记录任何请求头或内容，也请不要自己加日志。
 //
-// 可选共享密钥：在 Worker 的环境变量（建议用 Secret）里设 RELAY_SECRET，则每个请求都必须带
-// 请求头 X-Relay-Secret: <同一值>，否则 401。不设则和以前一样不校验。
+// 可选共享密钥：在 Worker 的环境变量（建议用 Secret）里设 RELAY_SECRET，则 /api、/hatch-api、
+// /v1/noise 的请求都必须带请求头 X-Relay-Secret: <同一值>，否则 401。不设则和以前一样不校验。
 // 注意：要客户端也会发这个头才能开，否则 hub 会连不上。
+// /files/ 不校验密钥：它只转发本来就公开的文件链接（不带任何令牌），而下载端（hub、curl、
+// 浏览器）不会发这个头。
 
 const NOISE_ORIGIN = "https://hatch.metaaivm.com";
 
@@ -67,6 +72,69 @@ async function secretMatches(given, expected) {
   return diff === 0;
 }
 
+// ---- /files/：公开文件下载 ----------------------------------------------------------
+const FILES_ORIGIN = "https://api.muse.ai";
+const FILES_PREFIX = "/files/";
+const FILES_MAX_REDIRECTS = 5;
+// 转发给上游的请求头：断点续传和条件请求要用的，加上 UA/Accept。不转发 Cookie、Authorization。
+const FILES_REQUEST_HEADERS = ["range", "if-range", "if-none-match", "if-modified-since",
+                               "user-agent", "accept"];
+// 回给客户端的响应头（白名单，Set-Cookie 等其余一律不带）。
+const FILES_RESPONSE_HEADERS = ["content-length", "content-range", "accept-ranges", "etag",
+                                "last-modified", "content-type", "content-disposition"];
+
+function filesRequestHeaders(src) {
+  const out = new Headers();
+  for (const name of FILES_REQUEST_HEADERS) {
+    const v = src.get(name);
+    if (v !== null) out.set(name, v);
+  }
+  // 要原始字节：压缩后长度和 Range 偏移都对不上。
+  out.set("accept-encoding", "identity");
+  return out;
+}
+
+async function filesRoute(request, url) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+  }
+  const headers = filesRequestHeaders(request.headers);
+  let target = FILES_ORIGIN + url.pathname + url.search;
+  let upstream = null;
+  for (let hop = 0; ; hop++) {
+    try {
+      upstream = await fetch(target, {
+        method: request.method,
+        headers,                     // Range 等在每次重定向后照样带上
+        redirect: "manual",
+        cf: { cacheEverything: false, cacheTtl: 0 },   // 不进 Cloudflare 缓存，Range 原样到源站
+      });
+    } catch (_) {
+      return jsonError(502, "upstream unreachable");
+    }
+    const status = upstream.status;
+    if (![301, 302, 303, 307, 308].includes(status)) break;
+    const loc = upstream.headers.get("location");
+    if (upstream.body) { try { await upstream.body.cancel(); } catch (_) { /* 忽略 */ } }
+    if (!loc) return jsonError(502, "redirect without location");
+    let next;
+    try { next = new URL(loc, target); } catch (_) { return jsonError(502, "bad redirect"); }
+    if (next.protocol !== "https:") return jsonError(502, "redirect is not https");
+    if (hop + 1 > FILES_MAX_REDIRECTS) return jsonError(502, "too many redirects");
+    target = next.toString();
+  }
+  const out = new Headers();
+  for (const name of FILES_RESPONSE_HEADERS) {
+    const v = upstream.headers.get(name);
+    if (v !== null) out.set(name, v);
+  }
+  out.set("cache-control", "no-store");
+  // 状态码原样（200/206/304/416/404...）；正文是上游的流，边收边发，不在 Worker 里缓冲。
+  const noBody = request.method === "HEAD" || upstream.status === 204 || upstream.status === 304;
+  return new Response(noBody ? null : upstream.body,
+                      { status: upstream.status, statusText: upstream.statusText, headers: out });
+}
+
 function notFound() {
   return new Response("not found", { status: 404 });
 }
@@ -75,6 +143,11 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    // 0. 公开文件下载：不校验 RELAY_SECRET（见文件头说明）。
+    if (path.startsWith(FILES_PREFIX) && path.length > FILES_PREFIX.length) {
+      return filesRoute(request, url);
+    }
 
     const secret = env && env.RELAY_SECRET;
     if (secret) {

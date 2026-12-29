@@ -37,7 +37,7 @@ import threading
 import time
 
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
-                        control, deadline, device_guide, fileops, grid, humaninput, imagefind,
+                        control, deadline, device_guide, download, fileops, grid, humaninput, imagefind,
                         indicator, inputlock, network, notices, ocr, outcome, pixels, raw_input, routines,
                         screen, sequence, triggers, updater, waitauth)
 from musegadget.platforms.android import droid, droidcmds, droidextra, droidsteps, droidtrig, droidvision
@@ -223,7 +223,7 @@ WINDOWS_SPECS = {
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
                     imagefind, triggers, background, browser, apps, clipboard, indicator, waitauth)
-_COMMON_MODULES = (updater, autoupdate, coderun, notices)
+_COMMON_MODULES = (updater, autoupdate, coderun, notices, download)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget.platforms.linux import xapps, xatspi, xpost
 
@@ -291,6 +291,7 @@ ANDROID_SPECS = {
         "required": {"command": {"type": "string", "description": "sh command line to run."}},
     },
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
+    **download.SPECS,
     "device.health": {
         "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated), indicator (on/off/degraded), last_exits (how the app's last runs ended: crash, anr, low_memory, killed by the system...).",
         "required": {},
@@ -315,7 +316,7 @@ ANDROID_SPECS = {
     **notices.SPECS,
 }
 _ANDROID_MODULES = (coderun, droidcmds, droidextra, droidvision, droidsteps, triggers, indicator,
-                    waitauth, notices)
+                    waitauth, notices, download)
 
 # Every action a person's input holds back takes force (outcome / humaninput).
 FORCE_SPEC = {"type": "boolean", "description": (
@@ -364,7 +365,7 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 background.BackgroundError, browser.BrowserError, updater.UpdateError, apps.AppError,
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
                 clipboard.ClipboardError, indicator.IndicatorError, waitauth.WaitAuthError,
-                notices.FeedbackError,
+                notices.FeedbackError, download.DownloadError,
                 deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
@@ -763,7 +764,10 @@ _children_lock = threading.Lock()
 
 def kill_children() -> None:
     """At shutdown: end every system.run still running (its tree), so the pool
-    thread waiting on it returns now instead of at its timeout (up to 600 s)."""
+    thread waiting on it returns now instead of at its timeout (up to 600 s), and
+    stop file.download jobs (their partial files stay for a resume)."""
+    with contextlib.suppress(Exception):
+        download.stop_all()
     with _children_lock:
         running = list(_children)
     for proc in running:

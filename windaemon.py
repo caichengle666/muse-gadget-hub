@@ -132,6 +132,23 @@ def setup_logging(state: Path, verbose: bool) -> None:
         handlers=handlers or [logging.NullHandler()], force=True)
 
 
+def _clean_downloads() -> None:
+    """file.download's partial files untouched for a day (its own registry only)."""
+    try:
+        from musegadget import download
+        download.cleanup_stale()
+    except Exception:
+        logging.getLogger("musegadget").exception("could not clean old partial downloads")
+
+
+def _stop_downloads() -> None:
+    try:
+        from musegadget import download
+        download.stop_all()
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--proxy", default="",
@@ -177,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(state, args.verbose)
     log_uncaught()      # under pythonw there is no stderr: crashes go to the log file
     msglog.use_dir(state)       # AI 对话 (ai-chat.json), kept across restarts
+    _clean_downloads()
     _publish_local_status(state, daemon_started_at)
     # One DPI mode for the whole process, before any UIA, capture or input
     # call: otherwise ui.* coordinates are scaled until the first screen.capture.
@@ -283,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         waitauth.cancel()       # a wait_auth in a command thread would hold the exit up to 600 s
         autoupdate.stop()
         triggers.stop_all()     # let go of any key a trigger still holds
+        _stop_downloads()       # file.download jobs save their place (partial kept for resume)
         if session.awake():
             session.keep_awake(False)
     return 0

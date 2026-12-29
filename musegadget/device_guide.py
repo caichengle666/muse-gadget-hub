@@ -56,7 +56,8 @@ a task done is up to you.
 
 - `system.run` is bash: anything without its own command (packages,
   services, network, scripts).
-- `file.*` reads, writes and lists files in place.
+- `file.*` reads, writes and lists files in place;
+  `file.download` fetches a big https file in the background.
 - `trigger.*` watches the computer (a process starting or ending, a
   folder changing) and tells you when it happens, with no round trip.
 - `code.run` runs Python in the daemon that can `call` any command,
@@ -81,7 +82,8 @@ A Linux computer with an X11 or Wayland desktop (GNOME, KDE, sway,
 Hyprland...), driven as root. How to do a task is up to you.
 
 - `system.run` is bash (programs it starts open on the desktop);
-  `file.*` reads, writes and lists files.
+  `file.*` reads, writes and lists files (`file.download`: big https
+  files, in the background).
 - Desktop: `ui.windows` / `ui.window` list and arrange windows;
   `screen.capture` sees the screen, `screen.ocr` reads its text,
   `screen.find_image` finds a picture on it; `input.mouse` /

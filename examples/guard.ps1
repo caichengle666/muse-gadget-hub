@@ -24,8 +24,9 @@ function Test-Dangerous([string]$text) {
 $why = ''
 if ($req.command -eq 'system.run') { $why = Test-Dangerous ([string]$p.command) }
 if ($req.command -eq 'code.run') { $why = Test-Dangerous ([string]$p.code) }
-if ($req.command -eq 'file.write' -and
-    [string]$p.path -match '(?i)^[A-Za-z]:\\(Windows|Program Files|Program Files \(x86\))\\') {
+$target = if ($req.command -eq 'file.download') { [string]$p.dest } else { [string]$p.path }
+if (($req.command -eq 'file.write' -or $req.command -eq 'file.download') -and
+    $target -match '(?i)^[A-Za-z]:\\(Windows|Program Files|Program Files \(x86\))\\') {
     $why = 'writing into a system folder'
 }
 if ($why) {

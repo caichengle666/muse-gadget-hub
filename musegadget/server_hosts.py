@@ -30,6 +30,7 @@ when connecting are the official API and Noise host sent to the relay instead:
     https://api.muse.ai/<path>            -> https://<relay>/api/<path>
     https://hatch-api.meta.ai/<path>      -> https://<relay>/hatch-api/<path>
     wss://hatch.metaaivm.com/v1/noise?... -> wss://<relay>/v1/noise?...
+    https://api.muse.ai/files/<path>      -> https://<relay>/files/<path>   (file.download)
 
 TLS is verified against the relay's name as usual, and the Noise handshake
 and keys are the same end to end, so the relay passes ciphertext it can
@@ -93,6 +94,9 @@ RELAYED_API = "https://api.muse.ai"
 # The older API host some pairings name (api_url): https://<relay>/hatch-api/<path>.
 RELAY_LEGACY_PREFIX = "/hatch-api"
 RELAYED_LEGACY_API = "https://hatch-api.meta.ai"
+# Public file links (file.download): https://<relay>/files/<path> carries
+# https://api.muse.ai/files/<path>, same path and query (relay-worker/worker.js).
+RELAY_FILES_PREFIX = "/files"
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _OFFICIAL_HOSTS = frozenset(urllib.parse.urlsplit(u).hostname for u in API_URLS) | set(NOISE_HOSTS)
 
