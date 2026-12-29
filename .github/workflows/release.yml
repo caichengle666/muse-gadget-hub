@@ -138,7 +138,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
+    # The IPAs never hold the release back: when the macOS build fails or gets no runner,
+    # the APKs and zips still ship and the IPAs can be added later (ios.yml dispatch).
+    if: >-
+      always() && github.ref_type == 'tag' && needs.version.result == 'success'
+      && needs.apk.result == 'success' && needs.zips.result == 'success'
     needs: [version, apk, zips, ipa]
     runs-on: ubuntu-24.04
     permissions:
@@ -151,8 +155,13 @@ jobs:
       - name: SHA256SUMS
         working-directory: out
         run: |
-          sha256sum muse-gadget-android.apk muse-gadget-android-armv7.apk muse-gadget-windows.zip muse-gadget-linux.zip MuseGadget-unsigned.ipa WebDriverAgent-unsigned.ipa > SHA256SUMS
+          files="muse-gadget-android.apk muse-gadget-android-armv7.apk muse-gadget-windows.zip muse-gadget-linux.zip"
+          for f in MuseGadget-unsigned.ipa WebDriverAgent-unsigned.ipa; do
+            if [ -f "$f" ]; then files="$files $f"; else echo "::warning::$f missing (ipa build: ${{ needs.ipa.result }}): released without it"; fi
+          done
+          sha256sum $files > SHA256SUMS
           cat SHA256SUMS
+          echo "ASSETS=$(for f in $files SHA256SUMS; do printf 'out/%s ' "$f"; done)" >> "$GITHUB_ENV"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -160,12 +169,12 @@ jobs:
         run: |
           ls -l out
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip out/MuseGadget-unsigned.ipa out/WebDriverAgent-unsigned.ipa out/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" $ASSETS --clobber --repo "$GITHUB_REPOSITORY"
           else
             # A tag like v0.2.8rc1 / v0.2.8b2 / v0.2.8-dev is a pre-release: never "latest",
             # so device.update without version= keeps installing the last real release.
             pre=""
             if echo "${TAG#v}" | grep -Eiq '(a|b|c|rc|dev|alpha|beta|pre)[0-9]*$|-'; then pre="--prerelease"; fi
-            gh release create "$TAG" out/muse-gadget-android.apk out/muse-gadget-android-armv7.apk out/muse-gadget-windows.zip out/muse-gadget-linux.zip out/MuseGadget-unsigned.ipa out/WebDriverAgent-unsigned.ipa out/SHA256SUMS \
+            gh release create "$TAG" $ASSETS \
               --title "$TAG" --generate-notes --verify-tag $pre --repo "$GITHUB_REPOSITORY"
           fi
