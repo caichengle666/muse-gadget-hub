@@ -37,6 +37,18 @@ jobs:
           print("displays:", macsession.displays())
           print("facts:", macsession.facts())
           print("services:", [s for s, _ in mble.database("MuseGadget-TEST", "x", "1.0.0")][:3])
+          import ApplicationServices as ax
+          from PyObjCTools import AppHelper
+          from musegadget import executor
+          from musegadget.platforms.macos import maccess, mindicator, mobserve, mpost, msteps, mwatch
+          for name in ("AXUIElementCreateSystemWide", "AXUIElementCopyElementAtPosition", "AXUIElementGetPid",
+                       "AXValueGetValue", "kAXValueCGPointType"):
+              assert hasattr(ax, name), name
+          for name in ("CGEventPostToPid", "CGEventKeyboardSetUnicodeString", "CGSessionCopyCurrentDictionary"):
+              assert hasattr(Quartz, name), name
+          for name in ("NSWindowSharingNone", "NSStatusWindowLevel", "NSApplicationActivationPolicyAccessory"):
+              assert hasattr(AppKit, name), name
+          print("mac commands:", len(executor.command_specs(False, desktop=True, macos=True)))
           PY
       - name: Build app and dmg
         run: bash macos/app/build-dmg.sh
