@@ -160,7 +160,6 @@ enum Commands {
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
     7. Steps in one go: `input.sequence`; react later: `trigger.start`.
     8. Also: `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth = person's turn).
-       Big files: `file.download url=... dest=...` runs in the background (`file.download_status job_id=...`).
     9. Several Muse accounts may be paired. One controls touch/keys at a time, until 60 s after its last
        action (the primary takes it at once); others are refused with the holder (`device.health`).
        `message.send to_account=... text=...` chats to another account's Muse; `message.inbox`.
