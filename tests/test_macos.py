@@ -224,7 +224,10 @@ def test_mac_command_sets():
     for name in ("screen.capture", "input.mouse", "input.keyboard", "ui.windows", "ui.window",
                  "app.start", "clipboard.get", "clipboard.set"):
         assert name in desktop, name
-    assert "ui.find" not in desktop and "input.post" not in desktop
+    for name in ("input.sequence", "routine.run", "screen.ocr", "screen.find_image", "ui.tree", "ui.find",
+                 "ui.act", "browser.start", "trigger.start"):
+        assert name in desktop, name
+    assert "input.post" not in desktop and "device.indicator" not in desktop
     assert "force" in desktop["input.mouse"]["optional"]      # a person's input holds Muse back
 
 

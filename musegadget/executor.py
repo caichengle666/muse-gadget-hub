@@ -42,7 +42,7 @@ from musegadget import (__version__, activity, apps, autoupdate, clipboard, host
                         screen, sequence, triggers, updater, waitauth)
 from musegadget.platforms.android import droid, droidcmds, droidextra, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
-from musegadget.platforms.macos import macsession, mapps, minput, mscreen, mwindows
+from musegadget.platforms.macos import maccess, macsession, mapps, minput, mscreen, msteps, mwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
 from musegadget.guard import Guard
@@ -296,10 +296,12 @@ MACOS_SPECS = {
     "file.read": {**WINDOWS_SPECS["file.read"], "required": {
         "path": {"type": "string", "description": "Absolute path, e.g. /Users/name/file.txt."}}},
 }
-_MAC_DESKTOP_MODULES = (mwindows, mscreen, minput, mapps, clipboard)
+_MAC_DESKTOP_MODULES = (mwindows, mscreen, minput, msteps, maccess, mapps, clipboard, routines, browser)
 MACOS_DESKTOP_SPECS = dict(MACOS_SPECS)
 for _module in _MAC_DESKTOP_MODULES:
     MACOS_DESKTOP_SPECS.update(_module.SPECS)
+MACOS_DESKTOP_SPECS.update(ocr.LINUX_SPECS)
+MACOS_DESKTOP_SPECS.update(imagefind.LINUX_SPECS)
 
 # An Android phone (the app embeds this daemon): no program updates (the
 # APK updates itself), no root shell.
@@ -378,13 +380,13 @@ def handlers(windows: bool, desktop: bool = False, android: bool = False,
     elif android:
         modules = _ANDROID_MODULES
     elif macos:
-        modules = _COMMON_MODULES + (triggers,) + (_MAC_DESKTOP_MODULES if desktop else ())
+        modules = _COMMON_MODULES + (triggers,) + (_MAC_DESKTOP_MODULES + (ocr,) if desktop else ())
     else:
         modules = _COMMON_MODULES + (triggers,) + (_X_MODULES + (ocr,) if desktop else ())
     found = {name: handler for module in modules
              for name, handler in getattr(module, "OPERATIONS", {}).items()}
-    if not windows and not android and not macos and desktop:
-        found.update(imagefind.LINUX_OPERATIONS)
+    if not windows and not android and desktop:
+        found.update(imagefind.LINUX_OPERATIONS)       # x_grab reads the Mac's screen there
     return found
 
 # Errors a handler raises to tell Muse what went wrong (no traceback logged).

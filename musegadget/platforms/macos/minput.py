@@ -382,15 +382,22 @@ def mouse(params: dict) -> dict:
     actions = CLICKS + ("move", "move_by", "down", "up", "drag", "scroll")
     if action not in actions:
         raise MacError(f"action must be one of: {', '.join(actions)}")
-    if params.get("ref") is not None or params.get("to_ref") is not None:
-        raise MacError("ref/to_ref are not supported on macOS yet; use x/y from screen.capture")
     scale = params.get("scale")
     ox, oy = params.get("origin_x") or 0, params.get("origin_y") or 0
     x = y = end_x = end_y = None
-    if params.get("x") is not None or action not in ("scroll", "move_by", "up", "down"):
+    if params.get("ref") is not None:          # a ui.find / ui.tree element: its center now
+        from musegadget.platforms.macos import maccess
+        x, y = maccess.ref_point(params["ref"], bool(params.get("stale_ok")))
+    elif params.get("x") is not None or action not in ("scroll", "move_by", "up", "down"):
         x, y = _point(params.get("x"), params.get("y"), scale, ox, oy)
+    if action == "drag" and params.get("to_ref") is not None:
+        from musegadget.platforms.macos import maccess
+        params = {**params, "end_x": None}
+        end_x, end_y = maccess.ref_point(params["to_ref"], bool(params.get("stale_ok")))
     dx, dy = int(params.get("dx") or 0), int(params.get("dy") or 0)
-    if action == "drag":
+    if action == "drag" and end_x is not None:
+        pass
+    elif action == "drag":
         if params.get("end_x") is not None:
             end_x, end_y = _point(params.get("end_x"), params.get("end_y"), scale, ox, oy)
         elif params.get("dx") is not None or params.get("dy") is not None:
