@@ -333,7 +333,8 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
     try:
         # Private from the start (not the umask's 0644): the replace keeps the
         # temp file's mode, so every save, not only the first, stays 0600.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_BINARY", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             if os.name != "nt":
                 os.fchmod(f.fileno(), 0o600)

@@ -184,6 +184,7 @@ def _open_partial(partial: str, flags: int) -> int:
     at the partial's name would aim the write (and the chmod) at another file."""
     if os.name != "nt":
         flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)     # Windows: no CRLF / Ctrl-Z translation
     try:
         return os.open(partial, flags, 0o600)
     except OSError as exc:

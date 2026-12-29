@@ -10,7 +10,7 @@ def _src(name: str) -> str:
 
 def test_app_start_setup_does_not_time_proxies():
     app = _src("App.kt")
-    assert 'Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this), false)' in app
+    assert 'Py.call("setup", stateDir(this).absolutePath, Prefs.proxy(this), Prefs.relay(this).ifEmpty { null }, false)' in app
 
 
 def test_capture_waits_for_a_frame_after_the_indicator_hid():

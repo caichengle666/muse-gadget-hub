@@ -26,6 +26,7 @@ function Test-Admin {
 $script:AdminCancelled = $false
 $ExitCancelled = 1223        # ERROR_CANCELLED: the control center shows "已取消"
 function Request-Admin([string]$Number, [switch]$Hidden) {
+    $script:AdminCancelled = $false     # a cancel earlier in this session does not count now
     if (Test-Admin) { return $true }
     $windowStyle = if ($Hidden) { "Hidden" } else { "Normal" }
     try {
@@ -671,8 +672,8 @@ function Remove-Autostart {
             return
         }
     }
+    # Only the autostart goes: a daemon started by hand keeps running (as before 0.2.18).
     & (Join-Path $Here "uninstall-autostart.ps1")
-    Stop-Daemons
 }
 
 # 远程桌面（RDP）会话一断开，桌面就不再绘制：截图全黑、输入无效。

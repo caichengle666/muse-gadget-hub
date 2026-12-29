@@ -131,18 +131,26 @@ def rotate_tokens(pairing: dict, node_id: str, api: str, sdk_token: str | None,
             "access_token_saved_at": int(time.time()),
             "pairing_id": config.pairing_owner(pairing),
         }
-        with config.owner_lock(directory):
-            if current() != pairing:
-                return Rotation.REPLACED, None, status, None
-            try:
-                config.save_json(config.PAIRING_FILE, rotated, directory)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    config.save_json(config.PAIRING_SIDECAR, rotated, directory)
+        try:
+            with config.owner_lock(directory):
+                if current() != pairing:
+                    return Rotation.REPLACED, None, status, None
+                try:
+                    config.save_json(config.PAIRING_FILE, rotated, directory)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        config.save_json(config.PAIRING_SIDECAR, rotated, directory)
+                    config.end_rotation(directory)
+                    return Rotation.UNSAVED, rotated, status, None
+                config.delete_json(config.PAIRING_SIDECAR, directory)
                 config.end_rotation(directory)
-                return Rotation.UNSAVED, rotated, status, None
-            config.delete_json(config.PAIRING_SIDECAR, directory)
-            config.end_rotation(directory)
+        except OSError:
+            # The lock could not be had (held ~10 s elsewhere): the refresh token is
+            # spent, so keep the new pair in the sidecar and in memory, never drop it.
+            log.warning("owner lock busy: rotated tokens kept in the sidecar")
+            with contextlib.suppress(OSError):
+                config.save_json(config.PAIRING_SIDECAR, rotated, directory)
+            return Rotation.UNSAVED, rotated, status, None
         return Rotation.SAVED, rotated, status, None
     if status == 401:
         with config.owner_lock(directory):

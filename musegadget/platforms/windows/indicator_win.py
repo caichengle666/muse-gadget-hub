@@ -387,6 +387,7 @@ ULW_ALPHA, AC_SRC_ALPHA = 0x2, 0x1
 SPI_SETWORKAREA = 0x002F
 DT_SINGLELINE, DT_END_ELLIPSIS, DT_NOPREFIX, DT_LEFT, DT_TOP = 0x20, 0x8000, 0x800, 0x0, 0x0
 FADE_TIMER = 1
+TOP_EVERY_MS = 1000     # how often a shown overlay says HWND_TOPMOST again
 
 
 def windows_build() -> int:
@@ -499,6 +500,7 @@ class Overlay:
             if msg == WM_TIMER and wparam == ANIM_TIMER:
                 if self.visible:
                     self._paint_frame()
+                    self._keep_on_top()
                 return 0
             if msg == WM_NCHITTEST:
                 return HTTRANSPARENT
@@ -575,6 +577,19 @@ class Overlay:
         if self.frames and not self.visible:
             self.api["user32"].SetTimer(self.hwnd, ANIM_TIMER, ANIM_MS, None)
         self.visible = True
+
+    def _keep_on_top(self) -> None:
+        """About once a second while shown: say HWND_TOPMOST again. The Start menu
+        (Win key) and the taskbar it brings forward come over every topmost window
+        and stay over it when Start closes, so the bottom strip vanished for good."""
+        self.top_ticks = getattr(self, "top_ticks", 0) + 1
+        if self.top_ticks * ANIM_MS < TOP_EVERY_MS:
+            return
+        self.top_ticks = 0
+        for hwnd in self.windows():
+            self.api["user32"].SetWindowPos(
+                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
 
     def _stop_fade(self) -> None:
         self.api["user32"].KillTimer(self.hwnd, FADE_TIMER)
