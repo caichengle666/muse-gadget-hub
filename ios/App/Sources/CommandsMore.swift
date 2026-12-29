@@ -210,7 +210,7 @@ extension Commands {
             "description": "Model, iOS version, name, battery, storage, screen size, low power mode, locked.",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 15000,
         ] as [String: Any]
-        return d
+        return d.merging(fileSpecs) { a, _ in a }
     }
 
     static func runMore(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
@@ -249,6 +249,9 @@ extension Commands {
             if let e = bridgeError(r) { return e }
             return ok(["lines": r["lines"] ?? [], "scanned": r["scanned"] ?? 0, "truncated": r["truncated"] ?? false])
         case "device.info": return await deviceInfo()
+        case "file.download": return await fileDownload(params)
+        case "file.download_status": return fileDownloadStatus(params)
+        case "file.download_cancel": return await fileDownloadCancel(params)
         default:
             return fail("unknown command \(command)")
         }

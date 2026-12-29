@@ -4,7 +4,10 @@ import UniformTypeIdentifiers
 
 @main
 struct MuseGadgetApp: App {
-    init() { EventLog.startHeartbeat() }
+    init() {
+        EventLog.startHeartbeat()
+        Task.detached(priority: .utility) { FileDownloads.cleanStale() }
+    }
     var body: some Scene {
         WindowGroup { ThemedRoot() }
     }
