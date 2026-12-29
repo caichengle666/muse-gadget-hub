@@ -11,7 +11,8 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "fonts/OFL.txt"]
 dependencies = ['pyusb; sys_platform == "win32" or sys_platform == "darwin"',
-                'libusb-package; sys_platform == "win32" or sys_platform == "darwin"', "cryptography", "websockets>=15",
+                'libusb-package; sys_platform == "win32" or sys_platform == "darwin"', 'cryptography; sys_platform != "darwin" or platform_machine != "x86_64"',
+                'cryptography<49; sys_platform == "darwin" and platform_machine == "x86_64"', "websockets>=15",
                 'comtypes; sys_platform == "win32"', "mss", "Pillow", "numpy", "psutil", "python-socks[asyncio]",
                 'python-xlib; sys_platform == "linux"',
                 'pyobjc-framework-Quartz; sys_platform == "darwin"',
