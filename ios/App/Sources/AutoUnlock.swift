@@ -84,17 +84,27 @@ final class AutoUnlock: ObservableObject {
 
     static let enabledKey = "auto_unlock_enabled"
     static let failuresKey = "auto_unlock_failures"
+    static let unconfirmedKey = "auto_unlock_unconfirmed"
     static let lockedOutKey = "auto_unlock_locked_out"
     static let lastKey = "auto_unlock_last"
     /// Attempts in one device.unlock call, and failed attempts in a row before the switch goes off.
     static let maxAttempts = 2
     static let maxFailures = 2
+    /// Failures of either kind in a row before the switch goes off: a try typed blind
+    /// (pad not seen) may still have been a wrong entry, so it counts here, keeping
+    /// every wrong entry Muse can cause under iOS's own 5 (after which it adds delays).
+    static let maxTotalFailures = 4
+    /// device.unlock answers within this (its timeout_ms is 60 s).
+    static let deadline: TimeInterval = 45
     static let rejectedParams: Set<String> = ["passcode", "code", "password", "pin", "pwd", "pass", "secret"]
 
     /// 允许 AI 解锁 (default off).
     @Published private(set) var enabled = UserDefaults.standard.bool(forKey: AutoUnlock.enabledKey)
     /// Failed attempts in a row (any call), reset by a success or by the owner turning it on.
     @Published private(set) var failures = UserDefaults.standard.integer(forKey: AutoUnlock.failuresKey)
+    /// Tries in a row typed with the pad not seen (OCR missed it) that left the phone
+    /// locked: maybe nothing reached the pad, maybe a wrong entry.
+    @Published private(set) var unconfirmed = UserDefaults.standard.integer(forKey: AutoUnlock.unconfirmedKey)
     /// Turned off after too many failures: only the owner (in the app) turns it on again.
     @Published private(set) var lockedOut = UserDefaults.standard.bool(forKey: AutoUnlock.lockedOutKey)
     /// The last unlock: t (epoch s), ok, note. Never the passcode.
@@ -118,6 +128,11 @@ final class AutoUnlock: ObservableObject {
         UserDefaults.standard.set(n, forKey: Self.failuresKey)
     }
 
+    private func setUnconfirmed(_ n: Int) {
+        unconfirmed = n
+        UserDefaults.standard.set(n, forKey: Self.unconfirmedKey)
+    }
+
     private func setLockedOut(_ on: Bool) {
         lockedOut = on
         UserDefaults.standard.set(on, forKey: Self.lockedOutKey)
@@ -137,6 +152,7 @@ final class AutoUnlock: ObservableObject {
             refresh()
             if saved == false { return "先保存密码再打开" }
             setFailures(0)
+            setUnconfirmed(0)
             setLockedOut(false)
         }
         setEnabled(on)
@@ -175,7 +191,7 @@ final class AutoUnlock: ObservableObject {
 
     func health() -> [String: Any] {
         var r: [String: Any] = ["enabled": enabled, "passcode_saved": saved.map { $0 as Any } ?? NSNull(),
-                                "failures_in_a_row": failures, "locked_out": lockedOut]
+                                "failures_in_a_row": failures, "unconfirmed_in_a_row": unconfirmed, "locked_out": lockedOut]
         if let t = last["t"] as? Double {
             r["last"] = ["at": Notices.stamp(Date(timeIntervalSince1970: t)), "ok": last["ok"] ?? false,
                          "note": last["note"] ?? ""] as [String: Any]
@@ -219,7 +235,7 @@ final class AutoUnlock: ObservableObject {
     // MARK: device.unlock
 
     static let unlockSpec: [String: Any] = [
-        "description": "Unlock the iPhone's lock screen with the passcode the owner saved in the app (never pass a passcode). Needs auto-unlock on (owner, or device.unlock_enable). Wakes the screen, opens the passcode pad, types it, checks the lock state; at most 2 tries, and 2 failures in a row turn auto-unlock off. Not locked: already_unlocked.",
+        "description": "Unlock the iPhone's lock screen with the passcode the owner saved in the app (never pass a passcode). Needs auto-unlock on (owner, or device.unlock_enable). Wakes the screen, opens the passcode pad, types it, checks the lock state; at most 2 tries; 2 wrong passcodes in a row with the pad seen (or 4 failures of any kind) turn auto-unlock off. Not locked: already_unlocked.",
         "required": [String: Any](),
         "optional": [String: Any](),
         "timeout_ms": 60000,
@@ -258,16 +274,20 @@ final class AutoUnlock: ObservableObject {
         defer { running = false }
         // 4 or 6 digits submit themselves; anything else needs return.
         let needsReturn = !(code.allSatisfy { $0.isASCII && $0.isNumber } && (code.count == 4 || code.count == 6))
-        let tries = max(0, min(Self.maxAttempts, Self.maxFailures - failures))
+        let started = Date()
         var steps: [String] = []
         var attempt = 0
-        while attempt < tries {
+        var outOfTime = false
+        while attempt < Self.maxAttempts && failures < Self.maxFailures && failures + unconfirmed < Self.maxTotalFailures {
             if Task.isCancelled { break }
+            // One try takes up to about 15 s: start another only with time for it.
+            if attempt > 0 && Date().timeIntervalSince(started) > Self.deadline - 16 { outOfTime = true; break }
             attempt += 1
             let r = await oneAttempt(code, needsReturn: needsReturn, steps: &steps)
             switch r {
             case .unlocked:
                 setFailures(0)
+                setUnconfirmed(0)
                 record(ok: true, note: "第 \(attempt) 次成功")
                 EventLog.add("自动解锁：成功（第 \(attempt) 次）")
                 // Let SpringBoard settle (and HumanInput see the unlock as ours).
@@ -281,17 +301,18 @@ final class AutoUnlock: ObservableObject {
                 var f = Commands.fail("unlock failed before the passcode was typed: \(e)")
                 f["steps"] = steps
                 return f
-            case .stillLocked(let why):
-                setFailures(failures + 1)
+            case .stillLocked(let why, let padSeen):
+                if padSeen { setFailures(failures + 1) } else { setUnconfirmed(unconfirmed + 1) }
+                let kind = padSeen ? "密码盘已确认" : "没看到密码盘，盲打"
                 record(ok: false, note: "第 \(attempt) 次失败：\(why)")
-                EventLog.add("自动解锁：第 \(attempt) 次失败（\(why)），连续失败 \(failures) 次")
+                EventLog.add("自动解锁：第 \(attempt) 次失败（\(why)，\(kind)），确认打错 \(failures) 次、未确认 \(unconfirmed) 次")
                 steps.append("attempt \(attempt): still locked (\(why))")
-                if failures >= Self.maxFailures {
+                if failures >= Self.maxFailures || failures + unconfirmed >= Self.maxTotalFailures {
                     setEnabled(false)
                     setLockedOut(true)
-                    EventLog.add("自动解锁：连续失败 \(failures) 次，已自动关闭「允许 AI 解锁」，需要机主在 App 里重新打开")
-                    tell("auto_unlock_locked_out", "[自动解锁] 连续 \(failures) 次没能解锁这台 iPhone，已自动关闭「允许 AI 解锁」。请检查 App 里保存的密码是否正确，再到 App › 设置 › 自动解锁 重新打开。")
-                    var f = Commands.fail("the phone stayed locked after \(attempt) attempt(s); \(failures) failed in a row, so auto-unlock was turned off: the owner must check the saved passcode and turn it on again in the app")
+                    EventLog.add("自动解锁：连续失败（确认打错 \(failures) 次、未确认 \(unconfirmed) 次），已自动关闭「允许 AI 解锁」，需要机主在 App 里重新打开")
+                    tell("auto_unlock_locked_out", "[自动解锁] 连续多次没能解锁这台 iPhone（确认打错 \(failures) 次、没看到密码盘 \(unconfirmed) 次），已自动关闭「允许 AI 解锁」。请检查 App 里保存的密码是否正确，再到 App › 设置 › 自动解锁 重新打开。")
+                    var f = Commands.fail("the phone stayed locked after \(attempt) attempt(s) (\(failures) wrong with the pad seen, \(unconfirmed) typed without seeing the pad, in a row), so auto-unlock was turned off: the owner must check the saved passcode and turn it on again in the app")
                     f["reason"] = "locked_out"
                     f["steps"] = steps
                     f["outcome"] = ActionOutcome.done
@@ -302,7 +323,7 @@ final class AutoUnlock: ObservableObject {
                 await Commands.steadySleep(1_500_000_000)
             }
         }
-        var f = Commands.fail("the phone is still locked after \(attempt) attempt(s) (\(failures) failed in a row; at \(Self.maxFailures) auto-unlock turns off). Check with screen.capture")
+        var f = Commands.fail("the phone is still locked after \(attempt) attempt(s)\(outOfTime ? " (stopped to answer in time)" : "") (in a row: \(failures) wrong with the pad seen, \(unconfirmed) typed without seeing the pad; auto-unlock turns off at \(Self.maxFailures) wrong or \(Self.maxTotalFailures) in all). Check with screen.capture")
         f["reason"] = "still_locked"
         f["steps"] = steps
         f["outcome"] = ActionOutcome.done
@@ -310,17 +331,37 @@ final class AutoUnlock: ObservableObject {
         return f
     }
 
-    private enum Attempt { case unlocked, stillLocked(String), error(String) }
+    private enum Attempt { case unlocked, stillLocked(String, padSeen: Bool), error(String) }
 
     /// Whether the passcode pad is on screen (OCR); nil when OCR cannot tell.
     private func padShown() async -> Bool? {
         let (lines, e) = await Commands.ocr(area: nil, fast: false)
         if e != nil { return nil }
-        let text = lines.map { Commands.squash($0.text) }.joined(separator: "|")
-        if text.contains("输入密码") || text.contains("輸入密碼") || text.contains("enterpasscode") { return true }
+        let squashed = lines.map { Commands.squash($0.text) }
+        let text = squashed.joined(separator: "|")
+        if text.contains("输入密码") || text.contains("輸入密碼") || text.contains("enterpasscode") || text.contains("输入密 码") { return true }
         if (text.contains("紧急") || text.contains("emergency")) && (text.contains("取消") || text.contains("cancel") || text.contains("删除") || text.contains("delete")) { return true }
-        if text.contains("ghi") && text.contains("jkl") && text.contains("mno") { return true }
+        // The keypad: its letter rows, or its digit keys read one per line.
+        let letters = ["abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz"].filter { text.contains($0) }.count
+        if letters >= 3 { return true }
+        let digits = Set(squashed.filter { $0.count == 1 && $0.first!.isNumber })
+        if digits.count >= 6 { return true }
         return false
+    }
+
+    /// Up to `seconds` for the pad to show (it slides in and blurs the lock screen first).
+    private func waitPad(_ seconds: Double) async -> Bool? {
+        let until = Date().addingTimeInterval(seconds)
+        var seen: Bool? = nil
+        repeat {
+            if MGXCT.lockState() == 0 { return true }
+            let p = await padShown()
+            if p == true { return true }
+            if p == false { seen = false }
+            if Date() >= until { break }
+            await Commands.steadySleep(300_000_000)
+        } while Date() < until
+        return seen
     }
 
     private func oneAttempt(_ code: String, needsReturn: Bool, steps: inout [String]) async -> Attempt {
@@ -331,16 +372,16 @@ final class AutoUnlock: ObservableObject {
             let r = await Commands.off { Bridge.button("home") }
             if let e = Commands.bridgeError(r) { return .error("wake: \((e["error"] as? String) ?? "failed")") }
             steps.append("wake")
-            await Commands.steadySleep(1_000_000_000)
-            pad = await padShown()
+            await Commands.steadySleep(800_000_000)
+            pad = await waitPad(2)
             if pad != true {
                 if MGXCT.lockState() == 0 { return .unlocked }   // Face ID / Touch ID did it
                 // Home again: from the lit lock screen to the passcode pad.
                 let r2 = await Commands.off { Bridge.button("home") }
                 if let e = Commands.bridgeError(r2) { return .error("open passcode pad: \((e["error"] as? String) ?? "failed")") }
                 steps.append("open_pad")
-                await Commands.steadySleep(1_000_000_000)
-                pad = await padShown()
+                await Commands.steadySleep(800_000_000)
+                pad = await waitPad(3)
             }
         }
         if MGXCT.lockState() == 0 { return .unlocked }
@@ -349,7 +390,7 @@ final class AutoUnlock: ObservableObject {
         if (t["ok"] as? Bool) != true {
             // Part may have gone in: counts as a failed attempt, never retyped blindly.
             steps.append("type failed")
-            return await waitUnlocked() ? .unlocked : .stillLocked("typing failed: \((t["error"] as? String) ?? "failed")")
+            return await waitUnlocked() ? .unlocked : .stillLocked("typing failed: \((t["error"] as? String) ?? "failed")", padSeen: pad == true)
         }
         if let skipped = t["skipped"] as? Int, skipped > 0 {
             steps.append("typed (some keys skipped)")
@@ -361,7 +402,10 @@ final class AutoUnlock: ObservableObject {
             steps.append("return")
         }
         if await waitUnlocked() { return .unlocked }
-        return .stillLocked(pad == false ? "passcode pad not seen on screen" : "wrong passcode or not accepted")
+        if pad != true {
+            return .stillLocked(pad == false ? "passcode pad not seen on screen (typed blind)" : "not accepted (pad not checked, no OCR)", padSeen: false)
+        }
+        return .stillLocked("wrong passcode or not accepted", padSeen: true)
     }
 
     /// Up to 3 s for SpringBoard to say unlocked.
@@ -415,7 +459,7 @@ struct AutoUnlockSection: View {
                 Text(lastText).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
             }
             if unlock.lockedOut {
-                Text("连续 \(AutoUnlock.maxFailures) 次没解开，已自动关闭。请确认密码后重新打开。").font(.footnote).foregroundStyle(.red)
+                Text("连续多次没解开，已自动关闭。请确认密码后重新打开。").font(.footnote).foregroundStyle(.red)
             }
             SecureField(unlock.saved == true ? "输入新密码可替换" : "锁屏密码", text: $draft)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -438,7 +482,7 @@ struct AutoUnlockSection: View {
         } header: {
             Text("自动解锁")
         } footer: {
-            Text("打开后 Muse 可以用这里保存的锁屏密码解开这台 iPhone（device.unlock）。密码只存在本机钥匙串（不同步 iCloud），不会发给 Muse，也不写进记录。连续 2 次没解开会自动关闭，需要你在这里重新打开。手机重启后要先手动解锁一次才能用。")
+            Text("打开后 Muse 可以用这里保存的锁屏密码解开这台 iPhone（device.unlock）。密码只存在本机钥匙串（不同步 iCloud），不会发给 Muse，也不写进记录。看到密码盘连续 2 次打错（或加上盲打共 4 次没解开）会自动关闭，需要你在这里重新打开。手机重启后要先手动解锁一次才能用。")
         }
         .onAppear { unlock.refresh() }
     }
