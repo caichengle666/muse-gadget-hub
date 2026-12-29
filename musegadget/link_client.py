@@ -239,6 +239,7 @@ _URI_COMPONENT_SAFE = "-_.!~*'()"
 DEFAULT_MODEL_ID, DEFAULT_MODEL_NAME = (
     ("muse-gadget-windows", "Windows PC") if host.WINDOWS
     else ("muse-gadget-android", "Android phone") if host.ANDROID
+    else ("muse-gadget-macos", "Mac") if host.MACOS
     else ("muse-gadget-linux", "Linux PC"))
 MAX_MODEL_NAME_BYTES = 128
 _MODEL_ID = re.compile(r"[a-z0-9-]{1,64}")
@@ -285,7 +286,7 @@ class DeviceDescription:
         return {
             "node_id": self.node_id,
             "display_name": self.display_name,
-            "platform": host.name(),    # windows, linux or android: the computer it runs on
+            "platform": host.name(),    # windows, linux, macos or android: the computer it runs on
             "version": self.version,
             "device_family": "gadget",
             "model_id": self.model_id,

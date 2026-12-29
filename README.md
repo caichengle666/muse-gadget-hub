@@ -179,6 +179,21 @@ iPhone 看不到设备或连上就断时，依次试：
 3. 在 iPhone 上忘记这台设备，关开一次蓝牙再试。
 4. 还不行就抓一份日志附在 issue 里：终端 A 运行 `sudo btmon -i hci0 -w /tmp/pair.snoop`，终端 B 重新配对，连同 `winpair.log` 一起提交。
 
+## macOS（实验）
+
+macOS 12+，Intel 或 Apple 芯片都行。以**当前登录用户**运行（不是 root）：macOS 只让登录用户的会话截屏和模拟键鼠。
+
+```bash
+git clone https://github.com/caichengle666/muse-gadget-hub && cd muse-gadget-hub
+./muse-gadget-mac.sh          # 菜单，编号和 Linux 一样；第一次会建 .venv 装依赖（含 pyobjc）
+```
+
+1. **配对（菜单 1）**：Mac 自带蓝牙不能被接管，需要插一个 USB 蓝牙适配器（CSR8510、TP-Link UB500、RTL8761B 等）。第一次先执行 `sudo nvram bluetoothHostControllerSwitchBehavior=never` 再拔插适配器；菜单只在配对这一步请求 sudo。没有适配器：在别的电脑或手机上配对后，用菜单 3 导入。
+2. **权限**：系统设置 → 隐私与安全性，给「终端」（或运行守护进程的 python）勾选 **辅助功能**（键鼠、窗口操作）和 **录屏与系统录音**（截图、窗口标题），勾完重启守护进程。`device.health` 的 `mac_desktop` 会显示两项权限是否已开。
+3. **运行**：菜单 8 前台运行，9 后台开关，10 安装开机自启（launchd 用户代理，登录后自动运行）。
+
+状态目录：`~/Library/Application Support/MuseGadget`。已支持：`system.run`（bash）、`file.*`、`code.run`、`device.*`、进程/文件触发器、`screen.capture`、`input.mouse` / `input.keyboard`（快捷键用 cmd，如 cmd+s）、`ui.windows` / `ui.window`、`app.start`、`clipboard.*`、有人在用检测。坐标单位是「点」（Retina 像素的一半）。暂不支持：`ui.tree/find/act`、`input.sequence`/`routine.*`、`input.post`、OCR 与找图、画面类触发器、`browser.*`、屏幕浮层。开发说明见 `musegadget/platforms/macos/DEVELOPMENT.md`。
+
 ## 安卓手机
 
 把一台安卓手机（7.0 以上，免 root）变成 Muse 能控制的设备。
@@ -609,6 +624,8 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 - Android: install `muse-gadget-android.apk` (32-bit: `-armv7.apk`), enable the accessibility service, save the token, pair or import `pairing.json` + `sdk_token`, tap Start. The phone also has offline Chinese/English `screen.ocr`, `screen.find_image`, `input.sequence`, `routine.*`, text/image triggers, and blocked apps, rules and custom commands managed in the app.
 - iPhone: see [ios/README.md](ios/README.md).
 - VPS without Bluetooth: USB passthrough, or import a pairing exported elsewhere.
+
+**macOS (experimental).** `./muse-gadget-mac.sh` (same menu numbers as Linux; runs as the signed-in user, launchd autostart). Pair with a USB Bluetooth dongle (sudo only for pairing) or import a pairing. Allow Accessibility and Screen Recording for the Terminal/python. Supported: system.run, file.*, code.run, device.*, process/file triggers, screen.capture, input.mouse/keyboard, ui.windows/window, app.start, clipboard. Not yet: ui tree, input.sequence/routines, OCR/find_image, screen triggers, browser.*, indicator.
 
 **Features** (details above, in Chinese): shell commands, files and Python snippets; clipboard; screenshots with a labelled coordinate grid; text recognition and image search; UI trees with short refs (`ui.tree/find/act/wait`); windows with Chinese names; mouse and touch gestures; keyboard incl. Chinese and media keys; background input (Windows, Linux X11); action sequences, saved routines and on-device triggers; app launch; browser control; health, guide and diagnose; self-update; custom commands; a guard hook; several Muse accounts with a control lock; messages between accounts; proxy pool and a self-hosted relay ([relay-worker/](relay-worker/README.md)).
 

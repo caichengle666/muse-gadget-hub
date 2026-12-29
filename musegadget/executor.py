@@ -42,6 +42,7 @@ from musegadget import (__version__, activity, apps, autoupdate, clipboard, host
                         screen, sequence, triggers, updater, waitauth)
 from musegadget.platforms.android import droid, droidcmds, droidextra, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
+from musegadget.platforms.macos import macsession, mapps, minput, mscreen, mwindows
 from musegadget.platforms.windows import background, session, uia, uia_actions, winmgr
 from musegadget.commands import DropInCommand, InvalidCommand, launch_argv
 from musegadget.guard import Guard
@@ -279,6 +280,27 @@ for _module in _X_MODULES:
 LINUX_DESKTOP_SPECS.update(ocr.LINUX_SPECS)
 LINUX_DESKTOP_SPECS.update(imagefind.LINUX_SPECS)
 
+# A Mac: system.run is bash as the signed-in user (not root); with its GUI session
+# (and pyobjc) also screen.capture, input.mouse/keyboard, ui.windows/window,
+# app.start and the clipboard. Process/file triggers need no desktop.
+MACOS_SPECS = {
+    **LINUX_SPECS,
+    "system.run": {
+        **LINUX_SPECS["system.run"],
+        "description": (
+            "Run a bash command on this Mac (bash -c, as the signed-in user; zsh and macOS tools "
+            "such as open, osascript, defaults, pbcopy are there) and return its stdout, stderr and "
+            "exit code. Output over 96 KiB per stream is truncated."
+        ),
+    },
+    "file.read": {**WINDOWS_SPECS["file.read"], "required": {
+        "path": {"type": "string", "description": "Absolute path, e.g. /Users/name/file.txt."}}},
+}
+_MAC_DESKTOP_MODULES = (mwindows, mscreen, minput, mapps, clipboard)
+MACOS_DESKTOP_SPECS = dict(MACOS_SPECS)
+for _module in _MAC_DESKTOP_MODULES:
+    MACOS_DESKTOP_SPECS.update(_module.SPECS)
+
 # An Android phone (the app embeds this daemon): no program updates (the
 # APK updates itself), no root shell.
 ANDROID_SPECS = {
@@ -332,29 +354,36 @@ def _with_force(specs: dict) -> None:
         specs[name] = {**spec, "optional": {**spec.get("optional", {}), "force": FORCE_SPEC}}
 
 
-for _specs in (WINDOWS_SPECS, LINUX_SPECS, LINUX_DESKTOP_SPECS, ANDROID_SPECS):
+for _specs in (WINDOWS_SPECS, LINUX_SPECS, LINUX_DESKTOP_SPECS, ANDROID_SPECS, MACOS_SPECS,
+               MACOS_DESKTOP_SPECS):
     _with_force(_specs)
 
 
-def command_specs(windows: bool, desktop: bool = False, android: bool = False) -> dict:
+def command_specs(windows: bool, desktop: bool = False, android: bool = False,
+                  macos: bool = False) -> dict:
     """The built-in commands this platform registers."""
     if windows:
         return WINDOWS_SPECS
     if android:
         return ANDROID_SPECS
+    if macos:
+        return MACOS_DESKTOP_SPECS if desktop else MACOS_SPECS
     return LINUX_DESKTOP_SPECS if desktop else LINUX_SPECS
 
 
-def handlers(windows: bool, desktop: bool = False, android: bool = False) -> dict:
+def handlers(windows: bool, desktop: bool = False, android: bool = False,
+             macos: bool = False) -> dict:
     if windows:
         modules = _DESKTOP_MODULES + _COMMON_MODULES
     elif android:
         modules = _ANDROID_MODULES
+    elif macos:
+        modules = _COMMON_MODULES + (triggers,) + (_MAC_DESKTOP_MODULES if desktop else ())
     else:
         modules = _COMMON_MODULES + (triggers,) + (_X_MODULES + (ocr,) if desktop else ())
     found = {name: handler for module in modules
              for name, handler in getattr(module, "OPERATIONS", {}).items()}
-    if not windows and not android and desktop:
+    if not windows and not android and not macos and desktop:
         found.update(imagefind.LINUX_OPERATIONS)
     return found
 
@@ -366,12 +395,17 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
                 clipboard.ClipboardError, indicator.IndicatorError, waitauth.WaitAuthError,
                 notices.FeedbackError, download.DownloadError,
-                deadline.Stuck)
+                macsession.MacError, deadline.Stuck)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
 
 def _release_keys() -> list[str]:
     """Modifier keys a failed code.run left down, released."""
+    if host.MACOS:
+        try:
+            return minput.release_modifiers() if macsession.desktop() else []
+        except Exception:
+            return []
     if os.name != "nt":
         if not xsession.facts():
             return []
@@ -467,15 +501,21 @@ class Executor:
     def __init__(self, home: str | None = None,
                  drop_ins: "list[DropInCommand] | tuple" = (),
                  guard: Guard | None = None, windows: bool | None = None,
-                 desktop: bool | None = None, android: bool | None = None) -> None:
+                 desktop: bool | None = None, android: bool | None = None,
+                 macos: bool | None = None) -> None:
         self.home = home or os.path.expanduser("~")
         self.guard = guard
         self.windows = host.WINDOWS if windows is None else windows
         self.android = (host.ANDROID and not self.windows) if android is None else android
-        self.desktop = (not self.windows and not self.android and xsession.desktop()) \
-            if desktop is None else desktop
-        self.builtins = command_specs(self.windows, self.desktop, self.android)
-        self._handlers = handlers(self.windows, self.desktop, self.android)
+        self.macos = (host.MACOS and not self.windows and not self.android) if macos is None else macos
+        if desktop is None:
+            if self.macos:
+                desktop = macsession.desktop()
+            else:
+                desktop = not self.windows and not self.android and xsession.desktop()
+        self.desktop = desktop
+        self.builtins = command_specs(self.windows, self.desktop, self.android, self.macos)
+        self._handlers = handlers(self.windows, self.desktop, self.android, self.macos)
         # The session answers device.guide itself, so a drop-in by that name would never run.
         self._drop_ins = {c.name: c for c in drop_ins
                           if c.name not in self.builtins and c.name != device_guide.COMMAND}
@@ -487,7 +527,7 @@ class Executor:
     def current_builtins(self) -> dict:
         """The built-ins this session can run now: a Linux Wayland session drops the
         desktop commands its desktop cannot serve (decided again at each register)."""
-        if self.desktop and not self.windows and not self.android:
+        if self.desktop and not self.windows and not self.android and not self.macos:
             try:
                 from musegadget.platforms.linux import wayland
                 return wayland.advertised(self.builtins)
@@ -915,7 +955,12 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         "user": (os.environ.get("USERNAME") or os.environ.get("USER")
                  or os.path.basename(os.path.expanduser("~"))),
     }
-    health.update(_windows_facts() if windows else _linux_facts())
+    if windows:
+        health.update(_windows_facts())
+    elif host.MACOS and not android:
+        health.update(_mac_facts())
+    else:
+        health.update(_linux_facts())
     if android:
         health.pop("root", None)
     try:
@@ -938,6 +983,8 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
                 health["last_exits"] = exits
         except droid.DroidError:
             pass
+    elif host.MACOS:
+        health["mac_desktop"] = macsession.facts()
     else:
         health.update(xsession.facts())
     daemon = daemon_process()
@@ -1010,6 +1057,42 @@ def _linux_facts(proc: str = "/proc") -> dict:
                             "available": info["MemAvailable"] // 1024}
     except (OSError, ValueError, KeyError, IndexError):
         pass
+    return out
+
+
+def _sysctl(name: str, run=subprocess.run) -> str:
+    try:
+        done = run(["sysctl", "-n", name], capture_output=True, timeout=3)
+        return done.stdout.decode("ascii", "replace").strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _mac_facts(run=subprocess.run, now=time.time) -> dict:
+    """root, uptime, memory and the macOS version on a Mac (no /proc there)."""
+    out: dict = {}
+    if hasattr(os, "geteuid"):
+        out["root"] = os.geteuid() == 0
+    boot = _sysctl("kern.boottime", run)          # { sec = 1700000000, usec = 0 } ...
+    try:
+        sec = int(boot.split("sec =", 1)[1].split(",", 1)[0])
+        out["uptime_s"] = max(0, int(now() - sec))
+    except (IndexError, ValueError):
+        pass
+    try:
+        total = int(_sysctl("hw.memsize", run))
+        memory = {"total": total // 1048576}
+        try:
+            import psutil
+            memory["available"] = int(psutil.virtual_memory().available // 1048576)
+        except Exception:
+            pass
+        out["memory_mb"] = memory
+    except ValueError:
+        pass
+    version = platform.mac_ver()[0]
+    if version:
+        out["macos"] = version
     return out
 
 

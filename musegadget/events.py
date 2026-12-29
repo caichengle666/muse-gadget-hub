@@ -23,6 +23,7 @@ import collections
 import fnmatch
 import logging
 import os
+import sys
 import struct
 import threading
 import time
@@ -287,7 +288,67 @@ class FileWatch:
 
 def file_watch(directory: str, recursive: bool):
     """The platform's folder watch: drain(wait), close(), error."""
-    return FileWatch(directory, recursive) if os.name == "nt" else InotifyWatch(directory, recursive)
+    if os.name == "nt":
+        return FileWatch(directory, recursive)
+    if sys.platform == "darwin":    # no inotify: compare listings
+        return PollWatch(directory, recursive)
+    return InotifyWatch(directory, recursive)
+
+
+class PollWatch:
+    """A folder watch by listing (macOS, where there is no inotify): each drain
+    compares names, sizes and modification times with the last listing. Renames
+    show as removed + added."""
+
+    def __init__(self, directory: str, recursive: bool, interval: float = 1.0) -> None:
+        if not os.path.isdir(directory):
+            raise EventError(f"cannot watch {directory}: not a folder")
+        self.root, self.recursive, self.interval = directory, recursive, interval
+        self.error: str | None = None
+        self.closed = False
+        self.seen = self._listing()
+
+    def _listing(self) -> dict:
+        found: dict = {}
+        if self.recursive:
+            walker = os.walk(self.root)
+        else:
+            try:
+                names = os.listdir(self.root)
+            except OSError:
+                return found
+            walker = [(self.root, [], names)]
+        for here, dirs, files in walker:
+            for name in list(dirs) + list(files):
+                full = os.path.join(here, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                found[os.path.relpath(full, self.root)] = (st.st_mtime_ns, st.st_size)
+                if len(found) > MAX_DIRS * 10:
+                    return found
+        return found
+
+    def drain(self, wait: float = 0.0) -> list[tuple[str, str]]:
+        if self.closed:
+            return []
+        if wait > 0:
+            time.sleep(min(wait, self.interval))
+        if not os.path.isdir(self.root):
+            if self.error is None:
+                self.error = "watching stopped; the folder was removed or moved"
+                return [("error", self.error)]
+            return []
+        now = self._listing()
+        out = [("added", n) for n in now if n not in self.seen]
+        out += [("removed", n) for n in self.seen if n not in now]
+        out += [("modified", n) for n, v in now.items() if n in self.seen and self.seen[n] != v]
+        self.seen = now
+        return out
+
+    def close(self) -> None:
+        self.closed = True
 
 
 IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE = 0x2, 0x4, 0x8
