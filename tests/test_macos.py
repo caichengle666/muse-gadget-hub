@@ -857,3 +857,98 @@ def test_mac_tls_fills_an_empty_ca_list_from_the_keychains(monkeypatch):
     empty = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls._fill_empty_store(empty)
     assert loaded == [empty]
+
+
+def _fake_vision(lines):
+    """Vision with one observation per (text, (x, y, w, h) normalised, origin bottom left)."""
+    vision = types.ModuleType("Vision")
+    foundation = types.ModuleType("Foundation")
+    foundation.NSData = types.SimpleNamespace(dataWithBytes_length_=lambda raw, n: raw)
+    foundation.NSMakeRange = lambda start, length: (start, length)
+    vision.VNRequestTextRecognitionLevelAccurate = 0
+    seen = {}
+
+    class Box:
+        def __init__(self, rect):
+            self.rect = rect
+
+        def boundingBox(self):
+            x, y, w, h = self.rect
+            return (x, y), (w, h)
+
+    class Candidate:
+        def __init__(self, text, rect):
+            self.text, self.rect = text, rect
+
+        def string(self):
+            return self.text
+
+        def confidence(self):
+            return 0.9
+
+        def boundingBoxForRange_error_(self, rng, _err):
+            x, y, w, h = self.rect
+            per = w / len(self.text)
+            return Box((x + per * rng[0], y, per * rng[1], h)), None
+
+    class Observation(Box):
+        def __init__(self, text, rect):
+            super().__init__(rect)
+            self.candidate = Candidate(text, rect)
+
+        def topCandidates_(self, n):
+            return [self.candidate]
+
+    class Request:
+        def setRecognitionLevel_(self, v):
+            seen["level"] = v
+
+        def setUsesLanguageCorrection_(self, v):
+            pass
+
+        def setRecognitionLanguages_(self, v):
+            seen["languages"] = v
+
+        def results(self):
+            return [Observation(t, r) for t, r in lines]
+
+    class Handler:
+        def initWithData_options_(self, data, _o):
+            seen["png"] = bytes(data[:8])
+            return self
+
+        def performRequests_error_(self, reqs, _e):
+            return True, None
+
+    vision.VNRecognizeTextRequest = types.SimpleNamespace(alloc=lambda: types.SimpleNamespace(init=Request))
+    vision.VNImageRequestHandler = types.SimpleNamespace(alloc=Handler)
+    return vision, foundation, seen
+
+
+def test_mac_native_ocr_reads_the_gadgets_own_capture(mac, monkeypatch):
+    from PIL import Image
+    from musegadget import ocr
+    from musegadget.platforms.macos import macsession, mscreen
+    vision, foundation, seen = _fake_vision([("文件 编辑", (0.0, 0.95, 0.2, 0.04)),
+                                             ("Save changes", (0.25, 0.5, 0.5, 0.1))])
+    monkeypatch.setitem(sys.modules, "Vision", vision)
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setattr(macsession, "screen_recording", lambda: True)
+    grabbed = []
+
+    def grab(rect):
+        grabbed.append(dict(rect))
+        return Image.new("RGB", (rect["width"], rect["height"]), "white")
+    monkeypatch.setattr(mscreen, "_grab", grab)
+    assert ocr.native_mac() and ocr.missing() == [] and ocr.status()["engine"] == "apple-vision"
+    out = ocr.ocr({"region": "100,100,400,200", "words": True})
+    assert grabbed and grabbed[0]["left"] == 100 and grabbed[0]["width"] == 400   # the Gadget's capture, not screencapture
+    assert seen["png"].startswith(b"\x89PNG") and seen["languages"][0] == "zh-Hans"
+    texts = [line["text"] for line in out["lines"]]
+    assert texts == ["文件 编辑", "Save changes"]
+    save = out["lines"][1]
+    assert save["words"][0]["text"] == "Save" and save["words"][1]["text"] == "changes"
+    # Save changes: x 0.25..0.75 of 400 at 100, y (1-0.5-0.1)*200 at 100 -> top 180, height 20
+    assert save["rect"]["left"] == 200 and save["rect"]["top"] == 180 and save["rect"]["height"] == 20
+    cjk = out["lines"][0]["words"]
+    assert [w["text"] for w in cjk] == ["文", "件", "编", "辑"]

@@ -58,6 +58,17 @@ jobs:
           for name in ("NSWindowSharingNone", "NSStatusWindowLevel", "NSApplicationActivationPolicyAccessory"):
               assert hasattr(AppKit, name), name
           print("mac commands:", len(executor.command_specs(False, desktop=True, macos=True)))
+          # Native OCR end to end: draw text, read it back with Vision.
+          from PIL import Image, ImageDraw, ImageFont
+          from musegadget import ocr
+          from musegadget.platforms.macos import mvision
+          assert mvision.available() and ocr.native_mac()
+          img = Image.new("RGB", (900, 160), "white")
+          font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", 48)
+          ImageDraw.Draw(img).text((20, 50), "Muse Gadget OCR 2026", fill="black", font=font)
+          lines = ocr.build_lines(mvision.read(img), 1.0, {"left": 0, "top": 0})
+          print("vision:", [(l["text"], l["rect"]) for l in lines])
+          assert any("Gadget" in l["text"] for l in lines), lines
           PY
       - name: Build app and dmg
         run: bash macos/app/build-dmg.sh

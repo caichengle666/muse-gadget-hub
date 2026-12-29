@@ -13,7 +13,7 @@ with open(os.path.join(ROOT, "musegadget", "__init__.py"), encoding="utf-8") as 
 
 datas, binaries, hidden = [], [], []
 for package in ("cryptography", "websockets", "mss", "PIL", "numpy", "psutil", "python_socks", "rumps",
-                "objc", "PyObjCTools", "Foundation", "AppKit", "Quartz", "CoreBluetooth", "ApplicationServices",
+                "objc", "PyObjCTools", "Foundation", "AppKit", "Quartz", "CoreBluetooth", "ApplicationServices", "Vision",
                 "HIServices", "usb", "libusb_package"):
     try:
         d, b, h = collect_all(package)
