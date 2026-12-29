@@ -35,7 +35,7 @@ a background thread, so the command answers at once with a ``job_id`` that
   ``dest`` is never replaced).
 * Route: the owner's relay (``server_hosts.relay()``, which the daemon loaded
   from MUSEGADGET_RELAY, the app's setting or relay.txt) for a Muse file link
-  (``https://api.muse.ai/files/...``), connected the way the daemon reaches the
+  (``https://muse.ai/files/...``), connected the way the daemon reaches the
   relay (through the proxy in use, if any); then the proxy in use from the
   network pool; then direct. A connection that fails or times out moves to the
   next. The result names it in ``via``.
@@ -214,7 +214,7 @@ def parse_params(params: dict) -> dict:
 # --- Routing ---------------------------------------------------------------------------
 
 def relay_url(url: str, relay: str | None = None) -> str | None:
-    """The relay's address for a Muse file link (https://api.muse.ai/files/...), or None
+    """The relay's address for a Muse file link (https://muse.ai/files/..., or on api.muse.ai), or None
     when no relay is set or the url is not one: only that host and path are rewritten."""
     from musegadget import server_hosts
     relay = server_hosts.relay() if relay is None else relay
@@ -225,8 +225,7 @@ def relay_url(url: str, relay: str | None = None) -> str | None:
         port = parts.port or 443
     except ValueError:
         return None
-    official = urllib.parse.urlsplit(server_hosts.RELAYED_API).hostname
-    if (parts.scheme.lower() != "https" or (parts.hostname or "").lower() != official
+    if (parts.scheme.lower() != "https" or (parts.hostname or "").lower() not in server_hosts.FILES_HOSTS
             or port != 443 or parts.username is not None
             or not parts.path.startswith(server_hosts.RELAY_FILES_PREFIX + "/")):
         return None

@@ -47,7 +47,7 @@ await run("range GET is passed through as 206 with its headers, cookies stripped
                "x-relay-secret": "whatever" } }), {});
   assert.equal(res.status, 206);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "https://api.muse.ai/files/abc/def.bin?sig=1&e=2");
+  assert.equal(calls[0].url, "https://muse.ai/files/abc/def.bin?sig=1&e=2");
   const sent = calls[0].init.headers;
   assert.equal(sent.get("range"), "bytes=0-99");
   assert.equal(sent.get("if-range"), '"abc"');
@@ -104,7 +104,7 @@ await run("redirects are followed on https only, Range kept, at most 5", async (
   script.push(() => new Response("abc", { status: 206, headers: { "content-range": "bytes 5-7/8" } }));
   let res = await worker.fetch(new Request(`${RELAY}/files/r`, { headers: { range: "bytes=5-" } }), {});
   assert.equal(res.status, 206);
-  assert.deepEqual(calls.map(c => c.url), ["https://api.muse.ai/files/r", "https://cdn.example.net/blob?t=1",
+  assert.deepEqual(calls.map(c => c.url), ["https://muse.ai/files/r", "https://cdn.example.net/blob?t=1",
                                            "https://cdn.example.net/blob2"]);
   assert.ok(calls.every(c => c.init.headers.get("range") === "bytes=5-"));
   calls.length = 0;

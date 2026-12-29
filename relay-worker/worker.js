@@ -73,7 +73,7 @@ async function secretMatches(given, expected) {
 }
 
 // ---- /files/：公开文件下载 ----------------------------------------------------------
-const FILES_ORIGIN = "https://api.muse.ai";
+const FILES_ORIGIN = "https://muse.ai";   // public file links: https://muse.ai/files/...
 const FILES_PREFIX = "/files/";
 const FILES_MAX_REDIRECTS = 5;
 // 转发给上游的请求头：断点续传和条件请求要用的，加上 UA/Accept。不转发 Cookie、Authorization。

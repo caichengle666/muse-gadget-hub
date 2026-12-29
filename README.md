@@ -234,7 +234,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - `file.download {url, dest}`：`url` 必须是 https（重定向也只跟随到 https，最多 5 次）；`urls` 给一组分卷，按顺序下载并拼成一个文件。`dest` 是绝对路径，目录要已存在（或 `create_parents=true`）。
 - 可选：`sha256`（整个文件的十六进制 SHA-256，下完核对）、`size`（总字节数，核对并用于下载前的磁盘空间检查）、`overwrite`（默认 false，不覆盖已有文件）、`max_bytes`（默认 50 GB，边下边检查）、`wait_ms`（最多等这么久，下完就直接返回结果，最长 300000）。
 - 立即返回 `{job_id, state: "running", ...}`，在后台线程里下载。`file.download_status {job_id}` 查进度：`state`（running / done / failed / cancelled）、`bytes`、`total`（已知时）、`seconds`、`speed_bps`（平均速度）、`via`（relay / proxy / direct）、`volume`（当前分卷序号，从 0 起）、`error`；不带 `job_id` 列出最近的任务。`file.download_cancel {job_id}` 停止并删掉半成品。
-- 路线：如果设了[自备中转](#网络代理与自备中转)，且链接是 Muse 官方的公开文件链接（`https://api.muse.ai/files/...`），先走中转 `https://<中转>/files/...`（和守护进程连中转的方式相同，设了代理时经代理）；连不上、超时或中转没有 `/files` 路由（旧版 Worker）就换代理池里正在用的代理，再不行直连。别的链接不改写。超时：连接 15 秒，读取 60 秒没有数据。
+- 路线：如果设了[自备中转](#网络代理与自备中转)，且链接是 Muse 官方的公开文件链接（`https://muse.ai/files/...`，`api.muse.ai/files/` 也认），先走中转 `https://<中转>/files/...`（和守护进程连中转的方式相同，设了代理时经代理）；连不上、超时或中转没有 `/files` 路由（旧版 Worker）就换代理池里正在用的代理，再不行直连。别的链接不改写。超时：连接 15 秒，读取 60 秒没有数据。
 - 断点续传：先写到 `dest.part`，旁边的 `dest.part.json` 记录链接、每个分卷已下的字节和 ETag / Last-Modified。网络中断会在任务里重试几次；仍失败就保留半成品，**用同样的链接再调一次**即从断点继续（带 `Range`，只接受起点对得上的 206；服务器回 200 就从该分卷开头重下；文件在服务器上变了就整个重下）。
 - 校验失败（sha256 或大小不符）、取消、换了链接、超过 `max_bytes` 时立即删掉 `.part` 和 `.part.json`。`dest` 只在下载完整并核对通过后才出现（先 fsync 再原子改名）；`dest` 已存在且 `sha256` 一致时直接返回 `done` 和 `already: true`，不再下载。
 - 已知大小时先查磁盘：要有剩余大小再多 10%，并且下完还要留至少 1 GB。
@@ -548,7 +548,7 @@ Linux、安卓、iPhone 暂时没有浮层。
 - 在哪填：电脑写进程序目录的 `relay.txt`（第一行一个域名），或环境变量 `MUSEGADGET_RELAY`；控制中心「设置 › 编辑代理和中转」；菜单 14（Windows / Linux）；安卓「中转域名（可选，自备）」；iPhone「Muse › 中转」。更新时会保留。
 - 写法：只写域名（可带 `:端口`，默认 443），不要 `https://` 和路径。
 - 配对不受影响，照常进行。设了代理时会经代理连中转。
-- `file.download` 下载 Muse 的公开文件链接（`https://api.muse.ai/files/...`）时也走中转的 `/files/` 路由，需要用本仓库新版 `worker.js` 重新部署一次（见 [`relay-worker/`](relay-worker/README.md)）；旧版 Worker 没有这条路由，hub 会自动改走代理或直连。
+- `file.download` 下载 Muse 的公开文件链接（`https://muse.ai/files/...`，`api.muse.ai/files/` 也认）时也走中转的 `/files/` 路由，需要用本仓库新版 `worker.js` 重新部署一次（见 [`relay-worker/`](relay-worker/README.md)）；旧版 Worker 没有这条路由，hub 会自动改走代理或直连。
 - 注意：中转能看到设备的 API 令牌，所以必须是你自己部署的，不要用别人的。
 
 平台：代理 Windows / Linux / 安卓 / iPhone；中转 Windows / Linux / 安卓 / iPhone。

@@ -36,9 +36,9 @@ wrangler deploy
 
 ## 大文件下载：`/files/` 路由
 
-给 hub 的 `file.download` 用：设备下载 Muse 公开文件链接 `https://api.muse.ai/files/<路径>?<参数>` 时，会改成 `https://<中转>/files/<路径>?<参数>` 走中转（中转连不上或没有这条路由时，hub 自动改走代理或直连）。
+给 hub 的 `file.download` 用：设备下载 Muse 公开文件链接 `https://muse.ai/files/<路径>?<参数>`（`api.muse.ai/files/` 也认） 时，会改成 `https://<中转>/files/<路径>?<参数>` 走中转（中转连不上或没有这条路由时，hub 自动改走代理或直连）。
 
-- 只接受 `GET` 和 `HEAD`（其他方法 405），路径和查询参数原样转给 `https://api.muse.ai/files/...`。
+- 只接受 `GET` 和 `HEAD`（其他方法 405），路径和查询参数原样转给 `https://muse.ai/files/...`。
 - 转发请求头 `Range`、`If-Range`、`If-None-Match`、`If-Modified-Since`（以及 `User-Agent`、`Accept`），并要求上游不压缩，保证断点续传的偏移对得上。不转发 `Cookie`、`Authorization`。
 - 状态码原样返回（200 / 206 / 304 / 416 / 404…）；响应头只带 `Content-Length`、`Content-Range`、`Accept-Ranges`、`ETag`、`Last-Modified`、`Content-Type`、`Content-Disposition`，`Set-Cookie` 和其余一律去掉，另加 `Cache-Control: no-store`。
 - 正文直接把上游的流交给客户端，Worker 不缓冲，几百 MB、几 GB 的文件也一样。

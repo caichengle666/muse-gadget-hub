@@ -17,7 +17,7 @@ WORKER = ROOT / "relay-worker" / "worker.js"
 
 def test_files_route_is_in_the_worker():
     source = WORKER.read_text(encoding="utf-8")
-    assert 'const FILES_ORIGIN = "https://api.muse.ai";' in source
+    assert 'const FILES_ORIGIN = "https://muse.ai";' in source
     assert 'const FILES_PREFIX = "/files/";' in source
     for header in ("range", "if-range", "if-none-match", "if-modified-since"):
         assert f'"{header}"' in source
@@ -35,7 +35,7 @@ def test_files_route_is_in_the_worker():
 def test_files_route_matches_the_python_side():
     from musegadget import server_hosts
     source = WORKER.read_text(encoding="utf-8")
-    assert f'FILES_ORIGIN = "{server_hosts.RELAYED_API}"' in source
+    assert f'FILES_ORIGIN = "{server_hosts.FILES_ORIGIN}"' in source
     assert f'FILES_PREFIX = "{server_hosts.RELAY_FILES_PREFIX}/"' in source
 
 

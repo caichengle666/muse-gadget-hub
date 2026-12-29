@@ -493,6 +493,9 @@ def test_relay_url_rewrites_only_muse_file_links():
                 "https://api.muse.ai.evil.example/files/a", "http://api.muse.ai/files/a"):
         assert download.relay_url(url, "relay.example.com") is None, url
     assert download.relay_url("https://api.muse.ai/files/x", "") is None
+    assert download.relay_url("https://muse.ai/files/x?s=1", "relay.example.com") == \
+        "https://relay.example.com/files/x?s=1"
+    assert download.relay_url("https://www.muse.ai.evil.example/files/x", "relay.example.com") is None
 
 
 def test_routes_order(monkeypatch):
