@@ -80,8 +80,13 @@ def _grab(rect: dict):
     try:
         import mss
         from PIL import Image
-    except ImportError as exc:      # the real cause (a library that failed to load) is in exc
-        raise MacError(f"screen.capture needs mss and Pillow ({exc}): pip install mss Pillow") from None
+    except ModuleNotFoundError as exc:
+        raise MacError(f"screen.capture needs mss and Pillow, and {exc.name} is not installed: "
+                       "pip install mss Pillow") from None
+    except ImportError as exc:      # present but a library inside failed to load (a broken build)
+        raise MacError(f"mss/Pillow are there but did not load ({exc}); reinstall the app or "
+                       "the packages. This is not a permission problem: Screen Recording off "
+                       "gives a capture with a warning instead") from None
     from musegadget import indicator
     area = {k: int(rect[k]) for k in ("left", "top", "width", "height")}
     try:
