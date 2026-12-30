@@ -1282,7 +1282,9 @@ class Dashboard:
         y = bottom + gap
         # 高级
         rows = (("数字管理菜单", "在终端里打开 muse-gadget-mac.sh 菜单，包含全部操作。", "打开菜单", self.open_menu),
-                ("退出 Muse Gadget", "关闭控制面板和菜单栏图标，不会停止守护进程。", "退出", self.quit_app))
+                ("退出 Muse Gadget", "关闭控制面板和菜单栏图标，不会停止守护进程。", "退出", self.quit_app),
+                ("完全退出", "同时停止守护进程和指示器，之后才能替换或删除 App；登录项下次登录照常启动。",
+                 "完全退出", self.quit_all))
         row_h = 64
         h = 18 + 32 + len(rows) * row_h + 8
         self._card(x, y, w, h)
@@ -1532,6 +1534,11 @@ class Dashboard:
 
     def quit_app(self) -> None:
         _K["AppKit"].NSApplication.sharedApplication().terminate_(None)
+
+    def quit_all(self) -> None:
+        from macos.app import menubar
+        menubar.stop_everything()
+        self.quit_app()
 
     # -- permissions --------------------------------------------------------------------------------
     def request_permission(self, key: str) -> None:

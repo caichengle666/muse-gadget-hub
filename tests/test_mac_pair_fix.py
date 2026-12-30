@@ -490,3 +490,15 @@ def test_menu_script_never_runs_the_clt_stub(tmp_path):
     assert out.stdout.strip() == "YES"
     script = (ROOT / "macos" / "muse-gadget-mac.sh").read_text(encoding="utf-8")
     assert not re.search(r"!\s*python3 -c", script)            # every probe goes through python310
+
+
+def test_stop_everything_unloads_both_agents_and_stops_all(monkeypatch):
+    from macos.app import menubar
+    calls, killed = [], []
+    monkeypatch.setattr(menubar, "indicator_pids", lambda: [77])
+    left = menubar.stop_everything(run=lambda *a: calls.append(a) or 0, stop=lambda: [],
+                                   kill=lambda pid, sig: killed.append(pid))
+    assert left == []
+    assert [c[0] for c in calls] == ["bootout", "bootout"]
+    assert calls[0][1].endswith("/" + menubar.LABEL) and calls[1][1].endswith("/" + menubar.LEGACY_LABEL)
+    assert killed == [77]

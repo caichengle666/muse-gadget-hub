@@ -689,7 +689,7 @@ def test_window_draws_every_page(window):
                      "代理：10.0.0.2:1080 等 2 条（自动选最快）", "当前使用：代理"):
         assert expected in texts, expected
     assert {"安装登录自启（推荐）", "前台启动", "编辑代理和中转", "打开运行日志", "清除操作日志", "打开状态目录",
-            "自定义命令文件夹", "打开菜单（数字管理菜单）", "退出（退出 Muse Gadget）", "背景 深色", "主题色 石墨"} <= set(_buttons(window))
+            "自定义命令文件夹", "打开菜单（数字管理菜单）", "退出（退出 Muse Gadget）", "完全退出（完全退出）", "背景 深色", "主题色 石墨"} <= set(_buttons(window))
     assert not _buttons(window)["前台启动"].enabled                    # the daemon runs already
     assert _paint_all(window) > 20
     window.nav("chat")

@@ -222,6 +222,46 @@ def stop_daemons(pids=None, kill=os.kill, sleep=time.sleep, clock=time.monotonic
     return wait(KILL_WAIT_S)
 
 
+INDICATOR_MODULE = "musegadget.platforms.macos.mindicator"
+
+
+def indicator_pids() -> list[int]:
+    """This user's on-screen indicator children (they exit with their daemon; a stray one
+    left by a crash still holds the app bundle open)."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    uid, found = os.getuid(), []
+    for proc in psutil.process_iter(["pid", "uids", "cmdline"]):
+        try:
+            info = proc.info
+            if info.get("uids") and info["uids"].real != uid:
+                continue
+            if INDICATOR_MODULE in (info.get("cmdline") or []):
+                found.append(int(info["pid"]))
+        except Exception:
+            continue
+    return found
+
+
+def stop_everything(run=None, stop=None, kill=os.kill) -> list[int]:
+    """「完全退出」: unload both login agents for this session (their plists stay, so the
+    login item still starts at the next login), stop every daemon (SIGKILL after the wait)
+    and any indicator left over, so the app can be replaced or deleted. The pids still
+    running afterwards ([] when all went)."""
+    run = run or launchctl
+    for label in (LABEL, LEGACY_LABEL):
+        run("bootout", f"{_domain()}/{label}")
+    left = (stop or stop_daemons)()
+    for pid in indicator_pids():
+        try:
+            kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return left
+
+
 def bootstrap_agent(plist: Path | None = None, run=None, sleep=time.sleep) -> int:
     """Load the login item: bootout, bootstrap (once more after a moment on 5, an
     I/O error launchd gives while the old instance is still going away). A non-zero
@@ -314,6 +354,7 @@ def run(program: Path, show_window: bool = True) -> None:
                 rumps.MenuItem("设备名称…", callback=self.set_name),
                 None,
                 rumps.MenuItem("退出（守护进程照常运行）", callback=self.quit),
+                rumps.MenuItem("完全退出（停止服务）", callback=self.quit_all),
             ]
             self.timer = rumps.Timer(self.refresh, 2)
             self.timer.start()
@@ -667,6 +708,20 @@ def run(program: Path, show_window: bool = True) -> None:
                     self.restart_daemon()
 
         def quit(self, _sender) -> None:
+            rumps.quit_application()
+
+        def quit_all(self, _sender) -> None:
+            """Stop the daemon and the indicator too (to replace or delete the app); the
+            login item, when on, starts the daemon again at the next login."""
+            child = self.child
+
+            def reap() -> None:
+                if child is not None:
+                    child.poll()
+            left = stop_everything(stop=lambda: stop_daemons(reap=reap))
+            self.child = None
+            if left:
+                rumps.alert("还有进程没停", f"PID {', '.join(map(str, left))}。可以在终端里 kill -9 它们。")
             rumps.quit_application()
 
     app = App()
