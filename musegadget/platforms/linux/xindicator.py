@@ -142,6 +142,8 @@ class X11Indicator:
         self._failed = ""
         self._argb = None
         self._closed = False
+        self._guards = 0                # capture guards open now (they nest)
+        self._hidden = threading.Event()
 
     # backend interface
     def show(self, text: str, title: str | None = None) -> None:
@@ -179,18 +181,33 @@ class X11Indicator:
 
     @contextlib.contextmanager
     def capture_guard(self):
-        """X cannot keep a window out of a screenshot: unmap around the shot."""
-        if not self._visible or self._thread is None or not self._thread.is_alive():
+        """X cannot keep a window out of a screenshot: unmap around the shot.
+
+        Guards nest and overlap (two commands capturing at once): the first one in
+        unmaps, the last one out maps again, so no shot ever sees the overlay."""
+        with self._lock:
+            alive = self._thread is not None and self._thread.is_alive()
+            if not self._guards and (not self._visible or not alive):
+                skip = True
+            else:
+                skip = False
+                self._guards += 1
+                if self._guards == 1:
+                    self._hidden = threading.Event()
+                    self._q.put(("unmap", self._hidden))
+                hidden = self._hidden
+        if skip:
             yield
             return
-        done = threading.Event()
-        self._q.put(("unmap", done))
-        done.wait(ACK_TIMEOUT_S)
-        time.sleep(CAPTURE_SETTLE_S)
         try:
+            hidden.wait(ACK_TIMEOUT_S)
+            time.sleep(CAPTURE_SETTLE_S)
             yield
         finally:
-            self._q.put(("restore",))
+            with self._lock:
+                self._guards -= 1
+                if not self._guards:
+                    self._q.put(("restore",))
 
     # thread
     def _post(self, message) -> None:
@@ -389,19 +406,20 @@ class _Overlay:
                     if cmd == "show":
                         self.title, self.text = msg[1], msg[2]
                         self._build()
-                        self.shown, hidden_for_capture = True, False
-                        self._map()
+                        self.shown = True
+                        if not hidden_for_capture:      # mid-shot: new text, mapped after
+                            self._map()
                     elif cmd == "hide":
                         self.shown = False
                         self._unmap()
                     elif cmd == "unmap":
                         if self.shown:
                             self._unmap()
-                            hidden_for_capture = True
+                        hidden_for_capture = True
                         msg[1].set()
                     elif cmd == "restore":
-                        if self.shown and hidden_for_capture:
-                            hidden_for_capture = False
+                        hidden_for_capture = False
+                        if self.shown:
                             self._map()
                     continue
                 if self.shown and not hidden_for_capture:

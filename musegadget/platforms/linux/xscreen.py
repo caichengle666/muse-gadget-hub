@@ -190,7 +190,9 @@ def grab_image(params: dict):
         rect, _monitor = target(d, params)
         image = _grab_mss(rect)
         return (image if image is not None else _grab_xlib(d, rect)), rect
-    return xsession.run(grab)
+    from musegadget import indicator
+    with indicator.capture_guard():     # X cannot exclude the overlay: hidden around the shot
+        return xsession.run(grab)
 
 
 def capture(params: dict) -> dict:
@@ -219,7 +221,9 @@ def capture(params: dict) -> dict:
         image, rect, monitor, backend = _wayland_grab(wl, params)
         ui = 1.0                    # logical pixels: the desktop's scaling is already applied
     else:
-        image, rect, monitor, backend, ui = xsession.run(grab)
+        from musegadget import indicator
+        with indicator.capture_guard():     # X cannot exclude the overlay: hidden around the shot
+            image, rect, monitor, backend, ui = xsession.run(grab)
     legend, marks_note = None, ""
     if params.get("marks"):
         from musegadget import marks

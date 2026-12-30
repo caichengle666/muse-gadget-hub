@@ -21,6 +21,7 @@ def clk(monkeypatch):
     c = Clock()
     monkeypatch.setattr(waitauth, "clock", c)
     monkeypatch.setattr(humaninput, "_last_human", None)
+    monkeypatch.setattr(humaninput, "_available", True)
     shown = []
 
     class Fake:

@@ -595,7 +595,7 @@ class Executor:
                      timeout_ms: int | None = None) -> dict:
         """Run one command; an action's result always carries its outcome."""
         if not outcome.is_action(command, params):
-            indicator.touch()       # the AI is still at work: keep a lingering overlay up
+            indicator.touch(command)    # the AI looking at the screen keeps a lingering overlay up
             return self._run_one(command, params, timeout_ms, None)
         force = params.get("force") is True
         if command not in FORCE_IS_HANDLER_PARAM:

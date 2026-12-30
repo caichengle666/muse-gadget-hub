@@ -53,6 +53,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -65,7 +66,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from musegadget import fileops
+from musegadget import control, fileops
 
 log = logging.getLogger(__name__)
 
@@ -155,7 +156,8 @@ def _int_param(params: dict, name: str, default=None, minimum: int = 0):
     value = params.get(name)
     if value is None:
         return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or (isinstance(value, float) and not math.isfinite(value)) or value != int(value):
         raise DownloadError(f"{name} must be a whole number")
     value = int(value)
     if value < minimum:
@@ -188,8 +190,8 @@ def parse_params(params: dict) -> dict:
     urls = [_check_url(u) for u in urls]
     try:
         dest = fileops.require_writable(params.get("dest"))
-    except fileops.FileOpError:
-        raise DownloadError("dest must be an absolute path") from None
+    except fileops.FileOpError as exc:
+        raise DownloadError(str(exc).replace("path must", "dest must", 1)) from None
     if dest.endswith(("/", "\\")) or os.path.basename(dest) in ("", ".", ".."):
         raise DownloadError("dest must name a file")
     dest = os.path.normpath(dest)
@@ -567,6 +569,7 @@ class Job:
         self.id = uuid.uuid4().hex[:12]
         self.spec = spec
         self.dest = spec["dest"]
+        self.account = control.current()   # who started it: only they see and cancel it
         self.state = RUNNING
         self.bytes = 0                  # in the part now (all volumes)
         self.fetched = 0                # downloaded by this job (for the speed)
@@ -637,19 +640,25 @@ _jobs: dict[str, Job] = {}
 _jobs_lock = threading.Lock()
 
 
-def _remember(job: Job) -> None:
-    with _jobs_lock:
-        _jobs[job.id] = job
-        finished = [j for j in _jobs.values() if j.state != RUNNING]
-        for old in sorted(finished, key=lambda j: j.started)[:max(0, len(_jobs) - KEEP_JOBS)]:
-            _jobs.pop(old.id, None)
+def _remember_locked(job: Job) -> None:
+    """Under _jobs_lock."""
+    _jobs[job.id] = job
+    finished = [j for j in _jobs.values() if j.state != RUNNING]
+    for old in sorted(finished, key=lambda j: j.started)[:max(0, len(_jobs) - KEEP_JOBS)]:
+        _jobs.pop(old.id, None)
 
 
-def _running_for(dest: str) -> Job | None:
-    with _jobs_lock:
-        return next((j for j in _jobs.values()
-                     if j.state == RUNNING and os.path.normcase(j.dest) == os.path.normcase(dest)),
-                    None)
+def _running_for_locked(dest: str, other_than: Job | None = None) -> Job | None:
+    """Under _jobs_lock: the running job writing dest (not other_than)."""
+    return next((j for j in _jobs.values()
+                 if j.state == RUNNING and j is not other_than
+                 and os.path.normcase(j.dest) == os.path.normcase(dest)), None)
+
+
+def _visible(job: Job) -> bool:
+    """Each account sees and cancels only its own jobs; a local caller (no account) all."""
+    caller = control.current()
+    return caller is None or job.account in (caller, None)
 
 
 class _Worker:
@@ -1046,24 +1055,34 @@ def _run_job(job: Job) -> None:
 def download(params: dict) -> dict:
     spec = parse_params(params)
     dest = spec["dest"]
-    running = _running_for(dest)
-    if running is not None:
-        if running.same_request(spec):
-            job = running           # the same call again: that job
+    with _jobs_lock:                # look up and register in one step: one job per dest
+        running = _running_for_locked(dest)
+        if running is not None:
+            if not (running.same_request(spec) and _visible(running)):
+                which = f" (job {running.id})" if _visible(running) else ""
+                raise DownloadError(f"another download to this dest is running{which}; "
+                                    "cancel it first")
+            job, existing = running, True   # the same call again: that job
         else:
-            raise DownloadError(f"another download to this dest is running (job {running.id}); "
-                                "cancel it first")
-    else:
-        if os.path.lexists(dest) and not spec["overwrite"] and not spec["sha256"]:
-            raise DownloadError("dest exists and overwrite is false")
-        job = Job(spec)
-        _remember(job)
-        job.thread = threading.Thread(target=_run_job, args=(job,), daemon=True,
-                                      name=f"file.download-{job.id}")
-        job.thread.start()
+            if os.path.lexists(dest) and not spec["overwrite"] and not spec["sha256"]:
+                raise DownloadError("dest exists and overwrite is false")
+            job, existing = Job(spec), False
+            job.thread = threading.Thread(target=_run_job, args=(job,), daemon=True,
+                                          name=f"file.download-{job.id}")
+            _remember_locked(job)
+    if not existing:
+        try:
+            job.thread.start()
+        except RuntimeError as exc:     # no thread to be had: the job ends here
+            job.state, job.error = FAILED, f"could not start: {exc}"
+            job.finished_at = time.monotonic()
+            job._done.set()
     if spec["wait_ms"]:
         job._done.wait(spec["wait_ms"] / 1000)
-    return job.status()
+    out = job.status()
+    if existing:
+        out["existing"] = True
+    return out
 
 
 def _find(job_id: object) -> Job:
@@ -1071,7 +1090,7 @@ def _find(job_id: object) -> Job:
         raise DownloadError("job_id is required")
     with _jobs_lock:
         job = _jobs.get(job_id)
-    if job is None:
+    if job is None or not _visible(job):
         raise DownloadError(f"no download job {job_id} (jobs are forgotten when the daemon restarts)")
     return job
 
@@ -1080,7 +1099,8 @@ def status(params: dict) -> dict:
     job_id = params.get("job_id")
     if job_id in (None, ""):
         with _jobs_lock:
-            jobs = sorted(_jobs.values(), key=lambda j: j.started, reverse=True)
+            jobs = sorted((j for j in _jobs.values() if _visible(j)),
+                          key=lambda j: j.started, reverse=True)
         return {"jobs": [j.status() for j in jobs]}
     wait_ms = min(_int_param(params, "wait_ms", 0), MAX_WAIT_MS)
     job = _find(job_id)
@@ -1098,8 +1118,11 @@ def cancel(params: dict) -> dict:
         if job.state == RUNNING:
             return {**job.status(), "note": "cancelling; check file.download_status"}
     elif job.state == FAILED:
-        _discard(job.dest)          # a kept part (network failure) goes too
-        job.state = CANCELLED
+        with _jobs_lock:
+            newer = _running_for_locked(job.dest, other_than=job)
+            if newer is None:
+                _discard(job.dest)  # a kept part (network failure) goes too
+            job.state = CANCELLED   # (a newer job on this dest keeps its part)
     return job.status()
 
 
@@ -1130,7 +1153,8 @@ SPECS = {
             "(state running), or the final result if done within wait_ms. Muse file links "
             "go through the owner's relay when one is set, else the proxy, else direct. "
             "Resumes an interrupted download on the same call; dest appears only once "
-            "complete (and sha256-checked when given). Poll file.download_status."),
+            "complete (and sha256-checked when given). The same call while its job runs "
+            "returns that job with existing=true. Poll file.download_status."),
         "required": {
             "dest": {"type": "string", "description": _DEST_DOC + "."},
         },

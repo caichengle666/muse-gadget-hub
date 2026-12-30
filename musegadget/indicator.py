@@ -18,9 +18,12 @@ When it shows and hides:
   before sending (guard, a person using the PC, bad params) shows nothing.
 - When the last running action ends, it hides ``HIDE_DELAY_S`` later; an action
   starting meanwhile cancels that, so a run of actions keeps one steady overlay.
-  Any other command meanwhile (the AI's screen.capture / ui.tree between steps)
-  restarts that wait (``touch``), so the overlay stays while the AI is still
-  looking and thinking, and goes once it has been quiet for ``HIDE_DELAY_S``.
+  A command that reads the screen meanwhile (the AI's screen.capture / ui.tree /
+  browser.* between steps) restarts that wait (``touch``), so the overlay stays
+  while the AI is still looking and thinking, and goes once it has been quiet for
+  ``HIDE_DELAY_S``. Status and health polls do not restart it.
+- device.wait_auth shows "Muse 在等你" for the length of the wait and hides it the
+  moment the wait ends.
 - The text names the command and its target (control name, window title, app),
   never what is typed: typing reads "输入文本（N 字）".
 - ``indicator.enabled`` (options.json, default on) off: no backend is ever
@@ -288,6 +291,15 @@ def _x11_desktop() -> bool:
         return False
 
 
+# Commands that read the screen (the AI looking between steps) keep a lingering
+# overlay up; anything else (status/health polls, file and message commands) does not.
+LOOKING_PREFIXES = ("screen.", "ui.", "browser.")
+
+
+def looks_at_screen(command: str) -> bool:
+    return isinstance(command, str) and command.startswith(LOOKING_PREFIXES)
+
+
 def _show_titled(backend, text: str, title: str) -> None:
     """show() with another title where the backend takes one (Windows, Linux X11);
     else the title's sense goes in front of the text (Android draws its own heading)."""
@@ -393,8 +405,12 @@ class Indicator:
             self._pending = ""
             self._start_hide_timer()
 
-    def touch(self) -> None:
-        """A non-action command while the overlay lingers: start its hide wait again."""
+    def touch(self, command: str) -> None:
+        """A command that reads the screen while the overlay lingers: start its hide
+        wait again. Status and health polls (file.download_status, device.health...)
+        are not the AI looking, so they leave the wait alone."""
+        if not looks_at_screen(command):
+            return
         with self._lock:
             if self._active or not self._shown or self._timer is None:
                 return
@@ -425,7 +441,18 @@ class Indicator:
         try:
             yield
         finally:
-            self.end(True)
+            with self._lock:
+                backend = self._backend
+                if self._shown.startswith(WAIT_TITLE + "\x00") and backend is not None:
+                    # The person's turn is over: "Muse 在等你" goes at once, or gives way
+                    # to what an action running meanwhile is doing.
+                    if self._active <= 1:
+                        self._cancel_timer()
+                        self._shown = ""
+                        self._safely(backend.hide)
+                    elif self._pending and self._safely(backend.show, self._pending):
+                        self._shown = self._pending
+                self.end(True)
 
     def _hide_if_idle(self) -> None:
         with self._lock:
@@ -548,9 +575,9 @@ def end(token: bool) -> None:
         _default.end(token)
 
 
-def touch() -> None:
+def touch(command: str) -> None:
     with contextlib.suppress(Exception):
-        _default.touch()
+        _default.touch(command)
 
 
 def _on_sending() -> None:

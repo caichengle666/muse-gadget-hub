@@ -496,7 +496,7 @@ def test_edge_strips_cover_the_border_once_and_flow_as_a_rainbow():
 def test_a_screenshot_between_steps_restarts_the_hide_wait(ind):
     act(ind)
     first = FakeTimer.made[-1]
-    ind.touch()                         # e.g. screen.capture while the AI looks
+    ind.touch("screen.capture")         # the AI looks between steps
     assert first.cancelled
     second = FakeTimer.made[-1]
     assert second is not first and second.started and not hides(ind)
@@ -506,5 +506,5 @@ def test_a_screenshot_between_steps_restarts_the_hide_wait(ind):
 
 def test_touch_does_nothing_when_nothing_is_shown(ind):
     made = len(FakeTimer.made)
-    ind.touch()
+    ind.touch("screen.capture")
     assert len(FakeTimer.made) == made

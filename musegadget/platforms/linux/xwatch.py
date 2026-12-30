@@ -66,7 +66,11 @@ class XLink:
 # ---------------------------------------------------------------------------
 
 class AreaReader:
-    """Top-down BGRA bytes of one screen area, as pixels.AreaReader gives."""
+    """Top-down BGRA bytes of one screen area, as pixels.AreaReader gives.
+
+    Read many times a second by trigger polls, so it takes no capture guard:
+    unmapping the overlay on every poll would make it flicker. The overlay only
+    shows while an action runs, so a poll can see it then."""
 
     def __init__(self, left: int, top: int, width: int, height: int, link=None) -> None:
         self.left, self.top, self.width, self.height = left, top, width, height
@@ -130,7 +134,9 @@ def grab_picture(rect: dict):
 
     def grab(d):
         return xscreen._grab_mss(area) or xscreen._grab_xlib(d, area)
-    return xsession.run(grab)
+    from musegadget import indicator
+    with indicator.capture_guard():     # a template cut once: the overlay hidden around it
+        return xsession.run(grab)
 
 
 def _wayland():

@@ -215,8 +215,19 @@ def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
     window = str(params.get("window") or "").strip()
     text = str(params.get("text") or "").strip()
     reason = _clean_reason(params.get("reason")) or "需要你来操作"
-    if until == "gone" and not window and not text and probe_secure() is None:
+    watched = bool(window or text) or probe_secure() is not None
+    if until == "gone" and not watched:
         raise WaitAuthError("until=gone needs window= or text= here (no prompt to watch on this platform)")
+    if not humaninput.status()["available"]:
+        # "done" is the person's input going quiet: nothing here sees their input.
+        if until == "done":
+            raise WaitAuthError("until=done needs the person's input to be seen, and it cannot be "
+                                "here (see device.health human_input); use until=gone with "
+                                "window= or text=")
+        if not watched:
+            raise WaitAuthError("nothing to watch here: the person's input cannot be seen "
+                                "(see device.health human_input) and there is no prompt to "
+                                "watch; give window= or text=")
 
     start = clock()
     cancelled = threading.Event()

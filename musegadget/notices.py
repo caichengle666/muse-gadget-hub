@@ -78,13 +78,13 @@ def set_chat(on: bool) -> str | None:
     """Saved in options.json, what every switch shows (and chat() reads). None when
     saved; else why not (the switch keeps its old state)."""
     global _chat
-    _chat = bool(on)
     try:
         from musegadget import options
-        options.set("feedback.chat", _chat)
+        options.set("feedback.chat", bool(on))
     except Exception as exc:
         log.warning("feedback setting not saved", exc_info=True)
         return str(exc) or type(exc).__name__
+    _chat = bool(on)
     return None
 
 
@@ -229,7 +229,9 @@ def command(params: dict) -> dict:
     if "chat" in params:
         if not isinstance(params["chat"], bool):
             raise FeedbackError("chat must be true or false")
-        set_chat(params["chat"])
+        error = set_chat(params["chat"])
+        if error:
+            raise FeedbackError(f"feedback setting not saved: {error}")
         log.info("operation feedback now %s", "posted to the chat" if params["chat"] else "in replies only")
     return status()
 

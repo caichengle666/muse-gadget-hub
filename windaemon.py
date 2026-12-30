@@ -176,12 +176,38 @@ def _clean_downloads() -> None:
         logging.getLogger("musegadget").exception("could not clean old partial downloads")
 
 
-def _stop_downloads() -> None:
+def _stop_children() -> None:
+    """Every system.run still running (its tree) and every file.download job
+    (partial kept for a resume), so no thread waits out its timeout at exit."""
     try:
-        from musegadget import download
-        download.stop_all()
+        from musegadget import executor
+        executor.kill_children()
     except Exception:
         pass
+
+
+def _sigterm_as_interrupt():
+    """POSIX: SIGTERM (systemd stop, kill) ends the run like Ctrl+C, so main's
+    finally cleans up. Only the main thread may set a handler. Returns a function
+    that puts the old handler back."""
+    import signal
+    import threading
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        return lambda: None
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+    try:
+        old = signal.signal(signal.SIGTERM, stop)
+    except (ValueError, OSError):
+        return lambda: None
+
+    def restore():
+        try:
+            signal.signal(signal.SIGTERM, old if old is not None else signal.SIG_DFL)
+        except (ValueError, OSError):
+            pass
+    return restore
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -334,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     waitauth.reopen()
     kept.restore()              # trigger.start keep=true ones from last time
     autoupdate.start()          # newest final release, checked in the background (idle only)
+    restore_sigterm = _sigterm_as_interrupt()
     try:
         # A crash of this run is told to Muse once, after the next registration.
         with crashreport.watch_run(crashreport.run_version(), state):
@@ -346,9 +373,10 @@ def main(argv: list[str] | None = None) -> int:
         waitauth.cancel()       # a wait_auth in a command thread would hold the exit up to 600 s
         autoupdate.stop()
         triggers.stop_all()     # let go of any key a trigger still holds
-        _stop_downloads()       # file.download jobs save their place (partial kept for resume)
+        _stop_children()        # system.run trees end; file.download jobs keep their part
         if session.awake():
             session.keep_awake(False)
+        restore_sigterm()
     return 0
 
 

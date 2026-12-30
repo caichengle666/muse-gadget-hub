@@ -79,14 +79,21 @@ def _protected_roots() -> list[str]:
     except Exception:
         pass
     roots.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # program dir
-    return [os.path.normcase(os.path.realpath(r)) for r in roots if r]
+    return [_fold(os.path.realpath(r)) for r in roots if r]
+
+
+def _fold(path: str) -> str:
+    """A path as the file system compares it. macOS (APFS/HFS+) is case-insensitive
+    by default but normcase leaves case there, so fold it ourselves."""
+    path = os.path.normcase(path)
+    return path.casefold() if sys.platform == "darwin" else path
 
 
 def require_writable(path: object) -> str:
     """An absolute path outside the protected folders (resolved through symlinks)."""
     path = _require_absolute(path)
     head, tail = os.path.split(os.path.abspath(path))
-    real = os.path.normcase(os.path.join(os.path.realpath(head), tail))
+    real = _fold(os.path.join(os.path.realpath(head), tail))
     for root in _protected_roots():
         if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
             raise FileOpError("refused: Muse may not write into the gadget's own folders "
