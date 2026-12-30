@@ -481,6 +481,34 @@ def import_file(account: str, text: str, force: bool = False) -> dict:
     return result
 
 
+def suggest_account() -> dict:
+    """The name "添加账号" offers: main for the first account here, else dev1, dev2, …"""
+    root = config.state_dir()
+    if not config.accounts(root) and not transfer.account_exists(config.MAIN_ACCOUNT, root):
+        return {"name": ""}
+    return {"name": transfer.suggest_name(root)}
+
+
+def add_account(account: str, texts_json: str, force: bool = False) -> dict:
+    """添加账号 › 导入: a new account from the files picked or the text pasted (a JSON list
+    of texts, null for a file that could not be read). Never lands on an account already
+    here; the results come back one per text."""
+    import json as _json
+    texts = _json.loads(texts_json or "[]")
+    results = transfer.add_many(account or config.MAIN_ACCOUNT, texts, config.state_dir(), bool(force))
+    log.info("add account %s: %s", account or config.MAIN_ACCOUNT,
+             [r.get("imported") or ("error: " + str(r.get("error"))) for r in results])
+    return {"results": results}
+
+
+def replace_pairing(account: str, text: str, force: bool = False) -> dict:
+    """替换配对 (the owner confirmed): only a pairing.json is taken, over the one here."""
+    result = transfer.import_text(_account_dir(account), text, force=bool(force), expect="pairing", replace=True)
+    log.info("replace pairing of %s: %s", account or config.MAIN_ACCOUNT,
+             result.get("imported") or ("error: " + str(result.get("error"))))
+    return result
+
+
 def export_file(account: str, kind: str) -> dict:
     """Export one credential file for the current account; never log its contents."""
     return transfer.export_text(_account_dir(account), kind)

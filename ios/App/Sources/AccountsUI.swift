@@ -78,19 +78,17 @@ struct AccountsSection: View {
     @State private var noteText = ""
     @State private var tokenFor: String?
     @State private var tokenText = ""
-    @State private var importFor: String?
-    @State private var picking = false
-    @State private var forceImport: (String, String)?
+    @State private var replaceFor: String?
     @State private var confirmForget: String?
     @State private var confirmDelete: String?
     @State private var adding = false
-    @State private var newName = ""
-    @State private var newToken = ""
+    @State private var sharing: ExportItem?
+    @State private var forgetAfterShare: String?
 
     var body: some View {
         Section {
             if accounts.names.isEmpty {
-                Text("还没有账号。点「添加账号」：填一个账号名，再导入配对文件，或者保存令牌后用蓝牙配对。")
+                Text("还没有账号。点「添加账号」：粘贴或选择另一台设备导出的配对，或者用蓝牙配对。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             ForEach(accounts.names, id: \.self) { name in
@@ -99,8 +97,6 @@ struct AccountsSection: View {
                            menu: { menu(for: name) })
             }
             Button {
-                newName = accounts.names.isEmpty ? Accounts.main : ""
-                newToken = ""
                 adding = true
             } label: {
                 Label("添加账号", systemImage: "plus.circle.fill")
@@ -127,13 +123,6 @@ struct AccountsSection: View {
                  ? "点账号设为主账号。同一时间只有一个账号能点按和打字：用过的账号保持控制 60 秒，主账号可以直接接过来。"
                  : "一台 iPhone 可以放多个 Muse 账号，各自配对、同时在线。")
         }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.json, .plainText, .data]) { result in
-            guard let name = importFor else { return }
-            switch result {
-            case .success(let url): importFile(url, into: name)
-            case .failure(let e): notice = "没选到文件：\(e.localizedDescription)"
-            }
-        }
         .alert("提示", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("好", role: .cancel) {}
         } message: { Text(notice ?? "") }
@@ -142,40 +131,44 @@ struct AccountsSection: View {
             Button("保存") { if let n = noteFor { say(accounts.setNote(n, noteText)) } }
             Button("取消", role: .cancel) {}
         } message: { Text("备注只在这台 iPhone 上显示，方便区分账号。") }
-        .alert("保存 SDK 令牌", isPresented: Binding(get: { tokenFor != nil }, set: { if !$0 { tokenFor = nil } })) {
-            SecureField("mgst_ 开头的令牌", text: $tokenText)
-            Button("保存") {
-                if let n = tokenFor {
-                    say(accounts.saveToken(n, tokenText) ?? "已保存。现在可以给这个账号蓝牙配对")
-                }
-                tokenText = ""
-            }
-            Button("取消", role: .cancel) { tokenText = "" }
-        } message: { Text("在 Muse App 的开发者设置里生成。蓝牙配对要用它。") }
-        .alert("添加账号", isPresented: $adding) {
-            TextField("账号名，如 dev1", text: $newName)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-            SecureField("SDK 令牌（蓝牙配对时要，可先不填）", text: $newToken)
-            Button("导入配对文件…") { startAdd { importFor = $0; picking = true } }
-            Button("保存令牌，再蓝牙配对") {
-                startAdd { name in
-                    if let e = accounts.saveToken(name, newToken) { notice = e } else { pair(name) }
-                    newToken = ""
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("账号名只用英文字母、数字、- 或 _。有电脑或安卓导出的 pairing.json 就选「导入配对文件」；没有就填令牌后用蓝牙配对。")
+        .sheet(isPresented: $adding) {
+            AddAccountSheet(accounts: accounts, pair: { name in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { pair(name) }
+            }, done: { say($0) })
         }
-        .alert("导入旧的配对文件？", isPresented: Binding(get: { forceImport != nil }, set: { if !$0 { forceImport = nil } })) {
-            Button("仍然导入", role: .destructive) {
-                if let pending = forceImport {
-                    let r = accounts.importText(pending.1, into: pending.0, force: true)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { report(r, pending.0) }
+        .sheet(isPresented: Binding(get: { tokenFor != nil }, set: { if !$0 { tokenFor = nil } })) {
+            if let name = tokenFor {
+                TokenSheet(title: "\(accounts.hasToken(name) ? "更换" : "保存") \(accounts.label(name)) 的 SDK 令牌") { token in
+                    if let e = accounts.saveToken(name, token) { return e }
+                    say("已保存。现在可以给这个账号蓝牙配对")
+                    return nil
                 }
             }
-            Button("取消", role: .cancel) {}
-        } message: { Text(MuseLink.olderTokens + "。一般不需要这样做。") }
+        }
+        .sheet(isPresented: Binding(get: { replaceFor != nil }, set: { if !$0 { replaceFor = nil } })) {
+            if let name = replaceFor {
+                ReplacePairingSheet(accounts: accounts, name: name, done: { say($0) })
+            }
+        }
+        .sheet(item: $sharing) { item in
+            ShareSheet(url: item.url) { completed in
+                try? FileManager.default.removeItem(at: item.url.deletingLastPathComponent())
+                if completed && item.kind == "pairing" && accounts.link(item.name)?.paired == true {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { forgetAfterShare = item.name }
+                }
+            }
+        }
+        .confirmationDialog("在这台 iPhone 忘记这个配对？", isPresented: Binding(get: { forgetAfterShare != nil }, set: { if !$0 { forgetAfterShare = nil } }), titleVisibility: .visible) {
+            Button("忘记配对", role: .destructive) {
+                if let n = forgetAfterShare {
+                    let heir = accounts.forget(n)
+                    say(heir.isEmpty ? "已忘记" : "已忘记，主账号换成 \(accounts.label(heir))")
+                }
+            }
+            Button("先不", role: .cancel) {}
+        } message: {
+            Text("配对文件导入到另一台设备后，两边不能同时在线。现在就在这里忘记它吗？令牌保留。")
+        }
         .confirmationDialog("忘记配对？", isPresented: Binding(get: { confirmForget != nil }, set: { if !$0 { confirmForget = nil } }), titleVisibility: .visible) {
             Button("忘记配对", role: .destructive) {
                 if let n = confirmForget {
@@ -219,69 +212,324 @@ struct AccountsSection: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { notice = text }
     }
 
-    private func startAdd(_ next: @escaping (String) -> Void) {
-        let name = newName.trimmingCharacters(in: .whitespaces)
-        guard Accounts.validName(name) else { notice = "账号名只能是 1–32 个英文字母、数字、- 或 _"; return }
-        // Alerts cannot open another sheet while they close: wait a moment.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { next(name) }
-    }
-
     private func makePrimary(_ name: String) {
         guard accounts.primary != name else { return }
         if let e = accounts.setPrimary(name) { notice = e } else { notice = "已切换，\(accounts.label(name)) 是主账号" }
     }
 
+    /// What an account already here can do: its own upkeep. Importing is not here: it is
+    /// how an account comes onto this iPhone (添加账号), and never lands on this one.
     @ViewBuilder private func menu(for name: String) -> some View {
         let paired = accounts.link(name)?.paired == true
         if paired && accounts.primary != name {
             Button { makePrimary(name) } label: { Label("设为主账号", systemImage: "star") }
         }
         Button { noteText = accounts.notes[name] ?? ""; noteFor = name } label: { Label("写备注", systemImage: "pencil") }
-        Button { tokenText = ""; tokenFor = name } label: { Label(accounts.hasToken(name) ? "更换 SDK 令牌" : "保存 SDK 令牌", systemImage: "key") }
-        Button { pair(name) } label: { Label(paired ? "重新配对（蓝牙）" : "蓝牙配对", systemImage: "dot.radiowaves.left.and.right") }
-        Section("文件（文件 App › 我的 iPhone › Muse Gadget）") {
-            Button { importFor = name; picking = true } label: { Label("导入配对或令牌文件", systemImage: "square.and.arrow.down") }
-            Button {
-                report(accounts.importText(UIPasteboard.general.string ?? "", into: name), name, text: UIPasteboard.general.string ?? "")
-            } label: { Label("从剪贴板导入", systemImage: "doc.on.clipboard") }
-            if paired {
-                Button { export(name, "pairing") } label: { Label("导出配对文件", systemImage: "square.and.arrow.up") }
+        Section("连接") {
+            Button { tokenFor = name } label: { Label(accounts.hasToken(name) ? "更换 SDK 令牌…" : "保存 SDK 令牌…", systemImage: "key") }
+            Button { pair(name) } label: { Label(paired ? "重新蓝牙配对" : "蓝牙配对", systemImage: "dot.radiowaves.left.and.right") }
+            Button { replaceFor = name } label: {
+                Label(paired ? "替换配对…" : "导入配对…", systemImage: "arrow.triangle.2.circlepath")
             }
-            if accounts.hasToken(name) {
-                Button { export(name, "token") } label: { Label("导出令牌文件", systemImage: "square.and.arrow.up") }
+        }
+        if paired || accounts.hasToken(name) {
+            Section("迁移到别的设备") {
+                if paired {
+                    Button { share(name, "pairing") } label: { Label("分享配对文件…", systemImage: "square.and.arrow.up") }
+                }
+                if accounts.hasToken(name) {
+                    Button { share(name, "token") } label: { Label("分享令牌文件…", systemImage: "square.and.arrow.up") }
+                }
             }
         }
         if paired {
-            Button(role: .destructive) { confirmForget = name } label: { Label("忘记配对", systemImage: "link.badge.plus") }
+            Button(role: .destructive) { confirmForget = name } label: { Label("忘记配对", systemImage: "link.badge.minus") }
         }
         Button(role: .destructive) { confirmDelete = name } label: { Label("删除这个账号", systemImage: "trash") }
     }
 
-    private func export(_ name: String, _ kind: String) {
+    private func share(_ name: String, _ kind: String) {
         switch accounts.export(name, kind: kind) {
-        case .success(let path): notice = "已导出到：\(path)\n里面是登录凭据，只发给自己的设备。配对文件导入到别的设备后，这里的要「忘记配对」，两边不能同时用。"
+        case .success(let url): sharing = ExportItem(url: url, name: name, kind: kind)
         case .failure(let e): notice = e.message
         }
     }
+}
 
-    private func importFile(_ url: URL, into name: String) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else {
-            notice = "读不了这个文件"
-            return
-        }
-        report(accounts.importText(text, into: name), name, text: text)
+/// A credential file on its way out through the share sheet.
+struct ExportItem: Identifiable {
+    let url: URL
+    let name: String
+    let kind: String
+    var id: URL { url }
+}
+
+/// The system share sheet (AirDrop, save to Files, …) for one file; `done(completed)` after.
+struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    let done: (Bool) -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        vc.completionWithItemsHandler = { _, completed, _, _ in done(completed) }
+        return vc
     }
 
-    private func report(_ r: Accounts.ImportResult, _ name: String, text: String = "") {
-        switch r {
-        case .token: notice = "已保存 \(name) 的 SDK 令牌。下一步：蓝牙配对或导入配对文件"
-        case .pairing: notice = "已导入 \(name) 的配对。打开「上线」就能用（已上线的会自动连）"
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+/// What a pasted or picked text holds: the import decides; this is only for the screen.
+private func credentialKind(_ text: String) -> String? {
+    let t = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
+    if Accounts.validToken(t) { return "token" }
+    return MuseLink.parse(t) != nil ? "pairing" : nil
+}
+
+/// Read a file the document picker handed over (it lives outside the sandbox).
+private func readPicked(_ url: URL) -> String? {
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    guard let data = try? Data(contentsOf: url), data.count < 65536 else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
+/// After a pasted credential was taken: it does not stay on the clipboard (Universal
+/// Clipboard would hand it to the owner's Mac). Writing needs no paste permission.
+@MainActor private func clearPasteboard() {
+    UIPasteboard.general.items = []
+}
+
+/// 添加账号: a name (checked as it is typed), then where the account comes from: the
+/// clipboard, a file, or Bluetooth pairing with a token. Importing happens only here.
+struct AddAccountSheet: View {
+    @ObservedObject var accounts: Accounts
+    let pair: (String) -> Void
+    let done: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var bluetooth = false
+    @State private var token = ""
+    @State private var picking = false
+    @State private var problem: String?
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespaces) }
+    private var nameProblem: String? {
+        if trimmed.isEmpty { return "填一个账号名" }
+        if !Accounts.validName(trimmed) { return "只用英文字母、数字、- 或 _，最多 32 个" }
+        if accounts.exists(trimmed) { return "已经有这个账号了。要换它的令牌或配对，回到列表用它的 ⋯ 菜单" }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("账号名", text: $name)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                } header: { Text("账号名") } footer: {
+                    if let p = nameProblem { Text(p).foregroundStyle(.red) } else { Text("只在这台 iPhone 上区分账号用。") }
+                }
+                if !bluetooth {
+                    Section {
+                        PasteButton(payloadType: String.self) { strings in
+                            let text = strings.first ?? ""
+                            Task { @MainActor in take(text, pasted: true) }
+                        }
+                        .disabled(nameProblem != nil)
+                        Button { picking = true } label: {
+                            Label("选择文件（pairing.json 或 sdk_token）", systemImage: "doc")
+                        }
+                        .disabled(nameProblem != nil)
+                        Button { problem = nil; bluetooth = true } label: {
+                            Label("用蓝牙配对", systemImage: "dot.radiowaves.left.and.right")
+                        }
+                        .disabled(nameProblem != nil)
+                    } header: { Text("从哪里来") } footer: {
+                        Text("电脑、安卓或另一台 iPhone 导出过这个账号，就粘贴或选择文件，不用重新配对；会自动识别是配对文件还是令牌。没有就用蓝牙配对。")
+                    }
+                } else {
+                    Section {
+                        TextField("mgst_ 开头的令牌", text: $token)
+                            .textContentType(.oneTimeCode)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .font(.system(.body, design: .monospaced))
+                        PasteButton(payloadType: String.self) { strings in
+                            let text = (strings.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            Task { @MainActor in token = text }
+                        }
+                        Button("保存令牌，开始配对") { startBluetooth() }
+                            .disabled(nameProblem != nil || !Accounts.validToken(token.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    } header: { Text("SDK 令牌") } footer: {
+                        Text("在这个账号的 Muse App 开发者设置里生成。保存后用那台手机的 Muse App 添加设备。")
+                    }
+                }
+                if let problem {
+                    Section { Text(problem).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("添加账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                if bluetooth {
+                    ToolbarItem(placement: .navigation) { Button("返回") { bluetooth = false } }
+                }
+            }
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.json, .plainText, .data]) { result in
+                switch result {
+                case .success(let url):
+                    guard let text = readPicked(url) else { problem = "读不了这个文件"; return }
+                    take(text, pasted: false)
+                case .failure(let e): problem = "没选到文件：\(e.localizedDescription)"
+                }
+            }
+            .onAppear { if name.isEmpty { name = accounts.suggestName() } }
+        }
+    }
+
+    @MainActor private func take(_ text: String, pasted: Bool) {
+        let account = trimmed
+        guard credentialKind(text) != nil else {
+            problem = "不是配对文件或 SDK 令牌（要电脑、安卓或 iPhone「导出 / 分享配对」得到的 pairing.json 或 sdk_token）"
+            return
+        }
+        switch accounts.addAccount(account, text: text) {
+        case .pairing:
+            if pasted { clearPasteboard() }
+            done("已添加 \(account)。打开「上线」就能用（已上线的会自动连）")
+            dismiss()
+        case .token:
+            if pasted { clearPasteboard() }
+            dismiss()
+            pair(account)                 // a token alone: Bluetooth pairing is next
         case .olderTokens:
-            let t = text
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { forceImport = (name, t) }
-        case .failed(let e): notice = e
+            problem = MuseLink.olderTokens
+        case .failed(let e):
+            problem = e
+        }
+    }
+
+    private func startBluetooth() {
+        let account = trimmed
+        if let e = accounts.saveToken(account, token.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            problem = e
+            return
+        }
+        token = ""
+        dismiss()
+        pair(account)
+    }
+}
+
+/// 保存 / 更换 SDK 令牌: only a token. `save` returns an error, or nil when saved.
+struct TokenSheet: View {
+    let title: String
+    let save: (String) -> String?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var token = ""
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("mgst_ 开头的令牌", text: $token)
+                        .textContentType(.oneTimeCode)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .font(.system(.body, design: .monospaced))
+                    PasteButton(payloadType: String.self) { strings in
+                        let text = (strings.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { @MainActor in token = text }
+                    }
+                } footer: { Text("在 Muse App 的开发者设置里生成。蓝牙配对要用它；配对不受影响。") }
+                if let problem { Section { Text(problem).foregroundStyle(.red) } }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if credentialKind(t) == "pairing" { problem = "这是配对文件，不是令牌。要换配对请用「替换配对」"; return }
+                        if let e = save(t) { problem = e } else { clearPasteboard(); dismiss() }
+                    }
+                    .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+/// 替换配对 / 导入配对 for an account already here: only a pairing.json, and a paired
+/// account's pairing is replaced only after the owner confirms (it disconnects).
+struct ReplacePairingSheet: View {
+    @ObservedObject var accounts: Accounts
+    let name: String
+    let done: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var pending: (text: String, pasted: Bool)?
+    @State private var picking = false
+    @State private var problem: String?
+
+    private var paired: Bool { accounts.link(name)?.paired == true }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    PasteButton(payloadType: String.self) { strings in
+                        let text = strings.first ?? ""
+                        Task { @MainActor in check(text, pasted: true) }
+                    }
+                    Button { picking = true } label: { Label("选择 pairing.json", systemImage: "doc") }
+                } footer: {
+                    Text(paired
+                         ? "用另一台设备导出的配对替换 \(accounts.label(name)) 现在的配对。它会先断开，原来的配对被覆盖；令牌保留。只想加一个新账号，请用「添加账号」。"
+                         : "给 \(accounts.label(name)) 导入另一台设备导出的配对。")
+                }
+                if let problem { Section { Text(problem).foregroundStyle(.red) } }
+            }
+            .navigationTitle(paired ? "替换配对" : "导入配对")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.json, .plainText, .data]) { result in
+                switch result {
+                case .success(let url):
+                    guard let text = readPicked(url) else { problem = "读不了这个文件"; return }
+                    check(text, pasted: false)
+                case .failure(let e): problem = "没选到文件：\(e.localizedDescription)"
+                }
+            }
+            .confirmationDialog("替换 \(accounts.label(name)) 的配对？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible) {
+                Button("替换", role: .destructive) { if let p = pending { apply(p.text, pasted: p.pasted) } }
+            } message: {
+                Text(accounts.link(name)?.connected == true
+                     ? "它正在线上，会立即断开。原来的配对被覆盖，无法撤销（除非之前导出过）。"
+                     : "原来的配对被覆盖，无法撤销（除非之前导出过）。")
+            }
+        }
+    }
+
+    @MainActor private func check(_ text: String, pasted: Bool) {
+        switch credentialKind(text) {
+        case "pairing": if paired { pending = (text, pasted) } else { apply(text, pasted: pasted) }
+        case "token": problem = "这是 SDK 令牌，不是配对文件。换令牌请用「更换 SDK 令牌」"
+        default: problem = "不是配对文件（要另一台设备「导出 / 分享配对」得到的 pairing.json）"
+        }
+    }
+
+    @MainActor private func apply(_ text: String, pasted: Bool) {
+        switch accounts.replacePairing(name, text: text) {
+        case .pairing:
+            if pasted { clearPasteboard() }
+            done(paired ? "已替换 \(accounts.label(name)) 的配对" : "已导入 \(accounts.label(name)) 的配对")
+            dismiss()
+        case .failed(let e): problem = e
+        default: problem = "没有替换"
         }
     }
 }

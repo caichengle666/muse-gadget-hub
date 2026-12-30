@@ -241,9 +241,10 @@ def test_import_file_force_overwrites_newer_tokens(state):
 def test_android_import_translates_and_offers_overwrite():
     src = kotlin("MainActivity.kt")
     assert '"this device already has newer tokens for this pairing" ->' in src
-    assert '"导入旧配对（覆盖）"' in src
-    assert 'Py.call("import_file", acct, text, force)' in src
-    assert "importTexts(acct, older, force = true)" in src
+    # 添加账号 › 导入 always makes a new account; 替换配对 confirms, then may overwrite newer tokens.
+    assert 'Py.call("add_account", acct, list.toString(), force)' in src
+    assert 'Py.call("replace_pairing"' in src and '"仍然覆盖"' in src
+    assert "addAccount { importByPaste(it) }" in src
 
 
 # -- A7: removed accounts leave the link lines -------------------------------------------
@@ -277,3 +278,18 @@ def test_forget_drops_the_link_entry(state, fresh_link):
     assert linkstatus.get("work") is None and linkstatus.get("main") is not None
     linkstatus.forget("")           # "" is main
     assert linkstatus.snapshot() == {}
+
+
+def test_android_add_account_never_overwrites(state):
+    state.mkdir()
+    droidapp.setup(str(state))
+    record = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1,
+              "node_id": "gadget-928b24", "pairing_id": "p1"}
+    assert droidapp.suggest_account() == {"name": ""}             # the first account is main
+    done = droidapp.add_account("", json.dumps([json.dumps(record)]))
+    assert done["results"][0]["imported"] == "pairing"
+    assert droidapp.suggest_account() == {"name": "dev1"}
+    again = droidapp.add_account("", json.dumps([json.dumps({**record, "pairing_id": "p2"})]))
+    assert "already exists" in again["results"][0]["error"]
+    other = {**record, "pairing_id": "p2", "node_id": "gadget-000001"}
+    assert droidapp.replace_pairing("", json.dumps(other))["node_id"] == "gadget-000001"

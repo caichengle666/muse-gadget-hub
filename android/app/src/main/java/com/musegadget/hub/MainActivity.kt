@@ -267,18 +267,20 @@ class MainActivity : Activity() {
         pairButtons.addView(ui.secondary("停止") { stopPairing("已停止") },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.6f).apply { marginStart = ui.dp(10) })
         ui.add(pair, pairButtons, 12)
+        // 添加账号 › 导入: always a new account (named first), never over one already here.
         // One row: the file picker, plus folder and paste for devices without one (TV boxes).
+        ui.add(pair, ui.text("添加账号：导入另一台设备导出的配对", 13f, Palette.TEXT, true), 14)
         val importRow = ui.row()
-        importRow.addView(ui.secondary("导入配对文件") { pickImportFiles() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        importRow.addView(ui.secondary("从文件夹") { importFromFolders() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
+        importRow.addView(ui.secondary("选择文件") { addAccount { pendingAdd = it; pickImportFiles() } }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        importRow.addView(ui.secondary("从文件夹") { addAccount { importFromFolders(it) } }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.62f).apply { marginStart = ui.dp(8) })
-        importRow.addView(ui.secondary("粘贴") { importByPaste() }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
+        importRow.addView(ui.secondary("粘贴") { addAccount { importByPaste(it) } }.apply { maxLines = 1; setPadding(ui.dp(6), ui.dp(13), ui.dp(6), ui.dp(13)) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.45f).apply { marginStart = ui.dp(8) })
         ui.add(pair, importRow, 10)
         // Which account an import goes to: the 账号名 field above (blank = main), said plainly.
         val importTarget = ui.text("", 12f, Palette.WARN)
         fun showTarget() { val n = account.text.toString().trim()
-            importTarget.text = "导入/导出对象：" + (if (n.isEmpty()) "主账号（账号名为空）" else "账号 $n") + "，改上面的账号名或点顶部账号切换" }
+            importTarget.text = "导出/忘记对象：" + (if (n.isEmpty()) "主账号（账号名为空）" else "账号 $n") + "，改上面的账号名或点顶部账号切换。导入总是新建账号。" }
         showTarget()
         account.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -286,7 +288,8 @@ class MainActivity : Activity() {
             override fun afterTextChanged(s: android.text.Editable?) { showTarget() }
         })
         ui.add(pair, importTarget, 6)
-        ui.add(pair, ui.text("选另一台设备导出的 pairing.json 和 sdk_token：另一台手机/电视用下面的导出；" +
+        ui.add(pair, ui.text("导入会先问新账号的名字，不会覆盖已有账号；要换已有账号的令牌或配对，点顶部的账号。" +
+            "选另一台设备导出的 pairing.json 和 sdk_token：另一台手机/电视用下面的导出；" +
             "电脑上在 %LOCALAPPDATA%\\MuseGadgetWin（Linux 在 /var/lib/muse-gadget）。" +
             "导入后原来那台要停掉，同一份配对只能一台在线。", 12f, Palette.SUB), 8)
         val exportRow = ui.row()
@@ -1167,7 +1170,10 @@ class MainActivity : Activity() {
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (paired && !isPrimary) actions += "设为主账号\n没指定账号的消息都发给它；不删除任何东西" to {
             runAccountCall("set_primary", name) { "已切换，$shown 是主账号" } }
-        if (paired) actions += "忘记配对\n删掉本机这份配对，令牌保留；之后重新配对或导入" to { confirmForget(name, shown) }
+        actions += "更换 SDK 令牌\n只换令牌，配对不动" to { changeToken(name, shown) }
+        actions += (if (paired) "替换配对\n用另一台设备导出的 pairing.json 覆盖这里的配对（先确认）"
+                    else "导入配对\n用另一台设备导出的 pairing.json") to { replacePairing(name, shown, paired) }
+        if (paired) actions += "忘记配对\n删掉本机这份配对，令牌保留；之后可重新配对" to { confirmForget(name, shown) }
         actions += "删除这个账号\n删掉本机的配对和令牌；Muse 云端仍列着这台设备，需在 Muse App 里移除" to {
             confirmDelete(name, shown) }
         val state = when { isPrimary -> "（主账号）"; !paired -> "（未配对）"; else -> "" } +
@@ -1297,9 +1303,11 @@ class MainActivity : Activity() {
             }
             return
         }
-        if (requestCode != IMPORT_REQUEST || resultCode != RESULT_OK || data == null) return
+        if (requestCode != IMPORT_REQUEST) return
+        val acct = pendingAdd ?: return
+        pendingAdd = null
+        if (resultCode != RESULT_OK || data == null) return
         val uris = data.clipData?.let { c -> (0 until c.itemCount).map { c.getItemAt(it).uri } } ?: listOfNotNull(data.data)
-        val acct = account.text.toString().trim()
         background.post {
             val texts = uris.map { uri ->
                 try {
@@ -1316,17 +1324,120 @@ class MainActivity : Activity() {
      * A pairing refused because this phone holds newer tokens for it can be imported again
      * with force from the dialog ("导入旧配对（覆盖）").
      */
-    private fun importTexts(acct: String, texts: List<String?>, force: Boolean) {
+    private fun importTexts(acct: String, texts: List<String?>, force: Boolean, pasted: String? = null) {
         // Python reads and writes the files on the background thread; the result shows here after.
+        // 添加账号 › 导入: a new account (add_account refuses a name already here).
         background.post {
-            val results = texts.map { text ->
-                try {
-                    if (text == null) JSONObject().put("error", "读取失败")
-                    else Py.call("import_file", acct, text, force)
-                } catch (e: Exception) { JSONObject().put("error", e.message ?: "读取失败") }
+            val results = try {
+                val list = org.json.JSONArray(); texts.forEach { list.put(it ?: JSONObject.NULL) }
+                val r = Py.call("add_account", acct, list.toString(), force).optJSONArray("results")
+                texts.indices.map { r?.optJSONObject(it) ?: JSONObject().put("error", "读取失败") }
+            } catch (e: Exception) { texts.map { JSONObject().put("error", e.message ?: "读取失败") } }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                if (pasted != null && results.any { it.has("imported") }) clearClipboardIf(pasted)
+                importDone(acct, texts, force, results)
             }
-            main.post { if (!isFinishing && !isDestroyed) importDone(acct, texts, force, results) }
         }
+    }
+
+    /** 添加账号 › 导入 goes into this new account (named before the picker opened). */
+    private var pendingAdd: String? = null
+
+    /** 添加账号: the new account's name first (none for the phone's first account, which is
+     *  the main one), then the import. Importing never lands on an account already here. */
+    private fun addAccount(then: (String) -> Unit) {
+        py({ Py.call("suggest_account") }) { r ->
+            val suggested = r.optString("name")
+            if (suggested.isEmpty()) { then(""); return@py }
+            val field = EditText(this).apply {
+                setText(suggested); setSelection(suggested.length); hint = "字母、数字、- 或 _"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            AlertDialog.Builder(this).setTitle("新账号的名字")
+                .setMessage("导入会新建这个账号，不会覆盖已有账号。要换已有账号的令牌或配对，点顶部的账号。")
+                .setView(field)
+                .setPositiveButton("下一步") { _, _ ->
+                    val name = field.text.toString().trim()
+                    if (!Regex("[A-Za-z0-9_-]{1,32}").matches(name) || name == "main") toast("名字只能是 1–32 个英文字母、数字、- 或 _")
+                    else then(name)
+                }
+                .setNegativeButton("取消", null).show()
+        }
+    }
+
+    private fun clipboardText(): String? = try {
+        (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+            .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+    } catch (e: Exception) { null }
+
+    /** A pasted credential, once imported, does not stay on the clipboard. */
+    private fun clearClipboardIf(text: String) {
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            if (clipboardText()?.trim() != text.trim()) return
+            if (Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip()
+            else cm.setPrimaryClip(android.content.ClipData.newPlainText("", ""))
+        } catch (e: Exception) {}
+    }
+
+    /** 更换 SDK 令牌: only a token, for an account already here. */
+    private fun changeToken(name: String, shown: String) {
+        val field = EditText(this).apply {
+            hint = "mgst_ 开头的令牌"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            clipboardText()?.trim()?.takeIf { it.startsWith("mgst_") && it.length < 100 }?.let { setText(it) }
+        }
+        AlertDialog.Builder(this).setTitle("更换 $shown 的 SDK 令牌").setView(field)
+            .setPositiveButton("保存") { _, _ ->
+                val text = field.text.toString().trim()
+                py({ Py.call("save_token", if (name == "main") "" else name, text) }) { r ->
+                    if (r.has("error")) toast("令牌不对：${r.optString("error")}")
+                    else { clearClipboardIf(text); toast("已更换"); refresh() }
+                }
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
+    /** 替换配对: only a pairing.json, over the one here after the owner confirms. */
+    private fun replacePairing(name: String, shown: String, paired: Boolean, force: Boolean = false, given: String? = null) {
+        fun run(text: String, overwrite: Boolean) {
+            py({ Py.call("replace_pairing", if (name == "main") "" else name, text, overwrite) }) { r ->
+                val e = r.optString("error")
+                when {
+                    r.has("imported") -> {
+                        clearClipboardIf(text); toast("已替换 $shown 的配对")
+                        if (Prefs.wantRunning(this)) DaemonService.restart(this) { ok -> afterRestart(ok) }
+                        refresh()
+                    }
+                    e.contains("newer tokens") -> AlertDialog.Builder(this).setTitle("文件里的令牌更旧")
+                        .setMessage("本机这份配对的令牌比文件里的新（令牌会轮换，旧的可能已失效）。仍用文件覆盖吗？")
+                        .setPositiveButton("仍然覆盖") { _, _ -> run(text, true) }
+                        .setNegativeButton("取消", null).show()
+                    e.contains("not a pairing file") -> toast("这是 SDK 令牌，不是配对文件；换令牌请用“更换 SDK 令牌”")
+                    else -> toast("没有替换：$e")
+                }
+            }
+        }
+        if (given != null) { run(given, force); return }
+        val field = EditText(this).apply {
+            hint = "粘贴 pairing.json 的全部内容"
+            minLines = 4; maxLines = 10
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            clipboardText()?.takeIf { it.contains("node_id") && it.length < 65536 }?.let { setText(it) }
+        }
+        AlertDialog.Builder(this).setTitle(if (paired) "替换 $shown 的配对" else "给 $shown 导入配对").setView(field)
+            .setPositiveButton(if (paired) "替换" else "导入") { _, _ ->
+                val text = field.text.toString().trim()
+                if (text.isEmpty()) { toast("没有内容"); return@setPositiveButton }
+                if (!paired) { run(text, force); return@setPositiveButton }
+                AlertDialog.Builder(this).setTitle("替换 $shown 的配对？")
+                    .setMessage("原来的配对会被覆盖，无法撤销（除非之前导出过）；令牌保留。")
+                    .setPositiveButton("替换") { _, _ -> confirmIfOnline(name, shown, "替换配对") { run(text, force) } }
+                    .setNegativeButton("取消", null).show()
+            }
+            .setNegativeButton("取消", null).show()
     }
 
     private fun importDone(acct: String, texts: List<String?>, force: Boolean, results: List<JSONObject>) {
@@ -1338,8 +1449,9 @@ class MainActivity : Activity() {
                 "pairing" -> gotPairing = true
                 "token" -> gotToken = true
                 else -> problems += when (val e = r.optString("error")) {
-                    "already paired" -> "这个账号已有别的配对，先点“忘记这个账号的配对”"
+                    "already paired" -> "这个账号已有别的配对；要换，点顶部的账号选“替换配对”"
                     "not a pairing.json or SDK token file" -> "有文件不是 pairing.json 或 sdk_token"
+                    "account ${acct.ifEmpty { "main" }} already exists" -> "已经有叫 ${acct.ifEmpty { "main" }} 的账号了；导入不会覆盖它，换个名字，或点顶部的账号管理它"
                     "this device already has newer tokens for this pairing" -> {
                         if (text != null) older += text
                         "本机这个配对的令牌比导入的文件更新；导入旧文件会用旧令牌覆盖，可能已失效"
@@ -1381,7 +1493,9 @@ class MainActivity : Activity() {
             try { startActivityForResult(intent, IMPORT_REQUEST); return }
             catch (e: Exception) { android.util.Log.w("MuseGadget", "import picker ${intent.action}: ${e.javaClass.simpleName}") }
         }
-        importFromFolders()
+        val acct = pendingAdd ?: return
+        pendingAdd = null
+        importFromFolders(acct)
     }
 
     /** Where pairing.json / sdk_token are looked for without a picker: our own folder first (adb can push
@@ -1392,7 +1506,7 @@ class MainActivity : Activity() {
             shared?.let { File(it, "Download") }, shared?.let { File(it, "MuseGadget") })
     }
 
-    private fun importFromFolders() {
+    private fun importFromFolders(acct: String) {
         val folders = importFolders()
         val found = mutableMapOf<String, File>()
         for (dir in folders) for (name in listOf("pairing.json", "sdk_token")) {
@@ -1401,18 +1515,17 @@ class MainActivity : Activity() {
             if (ok && name !in found) found[name] = f
         }
         val own = folders.firstOrNull()?.absolutePath ?: "（本机没有可用的外部存储）"
-        val acct = account.text.toString().trim()
         val who = if (acct.isEmpty()) "主账号" else "账号 ${acct}"
         if (found.isEmpty()) {
             AlertDialog.Builder(this).setTitle("从文件夹导入")
                 .setMessage("没有找到 pairing.json 或 sdk_token。\n\n把文件放到：\n$own\n\n例如用 adb 运行：\n" +
                     "adb push pairing.json $own/\nadb push sdk_token $own/\n\n" +
                     "（也会找共享存储的 Download 和 MuseGadget 文件夹。）放好后点“再找一次”。")
-                .setPositiveButton("再找一次") { _, _ -> importFromFolders() }
+                .setPositiveButton("再找一次") { _, _ -> importFromFolders(acct) }
                 .setNegativeButton("取消", null).show()
             return
         }
-        AlertDialog.Builder(this).setTitle("导入到$who？")
+        AlertDialog.Builder(this).setTitle("导入为$who？")
             .setMessage(found.values.joinToString("\n") { it.absolutePath } +
                 "\n\n文件含账号凭据，导入后建议从这台设备上删掉。")
             .setPositiveButton("导入") { _, _ ->
@@ -1425,8 +1538,7 @@ class MainActivity : Activity() {
     }
 
     /** Paste the text of pairing.json or sdk_token (one file at a time); works with no file access at all. */
-    private fun importByPaste() {
-        val acct = account.text.toString().trim()
+    private fun importByPaste(acct: String) {
         val who = if (acct.isEmpty()) "主账号" else "账号 ${acct}"
         val field = EditText(this).apply {
             hint = "粘贴 pairing.json 或 sdk_token 的全部内容"
@@ -1439,12 +1551,12 @@ class MainActivity : Activity() {
                 .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
         } catch (e: Exception) { null }
         if (!clip.isNullOrBlank() && clip.length < 65536) field.setText(clip)
-        AlertDialog.Builder(this).setTitle("粘贴导入到$who")
-            .setMessage("一次粘一个文件；两个都要导就粘两次。")
+        AlertDialog.Builder(this).setTitle("粘贴导入为$who")
+            .setMessage("粘贴 pairing.json（或只有 SDK 令牌时粘令牌）。令牌之后可以在顶部账号菜单里补上。")
             .setView(field)
             .setPositiveButton("导入") { _, _ ->
                 val text = field.text.toString().trim()
-                if (text.isEmpty()) toast("没有内容") else importTexts(acct, listOf(text), force = false)
+                if (text.isEmpty()) toast("没有内容") else importTexts(acct, listOf(text), force = false, pasted = text)
             }
             .setNegativeButton("取消", null).show()
     }

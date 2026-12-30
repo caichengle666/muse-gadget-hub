@@ -209,7 +209,7 @@ set_note() {
     while IFS=$'\t' read -r id label note; do
         [ -n "$id" ] && ids+=("$id") && labels+=("$label") && notes+=("$note")
     done < <(account_lines)
-    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号（先选 1 配对，或选 3 导入）。"; return; fi
+    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号（先选 1 配对，或选 2 添加）。"; return; fi
     if [ "${#ids[@]}" -gt 1 ]; then
         for i in "${!ids[@]}"; do echo "  $((i + 1))  $(format_account "${ids[$i]}" "${labels[$i]}" "${notes[$i]}")"; done
         read -r -p "给哪个账号写备注？输入数字后回车：" n
@@ -226,89 +226,201 @@ set_note() {
     fi
 }
 
-# 选一个账号：已有账号的编号，或新账号名字。结果放 $ACCOUNT。
+# 选一个已有账号。结果放 $ACCOUNT。只有一个账号时直接选它。
 pick_account() {
     local ids=() labels=() notes=() id label note n
     ACCOUNT=""
     while IFS=$'\t' read -r id label note; do
         [ -n "$id" ] && ids+=("$id") && labels+=("$label") && notes+=("$note")
     done < <(account_lines)
-    if [ "${#ids[@]}" -eq 0 ] && [ "$1" = "import" ]; then ACCOUNT="main"; return 0; fi
-    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号。"; return 1; fi
+    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号（先选 2 添加）。"; return 1; fi
+    if [ "${#ids[@]}" -eq 1 ]; then ACCOUNT="${ids[0]}"; return 0; fi
     for i in "${!ids[@]}"; do echo "  $((i + 1))  $(format_account "${ids[$i]}" "${labels[$i]}" "${notes[$i]}")"; done
-    if [ "$1" = "import" ]; then
-        read -r -p "导入到哪个账号？输入数字，或输入新账号名字（字母、数字、- 或 _）：" n
-    else
-        if [ "${#ids[@]}" -eq 1 ]; then ACCOUNT="${ids[0]}"; return 0; fi
-        read -r -p "导出哪个账号？输入数字后回车：" n
-    fi
+    read -r -p "${1:-选哪个账号}？输入数字后回车：" n
     if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#ids[@]}" ]; then
         ACCOUNT="${ids[$((n - 1))]}"; return 0
     fi
-    if [ "$1" = "import" ] && [[ "$n" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then ACCOUNT="$n"; return 0; fi
     echo "已取消。"; return 1
+}
+
+transfer() { MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer "$@"; }
+
+# 从 transfer 打印的 JSON 里取一个字段。
+json_field() {
+    "$PY" -c 'import json,sys
+try: print(json.loads(sys.stdin.read().splitlines()[-1]).get(sys.argv[1],""))
+except Exception: print("")' "$1" 2>/dev/null
 }
 
 import_error_text() {
     case "$1" in
-        *"already paired"*) echo "这个账号已经配了另一个 Muse，不能覆盖。请导入到新账号名字。" ;;
+        *"already exists"*) echo "已经有这个名字的账号了。换一个名字；要改它的令牌或配对，选 3 管理账号。" ;;
+        *"already paired"*) echo "这个账号已经配了另一个 Muse 设备记录。确实要换，选 3 里的「替换配对」。" ;;
         *"newer tokens"*) echo "这台电脑上这份配对比要导入的更新，没有用旧的覆盖。" ;;
+        *"not an SDK token"*) echo "粘贴的是配对文件，不是 SDK token。" ;;
+        *"not a pairing file"*) echo "粘贴的是 SDK token，不是配对文件。" ;;
         *"not a pairing"*) echo "内容不是 pairing.json 也不是 SDK token，检查是否复制完整。" ;;
+        *"clipboard"*) echo "剪贴板是空的，或读不了（需要 wl-paste / xclip / xsel）。" ;;
         *) echo "导入失败：$1" ;;
     esac
 }
 
-# 导入别的电脑 / 手机导出的 pairing.json 和 sdk_token：给文件路径，或直接粘贴内容。
-import_pairing() {
-    ensure_deps || return
-    pick_account import || return
-    local tmp files=() how path line result err
-    tmp="$(mktemp -d)"
-    echo ""
-    echo "  1  粘贴内容（pairing.json 的全部内容，或 SDK token）"
-    echo "  2  输入文件路径"
-    read -r -p "选哪种？" how
-    if [ "$how" = "2" ]; then
-        echo "输入文件路径，一行一个（可以把文件拖进终端），输完空行回车："
-        while IFS= read -r path; do
-            [ -z "$path" ] && break
-            path="${path#\'}"; path="${path%\'}"; path="${path#\"}"; path="${path%\"}"
-            if [ -f "$path" ]; then files+=("$path"); else echo "  找不到：$path"; fi
-        done
-    else
-        local n=0
-        while true; do
-            n=$((n + 1))
-            echo "粘贴第 $n 份内容（pairing.json 或 SDK token），粘完在新的一行输入 END 回车："
-            : > "$tmp/$n"
-            while IFS= read -r line; do
-                [ "$line" = "END" ] && break
-                printf '%s\n' "$line" >> "$tmp/$n"
-            done
-            [ -s "$tmp/$n" ] && files+=("$tmp/$n")
-            read -r -p "还要粘贴另一份吗（token 和 pairing.json 各一份）？[y/N] " line
-            [[ "$line" =~ ^[Yy] ]] || break
-        done
-    fi
-    if [ "${#files[@]}" -eq 0 ]; then echo "没有可导入的内容。"; rm -rf "$tmp"; return; fi
-    result="$(MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" import "${files[@]}" 2>&1)"
-    local ok=$?
-    rm -rf "$tmp"
-    if [ $ok -ne 0 ]; then
-        err="$(printf '%s' "$result" | "$PY" -c 'import json,sys
-try: print(json.loads(sys.stdin.read().splitlines()[-1]).get("error",""))
-except Exception: print("")' 2>/dev/null)"
-        import_error_text "${err:-$result}"
-        return
-    fi
-    echo "已导入到账号 $ACCOUNT。"
-    [ -f "$(account_state_dir "$ACCOUNT")/sdk_token" ] || echo "还缺 SDK token：再选一次 3，把 token 也粘进来。"
+# 读一份粘贴的内容到文件 $1：粘完在新的一行输入 END 回车。
+read_pasted() {
+    local line
+    : > "$1"; chmod 600 "$1"
+    while IFS= read -r line; do
+        [ "$line" = "END" ] && break
+        printf '%s\n' "$line" >> "$1"
+    done
+    [ -s "$1" ]
+}
+
+# 读一个文件路径（可以把文件拖进终端），结果放 $PICKED。
+read_path() {
+    local path
+    read -r -p "文件路径：" path
+    path="${path#\'}"; path="${path%\'}"; path="${path#\"}"; path="${path%\"}"
+    if [ -f "$path" ]; then PICKED="$path"; return 0; fi
+    echo "找不到：$path"; return 1
+}
+
+after_import() {
     echo "导入后请在原来的设备上停用这个账号（同一份配对只能一台设备在线）。"
     if running; then
         stop_daemon; toggle_daemon >/dev/null; echo "已重启守护进程，几秒后上线。"
     else
         echo "选 9 后台启动，或选 10 安装开机自启。"
     fi
+}
+
+# 添加账号：导入只在这里做，绝不覆盖已有账号。来源：剪贴板、粘贴、文件、蓝牙配对。
+add_account() {
+    ensure_deps || return
+    local name suggested how tmp result kind err line
+    if [ -n "$(account_lines)" ] || [ -f "$STATE/sdk_token" ]; then
+        suggested="$(transfer suggest-name | json_field name)"
+        read -r -p "新账号的名字（字母、数字、- 或 _，回车用 ${suggested:-dev1}）：" name
+        name="${name:-${suggested:-dev1}}"
+        if ! [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || [ "$name" = "main" ]; then echo "名字不合规。"; return; fi
+        if [ "$(transfer --account "$name" exists | json_field exists)" = "True" ]; then
+            echo "已经有叫 $name 的账号了。要改它的令牌或配对，选 3 管理账号。"; return
+        fi
+    else
+        name="main"                      # 这台电脑的第一个账号
+    fi
+    echo ""
+    echo "  1  从剪贴板导入（另一台设备导出的 pairing.json 或 SDK token）"
+    echo "  2  粘贴内容"
+    echo "  3  选择文件"
+    echo "  4  蓝牙配对（要这个账号的 SDK token）"
+    read -r -p "怎么添加？" how
+    tmp="$(mktemp -d)"
+    case "$how" in
+        1) result="$(transfer --account "$name" add --clipboard 2>&1)" ;;
+        2) echo "粘贴 pairing.json 的全部内容或 SDK token，粘完在新的一行输入 END 回车："
+           if ! read_pasted "$tmp/pasted"; then echo "没有内容。"; rm -rf "$tmp"; return; fi
+           result="$(transfer --account "$name" add --file "$tmp/pasted" 2>&1)" ;;
+        3) if ! read_path; then rm -rf "$tmp"; return; fi
+           result="$(transfer --account "$name" add --file "$PICKED" 2>&1)" ;;
+        4) rm -rf "$tmp"
+           echo "用这个账号的手机 Muse App 添加设备，SDK token 填这个账号的。"
+           if [ "$name" = "main" ]; then pair; else pair --account "$name"; fi \
+               && echo "配对成功。选 9 停止再选 9 开启后所有账号一起在线。"
+           return ;;
+        *) rm -rf "$tmp"; echo "已取消。"; return ;;
+    esac
+    rm -rf "$tmp"
+    err="$(printf '%s' "$result" | json_field error)"
+    if [ -n "$err" ] || [ -z "$result" ]; then import_error_text "${err:-$result}"; return; fi
+    kind="$(printf '%s' "$result" | json_field imported)"
+    if [ "$kind" = "token" ]; then
+        echo "已为 $name 保存 SDK token。"
+        read -r -p "现在用蓝牙配对它吗？[Y/n] " line
+        if ! [[ "$line" =~ ^[Nn] ]]; then
+            if [ "$name" = "main" ]; then pair; else pair --account "$name"; fi && echo "配对成功。"
+        fi
+        return
+    fi
+    echo "已添加账号 $name。"
+    [ "$(printf '%s' "$result" | json_field clipboard_cleared)" = "True" ] && echo "剪贴板里的凭据已清掉。"
+    if ! [ -f "$(account_state_dir "$name")/sdk_token" ]; then
+        read -r -p "要顺便保存它的 SDK token 吗（以后重新配对用）？[y/N] " line
+        if [[ "$line" =~ ^[Yy] ]]; then change_token "$name"; fi
+    fi
+    after_import
+}
+
+# 更换一个账号的 SDK 令牌：只收令牌，粘贴的是配对文件就拒绝。
+change_token() {
+    local name="$1" tmp result err
+    tmp="$(mktemp -d)"
+    echo "粘贴 SDK token（mgst_ 开头），在新的一行输入 END 回车："
+    if ! read_pasted "$tmp/token"; then echo "没有内容。"; rm -rf "$tmp"; return 1; fi
+    result="$(transfer --account "$name" import --expect token "$tmp/token" 2>&1)"
+    rm -rf "$tmp"
+    err="$(printf '%s' "$result" | json_field error)"
+    if [ -n "$err" ]; then import_error_text "$err"; return 1; fi
+    echo "已更换 $name 的 SDK token。"
+}
+
+# 替换一个账号的配对：只收配对文件，先确认（会断开并覆盖当前配对）。
+replace_pairing() {
+    local name="$1" tmp how result err line file
+    read -r -p "替换会断开 $name，并用新的配对覆盖它现在的配对（令牌保留）。继续吗？[y/N] " line
+    [[ "$line" =~ ^[Yy] ]] || { echo "已取消。"; return; }
+    tmp="$(mktemp -d)"
+    read -r -p "  1  粘贴内容   2  选择文件   ：" how
+    if [ "$how" = "2" ]; then
+        read_path || { rm -rf "$tmp"; return; }; file="$PICKED"
+    else
+        echo "粘贴 pairing.json 的全部内容，粘完在新的一行输入 END 回车："
+        read_pasted "$tmp/p" || { echo "没有内容。"; rm -rf "$tmp"; return; }; file="$tmp/p"
+    fi
+    result="$(transfer --account "$name" import --expect pairing --replace "$file" 2>&1)"
+    if [ -n "$(printf '%s' "$result" | json_field error)" ] && [[ "$result" == *"newer tokens"* ]]; then
+        read -r -p "这台电脑上这份配对的令牌更新（旧令牌可能已作废）。仍用文件里的覆盖吗？[y/N] " line
+        [[ "$line" =~ ^[Yy] ]] && result="$(transfer --account "$name" import --expect pairing --replace --force "$file" 2>&1)"
+    fi
+    rm -rf "$tmp"
+    err="$(printf '%s' "$result" | json_field error)"
+    if [ -n "$err" ]; then import_error_text "$err"; return; fi
+    echo "已替换 $name 的配对。"
+    after_import
+}
+
+# 管理一个已有账号：只做维护，不在这里「导入」新账号。
+manage_account() {
+    ensure_deps || return
+    pick_account "管理哪个账号" || return
+    local name="$ACCOUNT" pick line result err
+    echo ""
+    echo "账号 $name："
+    echo "  1  更换 SDK 令牌"
+    echo "  2  重新蓝牙配对"
+    echo "  3  替换配对（用另一台设备导出的 pairing.json）"
+    echo "  4  导出（搬到别的设备）"
+    echo "  5  忘记配对（保留令牌，之后可重新配对）"
+    echo "  6  删除这个账号"
+    read -r -p "选哪个？" pick
+    case "$pick" in
+        1) change_token "$name" ;;
+        2) if [ "$name" = "main" ]; then pair; else pair --account "$name"; fi && echo "配对成功。" ;;
+        3) replace_pairing "$name" ;;
+        4) export_pairing "$name" ;;
+        5) read -r -p "忘记 $name 的配对？Muse 云端的设备记录不受影响。[y/N] " line
+           [[ "$line" =~ ^[Yy] ]] || { echo "已取消。"; return; }
+           transfer --account "$name" forget >/dev/null && echo "已忘记，可以重新配对。" \
+               && running && { stop_daemon; toggle_daemon >/dev/null; } ;;
+        6) read -r -p "删除 $name 在这台电脑上的配对和令牌？无法撤销（除非导出过）。[y/N] " line
+           [[ "$line" =~ ^[Yy] ]] || { echo "已取消。"; return; }
+           result="$(transfer --account "$name" delete 2>&1)"
+           err="$(printf '%s' "$result" | json_field error)"
+           if [ -n "$err" ]; then echo "删除失败：$err"; return; fi
+           echo "已删除 $name。Muse App 里的设备记录要在 App 里另外移除。"
+           running && { stop_daemon; toggle_daemon >/dev/null; } ;;
+        *) echo "已取消。" ;;
+    esac
 }
 
 account_state_dir() {
@@ -318,8 +430,8 @@ account_state_dir() {
 # 导出配对，拿到另一台电脑或手机上导入，不用重新配对。
 export_pairing() {
     ensure_deps || return
-    pick_account export || return
-    local out="$STATE/export/$ACCOUNT" r1 r2
+    if [ -n "$1" ]; then ACCOUNT="$1"; else pick_account "导出哪个账号" || return; fi
+    local out="$STATE/export/$ACCOUNT" r1 r2 line
     mkdir -p "$out" && chmod 700 "$out"
     MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" export --kind pairing --out "$out/pairing.json" >/dev/null; r1=$?
     MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" export --kind token --out "$out/sdk_token" >/dev/null; r2=$?
@@ -327,7 +439,12 @@ export_pairing() {
     chmod 600 "$out"/* 2>/dev/null
     echo "已导出到：$out"
     echo "  pairing.json$([ $r2 -eq 0 ] && echo " 和 sdk_token")"
-    echo "里面是这个账号的登录凭据，像密码一样保管。在新设备导入后，记得在这台电脑停用它。"
+    echo "里面是这个账号的登录凭据，像密码一样保管，导入新设备后把这个文件夹删掉。"
+    read -r -p "要在新设备导入后用，现在就在这台电脑忘记 $ACCOUNT 的配对吗（同一份配对不能两边同时在线）？[y/N] " line
+    if [[ "$line" =~ ^[Yy] ]]; then
+        MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" forget >/dev/null && echo "已在这台电脑忘记 $ACCOUNT。"
+        running && { stop_daemon; toggle_daemon >/dev/null; }
+    fi
 }
 
 restart_hint() {
@@ -437,11 +554,8 @@ except s.RelayError as e: print(e); sys.exit(2)')" || { echo "没保存：$check
 run_item() {
     case "$1" in
         1) pair && echo "配对成功。接下来选 10 安装开机自启，或选 8 先手动启动。" ;;
-        2) read -r -p "给这个账号起个名字（字母、数字、- 或 _，如 work）：" name
-           if ! [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || [ "$name" = "main" ]; then echo "名字不合规。"; return; fi
-           echo "用另一个账号的手机 Muse App 添加设备，SDK token 填那个账号的。"
-           pair --account "$name" && echo "配对成功。选 9 停止再选 9 开启后所有账号一起在线。" ;;
-        3) import_pairing ;;
+        2) add_account ;;
+        3) manage_account ;;
         4) export_pairing ;;
         5) set_primary ;;
         6) set_note ;;
@@ -479,8 +593,8 @@ while true; do
     echo ""
     echo "【账号】"
     echo "  1  配对设备（只做一次）"
-    echo "  2  再配对一个 Muse 账号（多账号控制这台电脑）"
-    echo "  3  导入配对（粘贴或文件）"
+    echo "  2  添加账号（剪贴板 / 粘贴 / 文件导入，或蓝牙配对）"
+    echo "  3  管理账号（换令牌、重新配对、替换配对、导出、忘记、删除）"
     echo "  4  导出配对（搬到别的设备，不用重新配对）"
     echo "  5  设定主账号（多账号时，它随时能拿到控制权）"
     echo "  6  给账号写备注（显示在账号名字旁边）"

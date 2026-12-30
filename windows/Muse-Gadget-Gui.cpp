@@ -107,7 +107,7 @@ enum Action {
     ACT_AUTOSTART, ACT_AUTOSTART_ADMIN, ACT_REMOVE_AUTOSTART, ACT_START_FOREGROUND, ACT_START_ADMIN,
     ACT_LOGS, ACT_ACTION_LOG, ACT_STATE_DIR, ACT_COMMANDS,
     ACT_RDP, ACT_MENU, ACT_EXIT,
-    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_PASTE_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE,
+    ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_PASTE_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE, ACT_REPLACE_PAIRING,
     ACT_CLEAR_AI_CHAT, ACT_NAV_CHAT, ACT_OPEN_CHAT, ACT_CHAT_BACK,
     ACT_OPT_INDICATOR, ACT_OPT_SMOOTH_MOUSE, ACT_OPT_FEEDBACK_CHAT,
     ACT_ACCENT_0 = 100,
@@ -614,6 +614,8 @@ std::vector<std::wstring> PairedNames() {
     std::sort(names.begin(), names.end()); return names;
 }
 std::wstring Trim(std::wstring s);
+bool AccountExists(const std::wstring& name);
+std::wstring SuggestAccountName();
 AppState ReadState(TaskCache& cache) {
     AppState state; state.valid = true; state.version = ReadProjectVersion(); state.hostname = MachineName();
     const double now = UnixNowSeconds();
@@ -1593,7 +1595,7 @@ int BuildHome(HDC dc, int width) {
 }
 
 int BuildAccounts(HDC dc, int width) {
-    int y = BuildHeading(dc, width, L"账号管理", L"配对、导入导出、备注或删除 Muse 账号，设置主账号与设备名称");
+    int y = BuildHeading(dc, width, L"账号管理", L"添加（导入或蓝牙配对）、导出、备注或删除 Muse 账号，设置主账号与设备名称");
     const int w = width - kPad * 2, x = kPad;
     const size_t count = g_state.accounts.size();
     std::vector<FlowItem> tools;
@@ -1602,8 +1604,9 @@ int BuildAccounts(HDC dc, int width) {
     if (count >= 2) tools.push_back({ACT_PRIMARY, L"设置主账号", STYLE_NORMAL, true});
     if (count > 0) tools.push_back({ACT_ACCOUNT_NOTE, L"账号备注", STYLE_NORMAL, true});
     tools.push_back({ACT_DEVICE_NAME, L"修改设备名称", STYLE_NORMAL, true});
-    tools.push_back({ACT_IMPORT_PAIRING, L"导入配对", STYLE_NORMAL, true});
-    tools.push_back({ACT_PASTE_PAIRING, L"粘贴导入", STYLE_NORMAL, true});
+    // Importing is a way of adding an account (inside "添加账号"); an account already here is
+    // only maintained: its pairing is replaced after a confirmation, never imported over.
+    if (count > 0) tools.push_back({ACT_REPLACE_PAIRING, L"替换配对", STYLE_NORMAL, true});
     if (count > 0) tools.push_back({ACT_EXPORT_PAIRING, L"导出配对", STYLE_NORMAL, true});
     if (count > 0) tools.push_back({ACT_DELETE_ACCOUNT, L"删除账号", STYLE_NORMAL, true});
     y += FlowButtons(dc, x, y, w, tools, C_BG) + 18;
@@ -1657,7 +1660,7 @@ int BuildAccounts(HDC dc, int width) {
             y += static_cast<int>((count + cols - 1) / cols) * (cardH + gap);
         }
     }
-    TextL(dc, L"acc.hint", L"", L"主账号修改后几秒内生效；新增或导入账号后控制中心会自动重启守护进程让它上线。导出的配对可以在另一台电脑或安卓 App 里导入，换设备不用重新配对。", Rc(x, y + 2, w, 40), C_HINT, 12, false,
+    TextL(dc, L"acc.hint", L"", L"主账号修改后几秒内生效；添加账号后控制中心会自动重启守护进程让它上线。导出的配对可以在另一台电脑、安卓或 iPhone 上「添加账号 › 导入」，换设备不用重新配对。", Rc(x, y + 2, w, 40), C_HINT, 12, false,
           DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
     return y + 48;
 }
@@ -2849,6 +2852,39 @@ bool CopyToClipboard(HWND owner, const std::wstring& text) {
     CloseClipboard();
     return ok;
 }
+std::wstring ClipboardText(HWND owner) {
+    std::wstring text;
+    bool opened = false;
+    for (int i = 0; i < 10 && !(opened = OpenClipboard(owner) != FALSE); ++i) Sleep(30);
+    if (!opened) return text;
+    if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(data))) {
+            text.assign(p, wcsnlen(p, 1 << 20));
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return text;
+}
+// A pasted credential, once imported, does not stay on the clipboard (Windows clipboard
+// history and cloud sync would keep it): empty it when it still holds that text.
+void ClearClipboardIfHolds(HWND owner, const std::wstring& text) {
+    std::wstring held = ClipboardText(owner);
+    const bool same = !held.empty() && Trim(held) == Trim(text);
+    SecureZeroMemory(held.data(), held.size() * sizeof(wchar_t));
+    if (!same) return;
+    bool opened = false;
+    for (int i = 0; i < 10 && !(opened = OpenClipboard(owner) != FALSE); ++i) Sleep(30);
+    if (!opened) return;
+    EmptyClipboard();
+    CloseClipboard();
+}
+// What a pasted text looks like: a pairing.json, an SDK token, or neither (the full check is
+// musegadget.transfer's).
+bool LooksLikeCredential(const std::wstring& text) {
+    const std::wstring t = Trim(text);
+    return (t.find(L'{') != std::wstring::npos && t.find(L"node_id") != std::wstring::npos) || t.find(L"mgst_") != std::wstring::npos;
+}
 constexpr int kGuideCopy = 101, kGuideOpen = 102, kGuideClose = 103;
 const wchar_t* const kRelayGuideSteps =
     L"1. 登录 Cloudflare 控制台 → Workers & Pages → 创建 Worker（名字随意）→ 部署。\n"
@@ -3400,7 +3436,7 @@ void SaveResetMode(const std::wstring& key, int mode) {
     WriteUtf8File(g_stateDir + L"\\pair-options.json", json + L"}\n");
 }
 
-void PairAccount(bool extra) {
+void PairAccount(bool extra, const std::wstring& presetName = L"") {
     // Step 0: the adapter must be on WinUSB.
     // Adding an account goes through the same driver step: if the Windows driver was restored
     // after the first pairing, the adapter is switched to WinUSB again here.
@@ -3411,9 +3447,15 @@ void PairAccount(bool extra) {
     form.intro = extra ? L"用另一个 Muse 账号控制这台电脑。蓝牙适配器已就绪；需要该账号的 SDK token，并用那个账号的手机 Muse App 添加设备。"
                        : L"把这台电脑配对到你的 Muse 账号。蓝牙适配器已就绪；请确认 Muse App 已打开开发者模式（设置 › 设备 › 开发者模式 › 允许社群设备）。";
     const bool mainHasToken = !extra && Exists(g_stateDir + L"\\sdk_token");
-    if (extra) { Field name; name.kind = FIELD_TEXT; name.label = L"账号名称（字母、数字、- 或 _）"; name.hint = L"例如 work"; form.fields.push_back(name); }
+    // A token saved by "添加账号 › 导入" a moment ago pairs this account now.
+    const bool presetHasToken = extra && !presetName.empty() && Exists(g_stateDir + L"\\accounts\\" + presetName + L"\\sdk_token");
+    if (extra) {
+        Field name; name.kind = FIELD_TEXT; name.label = L"账号名称（字母、数字、- 或 _）"; name.hint = L"例如 work";
+        name.value = presetName.empty() ? SuggestAccountName() : presetName;
+        form.fields.push_back(name);
+    }
     Field token; token.kind = FIELD_PASSWORD; token.label = L"SDK token（Muse App › 设置 › 设备 › 开发者模式）";
-    token.hint = mainHasToken ? L"留空则使用已保存的 token" : L"mgst_ 开头，共 48 位";
+    token.hint = mainHasToken || presetHasToken ? L"留空则使用已保存的 token" : L"mgst_ 开头，共 48 位";
     form.fields.push_back(token);
     const std::wstring adapterKey = HexId(adapter.vid) + L":" + HexId(adapter.pid);
     Field reset; reset.kind = FIELD_COMBO; reset.label = L"HCI Reset（" + adapterKey + L"）";
@@ -3424,16 +3466,18 @@ void PairAccount(bool extra) {
     Field start; start.kind = FIELD_CHECK; start.checked = true;
     start.label = g_state.running ? L"配对成功后在后台重启守护进程，让账号立即上线" : L"配对成功后在后台启动守护进程";
     form.fields.push_back(start);
-    form.onOk = [extra, mainHasToken](DialogState& d) -> std::wstring {
+    form.onOk = [extra, mainHasToken, presetHasToken, presetName](DialogState& d) -> std::wstring {
         size_t i = 0;
         if (extra) {
             const std::wstring name = Trim(d.fields[0].value);
             if (!ValidAccountName(name)) return L"账号名称只能用 1–32 个字母、数字、- 或 _，且不能叫 main。";
             for (const auto& a : g_state.accounts) if (a.name == name) return L"已经有叫 " + name + L" 的账号了。";
+            if (name != presetName && AccountExists(name)) return L"已经有叫 " + name + L" 的账号了（保存过 SDK token）。";
             i = 1;
         }
         const std::wstring t = Trim(d.fields[i].value);
-        if (t.empty() && !mainHasToken) return L"请填写 SDK token。";
+        const bool saved = mainHasToken || (presetHasToken && extra && Trim(d.fields[0].value) == presetName);
+        if (t.empty() && !saved) return L"请填写 SDK token。";
         if (!t.empty() && !ValidToken(t)) return L"SDK token 格式不对：应以 mgst_ 开头，共 48 位。";
         return L"";
     };
@@ -3608,7 +3652,9 @@ bool RunPythonJson(const std::wstring& args, Json& result, std::wstring& raw) {
     return parser.parse(result) && result.kind == Json::Object;
 }
 std::wstring TransferError(const std::wstring& error) {
-    if (error.find(L"already paired") != std::wstring::npos) return L"这个账号已经配对了另一台 Muse 设备记录，不能覆盖。请导入到新账号，或先在这个账号上重新配对。";
+    if (error.find(L"already paired") != std::wstring::npos) return L"这个账号已经配对了另一台 Muse 设备记录。确实要换，请用“替换配对”。";
+    if (error.find(L"not an SDK token") != std::wstring::npos) return L"这是配对文件，不是 SDK token。";
+    if (error.find(L"not a pairing file") != std::wstring::npos) return L"这是 SDK token，不是配对文件。请粘贴 pairing.json 的全部内容。";
     if (error.find(L"not a pairing.json or SDK token") != std::wstring::npos) return L"不是 pairing.json 或 SDK token 文件。";
     if (error.find(L"newer tokens for this pairing") != std::wstring::npos) return L"这台设备上这份配对的令牌比要导入的文件更新（令牌会轮换），没有用旧文件覆盖。";
     if (error.find(L"no valid pairing") != std::wstring::npos) return L"这个账号还没有有效的配对。";
@@ -3856,6 +3902,10 @@ void DeleteAccount() {
 }
 
 void RunImportDialog(const std::vector<std::wstring>& picked);
+std::wstring AccountShown(const std::wstring& name) {
+    for (const auto& a : g_state.accounts) if (a.name == name) return a.Shown();
+    return name;
+}
 void ImportPairing() {
     std::vector<std::wstring> files;
     {
@@ -3887,6 +3937,23 @@ void ImportPairing() {
 
 void PastePairing() { RunImportDialog({}); }
 
+// "添加账号" / "配对主账号": first how the account comes here. Importing lives only here, so
+// it always makes a new account and never lands on one already here.
+void AddAccount(bool extra) {
+    DialogState ds; ds.title = extra ? L"添加 Muse 账号" : L"添加第一个 Muse 账号"; ds.okLabel = L"下一步";
+    ds.intro = L"另一台电脑、安卓或 iPhone 导出过这个账号的配对，就直接导入，不用重新配对；否则用蓝牙配对（需要这个账号的 SDK token）。";
+    Field how; how.kind = FIELD_COMBO; how.label = L"怎么添加";
+    how.options = {L"粘贴或读取剪贴板（pairing.json 和 / 或 SDK token）", L"选择文件（pairing.json、sdk_token）", L"蓝牙配对"};
+    how.selected = LooksLikeCredential(ClipboardText(g_hwnd)) ? 0 : (extra ? 2 : 0);
+    ds.fields = {how};
+    if (!RunDialog(ds)) return;
+    switch (ds.fields[0].selected) {
+        case 0: PastePairing(); break;
+        case 1: ImportPairing(); break;
+        default: PairAccount(extra); break;
+    }
+}
+
 // Files picked by "导入配对", or none: "粘贴导入" (a box for the pasted content instead).
 void RunImportDialog(const std::vector<std::wstring>& picked) {
     const bool paste = picked.empty();
@@ -3895,16 +3962,18 @@ void RunImportDialog(const std::vector<std::wstring>& picked) {
     std::wstring list; for (const auto& f : picked) list += L"\n•  " + f.substr(f.find_last_of(L"\\/") + 1);
     ds.intro = paste ? L"把另一台电脑或安卓手机导出的 pairing.json 全部内容和 SDK token 粘贴到下面（可以一起粘贴，也可以只粘其中一样），不用重新配对。导入后请在原设备上停用这个账号。"
                      : L"把从另一台电脑或安卓手机导出的配对导入到这台电脑，不用重新配对。导入后请在原设备上停用这个账号。" + list;
-    Field target; target.kind = FIELD_COMBO; target.label = L"导入到";
+    // Always a new account: an account already here is changed with "替换配对" (confirmed).
+    Field target; target.kind = FIELD_COMBO; target.label = L"添加为";
     std::vector<std::wstring> ids;  // parallel to the options; empty: a new account
     if (!hasMain) { target.options.push_back(L"main（主账号）"); ids.push_back(L"main"); }
-    for (const auto& a : g_state.accounts) { target.options.push_back(a.Choice()); ids.push_back(a.name); }
-    target.options.push_back(L"新账号…"); ids.push_back(L"");
-    target.selected = hasMain ? static_cast<int>(target.options.size()) - 1 : 0;
-    Field name; name.kind = FIELD_TEXT; name.label = L"新账号名称（选“新账号…”时填写：字母、数字、- 或 _）"; name.hint = L"例如 work";
+    target.options.push_back(L"新账号（在下面起名字）"); ids.push_back(L"");
+    target.selected = 0;
+    Field name; name.kind = FIELD_TEXT; name.label = L"新账号名称（字母、数字、- 或 _）"; name.hint = L"例如 work";
+    if (hasMain) name.value = SuggestAccountName();
     Field start; start.kind = FIELD_CHECK; start.checked = true;
     start.label = g_state.running ? L"导入后在后台重启守护进程，让账号立即上线" : L"导入后在后台启动守护进程";
     Field box; box.kind = FIELD_MULTILINE; box.label = L"粘贴 pairing.json 内容和 / 或 SDK token（mgst_ 开头）";
+    if (paste) { std::wstring clip = ClipboardText(g_hwnd); if (LooksLikeCredential(clip)) box.value = clip; SecureZeroMemory(clip.data(), clip.size() * sizeof(wchar_t)); }
     ds.fields = {target, name};
     if (paste) ds.fields.push_back(box);
     ds.fields.push_back(start);
@@ -3917,7 +3986,7 @@ void RunImportDialog(const std::vector<std::wstring>& picked) {
         if (choice.empty()) {
             account = Trim(d.fields[1].value);
             if (!ValidAccountName(account)) return L"账号名称只能用 1–32 个字母、数字、- 或 _，且不能叫 main。";
-            for (const auto& a : g_state.accounts) if (a.name == account) return L"已经有叫 " + account + L" 的账号了，请直接在列表里选它。";
+            if (AccountExists(account)) return L"已经有叫 " + account + L" 的账号了。添加不会覆盖已有账号；要换它的配对请用“替换配对”。";
         } else {
             account = choice;
         }
@@ -3968,6 +4037,7 @@ void RunImportDialog(const std::vector<std::wstring>& picked) {
         return L"";
     };
     const bool accepted = RunDialog(ds);
+    if (paste && (importedPairing || importedToken)) ClearClipboardIfHolds(g_hwnd, ds.fields[2].value);
     if (paste) SecureZeroMemory(ds.fields[2].value.data(), ds.fields[2].value.size() * sizeof(wchar_t));
     if (!accepted && !importedPairing && !importedToken) return;
     RequestRefresh(true);
@@ -3978,8 +4048,96 @@ void RunImportDialog(const std::vector<std::wstring>& picked) {
         }
         else SetNotice(L"已导入账号 " + account + L"。启动守护进程后即可上线。", NOTICE_SUCCESS, 15000);
     } else if (importedToken) {
-        SetNotice(L"已保存账号 " + account + L" 的 SDK token。还需要导入 pairing.json 或重新配对才能上线。", NOTICE_INFO, 15000);
+        SetNotice(L"已保存账号 " + account + L" 的 SDK token。", NOTICE_INFO, 15000);
+        const std::wstring ask = L"已为 " + account + L" 保存 SDK token。现在用蓝牙配对它吗？";
+        if (MessageBoxW(g_hwnd, ask.c_str(), L"添加账号", MB_ICONQUESTION | MB_YESNO) == IDYES) PairAccount(account != L"main", account);
     }
+}
+
+// The free name "添加账号" offers: dev1, dev2, …
+bool AccountExists(const std::wstring& name) {
+    const std::wstring dir = name == L"main" ? g_stateDir : g_stateDir + L"\\accounts\\" + name;
+    return Exists(dir + L"\\pairing.json") || Exists(dir + L"\\sdk_token");
+}
+std::wstring SuggestAccountName() {
+    for (int n = 1; n < 1000; ++n) {
+        const std::wstring name = L"dev" + std::to_wstring(n);
+        if (!AccountExists(name) && !Exists(g_stateDir + L"\\accounts\\" + name)) return name;
+    }
+    return L"";
+}
+
+// "替换配对": an account already here takes another device's pairing.json in place of its
+// own, after the owner confirms (it disconnects). Only a pairing file is taken here.
+void ReplacePairing() {
+    if (g_state.accounts.empty()) { SetNotice(L"还没有账号。先“添加账号”。", NOTICE_INFO); return; }
+    DialogState ds; ds.title = L"替换配对"; ds.okLabel = L"替换";
+    ds.intro = L"用另一台设备导出的 pairing.json 替换这个账号现在的配对。这个账号会先断开，原来的配对被覆盖（SDK token 保留）。只想加一个新账号，请用“添加账号”。";
+    Field target; target.kind = FIELD_COMBO; target.label = L"替换哪个账号的配对";
+    std::vector<std::wstring> ids;
+    for (const auto& a : g_state.accounts) { target.options.push_back(a.Choice()); ids.push_back(a.name); }
+    Field box; box.kind = FIELD_MULTILINE; box.label = L"粘贴 pairing.json 的全部内容";
+    { std::wstring clip = ClipboardText(g_hwnd); if (clip.find(L"node_id") != std::wstring::npos) box.value = clip; SecureZeroMemory(clip.data(), clip.size() * sizeof(wchar_t)); }
+    Field pick; pick.kind = FIELD_BUTTON; pick.label = L"从文件读取…";
+    pick.onClick = [](DialogState& d) {
+        IFileOpenDialog* picker = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) return;
+        const COMDLG_FILTERSPEC filters[] = {{L"配对文件 (pairing.json)", L"*.json"}, {L"所有文件", L"*.*"}};
+        picker->SetFileTypes(2, filters); picker->SetTitle(L"选择 pairing.json");
+        IShellItem* item = nullptr; PWSTR path = nullptr;
+        if (SUCCEEDED(picker->Show(d.hwnd)) && SUCCEEDED(picker->GetResult(&item))) {
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                std::wstring text = ReadText(path);
+                d.fields[1].value = text;
+                if (d.fields[1].hwnd) SetWindowTextW(d.fields[1].hwnd, text.c_str());
+                SecureZeroMemory(text.data(), text.size() * sizeof(wchar_t));
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+        picker->Release();
+    };
+    ds.fields = {target, box, pick};
+    std::wstring account; bool replaced = false;
+    ds.onOk = [&ids, &account, &replaced](DialogState& d) -> std::wstring {
+        const int sel = d.fields[0].selected;
+        if (sel < 0 || sel >= static_cast<int>(ids.size())) return L"请选择账号。";
+        account = ids[static_cast<size_t>(sel)];
+        const std::wstring text = d.fields[1].hwnd ? WindowText(d.fields[1].hwnd) : d.fields[1].value;
+        PastedFiles pasted;
+        if (std::wstring error = WritePastedPairing(text, pasted); !error.empty()) return error;
+        std::wstring file;
+        for (const auto& f : pasted.paths) if (f.size() >= 12 && f.compare(f.size() - 12, 12, L"pairing.json") == 0) file = f;
+        if (file.empty()) return L"没有找到 pairing.json 的内容。换 SDK token 请重新蓝牙配对。";
+        const std::wstring shown = AccountShown(account);
+        const std::wstring ask = L"确定替换 " + shown + L" 的配对吗？\n\n它会断开，原来的配对被覆盖，无法撤销（除非之前导出过）。";
+        if (MessageBoxW(d.hwnd, ask.c_str(), L"替换配对", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return L"已取消。";
+        auto run = [&](bool force) -> std::wstring {
+            Json result; std::wstring raw;
+            std::wstring args = L"--account " + QuoteArg(account) + L" import --expect pairing --replace";
+            if (force) args += L" --force";
+            args += L" " + QuoteArg(file);
+            if (!RunPythonJson(args, result, raw)) return PythonMissingText(raw);
+            if (const Json* results = result.get(L"results"); results && results->kind == Json::Array && !results->array.empty()) {
+                const Json& r = results->array[0];
+                if (JsonString(r.get(L"imported")) == L"pairing") { replaced = true; return L""; }
+                if (const Json* error = r.get(L"error")) return JsonString(error);
+            }
+            return L"导入没有给出结果。";
+        };
+        std::wstring error = run(false);
+        if (error.find(L"newer tokens for this pairing") != std::wstring::npos &&
+            MessageBoxW(d.hwnd, L"这台电脑上这份配对的令牌比文件里的更新（令牌会轮换，旧令牌可能已经作废）。仍用文件覆盖吗？",
+                        L"替换配对", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES) error = run(true);
+        return error.empty() ? L"" : TransferError(error);
+    };
+    const bool accepted = RunDialog(ds);
+    if (replaced) ClearClipboardIfHolds(g_hwnd, ds.fields[1].value);
+    SecureZeroMemory(ds.fields[1].value.data(), ds.fields[1].value.size() * sizeof(wchar_t));
+    if (!accepted || !replaced) return;
+    RequestRefresh(true);
+    SetNotice(L"已替换账号 " + AccountShown(account) + L" 的配对，正在重启守护进程。", NOTICE_SUCCESS, 15000);
+    if (g_state.running) RestartDaemon();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4013,8 +4171,9 @@ void Dispatch(Action action) {
         case ACT_TOGGLE: ToggleDaemon(); break;
         case ACT_RESTART: RestartDaemon(false); break;
         case ACT_REFRESH: RequestRefresh(true); SetNotice(L"正在刷新状态…", NOTICE_INFO, 2500); break;
-        case ACT_PAIR_MAIN: PairAccount(false); break;
-        case ACT_PAIR_EXTRA: case ACT_ADD_TILE: PairAccount(true); break;
+        case ACT_PAIR_MAIN: AddAccount(false); break;
+        case ACT_PAIR_EXTRA: case ACT_ADD_TILE: AddAccount(true); break;
+        case ACT_REPLACE_PAIRING: ReplacePairing(); break;
         case ACT_PRIMARY: EditPrimaryAccount(); break;
         case ACT_DEVICE_NAME: EditDeviceNames(); break;
         case ACT_EDIT_PROXY: EditProxy(); break;
