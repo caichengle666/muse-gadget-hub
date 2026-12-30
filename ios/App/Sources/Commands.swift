@@ -66,7 +66,7 @@ enum Commands {
                 "fingers": ["type": "array", "description": "multi: one list of points {x, y, t_ms} per finger; t_ms counts from the start; a finger touches from its first point to its last."],
                 "gap_ms": ["type": "integer", "description": "double: time between the two taps. Default 80."],
                 "fling": ["type": "boolean", "description": "swipe: lift while still moving (momentum). Default true for sideways swipes (page turns), false for up/down."],
-                "hold_ms": ["type": "integer", "description": "drag: hold still before moving. Default 600 (enough to pick up an icon in edit mode); 1200 picks one up from the normal home screen."],
+                "hold_ms": ["type": "integer", "description": "drag: hold still before moving. Default 600 (enough to pick up an icon in edit mode); 1200 picks one up from the normal home screen. A floating button (AssistiveTouch): 0, since a hold is read as its long press."],
                 "end_hold_ms": ["type": "integer", "description": "drag: hold at the end before lifting. Default 1000 (makes a folder over another icon)."],
                 "x": ["type": "number", "description": "X."],
                 "y": ["type": "number", "description": "Y."],
