@@ -178,6 +178,12 @@ class ProjectionService : Service() {
         }
     }
 
+    // toBitmap's slow path: its copy buffers for frames of slowW x slowH.
+    private var slowW = 0
+    private var slowH = 0
+    private var slowTight: java.nio.ByteBuffer? = null
+    private var slowRow: ByteArray? = null
+
     private fun toBitmap(img: Image): Bitmap {
         val plane = img.planes.firstOrNull() ?: throw BridgeError("screen frame has no image plane")
         val pixelStride = plane.pixelStride
@@ -196,9 +202,17 @@ class ProjectionService : Service() {
         }
         // Some devices leave the last row unpadded (buffer shorter than rowStride * height), or
         // use another pixel stride: copy row by row, pixel by pixel when the stride is not 4.
+        // The copy buffers are kept for the next frame of this size (capture thread only);
+        // the Bitmap is new each time, since the newest frame is shared with readers.
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val tight = java.nio.ByteBuffer.allocate(w * h * 4)
-        val row = ByteArray(w * 4)
+        if (slowW != w || slowH != h) {
+            slowTight = java.nio.ByteBuffer.allocate(w * h * 4)
+            slowRow = ByteArray(w * 4)
+            slowW = w; slowH = h
+        }
+        val tight = slowTight!!
+        val row = slowRow!!
+        tight.clear()
         val base = buffer.position()
         val limit = buffer.limit()
         for (y in 0 until h) {

@@ -26,6 +26,9 @@ class App : Application() {
             override fun onActivityDestroyed(a: Activity) {}
         })
         installCrashNote(stateDir(this))
+        // A simulated location lives only as long as the process that re-sends it: one a crash
+        // or a kill left behind (test providers still enabled) is taken away at start.
+        runCatching { DeviceExtras.locationClear(this) }
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         // On the main thread, so it must stay quick: the proxy pool is loaded but not timed
         // (that is network work, seconds with several proxies); the daemon's run picks one.

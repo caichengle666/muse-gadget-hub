@@ -41,6 +41,7 @@ class MainActivity : Activity() {
         private const val NOTIFICATION_REQUEST = 2
         private const val STORAGE_REQUEST = 3
         private const val STATE_EXPORT_KIND = "export_kind"
+        private const val STATE_PENDING_ADD = "pending_add"
         private const val RELAY_WORKER_ASSET = "relay-worker/worker.js"
         private const val CLOUDFLARE_DASH = "https://dash.cloudflare.com/"
         private const val STATE_EXPORT_ACCOUNT = "export_account"
@@ -117,6 +118,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         savedInstanceState?.let {
             pendingExportKind = it.getString(STATE_EXPORT_KIND)
+            pendingAdd = it.getString(STATE_PENDING_ADD)   // the new account the file picker is for
             pendingExportAccount = it.getString(STATE_EXPORT_ACCOUNT)
             // GadgetBle and the Python pairing session belong to the process, not this Activity:
             // a rotation or theme recreate keeps them running, so pick the session back up.
@@ -171,13 +173,30 @@ class MainActivity : Activity() {
         ui.add(acct, account, 14)
         token = ui.field("粘贴 SDK 令牌", password = true)
         ui.add(acct, token)
-        ui.add(acct, ui.primary("保存令牌") {
+        // Changes the token of an account already here (after confirming); a new account is
+        // made only by 添加账号 below (paste a token there), never by saving over a new name.
+        ui.add(acct, ui.primary("更换令牌") {
             val name = account.text.toString().trim()
-            val pasted = token.text.toString()
-            py({ Py.call("save_token", name, pasted) }) { r ->
-                toast(if (r.has("error")) "令牌不对：${r.optString("error")}" else "已保存")
-                if (!r.has("error") && token.text.toString() == pasted) token.setText("")
-            }
+            val pasted = token.text.toString().trim()
+            val who = if (name.isEmpty()) "主账号" else "账号 $name"
+            if (pasted.isEmpty()) { toast("先粘贴令牌"); return@primary }
+            AlertDialog.Builder(this).setTitle("更换${who}的 SDK 令牌？")
+                .setMessage("会覆盖${who}现在的令牌。新账号请用下面的“添加账号 › 粘贴”。")
+                .setPositiveButton("更换") { _, _ ->
+                    py({ Py.call("change_token", name, pasted) }) { r ->
+                        val e = r.optString("error")
+                        when {
+                            e.startsWith("no account") -> toast("还没有$who：新账号请用“添加账号 › 粘贴”（只有令牌也可以）")
+                            r.has("error") -> toast("令牌不对：$e")
+                            else -> {
+                                clearClipboardIf(pasted); toast("已更换")
+                                if (token.text.toString().trim() == pasted) token.setText("")
+                                refresh()
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton("取消", null).show()
         }, 12)
         // The owner's note on the account above, shown beside its name (notes.json, shared with the PC).
         val note = ui.field("账号备注（可选，最多 32 字，留空删除）")
@@ -774,6 +793,7 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         pendingExportKind?.let { outState.putString(STATE_EXPORT_KIND, it) }
+        pendingAdd?.let { outState.putString(STATE_PENDING_ADD, it) }
         pendingExportAccount?.let { outState.putString(STATE_EXPORT_ACCOUNT, it) }
         outState.putBoolean(STATE_PAIRING, pairing || pairBusy)
         if (pairing || pairBusy) outState.putString(STATE_PAIR_TEXT, pairState.text.toString())
@@ -927,7 +947,7 @@ class MainActivity : Activity() {
             if (only.isNotEmpty() && only != "main") account.setText(only)
         }
         if (accounts == null || accounts.length() == 0)
-            accountsView.addView(ui.text("还没有账号：先保存令牌，再配对", 13f, Palette.ON_HEAD_SUB))
+            accountsView.addView(ui.text("还没有账号：先在下面“添加账号”粘贴令牌或导入配对，再配对", 13f, Palette.ON_HEAD_SUB))
         else for (i in 0 until accounts.length()) {
             val a = accounts.getJSONObject(i)
             val paired = a.getBoolean("paired")
@@ -1341,7 +1361,8 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 添加账号 › 导入 goes into this new account (named before the picker opened). */
+    /** 添加账号 › 导入 goes into this new account (named before the picker opened); "" is
+     *  main. Kept across process death like pendingExportKind (the picker may outlive us). */
     private var pendingAdd: String? = null
 
     /** 添加账号: the new account's name first (none for the phone's first account, which is
@@ -1391,7 +1412,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("更换 $shown 的 SDK 令牌").setView(field)
             .setPositiveButton("保存") { _, _ ->
                 val text = field.text.toString().trim()
-                py({ Py.call("save_token", if (name == "main") "" else name, text) }) { r ->
+                py({ Py.call("change_token", if (name == "main") "" else name, text) }) { r ->
                     if (r.has("error")) toast("令牌不对：${r.optString("error")}")
                     else { clearClipboardIf(text); toast("已更换"); refresh() }
                 }
@@ -1473,6 +1494,8 @@ class MainActivity : Activity() {
         if (gotPairing || gotToken) {
             if (Prefs.wantRunning(this)) DaemonService.restart(this) { ok -> afterRestart(ok) }
         }
+        // Only a token came: the pair button below pairs the account named in the field.
+        if (gotToken && !gotPairing) account.setText(acct)
         refresh()
     }
 

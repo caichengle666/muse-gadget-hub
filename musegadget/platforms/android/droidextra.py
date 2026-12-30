@@ -43,6 +43,15 @@ MESSAGE_IDS = ("message", "permission_rationale_message", "install_confirm_quest
 DIALOG_AREA = 0.85
 MAX_DIALOG_BUTTONS = 4
 ALERT_NODES = 300
+# System UI draws both its dialogs (USB, screen capture, …) and its bars. A bar is never a
+# dialog: its Back / Home / Overview keys would read as negative / positive buttons.
+SYSTEMUI = "com.android.systemui"
+BAR_IDS = frozenset({"back", "home", "recent_apps", "home_handle", "ime_switcher", "rotate_suggestion",
+                     "navigation_bar_frame", "navigation_inflater", "nav_buttons", "ends_group",
+                     "center_group", "status_bar", "status_bar_container", "status_bar_contents",
+                     "notification_icon_area", "system_icons", "statusIcons", "battery", "clock",
+                     "notification_panel", "notification_stack_scroller", "quick_settings_panel"})
+BAR_THICKNESS = 0.15   # a strip at most this share of the screen deep, along a whole edge
 _SKIP_TYPES = ("keyboard", "overlay", "divider", "magnifier")
 
 MAX_LAT, MAX_LON = 90.0, 180.0
@@ -188,19 +197,50 @@ def parse_alert(nodes: list[dict], package: str, dialog_shaped: bool) -> dict | 
     return {"title": title, "message": message, "buttons": out, "app": package}
 
 
+def is_bar(rect: dict, screen: dict) -> bool:
+    """Whether a window is a strip along a whole edge of the screen (status bar, navigation
+    bar at the bottom, or at the side in landscape)."""
+    width, height = screen["right"] - screen["left"], screen["bottom"] - screen["top"]
+    if width <= 0 or height <= 0:
+        return False
+    w, h = rect["right"] - rect["left"], rect["bottom"] - rect["top"]
+    across = w >= 0.9 * width and h <= BAR_THICKNESS * height and (
+        rect["top"] <= screen["top"] or rect["bottom"] >= screen["bottom"])
+    down = h >= 0.9 * height and w <= BAR_THICKNESS * width and (
+        rect["left"] <= screen["left"] or rect["right"] >= screen["right"])
+    return across or down
+
+
+def _systemui_dialog(w: dict, nodes: list[dict], screen: dict) -> bool:
+    """A System UI window counts only when it is dialog-shaped: not a bar strip, nothing of a
+    bar inside (Back / Home / Overview keys, status icons), smaller than the screen."""
+    if is_bar(w["rect"], screen) or any(_id(n) in BAR_IDS for n in nodes):
+        return False
+    return _area(w["rect"]) < DIALOG_AREA * _area(screen)
+
+
 def find_alert() -> tuple[dict | None, dict | None]:
     """(alert, its window) for the front-most window that is a dialog."""
     windows = droidcmds.guard_windows()
     biggest = max((_area(w["rect"]) for w in windows if w["type"] == "app"), default=0)
+    rects = [w["rect"] for w in windows if _area(w["rect"]) > 0]
+    screen = {"left": min((r["left"] for r in rects), default=0), "top": min((r["top"] for r in rects), default=0),
+              "right": max((r["right"] for r in rects), default=0),
+              "bottom": max((r["bottom"] for r in rects), default=0)}
     for w in windows:
         if w["type"] in _SKIP_TYPES or w.get("id") is None:
             continue
         shaped = w["type"] == "app" and biggest > 0 and _area(w["rect"]) < DIALOG_AREA * biggest
         if w["type"] == "system" and w["exe"] not in ALERT_PACKAGES:
             continue        # status / navigation bars, the shade
+        if w["exe"] == SYSTEMUI and is_bar(w["rect"], screen):
+            continue        # its bars, without reading their nodes
         # add: refs for the buttons without dropping the ones Muse holds from ui.tree/ui.find.
         found = droid.call("find", window=w["id"], max=ALERT_NODES, add=True)
-        alert = parse_alert(found.get("nodes") or [], w["exe"], shaped)
+        nodes = found.get("nodes") or []
+        if w["exe"] == SYSTEMUI and not _systemui_dialog(w, nodes, screen):
+            continue
+        alert = parse_alert(nodes, w["exe"], shaped)
         if alert:
             return alert, w
     return None, None

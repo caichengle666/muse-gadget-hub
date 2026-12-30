@@ -48,7 +48,7 @@ def test_daemon_stops_through_the_foreground():
 
 def test_main_activity_python_off_the_main_thread():
     main = _src("MainActivity.kt")
-    for call in ('save_token"', 'set_note"', 'save_device"', 'device")'):
+    for call in ('change_token"', 'set_note"', 'save_device"', 'device")'):
         assert f'py({{ Py.call("{call}' in main, call
     assert 'val saved = try { Py.call("device") }' not in main
     confirm = main[main.index("private fun confirmExport(kind: String) {"):]
