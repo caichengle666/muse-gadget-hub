@@ -897,6 +897,43 @@ def test_mac_ui_find_and_act_press_a_button(mac, monkeypatch):
     assert "ui.wait" in executor.handlers(False, desktop=True, macos=True)
 
 
+def test_mac_ui_expand_sets_expanded(mac, monkeypatch):
+    row = _El("AXRow", "Folder", rect=(10, 10, 100, 20))
+    window = _El("AXWindow", "notes.txt", [row])
+    monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(window))
+    from musegadget.platforms.macos import maccess
+    ref = maccess.find({"name": "Folder"})["elements"][0]["ref"]
+    maccess.act({"action": "expand", "ref": ref})
+    assert row.a["AXExpanded"] is True and row.pressed == 0          # not AXShowMenu (a context menu)
+    maccess.act({"action": "collapse", "ref": ref})
+    assert row.a["AXExpanded"] is False
+
+
+def test_mac_ax_walk_stops_when_the_program_stops_answering(mac, monkeypatch):
+    late = [_El("AXButton", f"b{i}") for i in range(50)]
+    window = _El("AXWindow", "notes.txt", [_El("AXButton", "first"), _El("AXGroup", "", late)])
+    ax = _fake_ax(window)
+    timeouts, calls = [], []
+    ax.AXUIElementSetMessagingTimeout = lambda el, s: timeouts.append(s) or 0
+    copy = ax.AXUIElementCopyAttributeValue
+
+    def hung(el, name, n):
+        calls.append(name)
+        if el in late:
+            return (-25204, None)                   # kAXErrorCannotComplete
+        return copy(el, name, n)
+    ax.AXUIElementCopyAttributeValue = hung
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess
+    out = maccess.tree({"depth": 5})
+    assert len(timeouts) > 3 and set(timeouts) == {maccess.AX_TIMEOUT_S}   # app, windows, children
+    assert out["truncated"] and "not answering" in out["note"]
+    assert [e["name"] for e in out["elements"]] == ["notes.txt", "first", ""]
+    assert len(calls) < 40                                           # not 50 more timeouts
+    found = maccess.find({"name": "first"})
+    assert found["count"] == 1 and found["truncated"]
+
+
 def test_mac_ref_goes_stale_when_the_element_changes(mac, monkeypatch):
     ok = _El("AXButton", "OK", rect=(120, 150, 60, 24))
     window = _El("AXWindow", "notes.txt", [ok])

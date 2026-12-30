@@ -22,8 +22,10 @@ DEFAULT_FIND, MAX_FIND = 20, 100
 STALE_PX = 8
 ACTIONS = ("click", "invoke", "focus", "set_value", "set_text", "type", "get_text", "toggle",
            "expand", "collapse", "select", "scroll_into_view", "hover")
-_AX_ACTION = {"invoke": "AXPress", "click": "AXPress", "toggle": "AXPress", "expand": "AXShowMenu",
+_AX_ACTION = {"invoke": "AXPress", "click": "AXPress", "toggle": "AXPress",
               "select": "AXPick", "scroll_into_view": "AXScrollToVisible"}
+AX_TIMEOUT_S = 1.0              # per call to one program (the system default is 6 s)
+CANNOT_COMPLETE = -25204        # kAXErrorCannotComplete: the program did not answer in time
 
 _WHERE = "Coordinates are screen points (what input.mouse takes). "
 SPECS = {
@@ -108,13 +110,38 @@ def _ax():
     return ax
 
 
+class Unresponsive(MacError):
+    """The program stopped answering accessibility calls (kAXErrorCannotComplete): a walk
+    stops there instead of waiting out the timeout on every element left."""
+
+
 def attr(el, name: str, ax=None):
     ax = ax or _ax()
     try:
         err, value = ax.AXUIElementCopyAttributeValue(el, name, None)
     except Exception:
         return None
+    if err == CANNOT_COMPLETE:
+        raise Unresponsive("the program is not answering accessibility requests (busy or hung); "
+                           "try again, or use screen.capture")
     return value if err == 0 else None
+
+
+def app_element(pid: int, ax=None):
+    """The program's AX element, its calls bounded to AX_TIMEOUT_S (a hung program would
+    otherwise hold every call for the system's 6 s)."""
+    ax = ax or _ax()
+    return _bounded_el(ax.AXUIElementCreateApplication(int(pid)), ax)
+
+
+def _bounded_el(el, ax):
+    """A timeout set on an element is that element's alone (no IPC: a local setting), so
+    windows and children read for a walk get it too."""
+    try:
+        ax.AXUIElementSetMessagingTimeout(el, AX_TIMEOUT_S)
+    except Exception:
+        pass
+    return el
 
 
 def _point(value, ax):
@@ -172,7 +199,12 @@ def props(el, ax=None) -> dict:
 
 
 def children(el, ax=None) -> list:
-    return list(attr(el, "AXChildren", ax) or [])
+    ax = ax or _ax()
+    return [_bounded_el(kid, ax) for kid in attr(el, "AXChildren", ax) or []]
+
+
+def windows_of(app, ax) -> list:
+    return [_bounded_el(w, ax) for w in attr(app, "AXWindows", ax) or []]
 
 
 # --- the window to read -----------------------------------------------------------
@@ -185,13 +217,14 @@ def root(params: dict, ax=None):
         else next((i for i in mwindows._list() if i["foreground"]), None)
     if window is None:
         raise MacError("no window in front; give window")
-    app = ax.AXUIElementCreateApplication(int(window["pid"]))
-    wins = list(attr(app, "AXWindows", ax) or [])
+    app = app_element(int(window["pid"]), ax)
+    wins = windows_of(app, ax)
     for w in wins:
         if str(attr(w, "AXTitle", ax) or "") == window["title"]:
             return w, int(window["pid"]), window
     focused = attr(app, "AXFocusedWindow", ax)
     if focused is not None:
+        _bounded_el(focused, ax)
         return focused, int(window["pid"]), window
     if wins:
         return wins[0], int(window["pid"]), window
@@ -199,8 +232,8 @@ def root(params: dict, ax=None):
 
 
 def _window_index(pid: int, win, ax) -> int:
-    app = ax.AXUIElementCreateApplication(pid)
-    for i, w in enumerate(attr(app, "AXWindows", ax) or []):
+    app = app_element(pid, ax)
+    for i, w in enumerate(windows_of(app, ax)):
         if w == win:
             return i
     return 0
@@ -260,8 +293,8 @@ def resolve(ref: int, ax=None, stale_ok: bool = False):
     if not entry or entry.get("kind") != "element" or len(entry.get("runtime_id") or ()) < 2:
         raise _stale(ref, "unknown ref: not from ui.find/ui.tree here, or the daemon restarted")
     pid, wi, *path = entry["runtime_id"]
-    app = ax.AXUIElementCreateApplication(int(pid))
-    wins = list(attr(app, "AXWindows", ax) or [])
+    app = app_element(int(pid), ax)
+    wins = windows_of(app, ax)
     if wi >= len(wins):
         raise _stale(ref, "its window has closed")
     el = wins[wi]
@@ -298,12 +331,24 @@ def tree(params: dict) -> dict:
     if params.get("ref"):
         el, _p = resolve(int(params["ref"]), ax, stale_ok=True)
         entry = refs.TABLE.get(int(params["ref"]))
-        walk(el, entry["runtime_id"][0], tuple(entry["runtime_id"][1:]), depth, limit, out, ax)
-        return {"elements": out, "count": len(out)}
+        result = {}
+        _walk_or_stop(el, entry["runtime_id"][0], tuple(entry["runtime_id"][1:]), depth, limit, out, ax, result)
+        return {"elements": out, "count": len(out), **result}
     win, pid, window = root(params, ax)
-    walk(win, pid, (_window_index(pid, win, ax),), depth, limit, out, ax)
-    return {"window": {"title": window["title"], "exe": window["exe"], "hwnd": window["id"]},
-            "elements": out, "count": len(out)}
+    result = {"window": {"title": window["title"], "exe": window["exe"], "hwnd": window["id"]}}
+    _walk_or_stop(win, pid, (_window_index(pid, win, ax),), depth, limit, out, ax, result)
+    return {**result, "elements": out, "count": len(out)}
+
+
+def _walk_or_stop(el, pid, path, depth, limit, out, ax, result: dict) -> None:
+    """walk; a program that stops answering ends it with what was read so far."""
+    try:
+        walk(el, pid, path, depth, limit, out, ax)
+    except Unresponsive as exc:
+        if not out:
+            raise
+        result["truncated"] = True
+        result["note"] = str(exc)
 
 
 def _role_matches(role: str, wanted: str) -> bool:
@@ -320,7 +365,7 @@ def _name_matches(p: dict, needle: str, exact: bool) -> bool:
     return any(low in t.casefold() for t in texts)
 
 
-def _search(params: dict, limit: int, ax) -> list[dict]:
+def _search(params: dict, limit: int, ax, info: dict | None = None) -> list[dict]:
     name = params.get("name")
     role = params.get("role") or params.get("control_type")
     if not name and not role:
@@ -340,18 +385,26 @@ def _search(params: dict, limit: int, ax) -> list[dict]:
             found.append(p)
         for i, kid in enumerate(children(el, ax)):
             go(kid, path + (i,), depth + 1)
-    go(win, (_window_index(pid, win, ax),), 0)
+    try:
+        go(win, (_window_index(pid, win, ax),), 0)
+    except Unresponsive as exc:
+        if info is None:
+            raise
+        info["note"] = str(exc)             # the matches so far; the rest was not searched
     return found
 
 
 def find(params: dict) -> dict:
     ax = _ax()
     limit = _bounded(params, "limit", DEFAULT_FIND, MAX_FIND)
-    found = _search(params, limit, ax)
+    info: dict = {}
+    found = _search(params, limit, ax, info)
     if not found:
+        if info:
+            raise Unresponsive(info["note"])
         return {"elements": [], "count": 0, "reason": "not_found",
                 "hint": "ui.tree shows what this window exposes; some apps expose little: use screen.capture"}
-    return {"elements": found, "count": len(found)}
+    return {"elements": found, "count": len(found), **({"truncated": True, **info} if info else {})}
 
 
 def act(params: dict) -> dict:
@@ -392,9 +445,11 @@ def act(params: dict) -> dict:
         from musegadget.platforms.macos import minput
         result["typed"] = minput.type_text(str(params.get("text") or ""))
         return result
-    if action == "collapse":
+    if action in ("expand", "collapse"):
         outcome.sending()
-        ax.AXUIElementSetAttributeValue(el, "AXExpanded", False)
+        err = ax.AXUIElementSetAttributeValue(el, "AXExpanded", action == "expand")
+        if err != 0:
+            raise MacError(f"{action} is not supported by this element (AX error {err})")
         return result
     if action == "hover":
         from musegadget.platforms.macos import minput
@@ -490,7 +545,10 @@ def text_snapshot(area: dict) -> list[dict]:
             out.append({"text": str(text)[:300], "rect": rect, "role": p.get("role")})
         for kid in children(el, ax):
             go(kid, depth + 1)
-    go(win, 0)
+    try:
+        go(win, 0)
+    except Unresponsive:
+        pass                                # what was read before the program stopped answering
     return out
 
 
