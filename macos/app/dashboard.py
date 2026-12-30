@@ -1370,13 +1370,17 @@ class Dashboard:
         pids = menubar.daemon_pids()
         self.append_output(f"正在停止：PID {', '.join(map(str, pids)) or '无'}" +
                            ("（launchd 用户代理）" if self.host.login_installed() else ""))
-        self.host.stop_daemon()
+        code = self.host.stop_daemon()
+        if code:
+            self.append_output(f"launchctl bootout → {code}")
         for _ in range(20):
             if not menubar.daemon_pids():
                 break
             time.sleep(0.5)
         left = menubar.daemon_pids()
         self.append_output("守护进程已退出。" if not left else f"还在运行：PID {', '.join(map(str, left))}")
+        if left:
+            raise RuntimeError("守护进程没有停下来")
 
     def _start_steps(self) -> None:
         self.append_output("经 launchd 启动（登录自启已安装）" if self.host.login_installed() else "作为本程序的子进程启动")
@@ -1431,6 +1435,8 @@ class Dashboard:
         def steps():
             code = self.host.remove_login()
             self.append_output(f"launchctl bootout → {code}")
+            if code:
+                raise RuntimeError(f"launchctl 退出码 {code}")
         self.run_task("卸载登录自启", steps)
         self.rebuild()
 

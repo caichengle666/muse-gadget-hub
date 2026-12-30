@@ -391,7 +391,7 @@ def test_window_focus_runs_system_events(mac):
     calls = []
     result = mwindows.window({"action": "focus", "title": "Apple"},
                              osascript=lambda script, args: calls.append(args) or "ok")
-    assert calls == [[200, "Apple", "focus", "", "", "", ""]]
+    assert calls == [[200, "Apple", "focus", "", "", "", "", 50, 50, 1200, 800]]
     assert result["window"]["title"] == "Apple"
 
 
@@ -400,7 +400,7 @@ def test_window_maximize_fills_visible_frame(mac):
     calls = []
     mwindows.window({"action": "maximize", "title": "notes"},
                     osascript=lambda script, args: calls.append(args) or "ok")
-    assert calls == [[100, "notes.txt", "move", 0, 25, 1440, 805]]   # below the menu bar, above the Dock
+    assert calls == [[100, "notes.txt", "move", 0, 25, 1440, 805, 100, 100, 600, 400]]   # below the menu bar, above the Dock
 
 
 def test_window_move_and_topmost(mac):
@@ -408,7 +408,7 @@ def test_window_move_and_topmost(mac):
     calls = []
     mwindows.window({"action": "move", "title": "notes", "x": 5, "width": 700},
                     osascript=lambda script, args: calls.append(args) or "ok")
-    assert calls == [[100, "notes.txt", "move", 5, "", 700, ""]]
+    assert calls == [[100, "notes.txt", "move", 5, "", 700, "", 100, 100, 600, 400]]
     with pytest.raises(Exception, match="on top"):
         mwindows.window({"action": "topmost", "title": "notes"})
 
@@ -966,3 +966,242 @@ def test_mac_indicator_edges_cover_the_screen_like_windows():
     from musegadget import indicator_draw
     px = indicator_draw.rainbow_strip(edges[0][0], 0.25)
     assert px.shape == (g, 1440, 4) and px[0, :, 3].max() > 200
+
+
+# --- runtime fixes: front window, ref_stale, IME, held modifiers, app names, launchd ------
+
+def test_front_window_comes_from_the_window_server_not_nsworkspace(mac):
+    """NSWorkspace stays stale in a daemon with no run loop: the top window decides."""
+    from musegadget.platforms.macos import mwindows
+    mac.appkit.state["front"] = 200                 # a stale NSWorkspace answer (Safari)
+    items = mwindows._list()
+    assert [i["exe"] for i in items if i["foreground"]] == ["TextEdit"]
+    assert next(i for i in items if i["foreground"])["id"] == 11
+    mac.windows.insert(1, _win(14, 200, "Safari", "Front now", 0, 0, 800, 600))
+    assert mwindows.front_pid() == 200
+
+
+def test_front_window_skips_the_daemons_own_windows(mac, monkeypatch):
+    import os
+    from musegadget.platforms.macos import mwindows
+    mac.windows.insert(1, _win(15, os.getpid(), "Python", "", 0, 0, 1440, 900))
+    assert mwindows.front_pid() == 100
+    assert all(i["pid"] != os.getpid() for i in mwindows._list())
+
+
+def test_mac_lost_ref_is_ref_stale(mac, monkeypatch):
+    from musegadget import outcome
+    ok = _El("AXButton", "OK", rect=(120, 150, 60, 24))
+    window = _El("AXWindow", "notes.txt", [ok])
+    ax = _fake_ax(window)
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess
+    with pytest.raises(maccess.MacError) as unknown:
+        maccess.act({"action": "click", "ref": 987654})
+    assert outcome.reason_for(unknown.value) == outcome.REF_STALE
+    ref = maccess.find({"name": "OK"})["elements"][0]["ref"]
+    window.a["AXChildren"] = []                     # the button went away
+    with pytest.raises(maccess.MacError) as gone:
+        maccess.act({"action": "click", "ref": ref})
+    assert outcome.reason_for(gone.value) == outcome.REF_STALE
+    ref2 = maccess.find({"role": "AXWindow"})["elements"][0]["ref"] if maccess.find({"role": "AXWindow"})["count"] else None
+    ax.AXUIElementCreateApplication = lambda pid: types.SimpleNamespace(a={"AXWindows": []})
+    if ref2:
+        with pytest.raises(maccess.MacError) as closed:
+            maccess.act({"action": "click", "ref": ref2})
+        assert outcome.reason_for(closed.value) == outcome.REF_STALE
+
+
+class _FakeTIS:
+    """minputsource's ctypes API with an input method (pinyin) or a plain layout on."""
+    prop_type, type_layout = "type", "layout"
+
+    def __init__(self, current="ime", select_ok=True):
+        self.current, self.select_ok, self.selected = current, select_ok, []
+
+    def copy_current(self):
+        return self.current
+
+    def copy_ascii(self):
+        return "abc"
+
+    def get_property(self, source, _prop):
+        return "layout" if source in ("abc", "us") else "input_mode"
+
+    def equal(self, a, b):
+        return a == b
+
+    def select(self, source):
+        if not self.select_ok:
+            return -50
+        self.selected.append(source)
+        self.current = source
+        return 0
+
+    def release(self, _source):
+        pass
+
+
+def test_ascii_input_switches_away_from_an_input_method_and_back(monkeypatch):
+    from musegadget.platforms.macos import minputsource
+    monkeypatch.delenv("MUSEGADGET_MAC_IME", raising=False)
+    api = _FakeTIS()
+    with minputsource.ascii_input(api, sleep=lambda s: None) as ime:
+        assert ime == {"input_method": True, "switched": True, "paste": False}
+        assert api.current == "abc"
+    assert api.selected == ["abc", "ime"]           # put back
+    plain = _FakeTIS("us")
+    with minputsource.ascii_input(plain, sleep=lambda s: None) as ime:
+        assert ime["input_method"] is False
+    assert plain.selected == []
+    stuck = _FakeTIS(select_ok=False)
+    with minputsource.ascii_input(stuck, sleep=lambda s: None) as ime:
+        assert ime["paste"] is True                 # cannot switch: minput pastes
+    monkeypatch.setenv("MUSEGADGET_MAC_IME", "off")
+    with minputsource.ascii_input(_FakeTIS(), sleep=lambda s: None) as ime:
+        assert ime["input_method"] is False
+
+
+def test_typing_pastes_when_the_input_method_cannot_be_switched(mac, monkeypatch):
+    import contextlib
+    from musegadget import clipboard
+    from musegadget.platforms.macos import minput, minputsource
+    board = {"text": "kept"}
+    monkeypatch.setattr(clipboard, "_mac_get", lambda: {"text": board["text"]})
+    monkeypatch.setattr(clipboard, "_mac_set", lambda t: board.update(text=t) or {"set": len(t)})
+    monkeypatch.setattr(minput, "PASTE_SETTLE_S", 0)
+    pasted = []
+    monkeypatch.setattr(minput, "press_combo", lambda c: pasted.append((c, board["text"])))
+
+    @contextlib.contextmanager
+    def stuck():
+        yield {"input_method": True, "switched": False, "paste": True}
+    monkeypatch.setattr(minputsource, "ascii_input", stuck)
+    assert minput.type_text("你好\nab") == 5
+    assert pasted == [("cmd+v", "你好"), ("cmd+v", "ab")]
+    assert board["text"] == "kept"                  # the clipboard is put back
+    assert [(e["code"], e["down"]) for e in mac.posted] == [(36, True), (36, False)]
+
+
+def test_sequence_held_shift_reaches_later_keys_and_clicks(mac):
+    from musegadget import sequence
+    from musegadget.platforms.macos import minput, msteps
+    runner = msteps.MacRunner()
+    runner.run(sequence.parse_steps([{"do": "key_down", "keys": "shift"}, {"do": "key", "keys": "right"},
+                                     {"do": "click", "x": 5, "y": 6}, {"do": "key_up", "keys": "shift"},
+                                     {"do": "key", "keys": "left"}]))
+    shift = 0x20000
+    arrows = [e for e in mac.posted if e.get("kind") == "key" and e["code"] in (124, 123)]
+    assert all(e["flags"] & shift for e in arrows if e["code"] == 124)     # shift+right
+    assert all(not e["flags"] & shift for e in arrows if e["code"] == 123)  # after key_up
+    downs = [e for e in mac.posted if e.get("kind") == "mouse" and e["type"] == mac.kCGEventLeftMouseDown]
+    assert downs and downs[0]["flags"] & shift                              # shift+click
+    assert minput.HELD_FLAGS == 0
+
+
+def test_held_flags_cleared_when_a_run_ends_holding_cmd(mac):
+    from musegadget import sequence
+    from musegadget.platforms.macos import minput, msteps
+    msteps.MacRunner().run(sequence.parse_steps([{"do": "key_down", "keys": "cmd"}]))
+    assert minput.HELD_FLAGS == 0
+
+
+def test_app_names_are_not_command_line_tools_on_a_case_blind_disk(tmp_path):
+    from musegadget.platforms.macos import mapps
+
+    def which(name):
+        return {"Mail": "/usr/bin/Mail", "Shortcuts": "/usr/bin/Shortcuts", "ffmpeg": "/opt/bin/ffmpeg"}.get(name)
+    listing = {"/usr/bin": ["mail", "shortcuts"], "/opt/bin": ["ffmpeg"]}
+    listdir = lambda folder: listing[folder]
+    no_app = lambda n: None
+    assert mapps.resolve("Mail", which=which, listdir=listdir, app=no_app) == ["open", "-a", "Mail"]
+    assert mapps.resolve("Shortcuts", which=which, listdir=listdir, app=no_app) == ["open", "-a", "Shortcuts"]
+    assert mapps.resolve("ffmpeg", which=which, listdir=listdir, app=no_app) == ["/opt/bin/ffmpeg"]
+    # an app bundle with the same name as a command wins
+    assert mapps.resolve("ffmpeg", which=which, listdir=listdir,
+                         app=lambda n: "/Applications/ffmpeg.app") == ["open", "-a", "ffmpeg"]
+
+
+def test_window_actions_refuse_when_the_window_is_gone(mac):
+    from musegadget.platforms.macos import mwindows
+    assert "the window is gone or has moved" in mwindows.ACT_SCRIPT
+    assert "set w to window 1 of p" not in mwindows.ACT_SCRIPT     # never "the first window"
+
+
+def test_post_scroll_lands_on_the_window(mac, monkeypatch):
+    _post_to_pid(mac)
+    mac.CGEventSetLocation = lambda ev, at: ev.update(at=tuple(at))
+    from musegadget.platforms.macos import macsession, mpost
+    monkeypatch.setattr(macsession, "screen_recording", lambda: False)
+    mpost.post({"action": "scroll", "window": "notes.txt", "notches": -2})
+    assert mac.to_pid[-1][1]["at"] == (400.0, 300.0)
+    with pytest.raises(mpost.MacError, match="too long"):
+        mpost.post({"action": "text", "window": "notes.txt", "text": "x" * (mpost.MAX_TEXT_CHARS + 1)})
+
+
+def test_daemon_pids_only_match_muse_gadget():
+    sys.path.insert(0, str(ROOT))
+    from macos.app import menubar
+    app = "/Applications/Muse Gadget.app/Contents/MacOS/Muse Gadget"
+    assert menubar.is_daemon_cmdline(["/usr/bin/python3", "/opt/mg/windaemon.py", "--no-token-prompt"])
+    assert menubar.is_daemon_cmdline([app, "--daemon", "--no-token-prompt"], app)
+    assert menubar.is_daemon_cmdline([app, "/Users/a/Library/Application Support/MuseGadget Program/windaemon.py"])
+    assert not menubar.is_daemon_cmdline(["/opt/homebrew/bin/gpg-agent", "--homedir", "/x", "--daemon"])
+    assert not menubar.is_daemon_cmdline(["ssh-agent", "--daemon"], app)
+
+
+def test_launchd_start_loads_a_stopped_agent_again():
+    sys.path.insert(0, str(ROOT))
+    from macos.app import menubar
+    calls = []
+
+    def run(*args, loaded=False):
+        calls.append(args[0])
+        if args[0] == "print":
+            return 0 if loaded else 113
+        return 0
+    assert menubar.launchd_start(run=run) == 0
+    assert calls == ["print", "bootstrap"]          # booted out by a stop: load it again
+    calls.clear()
+    assert menubar.launchd_start(run=lambda *a: run(*a, loaded=True)) == 0
+    assert calls == ["print", "kickstart"]
+    failing = lambda *a: 113 if a[0] == "print" else 5
+    assert menubar.launchd_start(run=failing) == 5   # the error reaches the caller
+    assert menubar.launchd_stop(run=lambda *a: 113) == 0
+    assert menubar.LABEL != menubar.LEGACY_LABEL     # the Terminal script keeps its own label
+
+
+def test_login_item_refuses_a_translocated_app():
+    sys.path.insert(0, str(ROOT))
+    from macos.app import menubar
+    assert menubar.translocated("/private/var/folders/x/AppTranslocation/ABC/d/Muse Gadget.app/Contents/MacOS/Muse Gadget")
+    assert menubar.translocated("/Volumes/Muse Gadget/Muse Gadget.app/Contents/MacOS/Muse Gadget")
+    assert menubar.translocated("/Applications/Muse Gadget.app/Contents/MacOS/Muse Gadget") is None
+
+
+def test_program_finder_prefers_the_copied_program(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT))
+    from macos.app import launcher
+    (tmp_path / "token_wizard.py").write_text("WHERE = 'copy'\n")
+    finder = launcher.ProgramFinder(tmp_path)
+    spec = finder.find_spec("token_wizard")
+    assert spec is not None and spec.origin == str(tmp_path / "token_wizard.py")
+    assert finder.find_spec("json") is None
+
+
+def test_ensure_program_swaps_in_a_whole_copy(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT))
+    from macos.app import launcher
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    (src / "musegadget").mkdir(parents=True)
+    (src / "musegadget" / "__init__.py").write_text('__version__ = "2.0.0"\n')
+    (src / "windaemon.py").write_text("new\n")
+    (dest / "musegadget").mkdir(parents=True)
+    (dest / "musegadget" / "old_only.py").write_text("old\n")
+    (dest / "proxy.txt").write_text("socks5://x:1\n")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    launcher.ensure_program(src, dest)
+    assert (dest / "windaemon.py").read_text() == "new\n"
+    assert not (dest / "musegadget" / "old_only.py").exists()        # a whole new folder
+    assert (dest / "proxy.txt").exists()
+    assert not [p for p in dest.iterdir() if p.name.startswith(".staging")]

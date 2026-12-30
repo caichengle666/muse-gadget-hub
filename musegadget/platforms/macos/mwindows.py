@@ -12,6 +12,7 @@ so input.keyboard refuses to type into a window that came to the front by itself
 
 from __future__ import annotations
 
+import os
 import time
 
 from musegadget import focusguard, outcome, winalias
@@ -58,35 +59,69 @@ SPECS = {
 
 # --- listing --------------------------------------------------------------------
 
-def _front_pid() -> int | None:
-    try:
-        app = macsession.appkit().NSWorkspace.sharedWorkspace().frontmostApplication()
-        return int(app.processIdentifier()) if app is not None else None
-    except MacError:
-        raise
-    except Exception:
-        return None
+def _is_app_window(info: dict) -> bool:
+    if int(info.get("kCGWindowLayer", 0) or 0) != 0:
+        return False                    # menu bar, Dock, overlays
+    if float(info.get("kCGWindowAlpha", 1) or 0) <= 0:
+        return False
+    bounds = info.get("kCGWindowBounds") or {}
+    return int(bounds.get("Width", 0)) >= 2 and int(bounds.get("Height", 0)) >= 2
 
 
-def _bundle_ids() -> dict:
-    """pid -> bundle id of every running program (one AppKit call)."""
+def front_pid(infos=None) -> int | None:
+    """The pid of the program in front: the owner of the top-most normal window.
+
+    NSWorkspace.frontmostApplication is only refreshed by notifications delivered on
+    a running NSRunLoop; the daemon has none, so it keeps answering with whatever was
+    in front when it started. CGWindowList is read from the window server on every
+    call and lists windows front to back, so its first normal window is the front."""
+    if infos is None:
+        q = macsession.quartz()
+        infos = q.CGWindowListCopyWindowInfo(
+            q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements,
+            q.kCGNullWindowID) or []
+    own = os.getpid()
+    for raw in infos:
+        info = dict(raw)
+        pid = int(info.get("kCGWindowOwnerPID", 0) or 0)
+        if pid and pid != own and _is_app_window(info):
+            return pid
+    return None
+
+
+_front_pid = front_pid
+
+
+def _bundle_ids(pids=()) -> dict:
+    """pid -> bundle id of every running program.
+
+    runningApplications is, like frontmostApplication, only refreshed on a run loop,
+    so a program started after the daemon is looked up by its pid instead."""
+    ak = None
+    out = {}
     try:
-        apps = macsession.appkit().NSWorkspace.sharedWorkspace().runningApplications()
-        return {int(a.processIdentifier()): str(a.bundleIdentifier() or "") for a in apps}
+        ak = macsession.appkit()
+        for a in ak.NSWorkspace.sharedWorkspace().runningApplications() or []:
+            out[int(a.processIdentifier())] = str(a.bundleIdentifier() or "")
     except Exception:
-        return {}
+        pass
+    for pid in pids:
+        if pid in out or ak is None:
+            continue
+        try:
+            app = ak.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+            out[pid] = str(app.bundleIdentifier() or "") if app is not None else ""
+        except Exception:
+            out[pid] = ""
+    return out
 
 
 def describe(info: dict, front_pid: int | None, seen_front: set, bundles: dict) -> dict | None:
     """One CGWindowList entry as the item every platform's ui.windows returns."""
-    if int(info.get("kCGWindowLayer", 0) or 0) != 0:
-        return None                     # menu bar, Dock, overlays
-    if float(info.get("kCGWindowAlpha", 1) or 0) <= 0:
+    if not _is_app_window(info):
         return None
     bounds = info.get("kCGWindowBounds") or {}
     width, height = int(bounds.get("Width", 0)), int(bounds.get("Height", 0))
-    if width < 2 or height < 2:
-        return None
     pid = int(info.get("kCGWindowOwnerPID", 0) or 0)
     owner = str(info.get("kCGWindowOwnerName") or "")
     foreground = pid == front_pid and pid not in seen_front
@@ -111,7 +146,11 @@ def _list() -> list[dict]:
     q = macsession.quartz()
     infos = q.CGWindowListCopyWindowInfo(
         q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements, q.kCGNullWindowID) or []
-    front, seen, bundles = _front_pid(), set(), _bundle_ids()
+    infos = [dict(i) for i in infos]
+    own = os.getpid()
+    infos = [i for i in infos if int(i.get("kCGWindowOwnerPID", 0) or 0) != own]
+    front, seen = front_pid(infos), set()
+    bundles = _bundle_ids({int(i.get("kCGWindowOwnerPID", 0) or 0) for i in infos})
     out = []
     for info in infos:
         item = describe(dict(info), front, seen, bundles)
@@ -245,27 +284,46 @@ def remember_at(x: int, y: int) -> None:
 
 # --- actions (System Events) ----------------------------------------------------
 
-# argv: pid, title ("" = the program's first window), action, x, y, width, height ("" = keep).
+# argv: pid, title, action, x, y, width, height ("" = keep), then the window's
+# left, top, width, height as CGWindowList reported them. The window acted on is
+# the one at that place and size (the title must match too when both are known);
+# when none is, the script refuses: acting on "the program's first window" could
+# close a different document.
 ACT_SCRIPT = r'''
+on near(a, b)
+    return ((a - b) <= 2) and ((b - a) <= 2)
+end near
+
 on run argv
     set thePid to (item 1 of argv) as integer
     set theTitle to item 2 of argv
     set theAction to item 3 of argv
+    set wantX to (item 8 of argv) as integer
+    set wantY to (item 9 of argv) as integer
+    set wantW to (item 10 of argv) as integer
+    set wantH to (item 11 of argv) as integer
     tell application "System Events"
         set p to first process whose unix id is thePid
         set w to missing value
-        if theTitle is not "" then
-            repeat with cand in (windows of p)
-                if (name of cand as text) is theTitle then
-                    set w to contents of cand
-                    exit repeat
+        set placed to missing value
+        repeat with cand in (windows of p)
+            try
+                set {cx, cy} to position of cand
+                set {cw, ch} to size of cand
+                if my near(cx, wantX) and my near(cy, wantY) and my near(cw, wantW) and my near(ch, wantH) then
+                    if theTitle is "" or (name of cand as text) is theTitle then
+                        set w to contents of cand
+                        exit repeat
+                    end if
+                    if placed is missing value then set placed to contents of cand
                 end if
-            end repeat
+            end try
+        end repeat
+        if w is missing value and placed is not missing value and theTitle is not "" then
+            -- same place and size, title changed since the listing (a page loaded): still that window
+            set w to placed
         end if
-        if w is missing value then
-            if (count of windows of p) is 0 then error "the program has no window"
-            set w to window 1 of p
-        end if
+        if w is missing value then error "the window is gone or has moved since it was listed; ui.windows again"
         if theAction is "focus" then
             set frontmost of p to true
             perform action "AXRaise" of w
@@ -366,7 +424,11 @@ def act(item: dict, action: str, params: dict, osascript=None) -> None:
     outcome.sending()
     if action == "focus":
         _activate(item["pid"])
-    run(ACT_SCRIPT, [item["pid"], item.get("title") or "", action, *keep])
+    rect = item.get("rect") or {}
+    if not rect:
+        raise MacError("the window has no place on screen (minimized?); restore it first")
+    run(ACT_SCRIPT, [item["pid"], item.get("title") or "", action, *keep,
+                     rect["left"], rect["top"], rect["width"], rect["height"]])
 
 
 def window(params: dict, osascript=None) -> dict:

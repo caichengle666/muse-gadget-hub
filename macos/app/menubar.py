@@ -17,8 +17,19 @@ import threading
 import time
 from pathlib import Path
 
-LABEL = "com.musegadget.daemon"
+# The app's own launchd label. The Terminal script (muse-gadget-mac.sh) keeps
+# com.musegadget.daemon: sharing it let an old script autostart (Terminal's python,
+# whose permissions are not the app's) pass for the app's.
+LABEL = "com.musegadget.hub.daemon"
+LEGACY_LABEL = "com.musegadget.daemon"
 PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+LEGACY_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LEGACY_LABEL}.plist"
+# launchctl exit codes that mean "already so": bootstrap of a loaded service (EEXIST 17,
+# EALREADY 37, "Bootstrap failed: 5" on older systems is a real error), bootout of one
+# not loaded (ESRCH 3, 113 "Could not find specified service").
+ALREADY_LOADED = (17, 37)
+NOT_LOADED = (3, 113)
+START_WAIT_S = 8.0
 SETTINGS = {
     "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
     "screen": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
@@ -39,14 +50,67 @@ def daemon_argv() -> list[str]:
     return [sys.executable, str(root / "windaemon.py"), "--no-token-prompt"]
 
 
+def is_daemon_cmdline(cmdline: list[str], app_executable: str | None = None) -> bool:
+    """True for a Muse Gadget daemon's argv: ``python …/windaemon.py …`` or the app
+    bundle's executable with ``--daemon``. Any other program that happens to take
+    ``--daemon`` (gpg-agent, ssh-agent…) is not one."""
+    if not cmdline:
+        return False
+    if any(os.path.basename(arg) == "windaemon.py" for arg in cmdline[:3]):
+        return True
+    if "--daemon" not in cmdline[1:]:
+        return False
+    exe = cmdline[0]
+    if app_executable and os.path.realpath(exe) == os.path.realpath(app_executable):
+        return True
+    return exe.endswith(".app/Contents/MacOS/Muse Gadget")
+
+
 def daemon_pids() -> list[int]:
     """Running daemons of this user (the app's child, launchd's, or a Terminal's)."""
+    own = os.getpid()
+    app_exe = sys.executable if getattr(sys, "frozen", False) else None
     try:
-        out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "windaemon.py|--daemon"],
-                             capture_output=True, text=True, timeout=5).stdout
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        found = []
+        uid = os.getuid()
+        for proc in psutil.process_iter(["pid", "uids", "cmdline"]):
+            try:
+                info = proc.info
+                if info["pid"] == own or (info.get("uids") and info["uids"].real != uid):
+                    continue
+                if is_daemon_cmdline(list(info.get("cmdline") or []), app_exe):
+                    found.append(int(info["pid"]))
+            except Exception:
+                continue
+        return found
+    try:
+        out = subprocess.run(["ps", "-x", "-o", "pid=,args="], capture_output=True, text=True,
+                             timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
-    return [int(p) for p in out.split() if p.isdigit() and int(p) != os.getpid()]
+    found = []
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if not pid.isdigit() or int(pid) == own:
+            continue
+        # ps joins argv with spaces, so the bundle path "Muse Gadget.app" is matched whole.
+        if ("windaemon.py" in args or (".app/Contents/MacOS/Muse Gadget --daemon" in args)):
+            found.append(int(pid))
+    return found
+
+
+def translocated(path: str) -> str | None:
+    """Why ``path`` cannot go into a login item: a path that is gone after a restart."""
+    if "/AppTranslocation/" in path:
+        return ("macOS 正从隔离的临时位置运行这个 App（直接从下载文件夹或 dmg 打开时会这样）。"
+                "请先把 Muse Gadget 拖进「应用程序」文件夹，再从那里打开。")
+    if path.startswith("/Volumes/"):
+        return "App 还在 dmg 里运行。请先把 Muse Gadget 拖进「应用程序」文件夹，再从那里打开。"
+    return None
 
 
 def autostart_plist(argv: list[str], state: Path) -> bytes:
@@ -68,6 +132,65 @@ def launchctl(*args: str) -> int:
         return subprocess.run(["launchctl", *args], capture_output=True, timeout=15).returncode
     except (OSError, subprocess.TimeoutExpired):
         return 1
+
+
+def _domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def launchd_loaded(label: str = LABEL, run=None) -> bool:
+    return (run or launchctl)("print", f"{_domain()}/{label}") == 0
+
+
+def launchd_start(run=None, plist: Path | None = None) -> int:
+    """Load the user agent when it is not loaded (a stop boots it out), then start it.
+    0 on success, else launchctl's exit code."""
+    run = run or launchctl
+    plist = plist or PLIST
+    if not launchd_loaded(run=run):
+        code = run("bootstrap", _domain(), str(plist))
+        if code and code not in ALREADY_LOADED:
+            return code
+        if not code:
+            return 0                     # RunAtLoad starts it
+    return run("kickstart", f"{_domain()}/{LABEL}")
+
+
+def launchd_stop(run=None) -> int:
+    """Unload the user agent (KeepAlive would restart a killed daemon). 0 when it is not loaded."""
+    code = (run or launchctl)("bootout", f"{_domain()}/{LABEL}")
+    return 0 if code in NOT_LOADED else code
+
+
+def remove_legacy_autostart(run=None) -> bool:
+    """Take out the Terminal script's login item (old label), so two daemons never run.
+    True when one was removed."""
+    if not LEGACY_PLIST.exists():
+        return False
+    (run or launchctl)("bootout", f"{_domain()}/{LEGACY_LABEL}")
+    try:
+        LEGACY_PLIST.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def legacy_is_app(plist: Path = LEGACY_PLIST) -> bool:
+    """The old-label login item was written by an earlier version of this app."""
+    try:
+        argv = plistlib.loads(plist.read_bytes()).get("ProgramArguments") or []
+    except Exception:
+        return False
+    return bool(argv) and ".app/Contents/MacOS/" in str(argv[0])
+
+
+def wait_for_daemon(timeout: float = START_WAIT_S, sleep=time.sleep, clock=time.monotonic) -> bool:
+    deadline = clock() + timeout
+    while clock() < deadline:
+        if daemon_pids():
+            return True
+        sleep(0.3)
+    return bool(daemon_pids())
 
 
 def install_reopen(app_class, handler) -> bool:
@@ -133,8 +256,22 @@ def run(program: Path, show_window: bool = True) -> None:
             self.first_open = rumps.Timer(self._open_at_launch, 0.5)
             if show_window:
                 self.first_open.start()
+            if LEGACY_PLIST.exists() and legacy_is_app() and not PLIST.exists():
+                # an earlier version of the app installed its login item under the old label
+                try:
+                    data = plistlib.loads(LEGACY_PLIST.read_bytes())
+                    remove_legacy_autostart()
+                    if not translocated(daemon_argv()[0]):
+                        PLIST.parent.mkdir(parents=True, exist_ok=True)
+                        PLIST.write_bytes(autostart_plist(daemon_argv(), Path(
+                            (data.get("EnvironmentVariables") or {}).get("MUSEGADGET_STATE_DIR") or _state())))
+                except Exception:
+                    pass
             self.refresh(None)
-            if config.accounts(_state()) and not daemon_pids():
+            if os.environ.pop("MUSEGADGET_PROGRAM_UPDATED", "") and daemon_pids():
+                # a daemon of the previous version would import new files next to its old ones
+                threading.Thread(target=self.restart_daemon, daemon=True).start()
+            elif config.accounts(_state()) and not daemon_pids():
                 self.start_daemon()
 
         # -- control window ----------------------------------------------------
@@ -277,71 +414,89 @@ def run(program: Path, show_window: bool = True) -> None:
                     self.restart_daemon()
 
         # -- daemon ------------------------------------------------------------
-        def start_daemon(self) -> None:
+        def start_daemon(self) -> int:
+            """Start the daemon; 0 when it started, else a launchctl / exit code."""
             if PLIST.exists():
-                launchctl("kickstart", f"gui/{os.getuid()}/{LABEL}")
-                return
+                return launchd_start()
             state = _state()
             state.mkdir(parents=True, exist_ok=True)
-            log = open(state / "app-daemon.log", "ab")
-            self.child = subprocess.Popen(daemon_argv(), cwd=str(program), stdout=log, stderr=log,
-                                          stdin=subprocess.DEVNULL, env={**os.environ, "MUSEGADGET_STATE_DIR": str(state)})
+            with open(state / "app-daemon.log", "ab") as log:     # the child keeps its own copy
+                self.child = subprocess.Popen(daemon_argv(), cwd=str(program), stdout=log, stderr=log,
+                                              stdin=subprocess.DEVNULL, close_fds=True,
+                                              env={**os.environ, "MUSEGADGET_STATE_DIR": str(state)})
+            return 0
 
-        def stop_daemon(self) -> None:
-            if PLIST.exists():
-                launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
+        def stop_daemon(self) -> int:
+            code = launchd_stop() if PLIST.exists() else 0
             for pid in daemon_pids():
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except OSError:
                     pass
+            if self.child is not None:
+                try:
+                    self.child.wait(timeout=5)
+                except Exception:
+                    pass
             self.child = None
+            return code
 
-        def restart_daemon(self) -> None:
+        def restart_daemon(self) -> int:
             self.stop_daemon()
             time.sleep(1)
-            if PLIST.exists():
-                launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
-            else:
-                self.start_daemon()
+            return self.start_daemon()
 
-        def launch_daemon(self) -> None:
-            """Start the daemon: through launchd when the login item is installed, else as a child."""
-            if PLIST.exists():
-                launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
-                launchctl("kickstart", f"gui/{os.getuid()}/{LABEL}")
-            else:
-                self.start_daemon()
+        def launch_daemon(self) -> int:
+            """Start the daemon: through launchd when the login item is installed, else as a
+            child. Raises RuntimeError when it did not come up."""
+            code = self.start_daemon()
+            if code:
+                raise RuntimeError(f"launchctl 退出码 {code}（launchctl print {_domain()}/{LABEL} 可查原因）")
+            if not wait_for_daemon():
+                raise RuntimeError("守护进程没有起来，请看日志")
+            return 0
 
         def toggle_daemon(self, _sender) -> None:
             if daemon_pids():
-                self.stop_daemon()
+                code = self.stop_daemon()
+                if code:
+                    rumps.alert("停止失败", f"launchctl 退出码 {code}")
             else:
                 if not config.accounts(_state()):
                     rumps.alert("还没配对", "先选「配对」。")
                     return
-                if PLIST.exists():
-                    launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
-                else:
-                    self.start_daemon()
+                try:
+                    self.launch_daemon()
+                except RuntimeError as exc:
+                    rumps.alert("启动失败", str(exc))
             self.refresh(None)
 
         def toggle_login(self, _sender) -> None:
-            if PLIST.exists():
-                self.remove_login()
-            else:
-                self.install_login()
+            try:
+                if PLIST.exists():
+                    self.remove_login()
+                else:
+                    self.install_login()
+            except RuntimeError as exc:
+                rumps.alert("登录自启", str(exc))
             self.refresh(None)
 
         def install_login(self) -> int:
             """The launchd user agent (登录自启); launchctl's exit code."""
+            argv = daemon_argv()
+            why = translocated(argv[0])
+            if why:
+                raise RuntimeError(why)
             self.stop_daemon()
+            remove_legacy_autostart()
             PLIST.parent.mkdir(parents=True, exist_ok=True)
-            PLIST.write_bytes(autostart_plist(daemon_argv(), _state()))
-            return launchctl("bootstrap", f"gui/{os.getuid()}", str(PLIST))
+            PLIST.write_bytes(autostart_plist(argv, _state()))
+            launchctl("bootout", f"{_domain()}/{LABEL}")
+            code = launchctl("bootstrap", _domain(), str(PLIST))
+            return 0 if code in ALREADY_LOADED else code
 
         def remove_login(self) -> int:
-            code = launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
+            code = launchd_stop()
             try:
                 PLIST.unlink()
             except FileNotFoundError:

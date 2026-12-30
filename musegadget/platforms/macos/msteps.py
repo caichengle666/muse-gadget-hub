@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 
 from musegadget import sequence
-from musegadget.platforms.macos import minput, mwatch
+from musegadget.platforms.macos import minput, minputsource, mwatch
 from musegadget.platforms.macos.macsession import MacError
 from musegadget.raw_input import InputError
 
@@ -108,12 +108,17 @@ def _locate_ref(ref, stale_ok: bool = False) -> tuple[int, int]:
 
 def type_text(text: str) -> None:
     from musegadget import inputlock
-    for count, ch in enumerate(text.replace("\r\n", "\n")):
-        if count % TYPE_CHECK_EVERY == 0 and count:
-            why = inputlock.stop_requested()
-            if why:
-                raise InputError(f"typing stopped ({why}) after {count} of {len(text)} characters")
-        minput.type_text(ch)
+    text = text.replace("\r\n", "\n")
+    with minputsource.ascii_input() as ime:
+        if ime["paste"]:
+            minput.type_text(text)              # no plain layout to switch to: pastes
+            return
+        for count, ch in enumerate(text):
+            if count % TYPE_CHECK_EVERY == 0 and count:
+                why = inputlock.stop_requested()
+                if why:
+                    raise InputError(f"typing stopped ({why}) after {count} of {len(text)} characters")
+            minput.type_text(ch, switch_input=False)
 
 
 def combo(codes: list[int]) -> None:
@@ -154,17 +159,26 @@ class MacRunner(sequence.Runner):
             _mac(lambda: combo(step["vks"]))
         elif kind == "key_down":
             held = self.held_keys + [k for k in step["vks"] if k not in self.held_keys]
-            _mac(lambda: [minput._key(k, True, _flags(held)) for k in step["vks"]])
-            self.held_keys = held
+            minput.set_held_flags(0)
+            try:
+                _mac(lambda: [minput._key(k, True, _flags(held)) for k in step["vks"]])
+            finally:
+                self.held_keys = held
+                minput.set_held_flags(_flags(held))     # later keys and clicks carry them
         elif kind == "key_up":
             left = [k for k in self.held_keys if k not in step["vks"]]
-            _mac(lambda: [minput._key(k, False, _flags(left)) for k in reversed(step["vks"])])
-            self.held_keys = left
+            minput.set_held_flags(0)
+            try:
+                _mac(lambda: [minput._key(k, False, _flags(left)) for k in reversed(step["vks"])])
+            finally:
+                self.held_keys = left
+                minput.set_held_flags(_flags(left))
         else:
             self._mouse(step, match)
 
     def release(self) -> list[str]:
         released = []
+        minput.set_held_flags(0)
         for code in reversed(self.held_keys):
             try:
                 minput._key(code, False, 0)

@@ -51,11 +51,44 @@ SPECS = {
 }
 
 
+APP_DIRS = ("/Applications", "/Applications/Utilities", "/System/Applications",
+            "/System/Applications/Utilities", "/System/Library/CoreServices",
+            "~/Applications", "/System/Cryptexes/App/System/Applications")
+
+
+def find_app(name: str, isdir=os.path.isdir) -> str | None:
+    """The .app bundle called ``name`` in the usual folders (Mail, Shortcuts, Safari)."""
+    bundle = name if name.lower().endswith(".app") else f"{name}.app"
+    for folder in APP_DIRS:
+        path = os.path.join(os.path.expanduser(folder), bundle)
+        if isdir(path):
+            return path
+    return None
+
+
+def exact_which(name: str, which=shutil.which, listdir=os.listdir) -> str | None:
+    """``which(name)`` only when the file is spelled exactly so.
+
+    A Mac's disk ignores letter case, so which("Mail") finds /usr/bin/mail and
+    which("Shortcuts") finds /usr/bin/shortcuts; those are not what was asked for."""
+    found = which(name)
+    if not found:
+        return None
+    folder, base = os.path.split(found)
+    try:
+        if name not in listdir(folder or "."):
+            return None
+    except OSError:
+        return found if base == name else None
+    return found
+
+
 def _is_url(text: str) -> bool:
     return "://" in text or text.startswith(("mailto:", "tel:"))
 
 
-def resolve(name: str, args: str = "", which=shutil.which, exists=os.path.exists) -> list[str]:
+def resolve(name: str, args: str = "", which=shutil.which, exists=os.path.exists, app=None,
+            listdir=os.listdir) -> list[str]:
     """The argv that starts ``name`` with ``args``."""
     name = str(name or "").strip()
     if not name:
@@ -74,8 +107,11 @@ def resolve(name: str, args: str = "", which=shutil.which, exists=os.path.exists
             return ["open", expanded]                   # a file or folder: its default program
         return [expanded, *extra]                       # an executable by path
     program = ALIASES.get(name.casefold(), ALIASES.get(name, name))
-    if program == name and which(name):
-        return [which(name), *extra]                    # ffmpeg, python3: run directly
+    if program == name and "/" not in name:
+        bundle = (app or find_app)(name)
+        command = exact_which(name, which, listdir)
+        if command and not bundle:
+            return [command, *extra]                    # ffmpeg, python3: run directly
     return ["open", "-a", program, *_open_args(extra, exists)]
 
 

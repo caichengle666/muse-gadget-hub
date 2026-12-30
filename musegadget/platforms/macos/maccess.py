@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 
-from musegadget import refs
+from musegadget import outcome, refs
 from musegadget.platforms.macos import macsession, mwindows
 from musegadget.platforms.macos.macsession import MacError
 
@@ -245,30 +245,38 @@ def _bounded(params, key, default, top) -> int:
         raise MacError(f"{key} must be a number") from None
 
 
+def _stale(ref, why: str) -> MacError:
+    """A ref that no longer finds its element: ref_stale, so Muse finds it again."""
+    err = MacError(f"ref {ref} no longer resolves ({why}); find it again with ui.find. "
+                   f"Recent refs: {', '.join(refs.TABLE.recent(5)) or 'none'}")
+    err.outcome_reason = outcome.REF_STALE
+    return err
+
+
 def resolve(ref: int, ax=None, stale_ok: bool = False):
     """(element, entry) for a ref, found again along its path."""
     ax = ax or _ax()
     entry = refs.TABLE.get(int(ref))
     if not entry or entry.get("kind") != "element" or len(entry.get("runtime_id") or ()) < 2:
-        raise MacError(f"ref {ref} is unknown here; recent refs: {', '.join(refs.TABLE.recent(5)) or 'none'}")
+        raise _stale(ref, "unknown ref: not from ui.find/ui.tree here, or the daemon restarted")
     pid, wi, *path = entry["runtime_id"]
     app = ax.AXUIElementCreateApplication(int(pid))
     wins = list(attr(app, "AXWindows", ax) or [])
     if wi >= len(wins):
-        raise MacError(f"ref {ref}: its window is gone")
+        raise _stale(ref, "its window has closed")
     el = wins[wi]
     for i in path:
         kids = children(el, ax)
         if i >= len(kids):
-            raise MacError(f"ref {ref}: its element is gone")
+            raise _stale(ref, "its element is gone")
         el = kids[i]
     now = props(el, ax)
     if not stale_ok:
         if now.get("role") != entry.get("control_type") or (now.get("name") or "") != (entry.get("name") or ""):
-            raise MacError(f"ref {ref} is stale (now {now.get('role')} {now.get('name')!r}); ui.find again or stale_ok")
+            raise _stale(ref, f"it is stale: now {now.get('role')} {now.get('name')!r}; or pass stale_ok")
         old, new = entry.get("rect") or {}, _rb(now.get("rect"))
         if old and new and any(abs(old[k] - new[k]) > STALE_PX for k in ("left", "top", "right", "bottom")):
-            raise MacError(f"ref {ref} is stale (it moved); ui.find again or stale_ok")
+            raise _stale(ref, "it is stale: it moved; or pass stale_ok")
     return el, now
 
 

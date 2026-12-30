@@ -16,15 +16,22 @@ How it is started:
 
 from __future__ import annotations
 
+import contextlib
+import importlib.machinery
 import os
 import runpy
 import shutil
 import sys
+import time
 from pathlib import Path
 
 APP_SUPPORT = Path.home() / "Library" / "Application Support"
 PROGRAM_DIR = APP_SUPPORT / "MuseGadget Program"
 STAMP = ".bundled-version"
+LOCK = ".copy.lock"
+# The program's top-level modules: imported from the copy, never from the app's frozen archive.
+PROGRAM_MODULES = frozenset({"musegadget", "macos", "windaemon", "winpair", "token_wizard", "gatt",
+                             "hci_transport", "hci_linux", "hcibridge"})
 # Copied out of the app (the rest of the bundle is the runtime).
 PROGRAM_ITEMS = ("windaemon.py", "winpair.py", "token_wizard.py", "gatt.py", "hci_transport.py",
                  "hci_linux.py", "hcibridge.py", "requirements.txt", "musegadget", "macos", "fonts",
@@ -49,38 +56,112 @@ def bundled_version(src: Path) -> str:
     return ""
 
 
+@contextlib.contextmanager
+def _locked(dest: Path):
+    """One copier at a time (the menu bar app and launchd's daemon may start together)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:                 # not a Mac: nothing to lock against
+        yield
+        return
+    with open(dest / LOCK, "a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _version_of(src: Path) -> str:
+    init = src / "musegadget" / "__init__.py"
+    return bundled_version(src) + "|" + str(int(init.stat().st_mtime) if init.exists() else 0)
+
+
+def _current(stamp: Path, version: str) -> bool:
+    try:
+        return stamp.read_text(encoding="utf-8").strip() == version
+    except OSError:
+        return False
+
+
 def ensure_program(src: Path | None = None, dest: Path = PROGRAM_DIR) -> Path:
     """Copy the program out of the app when this app's version is not there yet
-    (proxy.txt, relay.txt and other files the owner added stay)."""
+    (proxy.txt, relay.txt and other files the owner added stay).
+
+    The copy is made beside the folder first and each item is then swapped in with a
+    rename, under a lock, so a daemon still running never reads half a copy, and two
+    processes starting at once never copy over each other."""
     src = src or bundled_program()
     if not getattr(sys, "frozen", False) and src == Path(__file__).resolve().parent.parent.parent:
         return src                      # running from a checkout: use it as is
-    version = bundled_version(src) + "|" + str(int((src / "musegadget" / "__init__.py").stat().st_mtime)
-                                                 if (src / "musegadget" / "__init__.py").exists() else 0)
+    version = _version_of(src)
     stamp = dest / STAMP
-    try:
-        if stamp.read_text(encoding="utf-8").strip() == version:
+    if _current(stamp, version):
+        return dest
+    with _locked(dest):
+        if _current(stamp, version):    # another process copied it while we waited
             return dest
-    except OSError:
-        pass
-    dest.mkdir(parents=True, exist_ok=True)
-    for name in PROGRAM_ITEMS:
-        item = src / name
-        target = dest / name
-        if item.is_dir():
-            if target.exists():
-                shutil.rmtree(target)
-            shutil.copytree(item, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        elif item.is_file():
-            shutil.copy2(item, target)
-    stamp.write_text(version + "\n", encoding="utf-8")
+        staging = dest / f".staging-{os.getpid()}-{int(time.time())}"
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
+        try:
+            for name in PROGRAM_ITEMS:
+                item = src / name
+                if item.is_dir():
+                    shutil.copytree(item, staging / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                elif item.is_file():
+                    shutil.copy2(item, staging / name)
+            for name in PROGRAM_ITEMS:
+                new = staging / name
+                if not new.exists():
+                    continue
+                target = dest / name
+                old = staging / f"{name}.old"
+                if target.exists():
+                    os.replace(target, old)
+                os.replace(new, target)
+            stamp.write_text(version + "\n", encoding="utf-8")
+            os.environ["MUSEGADGET_PROGRAM_UPDATED"] = "1"
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     return dest
+
+
+class ProgramFinder:
+    """Import the program's own modules from the copied folder.
+
+    PyInstaller's frozen importer sits before the path finders in sys.meta_path, and
+    the spec also freezes musegadget (so PyInstaller sees its dependencies). Without
+    this finder ``import musegadget`` would load the frozen copy inside the app: its
+    fonts and the file guard would point into the bundle, not the program folder."""
+
+    def __init__(self, program: Path) -> None:
+        self.path = [str(program)]
+
+    def find_spec(self, name, path=None, target=None):
+        top = name.partition(".")[0]
+        if top not in PROGRAM_MODULES:
+            return None
+        return importlib.machinery.PathFinder.find_spec(name, path if "." in name else self.path, target)
+
+
+def use_program_modules(program: Path) -> None:
+    if any(isinstance(f, ProgramFinder) for f in sys.meta_path):
+        return
+    for name in list(sys.modules):
+        if name.partition(".")[0] in PROGRAM_MODULES:
+            del sys.modules[name]
+    sys.meta_path.insert(0, ProgramFinder(program))
 
 
 def _use(program: Path) -> None:
     os.chdir(program)
     if str(program) not in sys.path:
         sys.path.insert(0, str(program))
+    if getattr(sys, "frozen", False):
+        use_program_modules(program)
     os.environ.setdefault("MUSEGADGET_AUTO_UPDATE", "0")     # a new version comes as a new app
     os.environ.setdefault("MUSEGADGET_APP", sys.executable)
 

@@ -4,7 +4,10 @@ permission (without it macOS drops the events silently, so the command refuses
 up front instead).
 
 Text in any language is typed as Unicode key events (CGEventKeyboardSetUnicodeString),
-independent of the keyboard layout. Key combos name the Mac keys: cmd (also
+independent of the keyboard layout. While an input method (拼音、搜狗…) is on, the
+keyboard is switched to a plain ASCII layout for the typing and back afterwards
+(minputsource), since an input method reads the key code instead of the string.
+Key combos name the Mac keys: cmd (also
 command/super/win/meta), option (also alt/opt), ctrl, shift, fn.
 """
 
@@ -13,7 +16,7 @@ from __future__ import annotations
 import time
 
 from musegadget import focusguard, inputlock, outcome
-from musegadget.platforms.macos import macsession, mwindows
+from musegadget.platforms.macos import macsession, minputsource, mwindows
 from musegadget.platforms.macos.macsession import MacError
 from musegadget.raw_input import CLICKS, MAX_CLICKS, MAX_SCROLL_NOTCHES, InputError, to_screen_point
 
@@ -149,8 +152,21 @@ def _q():
     return macsession.quartz()
 
 
-def _post(event) -> None:
+# Modifier flags of keys an input.sequence holds down (key_down shift ... key_up shift).
+# A CGEvent carries its own modifier flags, so every key and mouse event posted while
+# they are held gets them too: shift+arrow, cmd+click.
+HELD_FLAGS = 0
+
+
+def set_held_flags(flags: int) -> None:
+    global HELD_FLAGS
+    HELD_FLAGS = int(flags or 0)
+
+
+def _post(event, keyboard: bool = False) -> None:
     q = _q()
+    if HELD_FLAGS and not keyboard:
+        q.CGEventSetFlags(event, HELD_FLAGS)
     outcome.sending()
     q.CGEventPost(q.kCGHIDEventTap, event)
 
@@ -158,8 +174,8 @@ def _post(event) -> None:
 def _key(keycode: int, down: bool, flags: int = 0) -> None:
     q = _q()
     event = q.CGEventCreateKeyboardEvent(None, keycode, down)
-    q.CGEventSetFlags(event, flags)
-    _post(event)
+    q.CGEventSetFlags(event, flags | HELD_FLAGS)
+    _post(event, keyboard=True)
 
 
 def _unicode(ch: str) -> None:
@@ -167,8 +183,8 @@ def _unicode(ch: str) -> None:
     for down in (True, False):
         event = q.CGEventCreateKeyboardEvent(None, 0, down)
         q.CGEventKeyboardSetUnicodeString(event, len(ch.encode("utf-16-le")) // 2, ch)
-        q.CGEventSetFlags(event, 0)
-        _post(event)
+        q.CGEventSetFlags(event, HELD_FLAGS)
+        _post(event, keyboard=True)
 
 
 def press_combo(combo: str) -> None:
@@ -190,11 +206,12 @@ def press_combo(combo: str) -> None:
             time.sleep(KEY_GAP_S)
 
 
-def type_text(text: str) -> int:
+PASTE_SETTLE_S = 0.15
+
+
+def _type_keys(text: str) -> int:
     count = 0
-    for ch in text.replace("\r\n", "\n"):
-        if ch == "\r":
-            continue
+    for ch in text:
         if ch == "\n":
             _key(KEYCODES["return"], True)
             _key(KEYCODES["return"], False)
@@ -208,6 +225,49 @@ def type_text(text: str) -> int:
     return count
 
 
+def _paste(text: str) -> int:
+    """Type ``text`` by pasting it (cmd+v), the clipboard's text put back afterwards."""
+    from musegadget import clipboard
+    try:
+        saved = clipboard._mac_get().get("text")
+    except Exception:
+        saved = None
+    try:
+        clipboard._mac_set(text)
+    except Exception as exc:
+        raise MacError(f"an input method is on and the clipboard cannot be set to paste: {exc}") from None
+    try:
+        press_combo("cmd+v")
+        time.sleep(PASTE_SETTLE_S)
+    finally:
+        if saved is not None:
+            try:
+                clipboard._mac_set(saved)
+            except Exception:
+                pass
+    return len(text)
+
+
+def type_text(text: str, switch_input: bool = True) -> int:
+    """Type ``text``; with switch_input, past an input method (see minputsource).
+
+    Callers that type one character at a time (input.sequence) hold
+    ``minputsource.ascii_input()`` themselves and pass switch_input=False."""
+    text = text.replace("\r\n", "\n").replace("\r", "")
+    if not switch_input or not text:
+        return _type_keys(text)
+    with minputsource.ascii_input() as ime:
+        if ime["paste"]:
+            count = 0
+            for i, part in enumerate(text.split("\n")):
+                if i:
+                    count += _type_keys("\n")
+                if part:
+                    count += _paste(part)
+            return count
+        return _type_keys(text)
+
+
 def media(name: str) -> None:
     code = MEDIA.get(name)
     if code is None:
@@ -217,7 +277,7 @@ def media(name: str) -> None:
         state = 0xA if down else 0xB
         event = ak.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
             14, (0, 0), state << 8, 0, 0, None, 8, (code << 16) | (state << 8), -1)
-        _post(event.CGEvent())
+        _post(event.CGEvent(), keyboard=True)
 
 
 _MOD_FLAGS = (("cmd", 55, 0x100000), ("shift", 56, 0x20000), ("option", 58, 0x80000),

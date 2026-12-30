@@ -15,25 +15,37 @@ APP="build/dist/Muse Gadget.app"
 # permissions. With MAC_SIGN_P12 (base64 .p12) + MAC_SIGN_PASSWORD every build is signed by
 # the same self-signed certificate and keeps them. Gatekeeper still asks once (not notarized).
 IDENTITY="-"
+# Every step may fail (a wrong password, an expired or misnamed certificate): set -e must not
+# end the build there, so the steps run in a function whose failure falls back to ad-hoc.
+sign_self_signed() {
+  local kc kcpass hash
+  kc="${RUNNER_TEMP:-$ROOT/build}/musegadget-sign.keychain-db"
+  kcpass="$(openssl rand -hex 12)" || return 1
+  printf '%s' "$MAC_SIGN_P12" | base64 --decode > build/sign.p12 || return 1
+  security delete-keychain "$kc" >/dev/null 2>&1 || true
+  security create-keychain -p "$kcpass" "$kc" || return 1
+  security set-keychain-settings -lut 3600 "$kc" || return 1
+  security unlock-keychain -p "$kcpass" "$kc" || return 1
+  security import build/sign.p12 -k "$kc" -P "${MAC_SIGN_PASSWORD:-}" -T /usr/bin/codesign || return 1
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc" >/dev/null || return 1
+  security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"') || return 1
+  # no pipe into awk here: with pipefail, awk exiting early would fail the pipeline
+  security find-certificate -c "Muse Gadget Self-Signed" -Z "$kc" > build/cert.txt 2>/dev/null || return 1
+  hash="$(awk '/SHA-1 hash/ {print $3; exit}' build/cert.txt)"
+  [ -n "$hash" ] || { echo "no \"Muse Gadget Self-Signed\" certificate in MAC_SIGN_P12" >&2; return 1; }
+  codesign --force --deep --timestamp=none --keychain "$kc" --sign "$hash" "$APP" 2>build/codesign.log || {
+    cat build/codesign.log >&2 || true
+    return 1
+  }
+  IDENTITY="$hash"
+  echo "signed with Muse Gadget Self-Signed ($hash)"
+}
 if [ -n "${MAC_SIGN_P12:-}" ]; then
-  KC="${RUNNER_TEMP:-$ROOT/build}/musegadget-sign.keychain-db"
-  KCPASS="$(openssl rand -hex 12)"
-  echo "$MAC_SIGN_P12" | base64 --decode > build/sign.p12
-  security create-keychain -p "$KCPASS" "$KC"
-  security set-keychain-settings -lut 3600 "$KC"
-  security unlock-keychain -p "$KCPASS" "$KC"
-  security import build/sign.p12 -k "$KC" -P "$MAC_SIGN_PASSWORD" -T /usr/bin/codesign
-  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" >/dev/null
-  security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-  rm -f build/sign.p12
-  HASH="$(security find-certificate -c "Muse Gadget Self-Signed" -Z "$KC" | awk '/SHA-1 hash/ {print $3; exit}')"
-  if [ -n "$HASH" ] && codesign --force --deep --timestamp=none --keychain "$KC" --sign "$HASH" "$APP" 2>build/codesign.log; then
-    IDENTITY="$HASH"
-    echo "signed with Muse Gadget Self-Signed ($HASH)"
-  else
-    cat build/codesign.log || true
-    echo "self-signed signing failed; falling back to ad-hoc" >&2
+  if ! sign_self_signed; then
+    IDENTITY="-"
+    echo "::warning::self-signed signing failed; falling back to ad-hoc (permissions will not survive updates)" >&2
   fi
+  rm -f build/sign.p12 build/cert.txt
 fi
 if [ "$IDENTITY" = "-" ]; then
   codesign --force --deep --sign - "$APP"
@@ -45,12 +57,20 @@ if ! codesign --verify --deep --strict "$APP"; then
 fi
 codesign -d -r- "$APP" 2>&1 | tail -1     # the designated requirement macOS keeps permissions under
 # Smoke test: the frozen runtime imports the whole program.
-"$APP/Contents/MacOS/Muse Gadget" -c "import musegadget.executor, musegadget.platforms.macos.mble, musegadget.platforms.macos.mpair, windaemon; print('import ok')"
+"$APP/Contents/MacOS/Muse Gadget" -c "import musegadget.executor, musegadget.platforms.macos.mble, musegadget.platforms.macos.mpair, windaemon; import macos.app.menubar, macos.app.dashboard_state, macos.app.dashboard, rumps; import musegadget; assert 'MuseGadget Program' in musegadget.__file__, musegadget.__file__; print('import ok')"
 VERSION="$("$PY" -c 'import re;print(re.search(r"__version__ = \"(.+?)\"", open("musegadget/__init__.py").read()).group(1))')"
 ARCH="$(uname -m)"
 mkdir -p build/dmg
 cp -R "$APP" build/dmg/
 ln -s /Applications build/dmg/Applications
 DMG="build/Muse-Gadget-$VERSION-macos-$ARCH.dmg"
-hdiutil create -volname "Muse Gadget" -srcfolder build/dmg -ov -format UDZO "$DMG"
+# hdiutil now and then answers "Resource busy" on CI runners: try again.
+for attempt in 1 2 3 4; do
+  if hdiutil create -volname "Muse Gadget" -srcfolder build/dmg -ov -format UDZO "$DMG"; then
+    break
+  fi
+  [ "$attempt" -lt 4 ] || exit 1
+  echo "hdiutil failed (attempt $attempt); retrying" >&2
+  sleep $((attempt * 5))
+done
 echo "built $DMG"

@@ -9,10 +9,11 @@ import hashlib
 import time
 
 from musegadget import outcome
-from musegadget.platforms.macos import macsession, minput, mscreen, mwindows
+from musegadget.platforms.macos import macsession, minput, minputsource, mscreen, mwindows
 from musegadget.platforms.macos.macsession import MacError
 from musegadget.raw_input import InputError, to_screen_point
 
+MAX_TEXT_CHARS = 5000
 ACTIONS = ("click", "double", "right", "middle", "move", "down", "up", "scroll", "text", "keys")
 SETTLE_S = 0.25
 
@@ -72,6 +73,32 @@ def _char(pid: int, ch: str) -> None:
         event = q.CGEventCreateKeyboardEvent(None, 0, down)
         q.CGEventKeyboardSetUnicodeString(event, len(ch.encode("utf-16-le")) // 2, ch)
         _to(pid, event)
+
+
+def _paste_to(pid: int, text: str) -> None:
+    """Paste ``text`` into the program (clipboard + cmd+v), the clipboard's text put back."""
+    from musegadget import clipboard
+    try:
+        saved = clipboard._mac_get().get("text")
+    except Exception:
+        saved = None
+    try:
+        clipboard._mac_set(text)
+    except Exception as exc:
+        raise MacError(f"an input method is on and the clipboard cannot be set to paste: {exc}") from None
+    cmd_code, cmd_mask = minput.MODIFIERS["cmd"]
+    try:
+        _key(pid, cmd_code, True, cmd_mask)
+        _key(pid, minput.KEYCODES["v"], True, cmd_mask)
+        _key(pid, minput.KEYCODES["v"], False, cmd_mask)
+        _key(pid, cmd_code, False, 0)
+        time.sleep(minput.PASTE_SETTLE_S)
+    finally:
+        if saved is not None:
+            try:
+                clipboard._mac_set(saved)
+            except Exception:
+                pass
 
 
 def _fingerprint(window: dict) -> str | None:
@@ -138,18 +165,36 @@ def post(params: dict) -> dict:
     elif action == "move":
         _mouse(pid, q.kCGEventMouseMoved, x, y, q.kCGMouseButtonLeft)
     elif action == "scroll":
-        notches = int(params.get("notches") if params.get("notches") is not None else -3)
-        _to(pid, q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitLine, 2, notches, 0))
+        try:
+            notches = int(params.get("notches") if params.get("notches") is not None else -3)
+        except (TypeError, ValueError):
+            raise MacError("notches must be a number") from None
+        notches = max(-minput.MAX_SCROLL_NOTCHES, min(minput.MAX_SCROLL_NOTCHES, notches))
+        event = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitLine, 2, notches, 0)
+        # A scroll goes to the view under its location; without one it lands at (0, 0),
+        # outside the window, and the program ignores it.
+        q.CGEventSetLocation(event, (float(x), float(y)))
+        _to(pid, event)
     elif action == "text":
         text = params.get("text")
         if not isinstance(text, str) or not text:
             raise MacError("text needs text")
-        for ch in text.replace("\r\n", "\n"):
-            if ch == "\n":
-                _key(pid, minput.KEYCODES["return"], True)
-                _key(pid, minput.KEYCODES["return"], False)
+        if len(text) > MAX_TEXT_CHARS:
+            raise MacError(f"text too long (max {MAX_TEXT_CHARS} chars); input.keyboard types longer text")
+        text = text.replace("\r\n", "\n").replace("\r", "")
+        with minputsource.ascii_input() as ime:
+            if ime["paste"]:
+                _paste_to(pid, text)
             else:
-                _char(pid, ch)
+                for ch in text:
+                    if ch == "\n":
+                        _key(pid, minput.KEYCODES["return"], True)
+                        _key(pid, minput.KEYCODES["return"], False)
+                    else:
+                        _char(pid, ch)
+        if ime["input_method"]:
+            result["note"] = ("an input method is on; typed through "
+                              + ("a plain ASCII layout" if ime["switched"] else "the clipboard (cmd+v)"))
         result["typed"] = len(text)
     elif action == "keys":
         try:

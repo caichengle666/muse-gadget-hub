@@ -65,5 +65,8 @@ app = BUNDLE(
         "NSBluetoothAlwaysUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
         "NSBluetoothPeripheralUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
         "NSAppleEventsUsageDescription": "Muse Gadget arranges windows (System Events) when Muse asks.",
+        # macOS 15 silently blocks connections to the local network (a proxy or relay at
+        # 192.168.x.x) for an app that does not say why it needs them.
+        "NSLocalNetworkUsageDescription": "Muse Gadget connects through the proxy or relay you set, which may be on your local network.",
     },
 )
