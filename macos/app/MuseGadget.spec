@@ -44,6 +44,12 @@ a = Analysis(
     excludes=["tkinter", "pytest", "comtypes", "Xlib"],
     noarchive=False,
 )
+# X11/xcb libraries are found through ctypes lookups in Linux-only code (mss's and our X11
+# backends) on runners with Homebrew in /usr/local; a Mac never loads them, and Homebrew's builds
+# need a newer macOS than the app's minimum, so leave them out.
+_X11_LIBS = ("libX11", "libxcb", "libXau", "libXdmcp", "libXext", "libXfixes", "libXrandr", "libXtst")
+a.binaries = [b for b in a.binaries if not os.path.basename(b[0]).startswith(_X11_LIBS)]
+
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Muse Gadget", console=False,
           argv_emulation=False, codesign_identity=None, entitlements_file=None)
