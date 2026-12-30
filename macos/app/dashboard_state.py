@@ -322,6 +322,7 @@ class Snapshot:
     running: bool = False
     daemon_pid: int = 0
     daemon_pids: list = field(default_factory=list)
+    paired: list = field(default_factory=list)      # account folders with a pairing.json on disk
     snapshot_updated_at: float = 0
     daemon_started_at: float = 0
     version: str = ""
@@ -342,6 +343,10 @@ class Snapshot:
 
     def account(self, name: str) -> Account | None:
         return next((a for a in self.accounts if a.name == name), None)
+
+    def has_account(self, name: str) -> bool:
+        """``name`` is in this read: reported by the daemon or paired on disk."""
+        return self.account(name) is not None or name in self.paired
 
     def digest(self, clock: bool = True) -> tuple:
         """What the window draws, to skip a redraw when nothing changed. ``clock=False``
@@ -378,6 +383,7 @@ def read_snapshot(state: Path, program: Path, *, now: float | None = None, daemo
     now = time.time() if now is None else now
     snap = Snapshot(version=project_version(program), hostname=hostname or machine_name(),
                     launch_agent=launch_agent)
+    pids_known = daemon_pids is not None
     snap.daemon_pids = list(daemon_pids() if callable(daemon_pids) else (daemon_pids or []))
 
     root = read_json(state / "control-status.json")
@@ -434,7 +440,9 @@ def read_snapshot(state: Path, program: Path, *, now: float | None = None, daemo
         age = now - updated
         snap.diagnostics_fresh = updated > 0 and -5 <= age <= FRESH_S
         pid = int(_num(diagnostics.get("pid")))
-        snap.daemon_alive = alive(pid) and (not snap.daemon_pids or pid in snap.daemon_pids)
+        # A PID from an old status file may belong to another process now: when the
+        # running daemons are known, it counts only if it is one of them.
+        snap.daemon_alive = pid > 0 and alive(pid) and (not pids_known or pid in snap.daemon_pids)
         if snap.diagnostics_fresh or snap.daemon_alive:
             snap.daemon_pid = pid
         if snap.diagnostics_fresh:
@@ -452,8 +460,9 @@ def read_snapshot(state: Path, program: Path, *, now: float | None = None, daemo
                 snap.proxy_probe_failed = bool(_str(entry.get("error")))
                 break
 
+    snap.paired = list(paired_names(state))
     if not snap.accounts:              # daemon stopped: the paired accounts from disk
-        snap.accounts = [Account(name=n) for n in paired_names(state)]
+        snap.accounts = [Account(name=n) for n in snap.paired]
         primary = config.primary_account(state)
         for a in snap.accounts:
             a.primary = a.name == primary

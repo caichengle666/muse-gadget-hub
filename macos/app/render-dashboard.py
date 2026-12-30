@@ -101,16 +101,23 @@ def main() -> int:
         data.writeToFile_atomically_(str(out / f"{name}.png"), True)
         print("saved", name)
 
-    board._apply(snap, facts, 3)
-    for page in ("home", "accounts", "chat", "settings"):
-        board.nav(page)
+    def pages(suffix=""):
         board._apply(snap, facts, 3)
-        shot(page)
-    keys = [t.key for t in ds.chat_threads(snap.chat, lambda key: 0)]   # seen: key -> seq
-    if keys:
-        board.nav("chat")
-        board.open_thread(keys[0])
-        shot("chat-thread")
+        for page in ("home", "accounts", "chat", "settings"):
+            board.nav(page)
+            board._apply(snap, facts, 3)
+            shot(page + suffix)
+        keys = [t.key for t in ds.chat_threads(snap.chat, board.settings.seen)]
+        if keys:
+            board.nav("chat")
+            board.open_thread(keys[0])
+            shot("chat-thread" + suffix)
+
+    for mode, suffix in ((ds.MODE_LIGHT, ""), (ds.MODE_DARK, "-dark")):    # <page>.png, <page>-dark.png
+        board.settings.mode = mode
+        board.apply_theme()
+        board.last_digest = None
+        pages(suffix)
 
     return 0
 

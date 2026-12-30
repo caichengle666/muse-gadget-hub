@@ -629,6 +629,7 @@ def window(home, monkeypatch):
     monkeypatch.setattr(dashboard, "_K", {})
     from macos.app import menubar
     monkeypatch.setattr(menubar, "daemon_pids", lambda: [])
+    monkeypatch.setattr(dashboard.Dashboard, "real_refresh_now", dashboard.Dashboard.refresh_now, raising=False)
     monkeypatch.setattr(dashboard.Dashboard, "refresh_now", lambda self: None)
     monkeypatch.setattr(dashboard.Dashboard, "run_task",
                         lambda self, title, steps, after=None, tail=False: (steps(), self.calls.append(title)))
@@ -855,3 +856,121 @@ def test_menubar_pairing_start_is_guarded(tmp_path, monkeypatch):
     with pytest.raises(mble.BleError):
         app.begin_pairing(tmp_path, "t", replace=True)
     assert seen["sentinel"] and app.pairing is None           # a failed start leaves nothing running
+
+
+# --- review fixes (2026-12-30) ----------------------------------------------------------------------
+
+def test_stale_pid_is_alive_only_when_it_is_a_running_daemon(home):
+    # PID 4242 still exists (alive) but is not one of the daemons pgrep found: not ours any more.
+    state, program = home
+    _write(state / "daemon-status.json", {"updated_at": NOW - 600, "pid": 4242})
+    _write(state / "control-status.json", {"updated_at": NOW - 600, "accounts": []})
+    snap = ds.read_snapshot(state, program, now=NOW, daemon_pids=[], alive=lambda pid: True)
+    assert not snap.daemon_alive and not snap.running
+    snap = ds.read_snapshot(state, program, now=NOW, daemon_pids=[4242], alive=lambda pid: True)
+    assert snap.daemon_alive and snap.running
+    snap = ds.read_snapshot(state, program, now=NOW, alive=lambda pid: True)      # unknown: trust alive()
+    assert snap.daemon_alive
+
+
+def test_click_errors_do_not_escape(window, monkeypatch):
+    from macos.app import dashboard
+    errors = []
+    monkeypatch.setattr(dashboard.sys, "stderr", types.SimpleNamespace(write=errors.append))
+
+    def boom():
+        raise RuntimeError("bad click")
+    dashboard._safe_click(boom)
+    assert errors and "bad click" in errors[0]
+
+
+def test_import_start_waits_for_the_account_in_a_snapshot(window, home):
+    state, program = home
+    window.pending = []
+    window.pair_start_pending = "home3"
+    stopped = _snap(home, daemon_pids=[])
+    window.snap = stopped
+    started = []
+    window.restart_daemon = lambda start_if_stopped=True: started.append(start_if_stopped)
+    window._apply(stopped, window.facts, 3)              # an older read: home3 not there yet
+    assert started == [] and window.pair_start_pending == "home3"
+    _write(state / "accounts" / "home3" / "pairing.json", _pairing("pc-333333"))
+    window._apply(_snap(home, daemon_pids=[]), window.facts, 3)
+    assert started == [True] and window.pair_start_pending == ""
+
+
+def test_refresh_during_a_read_reads_again(window, monkeypatch):
+    from macos.app import dashboard
+    monkeypatch.setattr(window, "refresh_now", lambda: window.real_refresh_now())
+    threads = []
+    monkeypatch.setattr(dashboard.threading, "Thread",
+                        lambda target, daemon=True: types.SimpleNamespace(start=lambda: threads.append(target)))
+    window.reading = True
+    window.refresh_now()
+    assert window.read_again and threads == []
+    window._apply(None, window.facts, 3)
+    assert len(threads) == 1 and not window.read_again and window.reading
+
+
+def test_closing_the_window_hands_pairing_back_to_the_menu(window, monkeypatch):
+    monkeypatch.setattr(window, "form", lambda *a, **k: ["home2", TOKEN, True])
+    window.pair(True)
+    assert window.pair_active
+    window.host.pair_ui = True
+    window.closed()
+    assert window.host.pair_ui is False
+
+
+def test_pairing_failure_shows_while_the_run_is_still_there(window, monkeypatch):
+    monkeypatch.setattr(window, "form", lambda *a, **k: ["home2", TOKEN, True])
+    window.pair(True)
+    window.host.pairing.failed = ""
+    window._follow_pairing()
+    window.host.pairing.failed = "手机断开了"
+    window._follow_pairing()
+    assert window.output_status == "配对失败：手机断开了"
+
+
+def test_pair_with_a_bad_saved_token_says_so(window, monkeypatch):
+    from musegadget import config
+    monkeypatch.setattr(window, "form", lambda *a, **k: ["", True])
+    monkeypatch.setattr(config, "sdk_token", lambda *a, **k: (_ for _ in ()).throw(ValueError("坏 token")))
+    window.pair(False)
+    assert "坏 token" in window.notice[0] and not window.pair_active
+
+
+def test_menubar_refresh_reads_pairing_once(tmp_path, monkeypatch):
+    from macos.app import menubar
+    rumps = _fake_rumps()
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setenv("MUSEGADGET_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(menubar, "daemon_pids", lambda: [])
+    monkeypatch.setattr(menubar, "PLIST", tmp_path / "agent.plist")
+    menubar.run(tmp_path, show_window=False)
+    app = rumps.created[0]
+
+    class Flaky:                          # the wait thread clears app.pairing mid-refresh
+        @property
+        def phase(self):
+            app.pairing = None
+            return "waiting"
+    app.pairing = Flaky()
+    app.refresh(None)                     # used to raise AttributeError on None.phase
+    assert app.status_item.title.startswith("配对中")
+
+
+def test_menubar_pair_catches_a_bad_token_file(tmp_path, monkeypatch):
+    from macos.app import menubar
+    from musegadget import config
+    rumps = _fake_rumps()
+    alerts = []
+    rumps.alert = lambda *a, **k: alerts.append(a) or 0
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setenv("MUSEGADGET_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(menubar, "daemon_pids", lambda: [])
+    monkeypatch.setattr(menubar, "PLIST", tmp_path / "agent.plist")
+    menubar.run(tmp_path, show_window=False)
+    app = rumps.created[0]
+    monkeypatch.setattr(config, "sdk_token", lambda *a, **k: (_ for _ in ()).throw(ValueError("坏 token")))
+    app.pair(None)
+    assert alerts[-1][0] == "SDK token 不对" and app.pairing is None

@@ -41,6 +41,14 @@ FAST_REFRESH_S = 0.7
 _K: dict = {}           # AppKit classes, made once (dashboard needs a real AppKit)
 
 
+def _safe_click(click) -> None:
+    """Run a button's action; an error goes to the log instead of taking the app down."""
+    try:
+        click()
+    except Exception as exc:
+        sys.stderr.write(f"dashboard click: {exc!r}\n")
+
+
 def _classes() -> dict:
     """Define the window's Objective-C classes (once per process) and return the toolkit."""
     if _K:
@@ -81,9 +89,12 @@ def _classes() -> dict:
             was = getattr(self, "pressed", False)
             self.pressed = False
             self.setNeedsDisplay_(True)
-            point = self.convertPoint_fromView_(event.locationInWindow(), None)
-            if was and getattr(self, "enabled", True) and AppKit.NSPointInRect(point, self.bounds()):
-                AppHelper.callAfter(click)       # after the event: the page may be rebuilt
+            try:
+                point = self.convertPoint_fromView_(event.locationInWindow(), None)
+                if was and getattr(self, "enabled", True) and AppKit.NSPointInRect(point, self.bounds()):
+                    AppHelper.callAfter(_safe_click, click)   # after the event: the page may be rebuilt
+            except Exception as exc:            # a click bug must not kill the app
+                sys.stderr.write(f"dashboard click: {exc!r}\n")
 
         # Keyboard: Tab moves between buttons (with "Keyboard navigation" on in System
         # Settings, as in every Mac app), Space or Return presses the focused one.
@@ -96,7 +107,7 @@ def _classes() -> dict:
         def keyDown_(self, event):
             chars = str(event.charactersIgnoringModifiers() or "")
             if self.acceptsFirstResponder() and chars in (" ", "\r", "\x03"):
-                AppHelper.callAfter(self.click)
+                AppHelper.callAfter(_safe_click, self.click)
                 return
             objc.super(MGView, self).keyDown_(event)
 
@@ -107,10 +118,13 @@ def _classes() -> dict:
             return self.bounds()
 
         def accessibilityPerformPress(self):
-            click = getattr(self, "click", None)
-            if click is not None and getattr(self, "enabled", True):
-                AppHelper.callAfter(click)
-                return True
+            try:
+                click = getattr(self, "click", None)
+                if click is not None and getattr(self, "enabled", True):
+                    AppHelper.callAfter(_safe_click, click)
+                    return True
+            except Exception as exc:
+                sys.stderr.write(f"dashboard press: {exc!r}\n")
             return False
 
     class MGTarget(Foundation.NSObject):
@@ -272,6 +286,8 @@ class Dashboard:
         """The window was closed: back to a menu bar app only (no Dock icon)."""
         ak = _K["AppKit"]
         self.visible = False
+        if self.pair_active:                    # nobody sees the window's 确认配对 now:
+            self.host.pair_ui = False           # the menu bar app asks instead
         ak.NSApplication.sharedApplication().setActivationPolicy_(ak.NSApplicationActivationPolicyAccessory)
 
     def resized(self) -> None:
@@ -410,7 +426,9 @@ class Dashboard:
 
     def refresh_now(self) -> None:
         if self.reading:
+            self.read_again = True          # the read under way may predate the change
             return
+        self.read_again = False
         self.reading = True
         self.last_read = time.monotonic()
         threading.Thread(target=self._read, daemon=True).start()
@@ -444,6 +462,8 @@ class Dashboard:
 
     def _apply(self, snap, facts, bluetooth) -> None:
         self.reading = False
+        if self.read_again:
+            self.refresh_now()                  # a change came in while that read ran
         if snap is None:
             return
         self.snap, self.facts, self.bluetooth = snap, facts, bluetooth
@@ -453,8 +473,10 @@ class Dashboard:
         self.pending, notices = ds.resolve_pending(self.pending, snap)
         for text, kind in notices:
             self.set_notice(text, kind)
-        if self.pair_start_pending and not self.pending:
-            self.pair_start_pending = False
+        # Start the daemon for an imported account only once a read shows that account
+        # (an older read without it would start nothing useful).
+        if self.pair_start_pending and not self.pending and snap.has_account(self.pair_start_pending):
+            self.pair_start_pending = ""
             self.restart_daemon(start_if_stopped=True)
         digest = (snap.digest(clock=False), tuple(sorted(facts.items())) if facts else (), bluetooth,
                   tuple((p.action, p.start_target) for p in self.pending), self.settings.seen_map().get(ds.CHAT_ALL))
@@ -470,7 +492,8 @@ class Dashboard:
             self._tick_home()
         self.root.setNeedsDisplay_(True)
 
-    pair_start_pending = False
+    pair_start_pending = ""             # account name: start the daemon once a read shows it
+    read_again = False
     hero_values: list = []
 
     def _tick_home(self) -> None:
@@ -1798,7 +1821,11 @@ class Dashboard:
         start_after = values[-1]
         state = config.account_dir(account, self.state)
         if not token:
-            token = config.sdk_token(state, use_env=False) or ""
+            try:
+                token = config.sdk_token(state, use_env=False) or ""
+            except ValueError as exc:           # a malformed sdk_token file
+                self.set_notice(f"保存的 SDK token 不对：{exc}", "warning", 15)
+                return
         else:
             from token_wizard import save_token
             save_token(state, token)
@@ -1823,9 +1850,11 @@ class Dashboard:
         run_ = self.host.pairing
         if run_ is not None:
             phase = run_.phase
-            if phase != self.pair_seen_phase:
-                self.pair_seen_phase = phase
-                self.set_output_status(ds.pair_status(phase))
+            failed = getattr(run_, "failed", "") or ""
+            seen = (phase, failed)
+            if seen != self.pair_seen_phase:
+                self.pair_seen_phase = seen
+                self.set_output_status(ds.pair_status(phase, failed))
                 if phase == "confirm":
                     try:
                         _K["AppKit"].NSApplication.sharedApplication().requestUserAttention_(0)
@@ -2130,7 +2159,7 @@ class Dashboard:
                 if self.snap and self.snap.running:
                     self.restart_daemon()
                 else:
-                    self.pair_start_pending = True      # starts once the new account shows up
+                    self.pair_start_pending = account   # starts once the new account shows up
             else:
                 self.set_notice(f"已导入账号 {account}。启动守护进程后即可上线。", "success", 15)
         elif result["token"]:

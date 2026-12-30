@@ -1460,7 +1460,7 @@ def test_launchd_start_loads_a_stopped_agent_again():
             return 0 if loaded else 113
         return 0
     assert menubar.launchd_start(run=run) == 0
-    assert calls == ["print", "bootstrap"]          # booted out by a stop: load it again
+    assert calls == ["print", "bootstrap", "kickstart"]   # booted out by a stop: load it again, start it
     calls.clear()
     assert menubar.launchd_start(run=lambda *a: run(*a, loaded=True)) == 0
     assert calls == ["print", "kickstart"]

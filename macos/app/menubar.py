@@ -159,8 +159,8 @@ def launchd_start(run=None, plist: Path | None = None) -> int:
         code = run("bootstrap", _domain(), str(plist))
         if code and code not in ALREADY_LOADED:
             return code
-        if not code:
-            return 0                     # RunAtLoad starts it
+        # RunAtLoad starts it; kickstart too, so a load that did not start it (or a
+        # throttled one) still comes up. On an already running service it does nothing.
     return run("kickstart", f"{_domain()}/{LABEL}")
 
 
@@ -400,7 +400,8 @@ def run(program: Path, show_window: bool = True) -> None:
         def refresh(self, _sender) -> None:
             paired = bool(config.accounts(_state()))
             running = bool(daemon_pids())
-            phase = self.pairing.phase if self.pairing is not None else ""
+            run_ = self.pairing                  # read once: the wait thread may clear it meanwhile
+            phase = run_.phase if run_ is not None else ""
             if phase:
                 text = {"starting": "配对中：正在打开蓝牙", "waiting": "配对中：在 Muse App 里点这台 Mac", "confirm": "配对中：请确认",
                         "provisioning": "配对中：正在登记", "paired": "配对成功"}.get(phase, f"配对：{phase}")
@@ -417,7 +418,6 @@ def run(program: Path, show_window: bool = True) -> None:
             self.login_item.state = PLIST.exists()
             if phase == "confirm" and not self.asked_confirm and not self.pair_ui:
                 self.asked_confirm = True
-                run_ = self.pairing
                 answer = rumps.alert("确认配对", "Muse App 要求在设备上确认。确认把这台 Mac 配对到你的 Muse 账号吗？",
                                      ok="确认", cancel="取消")
                 # the dialog is modal: the run may have failed or timed out meanwhile
@@ -428,7 +428,7 @@ def run(program: Path, show_window: bool = True) -> None:
                     else:
                         self.cancel_pairing()
                 return
-            if phase == "paired":
+            if phase == "paired" and self.pairing is run_:
                 self.pairing = None
                 self.pair_result = "paired"
                 if self.pair_start_after:
@@ -456,7 +456,11 @@ def run(program: Path, show_window: bool = True) -> None:
                                ok="重新配对", cancel="取消") != 1:
                     return
                 replace = True
-            token = self._token(state)
+            try:
+                token = self._token(state)
+            except ValueError as exc:           # a malformed sdk_token file
+                rumps.alert("SDK token 不对", str(exc))
+                return
             if not token:
                 return
             try:
