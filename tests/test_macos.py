@@ -775,6 +775,48 @@ def test_launcher_copies_program_once(tmp_path, monkeypatch):
     assert (dest / "windaemon.py").read_text() == "changed\n" and (dest / "proxy.txt").exists()
 
 
+def test_menu_script_writes_its_plist_with_plistlib(tmp_path):
+    import plistlib
+    import re
+    import subprocess
+    script = (ROOT / "macos" / "muse-gadget-mac.sh").read_text(encoding="utf-8")
+    assert "<plist" not in script                       # no plist pasted together from strings
+    code = re.search(r'PLIST_STATE="\$STATE" "\$PY" -c \'(.*?)\' \|\|', script, re.S).group(1)
+    odd = str(tmp_path / "Muse & <Co> \"x\"")
+    env = {**os.environ, "PLIST_OUT": str(tmp_path / "a.plist"), "PLIST_LABEL": "com.musegadget.daemon",
+           "PLIST_PY": odd + "/python", "PLIST_DAEMON": odd + "/windaemon.py", "PLIST_HERE": odd,
+           "PLIST_STATE": odd + "/state"}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+    data = plistlib.loads((tmp_path / "a.plist").read_bytes())
+    assert data["ProgramArguments"] == [odd + "/python", odd + "/windaemon.py", "--no-token-prompt"]
+    assert data["EnvironmentVariables"] == {"MUSEGADGET_STATE_DIR": odd + "/state"}
+    assert data["KeepAlive"] == {"SuccessfulExit": False} and data["StandardOutPath"] == odd + "/state/launchd.log"
+
+
+def test_menu_script_picks_its_python_before_any_item(tmp_path):
+    import subprocess
+    script = (ROOT / "macos" / "muse-gadget-mac.sh").read_text(encoding="utf-8")
+    top = script[:script.index("ensure_deps() {")]
+    import re as _re
+    rest = script[script.index("ensure_deps() {"):]
+    assert 'PY="$APP_RUNTIME"' in top and not _re.search(r"^\s*PY=", rest, _re.M)
+    # no venv and no Python 3.10+: the app's Python, chosen at the top (account lists use it)
+    app = tmp_path / "Applications" / "Muse Gadget.app" / "Contents" / "MacOS"
+    app.mkdir(parents=True)
+    (app / "Muse Gadget").write_text("#!/bin/sh\n")
+    (app / "Muse Gadget").chmod(0o755)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "python3").write_text("#!/bin/sh\nexit 1\n")         # macOS's 3.9
+    (bin_ / "python3").chmod(0o755)
+    probe = top + '\necho "PY=$PY"\n'
+    (tmp_path / "probe.sh").write_text(probe)
+    out = subprocess.run(["bash", str(tmp_path / "probe.sh")], capture_output=True, text=True,
+                         env={"HOME": str(tmp_path), "PATH": f"{bin_}:/usr/bin:/bin",
+                              "MUSEGADGET_STATE_DIR": str(tmp_path / "s")})
+    assert out.stdout.strip().endswith(f"PY={app / 'Muse Gadget'}"), out.stdout + out.stderr
+
+
 def test_autostart_plist():
     import plistlib
     sys.path.insert(0, str(ROOT))

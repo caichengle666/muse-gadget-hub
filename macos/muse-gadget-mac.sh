@@ -18,7 +18,6 @@ LABEL=com.musegadget.daemon
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
 VENV="$HERE/.venv"
-PY="$VENV/bin/python"
 DAEMON="$HERE/windaemon.py"
 
 # Muse Gadget.app carries its own Python 3.12 and every dependency: with no Python 3.10+
@@ -28,13 +27,21 @@ for app in "/Applications/Muse Gadget.app" "$HOME/Applications/Muse Gadget.app";
     [ -x "$app/Contents/MacOS/Muse Gadget" ] && { APP_RUNTIME="$app/Contents/MacOS/Muse Gadget"; break; }
 done
 
+# The Python every item uses, chosen once here (the status screen and account lists need it
+# before any item runs ensure_deps): this folder's venv when it is there or Python 3.10+ can
+# make it, else the app's own Python.
+PY="$VENV/bin/python"
+if [ ! -x "$PY" ] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null \
+        && [ -n "$APP_RUNTIME" ]; then
+    PY="$APP_RUNTIME"       # runs windaemon.py / macpair.py / -c / -m like python would
+fi
+
 ensure_deps() {
-    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
-        if [ -n "$APP_RUNTIME" ]; then
-            PY="$APP_RUNTIME"       # runs windaemon.py / macpair.py like python would
-            mac_hints
-            return 0
-        fi
+    if [ "$PY" = "$APP_RUNTIME" ]; then
+        mac_hints           # the app carries every dependency
+        return 0
+    fi
+    if [ ! -x "$PY" ] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
         echo "需要 Python 3.10 或更新（现在是 $(python3 --version 2>&1 || echo 没有)）。"
         echo "最简单：装 Muse Gadget.app（自带 Python）；或 brew install python@3.12"
         return 1
@@ -135,32 +142,27 @@ install_autostart() {
     ensure_deps || return
     stop_daemon
     mkdir -p "$(dirname "$PLIST")" "$STATE"
-    cat > "$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>$LABEL</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$PY</string>
-        <string>$DAEMON</string>
-        <string>--no-token-prompt</string>
-    </array>
-    <key>WorkingDirectory</key><string>$HERE</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>MUSEGADGET_STATE_DIR</key><string>$STATE</string>
-    </dict>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-    <key>ThrottleInterval</key><integer>60</integer>
-    <key>ProcessType</key><string>Interactive</string>
-    <key>StandardOutPath</key><string>$STATE/launchd.log</string>
-    <key>StandardErrorPath</key><string>$STATE/launchd.log</string>
-</dict>
-</plist>
-EOF
+    # plistlib writes the plist (paths with &, < or quotes stay valid XML), as the app's
+    # menubar.autostart_plist does
+    PLIST_OUT="$PLIST" PLIST_LABEL="$LABEL" PLIST_PY="$PY" PLIST_DAEMON="$DAEMON" PLIST_HERE="$HERE" \
+    PLIST_STATE="$STATE" "$PY" -c '
+import os, plistlib
+e = os.environ
+data = {
+    "Label": e["PLIST_LABEL"],
+    "ProgramArguments": [e["PLIST_PY"], e["PLIST_DAEMON"], "--no-token-prompt"],
+    "WorkingDirectory": e["PLIST_HERE"],
+    "EnvironmentVariables": {"MUSEGADGET_STATE_DIR": e["PLIST_STATE"]},
+    "RunAtLoad": True,
+    "KeepAlive": {"SuccessfulExit": False},
+    "ThrottleInterval": 60,
+    "ProcessType": "Interactive",
+    "StandardOutPath": os.path.join(e["PLIST_STATE"], "launchd.log"),
+    "StandardErrorPath": os.path.join(e["PLIST_STATE"], "launchd.log"),
+}
+with open(e["PLIST_OUT"], "wb") as out:
+    plistlib.dump(data, out)
+' || { echo "写不了 $PLIST"; return; }
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
     launchctl bootstrap "$DOMAIN" "$PLIST" || {
         echo "launchd 加载失败。看：launchctl print $DOMAIN/$LABEL"
