@@ -437,13 +437,30 @@ class Dashboard:
         digest = (snap.digest(), tuple(sorted(facts.items())) if facts else (), bluetooth,
                   tuple((p.action, p.start_target) for p in self.pending), self.settings.seen_map().get(ds.CHAT_ALL))
         # The overview counts uptime and heartbeat every refresh; other pages redraw on change.
-        if self.page == "home" or digest != self.last_digest:
+        # Never while the user is pressing a button or selecting text: a rebuild swaps every
+        # view, so the button under the pointer is gone by mouse-up (the click is lost) and a
+        # selection in a label disappears. The next refresh catches up.
+        if (self.page == "home" or digest != self.last_digest) and not self._interacting():
             follow = self.page == "chat" and self.chat_open and self._at_bottom()
             self.last_digest = digest
             self.rebuild(keep_scroll=not follow, to_bottom=follow)
         self.root.setNeedsDisplay_(True)
 
     pair_start_pending = False
+
+    def _interacting(self) -> bool:
+        ak = _K["AppKit"]
+        try:
+            if int(ak.NSEvent.pressedMouseButtons()):
+                return True
+            responder = self.window.firstResponder() if self.window is not None else None
+            if responder is not None and responder.isKindOfClass_(ak.NSTextView):
+                rng = responder.selectedRange()
+                if rng.length > 0 and responder.isDescendantOf_(self.doc):
+                    return True
+        except Exception:
+            return False
+        return False
 
     def set_notice(self, text: str, kind: str = "info", seconds: float = 10.0) -> None:
         self.notice = (text, kind, time.monotonic() + seconds)
@@ -492,11 +509,20 @@ class Dashboard:
         _round_rect(((SIDEBAR_W, h - STATUS_H), (w - SIDEBAR_W, STATUS_H)), 0, fill=p["card"])
         _round_rect(((SIDEBAR_W, h - STATUS_H), (w - SIDEBAR_W, 1)), 0, fill=p["line"])
         text, kind, _ = self.notice
+        # The state folder sits on the right; a notice gets the room left of it (the folder
+        # gives way to a long notice instead of the two being drawn over each other).
+        path = str(self.state)
+        path_w = min(_text_width(path, 11) + 4, 400.0)
         if text:
             tint = {"success": p["green"], "warning": p["amber"], "error": p["red"]}.get(kind, p["accent"])
             _oval(SIDEBAR_W + 18, h - STATUS_H / 2, 8, tint)
-            _draw_text(text, ((SIDEBAR_W + 32, h - STATUS_H), (w - SIDEBAR_W - 240, STATUS_H)), p["text"], 12)
-        _draw_text(str(self.state), ((w - 420, h - STATUS_H), (400, STATUS_H)), p["hint"], 11, False, "right")
+            room = w - SIDEBAR_W - 32 - 20
+            if _text_width(text, 12) > room - path_w - 24:
+                path_w = 0.0
+            _draw_text(text, ((SIDEBAR_W + 32, h - STATUS_H), (room - (path_w + 24 if path_w else 0), STATUS_H)),
+                       p["text"], 12)
+        if path_w:
+            _draw_text(path, ((w - 20 - path_w, h - STATUS_H), (path_w, STATUS_H)), p["hint"], 11, False, "right")
 
     def _layout_nav(self) -> None:
         for v in self.nav_views:
