@@ -295,8 +295,17 @@ private func readPicked(_ url: URL) -> String? {
 
 /// After a pasted credential was taken: it does not stay on the clipboard (Universal
 /// Clipboard would hand it to the owner's Mac). Writing needs no paste permission.
-@MainActor private func clearPasteboard() {
+/// `pastedAt` is the clipboard's change count when it was pasted (nil = typed or
+/// from a file: nothing to clear); a clipboard that changed since holds something
+/// else now and is left alone. The change count is read without a paste prompt.
+@MainActor private func clearPasteboard(pastedAt: Int?) {
+    guard let pastedAt, UIPasteboard.general.changeCount == pastedAt else { return }
     UIPasteboard.general.items = []
+}
+
+/// The clipboard's change count now (taken when a PasteButton delivers).
+@MainActor private func pasteboardCount() -> Int {
+    UIPasteboard.general.changeCount
 }
 
 /// 添加账号: a name (checked as it is typed), then where the account comes from: the
@@ -310,6 +319,8 @@ struct AddAccountSheet: View {
     @State private var name = ""
     @State private var bluetooth = false
     @State private var token = ""
+    @State private var pastedToken: String?
+    @State private var tokenPastedAt: Int?
     @State private var picking = false
     @State private var problem: String?
 
@@ -334,7 +345,7 @@ struct AddAccountSheet: View {
                     Section {
                         PasteButton(payloadType: String.self) { strings in
                             let text = strings.first ?? ""
-                            Task { @MainActor in take(text, pasted: true) }
+                            Task { @MainActor in take(text, pastedAt: pasteboardCount()) }
                         }
                         .disabled(nameProblem != nil)
                         Button { picking = true } label: {
@@ -356,7 +367,7 @@ struct AddAccountSheet: View {
                             .font(.system(.body, design: .monospaced))
                         PasteButton(payloadType: String.self) { strings in
                             let text = (strings.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task { @MainActor in token = text }
+                            Task { @MainActor in tokenPasted(text) }
                         }
                         Button("保存令牌，开始配对") { startBluetooth() }
                             .disabled(nameProblem != nil || !Accounts.validToken(token.trimmingCharacters(in: .whitespacesAndNewlines)))
@@ -380,7 +391,7 @@ struct AddAccountSheet: View {
                 switch result {
                 case .success(let url):
                     guard let text = readPicked(url) else { problem = "读不了这个文件"; return }
-                    take(text, pasted: false)
+                    take(text, pastedAt: nil)
                 case .failure(let e): problem = "没选到文件：\(e.localizedDescription)"
                 }
             }
@@ -388,7 +399,13 @@ struct AddAccountSheet: View {
         }
     }
 
-    @MainActor private func take(_ text: String, pasted: Bool) {
+    @MainActor private func tokenPasted(_ text: String) {
+        token = text
+        pastedToken = text
+        tokenPastedAt = pasteboardCount()
+    }
+
+    @MainActor private func take(_ text: String, pastedAt: Int?) {
         let account = trimmed
         guard credentialKind(text) != nil else {
             problem = "不是配对文件或 SDK 令牌（要电脑、安卓或 iPhone「导出 / 分享配对」得到的 pairing.json 或 sdk_token）"
@@ -396,11 +413,11 @@ struct AddAccountSheet: View {
         }
         switch accounts.addAccount(account, text: text) {
         case .pairing:
-            if pasted { clearPasteboard() }
+            clearPasteboard(pastedAt: pastedAt)
             done("已添加 \(account)。打开「上线」就能用（已上线的会自动连）")
             dismiss()
         case .token:
-            if pasted { clearPasteboard() }
+            clearPasteboard(pastedAt: pastedAt)
             dismiss()
             pair(account)                 // a token alone: Bluetooth pairing is next
         case .olderTokens:
@@ -410,12 +427,15 @@ struct AddAccountSheet: View {
         }
     }
 
-    private func startBluetooth() {
+    @MainActor private func startBluetooth() {
         let account = trimmed
-        if let e = accounts.saveToken(account, token.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let e = accounts.saveToken(account, t) {
             problem = e
             return
         }
+        // Only a token that was pasted and not edited since leaves the clipboard.
+        if pastedToken == t { clearPasteboard(pastedAt: tokenPastedAt) }
         token = ""
         dismiss()
         pair(account)
@@ -429,7 +449,15 @@ struct TokenSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var token = ""
+    @State private var pastedToken: String?
+    @State private var pastedAt: Int?
     @State private var problem: String?
+
+    @MainActor private func tokenPasted(_ text: String) {
+        token = text
+        pastedToken = text
+        pastedAt = pasteboardCount()
+    }
 
     var body: some View {
         NavigationStack {
@@ -441,7 +469,7 @@ struct TokenSheet: View {
                         .font(.system(.body, design: .monospaced))
                     PasteButton(payloadType: String.self) { strings in
                         let text = (strings.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        Task { @MainActor in token = text }
+                        Task { @MainActor in tokenPasted(text) }
                     }
                 } footer: { Text("在 Muse App 的开发者设置里生成。蓝牙配对要用它；配对不受影响。") }
                 if let problem { Section { Text(problem).foregroundStyle(.red) } }
@@ -454,7 +482,13 @@ struct TokenSheet: View {
                     Button("保存") {
                         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
                         if credentialKind(t) == "pairing" { problem = "这是配对文件，不是令牌。要换配对请用「替换配对」"; return }
-                        if let e = save(t) { problem = e } else { clearPasteboard(); dismiss() }
+                        if let e = save(t) {
+                            problem = e
+                        } else {
+                            // Only a token that was pasted and not edited since leaves the clipboard.
+                            if pastedToken == t { clearPasteboard(pastedAt: pastedAt) }
+                            dismiss()
+                        }
                     }
                     .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -471,7 +505,7 @@ struct ReplacePairingSheet: View {
     let done: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var pending: (text: String, pasted: Bool)?
+    @State private var pending: (text: String, pastedAt: Int?)?
     @State private var picking = false
     @State private var problem: String?
 
@@ -483,7 +517,7 @@ struct ReplacePairingSheet: View {
                 Section {
                     PasteButton(payloadType: String.self) { strings in
                         let text = strings.first ?? ""
-                        Task { @MainActor in check(text, pasted: true) }
+                        Task { @MainActor in check(text, pastedAt: pasteboardCount()) }
                     }
                     Button { picking = true } label: { Label("选择 pairing.json", systemImage: "doc") }
                 } footer: {
@@ -500,12 +534,12 @@ struct ReplacePairingSheet: View {
                 switch result {
                 case .success(let url):
                     guard let text = readPicked(url) else { problem = "读不了这个文件"; return }
-                    check(text, pasted: false)
+                    check(text, pastedAt: nil)
                 case .failure(let e): problem = "没选到文件：\(e.localizedDescription)"
                 }
             }
             .confirmationDialog("替换 \(accounts.label(name)) 的配对？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible) {
-                Button("替换", role: .destructive) { if let p = pending { apply(p.text, pasted: p.pasted) } }
+                Button("替换", role: .destructive) { if let p = pending { apply(p.text, pastedAt: p.pastedAt) } }
             } message: {
                 Text(accounts.link(name)?.connected == true
                      ? "它正在线上，会立即断开。原来的配对被覆盖，无法撤销（除非之前导出过）。"
@@ -514,18 +548,18 @@ struct ReplacePairingSheet: View {
         }
     }
 
-    @MainActor private func check(_ text: String, pasted: Bool) {
+    @MainActor private func check(_ text: String, pastedAt: Int?) {
         switch credentialKind(text) {
-        case "pairing": if paired { pending = (text, pasted) } else { apply(text, pasted: pasted) }
+        case "pairing": if paired { pending = (text, pastedAt) } else { apply(text, pastedAt: pastedAt) }
         case "token": problem = "这是 SDK 令牌，不是配对文件。换令牌请用「更换 SDK 令牌」"
         default: problem = "不是配对文件（要另一台设备「导出 / 分享配对」得到的 pairing.json）"
         }
     }
 
-    @MainActor private func apply(_ text: String, pasted: Bool) {
+    @MainActor private func apply(_ text: String, pastedAt: Int?) {
         switch accounts.replacePairing(name, text: text) {
         case .pairing:
-            if pasted { clearPasteboard() }
+            clearPasteboard(pastedAt: pastedAt)
             done(paired ? "已替换 \(accounts.label(name)) 的配对" : "已导入 \(accounts.label(name)) 的配对")
             dismiss()
         case .failed(let e): problem = e

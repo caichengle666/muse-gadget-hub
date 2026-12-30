@@ -259,7 +259,7 @@ extension Commands {
         case "device.unlock": return await AutoUnlock.shared.unlockCommand(params)
         case "device.unlock_enable": return AutoUnlock.shared.enableCommand(params)
         case "file.download": return await fileDownload(params)
-        case "file.download_status": return fileDownloadStatus(params)
+        case "file.download_status": return await fileDownloadStatus(params)
         case "file.download_cancel": return await fileDownloadCancel(params)
         default:
             return fail("unknown command \(command)")

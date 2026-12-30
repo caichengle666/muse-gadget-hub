@@ -12,6 +12,8 @@ enum FileDownloads {
     static let officialFileHosts: Set<String> = ["muse.ai", "api.muse.ai"]
     static let defaultMaxBytes: Int64 = 50 * 1_000_000_000   // 50 GB, as on the desktop
     static let keepFinished = 20
+    /// Longest wait_ms on file.download / file.download_status (download.py MAX_WAIT_MS).
+    static let maxWaitMs = 300_000
 
     struct Params: Sendable {
         var urls: [String]
@@ -20,6 +22,7 @@ enum FileDownloads {
         var size: Int64?
         var overwrite: Bool
         var maxBytes: Int64
+        var createParents: Bool = false
     }
 
     private static let lock = NSLock()
@@ -41,6 +44,15 @@ enum FileDownloads {
         lock.unlock()
         Task.detached(priority: .utility) { await job.run() }
         return (job, false, nil)
+    }
+
+    /// Delete a stopped job's .part files, unless a running job (a newer one with
+    /// the same dest) now owns them. Checked and deleted under `lock`, so no job for
+    /// that dest can start in between.
+    static func deletePartsIfFree(_ stopped: DownloadJob) {
+        lock.lock(); defer { lock.unlock() }
+        if jobs.values.contains(where: { $0 !== stopped && $0.p.dest == stopped.p.dest && $0.running }) { return }
+        stopped.deleteParts()
     }
 
     static func job(_ id: String) -> DownloadJob? {
@@ -194,7 +206,7 @@ final class DownloadJob: @unchecked Sendable {
         let t: URLSessionTask? = locked { cancelFlag = true; return current }
         t?.cancel()
         if !running {
-            deleteParts()
+            FileDownloads.deletePartsIfFree(self)
             locked { if state == "failed" { state = "cancelled" } }
         }
     }
@@ -204,9 +216,10 @@ final class DownloadJob: @unchecked Sendable {
             let secs = (finished ?? Date()).timeIntervalSince(started)
             var r: [String: Any] = ["job_id": id, "state": state, "bytes": bytes, "seconds": (secs * 10).rounded() / 10,
                                     "speed_bps": secs > 0 ? Int(Double(sessionBytes) / secs) : 0,
-                                    "via": via.isEmpty ? NSNull() as Any : via, "volume": volume, "volumes": p.urls.count,
+                                    "volume": volume, "volumes": p.urls.count,
                                     "dest": p.dest.path]
             if let total { r["total"] = total }
+            if !via.isEmpty { r["via"] = via }      // omitted until a route is chosen, as on the desktop
             if resumedFrom > 0 { r["resumed_from"] = resumedFrom }
             if let error { r["error"] = error }
             if already { r["already"] = true }
@@ -258,7 +271,15 @@ final class DownloadJob: @unchecked Sendable {
             }
             if !p.overwrite { throw Stop.fail("dest already exists (overwrite=true replaces it)", keep: true) }
         }
-        try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // dest was checked to be inside Documents (resolveDest), so its folders are too.
+        let parent = dest.deletingLastPathComponent()
+        var isDir: ObjCBool = false
+        if !fm.fileExists(atPath: parent.path, isDirectory: &isDir) || !isDir.boolValue {
+            guard p.createParents else {
+                throw Stop.fail("the folder \(parent.path) does not exist (create_parents=true makes it)", keep: true)
+            }
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
         try openPart()
         var restarts = 0
         while true {
@@ -576,15 +597,19 @@ extension Commands {
                 "size": ["type": "integer", "description": "Total bytes, when known (checks free space before starting)."],
                 "overwrite": ["type": "boolean", "description": "Replace an existing dest. Default false. A dest with the same sha256 answers already=true without downloading."],
                 "max_bytes": ["type": "integer", "description": "Refuse more than this many bytes in total. Default 50 GB."],
-                "wait_ms": ["type": "integer", "description": "Wait up to this long (max 50000) and answer the final result when done in time. Default 0."],
+                "create_parents": ["type": "boolean", "description": "Create missing folders (inside Documents). Default false."],
+                "wait_ms": ["type": "integer", "description": "Wait up to this long (max 300000) and answer the final result when done in time. Default 0."],
             ] as [String: Any],
-            "timeout_ms": 60000,
+            "timeout_ms": FileDownloads.maxWaitMs + 15000,
         ] as [String: Any]
         d["file.download_status"] = [
             "description": "A download job: state running / done / failed / cancelled, bytes, total (when known), seconds, speed_bps (average), via (relay / direct), volume, error. No job_id: the recent jobs.",
             "required": [String: Any](),
-            "optional": ["job_id": ["type": "string", "description": "From file.download."]],
-            "timeout_ms": 10000,
+            "optional": [
+                "job_id": ["type": "string", "description": "From file.download."],
+                "wait_ms": ["type": "integer", "description": "Wait up to this long (max 300000) for it to end."],
+            ] as [String: Any],
+            "timeout_ms": FileDownloads.maxWaitMs + 15000,
         ] as [String: Any]
         d["file.download_cancel"] = [
             "description": "Stop a download job and delete its .part and .part.json.",
@@ -621,6 +646,11 @@ extension Commands {
             guard let b = jsonBool(o) else { return fail("overwrite must be true or false") }
             overwrite = b
         }
+        var createParents = false
+        if let o = params["create_parents"], !(o is NSNull) {
+            guard let b = jsonBool(o) else { return fail("create_parents must be true or false") }
+            createParents = b
+        }
         let maxBytes = Int64(clampInt(number(params["max_bytes"]), min: 1, max: 1 << 52, default: Int(FileDownloads.defaultMaxBytes)))
         var size: Int64?
         if let s = params["size"], !(s is NSNull) {
@@ -628,9 +658,10 @@ extension Commands {
             size = Int64(n)
             if size! > maxBytes { return fail("size \(size!) is over max_bytes \(maxBytes)") }
         }
-        // Answer well before this command's own 60 s timeout.
-        let waitMs = clampInt(number(params["wait_ms"]), min: 0, max: 50_000, default: 0)
-        let started = FileDownloads.start(.init(urls: urls, dest: dest, sha256: sha, size: size, overwrite: overwrite, maxBytes: maxBytes))
+        // Capped below this command's own timeout (maxWaitMs + 15 s).
+        let waitMs = clampInt(number(params["wait_ms"]), min: 0, max: FileDownloads.maxWaitMs, default: 0)
+        let started = FileDownloads.start(.init(urls: urls, dest: dest, sha256: sha, size: size, overwrite: overwrite,
+                                                maxBytes: maxBytes, createParents: createParents))
         guard let job = started.job else { return fail(started.error ?? "could not start") }
         let until = Date().addingTimeInterval(Double(waitMs) / 1000)
         // Only the wait stops when this call is cancelled; the job runs on.
@@ -642,9 +673,14 @@ extension Commands {
         return ok(r)
     }
 
-    static func fileDownloadStatus(_ params: [String: Any]) -> [String: Any] {
+    static func fileDownloadStatus(_ params: [String: Any]) async -> [String: Any] {
         guard let id = params["job_id"] as? String, !id.isEmpty else { return ok(["jobs": FileDownloads.recent()]) }
         guard let job = FileDownloads.job(id) else { return fail("no download job \(id) (jobs are forgotten when the app restarts)") }
+        let waitMs = clampInt(number(params["wait_ms"]), min: 0, max: FileDownloads.maxWaitMs, default: 0)
+        let until = Date().addingTimeInterval(Double(waitMs) / 1000)
+        while job.running, Date() < until, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
         return ok(job.report())
     }
 

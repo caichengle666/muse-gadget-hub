@@ -167,6 +167,8 @@ pub extern "C" fn mg_install(path: *const c_char) -> *mut c_char {
 /// With the task's own number, so an ending task clears only its own sender, never
 /// one a later mg_location_set put there.
 static LOCATION: StdMutex<Option<(u64, mpsc::UnboundedSender<Option<(f64, f64)>>)>> = StdMutex::new(None);
+/// Held across check, spawn and store in location_set.
+static LOCATION_SETUP: StdMutex<()> = StdMutex::new(());
 static LOCATION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 async fn location_server() -> Result<RemoteServerClient<Box<dyn idevice::ReadWrite>>, String> {
@@ -227,6 +229,9 @@ fn location_set(lat: f64, lon: f64) -> *mut c_char {
     if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
         return out(json!({"ok": false, "error": "latitude must be -90..90 and longitude -180..180"}));
     }
+    // One setup at a time: two calls at once would each start a simulation and the
+    // second store would orphan the first one's channel.
+    let _setup = LOCATION_SETUP.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, tx)) = LOCATION.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if tx.send(Some((lat, lon))).is_ok() {
             return out(json!({"ok": true, "lat": lat, "lon": lon}));
