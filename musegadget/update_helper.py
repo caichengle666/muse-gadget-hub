@@ -57,6 +57,8 @@ from pathlib import Path
 
 TASK_NAME = "MuseGadgetWin"           # Windows autostart task
 SYSTEMD_UNIT = "muse-gadget.service"   # Linux autostart (system unit, root)
+# macOS autostart: the app's LaunchAgent, then the Terminal script's (macos/app/menubar.py)
+LAUNCHD_LABELS = ("com.musegadget.hub.daemon", "com.musegadget.daemon")
 EXIT_WAIT_S = 30
 START_WAIT_S = 60                     # for the new daemon to write started_pid
 START_WAIT_RUNNING_S = 180            # ...when its process is there but has not written it yet
@@ -364,9 +366,23 @@ def _quiet(argv: list[str]) -> int:
         return -1
 
 
+def launchd_target(platform: str | None = None) -> str:
+    """macOS: gui/<uid>/<label> of the daemon's loaded LaunchAgent; "" when none (or not macOS).
+    The daemon is restarted through it (kickstart -k), not by a bare Popen beside it."""
+    if (platform or sys.platform) != "darwin":
+        return ""
+    for label in LAUNCHD_LABELS:
+        target = f"gui/{os.getuid()}/{label}"
+        if _quiet(["launchctl", "print", target]) == 0:
+            return target
+    return ""
+
+
 def task_exists() -> bool:
     if os.name == "nt":
         return _quiet(["schtasks", "/Query", "/TN", TASK_NAME]) == 0
+    if sys.platform == "darwin":
+        return False        # launchd: handled in start_process / end_task (no systemctl here)
     return _quiet(["systemctl", "cat", SYSTEMD_UNIT]) == 0
 
 
@@ -442,6 +458,11 @@ def last_run_time() -> str:
 
 def end_task() -> None:
     """Stop the autostart task's instance (one Task Scheduler still counts as running)."""
+    if sys.platform == "darwin":
+        target = launchd_target()
+        if target:
+            _quiet(["launchctl", "kill", "TERM", target])
+        return
     _quiet(["schtasks", "/End", "/TN", TASK_NAME] if os.name == "nt"
            else ["systemctl", "stop", SYSTEMD_UNIT])
 
@@ -500,6 +521,14 @@ def clear_leftovers(old_pid: int, extra=()) -> list:
 
 def start_process(state: dict) -> str:
     global _started
+    target = launchd_target()
+    if target:
+        # macOS with the LaunchAgent loaded: launchd restarts its own job (a Popen beside
+        # it would run a second daemon once KeepAlive brings the job back)
+        _launch["launch_via"] = "launchd"
+        if _quiet(["launchctl", "kickstart", "-k", target]) == 0:
+            return "launchd"
+        _launch["launchd_failed"] = target
     _launch["launch_via"] = "process"
     flags = DETACHED if os.name == "nt" else 0
     # Out of any job this helper is in (the task's), so the task's state and /End

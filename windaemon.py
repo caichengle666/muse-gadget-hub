@@ -210,6 +210,99 @@ def _sigterm_as_interrupt():
     return restore
 
 
+DAEMON_LOCK_FILE = "daemon.lock"
+LOCK_WAIT_S = 10.0              # a restart on Windows starts the new process before the old one exits
+NO_LOCK_ENV = "MUSEGADGET_NO_DAEMON_LOCK"
+EXIT_ALREADY_RUNNING = 3
+
+
+class AlreadyRunning(Exception):
+    """Another daemon holds the state dir's daemon.lock."""
+
+
+def acquire_daemon_lock(state: Path, wait: float | None = None, sleep=time.sleep):
+    """One daemon per state dir on every platform: an exclusive, non-blocking lock on
+    <state>/daemon.lock (flock on POSIX, msvcrt.locking on Windows), tried for ``wait``
+    seconds. The open file (keep it for the daemon's life) or None when the lock cannot
+    be taken at all (no fcntl/msvcrt, e.g. Android's embedded Python, or an odd file
+    system): then the daemon runs unguarded, as before. AlreadyRunning when held."""
+    if os.environ.get(NO_LOCK_ENV) == "1":
+        return None
+    wait = LOCK_WAIT_S if wait is None else wait
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+        handle = open(state / DAEMON_LOCK_FILE, "a+b")
+    except OSError:
+        return None
+    end = time.monotonic() + wait
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
+            if time.monotonic() >= end:
+                handle.close()
+                raise AlreadyRunning(str(state / DAEMON_LOCK_FILE)) from exc
+            sleep(0.25)
+            continue
+        except OSError as exc:
+            import errno
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and time.monotonic() < end:
+                sleep(0.25)
+                continue
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                handle.close()
+                raise AlreadyRunning(str(state / DAEMON_LOCK_FILE)) from exc
+            handle.close()
+            return None
+        except Exception:           # ImportError (no fcntl/msvcrt) and the like
+            handle.close()
+            return None
+        try:
+            handle.seek(0)
+            handle.truncate()
+            handle.write(str(os.getpid()).encode())
+            handle.flush()
+        except OSError:
+            pass
+        return handle
+
+
+def release_daemon_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except OSError:
+        pass
+
+
+MAC_EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin")
+
+
+def mac_path(path: str) -> str:
+    """macOS: Homebrew's bin folders on PATH. An app started from Finder (and its daemon
+    child) gets launchd's bare /usr/bin:/bin:/usr/sbin:/sbin."""
+    parts = [p for p in path.split(os.pathsep) if p]
+    missing = [p for p in MAC_EXTRA_PATH if p not in parts]
+    return os.pathsep.join(missing + parts)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--proxy", default="",
@@ -250,6 +343,22 @@ def main(argv: list[str] | None = None) -> int:
     if recover_interrupted_update(state):   # before proxy, pairing and logging setup
         restart_process(own_argv(sys.argv[1:] if argv is None else list(argv)))
         return 0                            # (only reached when restart is faked)
+    if sys.platform == "darwin":
+        os.environ["PATH"] = mac_path(os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"))
+    try:
+        lock = acquire_daemon_lock(state)
+    except AlreadyRunning as exc:
+        message = (f"another Muse Gadget daemon is already running for {state} (it holds {exc}); "
+                   "this one exits. Stop the other one first (menu bar / Task Scheduler / systemd).")
+        print(message, file=sys.stderr)       # logging is not set up yet (the log is the other daemon's)
+        return EXIT_ALREADY_RUNNING
+    try:
+        return _main(args, argv, state)
+    finally:
+        release_daemon_lock(lock)
+
+
+def _main(args, argv, state: Path) -> int:
     updater.mark_started()  # before anything slow: the update helper waits for this
     daemon_started_at = time.time()
     setup_logging(state, args.verbose)
