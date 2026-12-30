@@ -667,6 +667,59 @@ def test_pairing_run_wires_setup_controller(tmp_path, monkeypatch):
     run.stop()
 
 
+def _repair_state(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "pairing.json").write_text('{"old": true}')
+    (state / "identity.json").write_text('{"mac": "old"}')
+    (state / "sdk_token").write_text("mgst_keep")
+    return state
+
+
+def test_repairing_keeps_the_old_pairing_until_the_new_one_succeeds(tmp_path):
+    from musegadget.platforms.macos import mpair
+    state = _repair_state(tmp_path)
+    mpair.set_aside(state)
+    assert not (state / "pairing.json").exists() and (state / "sdk_token").exists()
+    (state / "identity.json").write_text('{"mac": "new"}')          # the new run's identity
+    assert mpair.settle_aside(state) == "restored"                  # no new pairing: the old one back
+    assert (state / "pairing.json").read_text() == '{"old": true}'
+    assert (state / "identity.json").read_text() == '{"mac": "old"}'
+    mpair.set_aside(state)
+    (state / "pairing.json").write_text('{"new": true}')
+    assert mpair.settle_aside(state) == "dropped" and not (state / mpair.ASIDE_DIR).exists()
+    assert (state / "pairing.json").read_text() == '{"new": true}'
+    assert mpair.settle_aside(state) == ""
+
+
+def test_failed_start_stops_and_puts_the_old_pairing_back(tmp_path):
+    from musegadget.platforms.macos import mble, mpair
+    state = _repair_state(tmp_path)
+    stopped = []
+
+    class Broken:
+        def __init__(self, *a, **k):
+            pass
+
+        def open(self, pump=None):
+            pass
+
+        def serve(self, pump=None):
+            raise mble.BleError("service refused")
+
+        def advertise(self, setup_turn=True):
+            pytest.fail("advertised after a failed serve")
+
+        def stop(self):
+            stopped.append(True)
+    run_ = mpair.PairingRun(state, "mgst_" + "a" * 43, peripheral_factory=Broken, log_line=lambda m: None,
+                            replace=True)
+    with pytest.raises(mble.BleError):
+        run_.start()
+    assert stopped == [True]
+    assert (state / "pairing.json").read_text() == '{"old": true}' and not (state / mpair.ASIDE_DIR).exists()
+
+
 def test_launcher_copies_program_once(tmp_path, monkeypatch):
     sys.path.insert(0, str(ROOT))
     from macos.app import launcher

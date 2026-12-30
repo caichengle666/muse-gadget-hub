@@ -73,9 +73,6 @@ def main(argv: list[str] | None = None) -> int:
     if config.load_json(config.PAIRING_FILE, state) and not args.force:
         print("Already paired (pairing.json exists). Use --force to pair again.")
         return 0
-    if args.force and config.load_json(config.PAIRING_FILE, state):
-        from musegadget import transfer
-        transfer.forget(state)
     try:
         sdk_token = ensure_sdk_token(state, args.token_file, prompt=not args.no_token_prompt,
                                      use_env=args.account in ("", config.MAIN_ACCOUNT))
@@ -88,7 +85,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     from musegadget.platforms.macos import mble, mpair
-    run = mpair.PairingRun(state, sdk_token, log_line=log, on_confirm_required=lambda: print(
+    # --force: pair again as a new device; the old pairing is set aside and goes only when
+    # the new one succeeds (put back otherwise)
+    run = mpair.PairingRun(state, sdk_token, log_line=log, replace=args.force, on_confirm_required=lambda: print(
         "\n*** Pairing confirm required: press Enter here to confirm.", flush=True))
     try:
         name = run.start(pump=mble.pump_run_loop)
