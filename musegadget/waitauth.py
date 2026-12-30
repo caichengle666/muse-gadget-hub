@@ -215,10 +215,13 @@ def wait(params: dict, probe_secure=secure_desktop, probe_window=window_present,
     window = str(params.get("window") or "").strip()
     text = str(params.get("text") or "").strip()
     reason = _clean_reason(params.get("reason")) or "需要你来操作"
-    watched = bool(window or text) or probe_secure() is not None
+    available = humaninput.status()["available"]
+    # Probe for a secure prompt only when the answer matters (before the person's input is exempt).
+    watched = bool(window or text) or (
+        (until == "gone" or not available) and probe_secure() is not None)
     if until == "gone" and not watched:
         raise WaitAuthError("until=gone needs window= or text= here (no prompt to watch on this platform)")
-    if not humaninput.status()["available"]:
+    if not available:
         # "done" is the person's input going quiet: nothing here sees their input.
         if until == "done":
             raise WaitAuthError("until=done needs the person's input to be seen, and it cannot be "
