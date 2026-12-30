@@ -48,7 +48,10 @@ a = Analysis(
 # backends) on runners with Homebrew in /usr/local; a Mac never loads them, and Homebrew's builds
 # need a newer macOS than the app's minimum, so leave them out.
 _X11_LIBS = ("libX11", "libxcb", "libXau", "libXdmcp", "libXext", "libXfixes", "libXrandr", "libXtst")
-a.binaries = [b for b in a.binaries if not os.path.basename(b[0]).startswith(_X11_LIBS)]
+def _x11(entry):     # (dest, src or symlink target, typecode): drop the file and any link to it
+    return any(os.path.basename(str(part)).startswith(_X11_LIBS) for part in entry[:2])
+a.binaries = [e for e in a.binaries if not _x11(e)]
+a.datas = [e for e in a.datas if not _x11(e)]
 
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Muse Gadget", console=False,
