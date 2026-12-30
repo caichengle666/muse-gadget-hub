@@ -115,6 +115,9 @@ jobs:
           PYTHON: python
           MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}           # one fixed certificate: permissions survive updates
           MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+      - name: The app's own Python loads what screen.capture needs
+        run: |
+          "build/dist/Muse Gadget.app/Contents/MacOS/Muse Gadget" -c "import PIL._imaging, PIL.Image, mss, numpy; print('frozen imports ok', PIL.__version__, mss.__version__, numpy.__version__)"
       - name: Every binary in the app runs on macOS 13
         run: |
           python - <<'PY'

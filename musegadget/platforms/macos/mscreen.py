@@ -80,8 +80,8 @@ def _grab(rect: dict):
     try:
         import mss
         from PIL import Image
-    except ImportError:
-        raise MacError("screen.capture needs mss and Pillow: pip install mss Pillow") from None
+    except ImportError as exc:      # the real cause (a library that failed to load) is in exc
+        raise MacError(f"screen.capture needs mss and Pillow ({exc}): pip install mss Pillow") from None
     from musegadget import indicator
     area = {k: int(rect[k]) for k in ("left", "top", "width", "height")}
     try:

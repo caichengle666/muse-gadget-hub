@@ -44,14 +44,22 @@ a = Analysis(
     excludes=["tkinter", "pytest", "comtypes", "Xlib"],
     noarchive=False,
 )
-# X11/xcb libraries are found through ctypes lookups in Linux-only code (mss's and our X11
-# backends) on runners with Homebrew in /usr/local; a Mac never loads them, and Homebrew's builds
-# need a newer macOS than the app's minimum, so leave them out.
+# Homebrew's X11/xcb libraries are found through ctypes lookups in Linux-only code (mss's and our
+# X11 backends) on runners with Homebrew in /usr/local; a Mac never loads them, and Homebrew's
+# builds need a newer macOS than the app's minimum, so leave them out. Only Homebrew's copies:
+# Pillow ships its own libxcb in PIL/.dylibs, which its _imaging links and must keep.
 _X11_LIBS = ("libX11", "libxcb", "libXau", "libXdmcp", "libXext", "libXfixes", "libXrandr", "libXtst")
-def _x11(entry):     # (dest, src or symlink target, typecode): drop the file and any link to it
-    return any(os.path.basename(str(part)).startswith(_X11_LIBS) for part in entry[:2])
-a.binaries = [e for e in a.binaries if not _x11(e)]
-a.datas = [e for e in a.datas if not _x11(e)]
+_BREW = ("/usr/local/", "/opt/homebrew/")
+_dropped = {os.path.basename(e[0]) for e in a.binaries
+            if len(e) > 2 and e[2] != "SYMLINK" and str(e[1]).startswith(_BREW)
+            and os.path.basename(e[0]).startswith(_X11_LIBS)}
+def _gone(entry):    # a dropped Homebrew library, or a link that points at one
+    if os.path.basename(entry[0]) in _dropped and str(entry[1]).startswith(_BREW):
+        return True
+    return len(entry) > 2 and entry[2] == "SYMLINK" and os.path.basename(str(entry[1])) in _dropped
+print("spec: leaving out Homebrew X11 libraries:", sorted(_dropped))
+a.binaries = [e for e in a.binaries if not _gone(e)]
+a.datas = [e for e in a.datas if not _gone(e)]
 
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Muse Gadget", console=False,
