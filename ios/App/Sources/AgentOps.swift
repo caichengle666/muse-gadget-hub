@@ -85,6 +85,11 @@ extension Commands {
             return out
         }
         let s = { (ms: Double) in ms / 1000 }
+        /// A duration parameter in seconds, held to 0..30 s like the HID/WDA paths.
+        func dur(_ key: String, _ fallback: Double) -> Double {
+            let v = number(params[key]) ?? fallback
+            return s(max(0, min(v, 30_000)))
+        }
         switch action {
         case "tap":
             return [[(ux, uy, 0)]]
@@ -92,12 +97,12 @@ extension Commands {
             let gap = s(max(30, min(number(params["gap_ms"]) ?? 80, 400)))
             return [[(ux, uy, 0)], [(ux, uy, 0.05 + gap)]]
         case "long":
-            return [[(ux, uy, 0), (ux, uy, s(number(params["duration_ms"]) ?? 800))]]
+            return [[(ux, uy, 0), (ux, uy, dur("duration_ms", 800))]]
         case "swipe":
             let way = path() ?? end().map { [(ux, uy), $0] }
             guard let way, let last = way.last else { return nil }
             let sideways = abs(last.0 - ux) > 2 * abs(last.1 - uy)
-            let ms = s(number(params["duration_ms"]) ?? (sideways ? 180 : 400))
+            let ms = dur("duration_ms", sideways ? 180 : 400)
             let fling = jsonBool(params["fling"]) ?? sideways
             var f: Finger = way.enumerated().map { i, p in (p.0, p.1, ms * Double(i) / Double(max(1, way.count - 1))) }
             if !fling { f.append((last.0, last.1, ms + 0.12)) }    // rests before lifting: stops where it ends
@@ -105,9 +110,9 @@ extension Commands {
         case "drag":
             let way = path() ?? end().map { [(ux, uy), $0] }
             guard let way, let last = way.last else { return nil }
-            let hold = s(number(params["hold_ms"]) ?? 600)
-            let move = s(number(params["duration_ms"]) ?? 800)
-            let endHold = s(number(params["end_hold_ms"]) ?? 1000)
+            let hold = dur("hold_ms", 600)
+            let move = dur("duration_ms", 800)
+            let endHold = dur("end_hold_ms", 1000)
             var f: Finger = [(way[0].0, way[0].1, 0), (way[0].0, way[0].1, hold)]
             for (i, p) in way.enumerated().dropFirst() {
                 f.append((p.0, p.1, hold + move * Double(i) / Double(way.count - 1)))
@@ -266,8 +271,11 @@ extension Commands {
 
     // MARK: 6. circuit breaker
 
-    /// Calls still running on the phone after their deadline: command -> when it started.
-    static var stuckCalls: [String: Date] = [:]
+    /// A call still running on the phone after its deadline.
+    struct StuckCall { let command: String; let started: Date }
+    /// Stuck calls by a per-call number, so two stuck calls of one command are both kept.
+    static var stuckCalls: [Int: StuckCall] = [:]
+    static var stuckSeq = 0
     /// The UI commands a stuck XCTest call holds up (screenshots, app launches and
     /// diagnostics do not go through it).
     static func xctFamily(_ command: String) -> Bool {
@@ -275,15 +283,18 @@ extension Commands {
     }
 
     static func stuckRefusal(_ command: String) -> [String: Any]? {
-        guard xctFamily(command), let (name, at) = stuckCalls.first(where: { xctFamily($0.key) }) else { return nil }
-        var r = fail("busy: \(name) from \(Int(Date().timeIntervalSince(at))) s ago is still stuck in XCTest on the phone, so \(command) was not queued behind it; screen.capture and input.touch still work, or input.xctest action=stop to reset")
+        guard xctFamily(command) else { return nil }
+        let held = stuckCalls.values.filter { xctFamily($0.command) }.sorted { $0.started < $1.started }
+        guard let first = held.first else { return nil }
+        var r = fail("busy: \(first.command) from \(Int(Date().timeIntervalSince(first.started))) s ago is still stuck in XCTest on the phone, so \(command) was not queued behind it; screen.capture and input.touch still work, or input.xctest action=stop to reset")
         r["reason"] = "busy"
         r["stuck_calls"] = stuckReport()
         return r
     }
 
     static func stuckReport() -> [[String: Any]] {
-        stuckCalls.map { ["command": $0.key, "age_s": Int(Date().timeIntervalSince($0.value))] }
+        let all = stuckCalls.values.sorted { $0.started < $1.started }
+        return all.map { ["command": $0.command, "age_s": Int(Date().timeIntervalSince($0.started))] }
     }
 
     // MARK: 7. app names
@@ -338,11 +349,24 @@ extension Commands {
         (UserDefaults.standard.dictionary(forKey: aliasKey) as? [String: String]) ?? [:]
     }
 
+    /// The remembered names, oldest use first (for trimming to 200).
+    static let aliasOrderKey = "app_aliases_order"
+
     static func rememberName(_ name: String, _ bundle: String) {
+        let key = name.lowercased()
         var all = rememberedNames
-        all[name.lowercased()] = bundle
-        if all.count > 200 { all = Dictionary(uniqueKeysWithValues: all.prefix(200).map { ($0.key, $0.value) }) }
+        all[key] = bundle
+        var order = (UserDefaults.standard.stringArray(forKey: aliasOrderKey) ?? []).filter { all[$0] != nil && $0 != key }
+        // Names saved before the order was kept count as the oldest.
+        let known = Set(order)
+        let legacy = all.keys.filter { $0 != key && !known.contains($0) }.sorted()
+        order = legacy + order + [key]
+        // Drop the oldest, never the name just used.
+        while all.count > 200, !order.isEmpty {
+            all[order.removeFirst()] = nil
+        }
         UserDefaults.standard.set(all, forKey: aliasKey)
+        UserDefaults.standard.set(order, forKey: aliasOrderKey)
     }
 
     /// The app for a name: a name that opened it before, else the best score over the

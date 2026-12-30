@@ -312,12 +312,13 @@ final class Accounts: ObservableObject {
             }
         }
         return await ActionOutcome.wrap(command, params, account: account) {
-            if let over = Commands.budgetRefusal(command) { return over }
+            // Control first: a call refused for control must not use up the action budget.
             if let why = self.claim(account) {
                 var r = Commands.fail(why)
                 r["reason"] = "control_held"
                 return r
             }
+            if let over = Commands.budgetRefusal(command) { return over }
             // The AI is acting: keep the phone from auto-locking meanwhile (auto keep-awake).
             Commands.ensureAutoAwake(command)
             let r = await AccountContext.$current.withValue(account) {

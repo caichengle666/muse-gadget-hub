@@ -273,14 +273,16 @@ enum Commands {
             }
         }
         if let r { return r }
-        stuckCalls[command] = started
+        stuckSeq += 1
+        let stuckId = stuckSeq
+        stuckCalls[stuckId] = StuckCall(command: command, started: started)
         // Stop the work that is still running: loops check Task.isCancelled and stop
         // between steps, so a late input.sequence / trigger step does not go on acting.
         inner.cancel()
         let late = inner
         Task { @MainActor in
             _ = await late.value
-            stuckCalls[command] = nil
+            stuckCalls[stuckId] = nil
             EventLog.add("\(command) 迟了 \(Int(Date().timeIntervalSince(started))) 秒才做完")
         }
         EventLog.add("\(command) \(Int(limit)) 秒没做完，先回复 Muse（连接保持，命令可能仍在手机上完成）")
@@ -715,7 +717,23 @@ enum Commands {
                     return ok(["locked": true, "lock_via": tried.last ?? name, "xctest": notes.joined(separator: "; "),
                                "outcome": ActionOutcome.done, "outcome_reason": "confirmed"])
                 }
-                if let e = await offText(way) { notes.append("\(name) refused: \(e)"); continue }
+                if let e = await offText(way) {
+                    if e.hasPrefix("unknown:") {
+                        // No answer in time: the press may have gone out. Never press
+                        // again; wait for the lock state instead.
+                        tried.append(name)
+                        let st = await waitLocked(3)
+                        if st == 1 {
+                            return ok(["locked": true, "lock_via": name, "outcome": ActionOutcome.done, "outcome_reason": "confirmed"])
+                        }
+                        notes.append("\(name): \(e)")
+                        return ok(["locked": st == 0 ? false : NSNull(), "lock_via": name, "xctest": notes.joined(separator: "; "),
+                                   "note": "锁屏键可能已按下但没有回应，未再按一次：请截图确认",
+                                   "outcome": ActionOutcome.unknown, "outcome_reason": "no_answer"])
+                    }
+                    notes.append("\(name) refused: \(e)")
+                    continue
+                }
                 tried.append(name)
                 ActionTrace.mark()
                 let st = await waitLocked(1.5)

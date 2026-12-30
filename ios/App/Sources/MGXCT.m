@@ -402,7 +402,8 @@ static pid_t pidOnScreen(id proxy) {
         });
         if (!first) return nil;
         // No answer in time: it may still have gone out; do not press it again.
-        if ([first hasPrefix:@"unknown:"]) return [@"daemon: " stringByAppendingString:first];
+        // Keep the "unknown:" prefix in front so callers can tell it from a refusal.
+        if ([first hasPrefix:@"unknown:"]) return [@"unknown: daemon:" stringByAppendingString:[first substringFromIndex:8]];
     }
     // 2. XCUIDevice.performDeviceEvent: registers a test observer, which XCTest
     //    allows on the main thread only (NSInternalInconsistencyException
@@ -415,6 +416,8 @@ static pid_t pidOnScreen(id proxy) {
         BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(device, p, ev, &e);
         return ok && !e ? nil : (e.localizedDescription ?: @"refused");
     });
+    if (second && [second hasPrefix:@"unknown:"])       // may have gone out: say so first
+        return [NSString stringWithFormat:@"unknown: XCUIDevice:%@ (daemon: %@)", [second substringFromIndex:8], first];
     return second ? [NSString stringWithFormat:@"daemon: %@; XCUIDevice: %@", first, second] : nil;
 }
 

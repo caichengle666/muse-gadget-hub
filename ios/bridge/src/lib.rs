@@ -70,7 +70,8 @@ static CONN: Lazy<Mutex<Option<Conn>>> = Lazy::new(|| Mutex::new(None));
 pub(crate) static TUNNEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Pairing in progress: its state for mg_pair_state, and where a PIN goes.
 static PAIR_STATE: StdMutex<Value> = StdMutex::new(Value::Null);
-static PIN_TX: StdMutex<Option<oneshot::Sender<String>>> = StdMutex::new(None);
+/// The waiting attempt's number with its sender.
+static PIN_TX: StdMutex<Option<(u64, oneshot::Sender<String>)>> = StdMutex::new(None);
 /// Each pairing attempt's number: a task from an older attempt never writes the state.
 static PAIR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The running pairing task, aborted when a new attempt starts.
@@ -240,10 +241,6 @@ fn host_identity(directory: &std::path::Path, info: &mut PairableHostInfo) {
 
 // ---- pairing ---------------------------------------------------------------
 
-fn set_pair_state(v: Value) {
-    *PAIR_STATE.lock().unwrap_or_else(|e| e.into_inner()) = v;
-}
-
 /// Set the state only while attempt `gen` is still the current one.
 fn set_pair_state_for(gen: u64, v: Value) {
     let mut st = PAIR_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,9 +250,11 @@ fn set_pair_state_for(gen: u64, v: Value) {
 }
 
 /// A new pairing attempt: stop the old one (its task and its PIN wait) and return its number.
-fn new_pair_attempt() -> u64 {
+/// The caller holds PAIR_TASK (`task`) from here until it stores the new task, so two
+/// attempts at once never leave an older attempt's task stored over a newer one.
+fn new_pair_attempt(task: &mut Option<tokio::task::JoinHandle<()>>) -> u64 {
     let gen = PAIR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    if let Some(t) = PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(t) = task.take() {
         t.abort();
     }
     PIN_TX.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -275,7 +274,8 @@ fn pair_begin() -> *mut c_char {
         Ok(d) => d,
         Err(e) => return out(err(e)),
     };
-    let gen = new_pair_attempt();
+    let mut task_slot = PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner());
+    let gen = new_pair_attempt(&mut task_slot);
     set_pair_state_for(gen, json!({"state": "connecting"}));
     let task = RT.spawn(async move {
         let result = tokio::time::timeout(Duration::from_secs(600), async {
@@ -297,8 +297,11 @@ fn pair_begin() -> *mut c_char {
             });
             rpc.connect(&mut file, || async move {
                 let (tx, rx) = oneshot::channel();
-                if PAIR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                    *PIN_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+                {
+                    let mut slot = PIN_TX.lock().unwrap_or_else(|e| e.into_inner());
+                    if PAIR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                        *slot = Some((gen, tx));
+                    }
                 }
                 set_pair_state_for(gen, json!({"state": "need_pin"}));
                 // No code within PIN_WAIT: an empty one, so the attempt fails instead of hanging.
@@ -318,7 +321,8 @@ fn pair_begin() -> *mut c_char {
             Err(e) => json!({"state": "failed", "error": e}),
         });
     });
-    *PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    *task_slot = Some(task);
+    drop(task_slot);
     out(json!({"ok": true, "state": "connecting"}))
 }
 
@@ -372,7 +376,8 @@ fn host_pair_begin(name: String) -> *mut c_char {
         .into_iter()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();
-    let gen = new_pair_attempt();
+    let mut task_slot = PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner());
+    let gen = new_pair_attempt(&mut task_slot);
     STEPS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     set_pair_state_for(gen, json!({"state": "waiting"}));
     let task = RT.spawn(async move {
@@ -412,7 +417,7 @@ fn host_pair_begin(name: String) -> *mut c_char {
                 // One connection may not hold the attempt past its deadline (a phone
                 // that stops answering half way, or a code never typed).
                 let paired = match tokio::time::timeout_at(
-                    deadline.max(tokio::time::Instant::now() + PIN_WAIT),
+                    deadline.min(tokio::time::Instant::now() + PIN_WAIT),
                     host.accept(&mut file, |pin| async move {
                         step("code shown".to_string());
                         set_pair_state_for(gen, json!({"state": "show_pin", "pin": pin}));
@@ -463,7 +468,8 @@ fn host_pair_begin(name: String) -> *mut c_char {
             Err(e) => json!({"state": "failed", "error": e}),
         });
     });
-    *PAIR_TASK.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    *task_slot = Some(task);
+    drop(task_slot);
     out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
 }
 
@@ -543,10 +549,22 @@ fn host_advert(name: String) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn mg_pair_pin(pin: *const c_char) -> *mut c_char {
     let pin = arg(pin).trim().to_string();
-    match PIN_TX.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        Some(tx) => {
-            let _ = tx.send(pin);
-            set_pair_state(json!({"state": "verifying"}));
+    let waiting = PIN_TX.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match waiting {
+        Some((gen, tx)) => {
+            // Before the send (the task may answer at once), and only while this attempt
+            // is current and still waiting for the code: never over failed/paired.
+            {
+                let mut st = PAIR_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if PAIR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen
+                    && st.get("state").and_then(|v| v.as_str()) == Some("need_pin")
+                {
+                    *st = json!({"state": "verifying"});
+                }
+            }
+            if tx.send(pin).is_err() {
+                return out(err("that pairing attempt is no longer waiting for a code"));
+            }
             out(json!({"ok": true}))
         }
         None => out(err("no pairing is waiting for a code")),
@@ -675,6 +693,10 @@ pub extern "C" fn mg_connect() -> *mut c_char {
     })
 }
 
+/// Last time mg_status reopened a working tunnel only because services were missing.
+static LAST_MISSING_REOPEN: StdMutex<Option<std::time::Instant>> = StdMutex::new(None);
+const MISSING_REOPEN_EVERY: Duration = Duration::from_secs(30);
+
 /// Status without disturbing a working tunnel: probe it with a lockdown
 /// connection; only when that fails (VPN switched, phone slept) reopen it.
 #[no_mangle]
@@ -688,21 +710,29 @@ pub extern "C" fn mg_status() -> *mut c_char {
                 LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake),
             )
             .await;
-            // The tunnel answers: keep it, even when some developer services are
-            // missing (the Developer Disk Image not mounted yet). Reopening would not
-            // bring them back (mg_mount_ddi reopens after mounting) and would end the
-            // XCTest sessions and the kept HID stream made on it.
-            // Keep it only when nothing is missing: right after mg_mount_ddi the new
-            // tunnel's service list can still lack HID/appservice, and reopening is
-            // what brings them in (the pre-0.2.18 behaviour, device-proven).
+            // The tunnel answers: keep it when no developer service is missing.
+            // When some are missing (right after mg_mount_ddi the new tunnel's service
+            // list can still lack HID/appservice), reopening is what brings them in
+            // (device-proven), but each reopen bumps the epoch and drops the XCTest
+            // sessions and the kept HID stream: reopen for that at most once per
+            // MISSING_REOPEN_EVERY, and otherwise report the tunnel as it is.
             if let Ok(Ok(mut lockdown)) = probe {
-              if service_summary(c)["missing"].as_array().map(|m| m.is_empty()).unwrap_or(true) {
-                let mut v = service_summary(c);
-                v["reopened"] = Value::Bool(false);
-                v["locked"] = locked(&mut lockdown).await;
-                v["hid_stream"] = Value::Bool(KEPT.lock().await.is_some() && stream_alive());
-                return Ok(v);
-              }
+                let complete = service_summary(c)["missing"].as_array().map(|m| m.is_empty()).unwrap_or(true);
+                let reopen_now = !complete && {
+                    let mut last = LAST_MISSING_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+                    let due = last.map(|t| t.elapsed() >= MISSING_REOPEN_EVERY).unwrap_or(true);
+                    if due {
+                        *last = Some(std::time::Instant::now());
+                    }
+                    due
+                };
+                if !reopen_now {
+                    let mut v = service_summary(c);
+                    v["reopened"] = Value::Bool(false);
+                    v["locked"] = locked(&mut lockdown).await;
+                    v["hid_stream"] = Value::Bool(KEPT.lock().await.is_some() && stream_alive());
+                    return Ok(v);
+                }
             }
         }
         drop_conn().await;
