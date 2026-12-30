@@ -106,7 +106,7 @@ def main() -> int:
         board.nav(page)
         board._apply(snap, facts, 3)
         shot(page)
-    keys = [t.key for t in ds.chat_threads(snap.chat, {})]
+    keys = [t.key for t in ds.chat_threads(snap.chat, lambda key: 0)]   # seen: key -> seq
     if keys:
         board.nav("chat")
         board.open_thread(keys[0])
