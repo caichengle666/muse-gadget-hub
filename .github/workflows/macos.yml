@@ -3,7 +3,7 @@ name: macOS
 on:
   push:
     branches: ["macos-port", "main"]
-    paths: ["macos/**", "musegadget/**", "*.py", "requirements.txt", "tests/test_macos.py", "tests/test_mac_dashboard.py", ".github/workflows/macos.yml"]
+    paths: ["macos/**", "musegadget/**", "*.py", "requirements.txt", "tests/test_macos.py", "tests/test_mac_dashboard.py", "tests/test_mac_pair_fix.py", ".github/workflows/macos.yml"]
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
       - name: Install
         run: python -m pip install -r requirements.txt -r macos/app/requirements-app.txt pytest
       - name: macOS tests (fake and real pyobjc)
-        run: python -m pytest tests/test_macos.py tests/test_mac_dashboard.py -q
+        run: python -m pytest tests/test_macos.py tests/test_mac_dashboard.py tests/test_mac_pair_fix.py -q
       - name: Real pyobjc smoke test
         run: |
           python - <<'PY'
@@ -52,6 +52,10 @@ jobs:
           print("displays:", macsession.displays())
           print("facts:", macsession.facts())
           print("services:", [s for s, _ in mble.database("MuseGadget-TEST", "x", "1.0.0")][:3])
+          assert hasattr(CoreBluetooth.CBPeripheralManager, "authorization")
+          probe = mble.Peripheral("MuseGadget-TEST", "x", "1.0.0", on_setup_write=lambda d: None)
+          probe.cb = CoreBluetooth
+          print("bluetooth authorization:", probe.authorization())
           import ApplicationServices as ax
           from PyObjCTools import AppHelper
           from musegadget import executor

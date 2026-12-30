@@ -60,7 +60,7 @@ app = BUNDLE(
         "CFBundleShortVersionString": VERSION,
         "CFBundleVersion": VERSION,
         "LSUIElement": True,                      # menu bar only, no Dock icon
-        "LSMinimumSystemVersion": "12.0",
+        "LSMinimumSystemVersion": "14.0",     # numpy 2 wheels (macosx_14_0, Accelerate)
         "NSHighResolutionCapable": True,
         "NSBluetoothAlwaysUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
         "NSBluetoothPeripheralUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
