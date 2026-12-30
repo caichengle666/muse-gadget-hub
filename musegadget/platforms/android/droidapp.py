@@ -469,6 +469,20 @@ def save_token(account: str, token: str) -> dict:
     return {"saved": True}
 
 
+def change_token(account: str, token: str) -> dict:
+    """更换 SDK 令牌 of an account already here (a pairing or a saved token, the test
+    添加账号 uses): a new account is made only by 添加账号, never by saving a token
+    under a name that is not here."""
+    name = account or config.MAIN_ACCOUNT
+    try:
+        exists = transfer.account_exists(name, config.state_dir())
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if not exists:
+        return {"error": f"no account {name} here"}
+    return save_token(account, token)
+
+
 def import_file(account: str, text: str, force: bool = False) -> dict:
     """Take one file copied from another device: an SDK token or a pairing.json.
     A pairing moves with its owner, so it stops working where it came from.

@@ -128,11 +128,26 @@ object DeviceExtras {
     private val repeat = object : Runnable {
         override fun run() {
             val m = mock ?: return
-            try { push(App.instance, m) } catch (e: Exception) { Log.w(TAG, "mock location", e) }
-            main.postDelayed(this, REPEAT_MS)
+            try {
+                push(App.instance, m)
+            } catch (e: SecurityException) {
+                // No longer the mock location app (the owner picked another, or none): stop
+                // re-sending and take our test providers away instead of failing every 2 s.
+                Log.w(TAG, "mock location: not the mock location app any more; stopped")
+                runCatching { locationClear(App.instance) }
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "mock location", e)
+            }
+            if (mock === m) main.postDelayed(this, REPEAT_MS)
         }
     }
 
+    private fun mockAppError() = BridgeError("pick Muse Gadget as the mock location app first: Settings › Developer options › " +
+        "Select mock location app (选择模拟位置信息应用) › Muse Gadget")
+
+    /** Sends the simulated fix to every test provider; a SecurityException (not the mock
+     *  location app) reaches the caller. */
     private fun push(c: Context, m: DoubleArray): List<String> {
         val lm = c.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         val done = ArrayList<String>()
@@ -158,22 +173,26 @@ object DeviceExtras {
                     lm.setTestProviderEnabled(p, true)
                 } catch (e: IllegalArgumentException) { }
             }
-        } catch (e: SecurityException) {
-            throw BridgeError("pick Muse Gadget as the mock location app first: Settings › Developer options › " +
-                "Select mock location app (选择模拟位置信息应用) › Muse Gadget")
+            val m = doubleArrayOf(lat, lon, accuracy, altitude)
+            HumanInput.markActed()
+            val done = push(c, m)
+            if (done.isEmpty()) throw BridgeError("the system took no simulated location")
+            mock = m
+            main.removeCallbacks(repeat)
+            main.postDelayed(repeat, REPEAT_MS)       // re-sent so apps asking for a fresh fix get it
+            return JSONObject().put("latitude", lat).put("longitude", lon).put("accuracy", accuracy)
+                .put("providers", JSONArray(done))
+                .put("note", "apps that read Google Play's location may still see the real position")
+        } catch (e: Exception) {
+            // Whatever failed, no test provider stays enabled (it would hide the real position).
+            runCatching { locationClear(c) }
+            if (e is SecurityException) throw mockAppError()
+            throw e
         }
-        val m = doubleArrayOf(lat, lon, accuracy, altitude)
-        mock = m
-        HumanInput.markActed()
-        val done = push(c, m)
-        if (done.isEmpty()) throw BridgeError("the system took no simulated location")
-        main.removeCallbacks(repeat)
-        main.postDelayed(repeat, REPEAT_MS)       // re-sent so apps asking for a fresh fix get it
-        return JSONObject().put("latitude", lat).put("longitude", lon).put("accuracy", accuracy)
-            .put("providers", JSONArray(done))
-            .put("note", "apps that read Google Play's location may still see the real position")
     }
 
+    /** Also run when the app's process starts: a simulation a crash or a kill left behind
+     *  (test providers still enabled, nothing re-sending) does not outlive the process. */
     fun locationClear(c: Context): JSONObject {
         val was = mock != null
         mock = null

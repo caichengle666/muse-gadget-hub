@@ -98,6 +98,24 @@ def account_exists(name: str, root: Path | None = None) -> bool:
     return (directory / config.PAIRING_FILE).is_file() or (directory / config.SDK_TOKEN_FILE).is_file()
 
 
+def existing_names(root: Path | None = None) -> list:
+    """Every account here by the account_exists test (a pairing or a saved SDK token):
+    main first, then the others by name. What screens that pick an existing account list,
+    so an account added with only a token can be managed, re-paired or deleted."""
+    root = root or config.state_dir()
+    found = [config.MAIN_ACCOUNT] if account_exists(config.MAIN_ACCOUNT, root) else []
+    folder = root / config.ACCOUNTS_DIR
+    if folder.is_dir():
+        for d in sorted(folder.iterdir()):
+            if d.is_dir() and d.name != config.MAIN_ACCOUNT:
+                try:
+                    if account_exists(d.name, root):
+                        found.append(d.name)
+                except ValueError:          # not an account name
+                    pass
+    return found
+
+
 def suggest_name(root: Path | None = None, stem: str = "dev") -> str:
     """The first free account name dev1, dev2, … (what "add account" offers)."""
     root = root or config.state_dir()
@@ -165,13 +183,21 @@ def add_many(name: str, texts: list, root: Path | None = None, force: bool = Fal
     return results
 
 
+def same_credential_text(a: str, b: str) -> bool:
+    """Whether two texts hold the same credential: whitespace and line endings (a paste
+    typed line by line, CRLF from Windows) and a BOM do not count."""
+    def norm(t: str) -> str:
+        return "".join((t or "").replace("\ufeff", "").split())
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
 def clear_clipboard_if(text: str) -> bool:
     """After a pasted credential was taken: empty the clipboard when it still holds it
     (it would stay there, and sync to the owner's other devices)."""
     try:
         from musegadget.clipboard import clipboard_get, clipboard_set
         held = clipboard_get({}).get("text", "")
-        if held and held.strip().lstrip("\ufeff") == (text or "").strip().lstrip("\ufeff"):
+        if held and same_credential_text(held, text):
             return "error" not in clipboard_set({"text": ""})
     except Exception:
         pass
@@ -287,10 +313,12 @@ def note(name: str, text: str, root: Path | None = None) -> dict:
     return {"account": name, "note": notes.get(name, "")}
 
 
-def names(root: Path | None = None) -> dict:
-    """Every paired account as screens show it (id, shown name, Muse name, note)."""
+def names(root: Path | None = None, everyone: bool = False) -> dict:
+    """Every paired account as screens show it (id, shown name, Muse name, note);
+    ``everyone``: every account here (account_exists), token-only ones included."""
     root = root or config.state_dir()
-    return {"accounts": config.account_view([n for n, _ in config.accounts(root)], root)}
+    ids = existing_names(root) if everyone else [n for n, _ in config.accounts(root)]
+    return {"accounts": config.account_view(ids, root)}
 
 
 def _write(path: Path, text: str) -> None:
@@ -316,10 +344,13 @@ def main(argv: list[str] | None = None) -> int:
                      help="empty the clipboard afterwards when it still holds the imported text")
     ad = sub.add_parser("add", help="add a new account (--account) from a file, stdin or the clipboard")
     src = ad.add_mutually_exclusive_group(required=True)
-    src.add_argument("--file")
+    src.add_argument("--file", action="append",
+                     help="a pairing.json or sdk_token; repeat it for both (picked together)")
     src.add_argument("--stdin", action="store_true")
     src.add_argument("--clipboard", action="store_true")
     ad.add_argument("--force", action="store_true")
+    ad.add_argument("--clear-clipboard", action="store_true",
+                    help="the text was pasted: empty the clipboard afterwards when it still holds it")
     sub.add_parser("suggest-name", help="the first free account name (dev1, dev2, …)")
     sub.add_parser("exists", help="whether --account is already on this device")
     exp = sub.add_parser("export", help="write one credential file")
@@ -332,6 +363,8 @@ def main(argv: list[str] | None = None) -> int:
     ls = sub.add_parser("names", help="every paired account as screens show it")
     ls.add_argument("--plain", action="store_true",
                     help="one line per account: id, shown name, note (tab separated)")
+    ls.add_argument("--all", action="store_true",
+                    help="every account here (a pairing or a saved SDK token), not only paired ones")
     args = ap.parse_args(argv)
     try:
         directory = config.account_dir(args.account)
@@ -342,11 +375,23 @@ def main(argv: list[str] | None = None) -> int:
             result = {"name": suggest_name()}
         elif args.cmd == "exists":
             result = {"account": args.account, "exists": account_exists(args.account)}
+        elif args.cmd == "add" and args.file and len(args.file) > 1:
+            texts = []
+            for name in args.file:
+                try:
+                    texts.append(Path(name).read_text(encoding="utf-8-sig"))
+                except (OSError, UnicodeDecodeError):
+                    texts.append(None)
+            results = [{"file": f, **r} for f, r in zip(args.file, add_many(args.account, texts))]
+            texts = []
+            result = {"account": args.account, "results": results}
+            if all("error" in r for r in results):
+                result["error"] = "; ".join(f"{Path(r['file']).name}: {r['error']}" for r in results)
         elif args.cmd == "add":
             text = ""
             try:
                 if args.file:
-                    text = Path(args.file).read_text(encoding="utf-8-sig")
+                    text = Path(args.file[0]).read_text(encoding="utf-8-sig")
                 elif args.stdin:
                     text = sys.stdin.read()
                 else:
@@ -359,20 +404,21 @@ def main(argv: list[str] | None = None) -> int:
                 result = {"error": f"cannot read: {exc}"}
             else:
                 result = add(args.account, text, force=args.force)
-                if "error" not in result and args.clipboard:
+                if "error" not in result and (args.clipboard or args.clear_clipboard):
                     result["clipboard_cleared"] = clear_clipboard_if(text)
         elif args.cmd == "delete":
             result = delete(args.account)
         elif args.cmd == "note":
             result = note(args.account, args.text)
         elif args.cmd == "names":
-            result = names()
+            result = names(everyone=args.all)
             if args.plain:
                 for a in result["accounts"]:
                     print(f"{a['name']}\t{a['label']}\t{a['note']}")
                 return 0
         elif args.cmd == "import":
             results = []
+            result_cleared = False
             for name in args.files:
                 try:
                     text = Path(name).read_text(encoding="utf-8-sig")
@@ -382,8 +428,12 @@ def main(argv: list[str] | None = None) -> int:
                 results.append({"file": name, **import_text(directory, text, args.force, args.expect,
                                                             args.replace)})
                 if args.clear_clipboard and "error" not in results[-1]:
-                    clear_clipboard_if(text)
+                    results[-1]["clipboard_cleared"] = clear_clipboard_if(text)
+                    if results[-1]["clipboard_cleared"]:
+                        result_cleared = True
             result = {"results": results}
+            if args.clear_clipboard:
+                result["clipboard_cleared"] = result_cleared
             if any("error" in r for r in results):
                 result["error"] = "; ".join(f"{Path(r['file']).name}: {r['error']}"
                                             for r in results if "error" in r)

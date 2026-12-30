@@ -84,6 +84,13 @@ account_lines() {
     MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer names --plain 2>/dev/null
 }
 
+# 这台电脑上的每个账号（有配对或保存了 SDK token，和「添加账号」判断重名的规则一样）：
+# 选已有账号（管理、导出）用它，只存了令牌的账号也能管理。
+existing_account_lines() {
+    [ -x "$PY" ] || return 0
+    MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer names --plain --all 2>/dev/null
+}
+
 # "小弟1（main） · 书房那台"
 format_account() {
     local id="$1" shown="$2" note="$3" text
@@ -226,14 +233,18 @@ set_note() {
     fi
 }
 
-# 选一个已有账号。结果放 $ACCOUNT。只有一个账号时直接选它。
+# 选一个已有账号（有配对或只存了令牌）。结果放 $ACCOUNT。只有一个账号时直接选它。
 pick_account() {
     local ids=() labels=() notes=() id label note n
     ACCOUNT=""
     while IFS=$'\t' read -r id label note; do
         [ -n "$id" ] && ids+=("$id") && labels+=("$label") && notes+=("$note")
-    done < <(account_lines)
-    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有配对的账号（先选 2 添加）。"; return 1; fi
+    done < <(existing_account_lines)
+    if [ "${#ids[@]}" -eq 0 ]; then echo "还没有账号（先选 2 添加）。"; return 1; fi
+    for i in "${!ids[@]}"; do
+        [ -f "$(account_state_dir "${ids[$i]}")/pairing.json" ] && continue
+        notes[$i]="${notes[$i]:+${notes[$i]} · }只有 SDK token，还没配对"
+    done
     if [ "${#ids[@]}" -eq 1 ]; then ACCOUNT="${ids[0]}"; return 0; fi
     for i in "${!ids[@]}"; do echo "  $((i + 1))  $(format_account "${ids[$i]}" "${labels[$i]}" "${notes[$i]}")"; done
     read -r -p "${1:-选哪个账号}？输入数字后回车：" n
@@ -260,7 +271,11 @@ import_error_text() {
         *"not an SDK token"*) echo "粘贴的是配对文件，不是 SDK token。" ;;
         *"not a pairing file"*) echo "粘贴的是 SDK token，不是配对文件。" ;;
         *"not a pairing"*) echo "内容不是 pairing.json 也不是 SDK token，检查是否复制完整。" ;;
-        *"clipboard"*) echo "剪贴板是空的，或读不了（需要 wl-paste / xclip / xsel）。" ;;
+        *"clipboard"*) if [ "$(id -u)" -eq 0 ]; then
+                           echo "读不到剪贴板：菜单以 root 运行，桌面用户的剪贴板常常读不到。选 2 粘贴内容。"
+                       else
+                           echo "剪贴板是空的，或读不了（需要 wl-paste / xclip / xsel）。选 2 粘贴内容。"
+                       fi ;;
         *) echo "导入失败：$1" ;;
     esac
 }
@@ -310,7 +325,11 @@ add_account() {
         name="main"                      # 这台电脑的第一个账号
     fi
     echo ""
-    echo "  1  从剪贴板导入（另一台设备导出的 pairing.json 或 SDK token）"
+    if [ "$(id -u)" -eq 0 ]; then
+        echo "  1  从剪贴板导入（菜单以 root 运行，多半读不到桌面用户的剪贴板；读不到就选 2 粘贴）"
+    else
+        echo "  1  从剪贴板导入（另一台设备导出的 pairing.json 或 SDK token）"
+    fi
     echo "  2  粘贴内容"
     echo "  3  选择文件"
     echo "  4  蓝牙配对（要这个账号的 SDK token）"
@@ -320,7 +339,7 @@ add_account() {
         1) result="$(transfer --account "$name" add --clipboard 2>&1)" ;;
         2) echo "粘贴 pairing.json 的全部内容或 SDK token，粘完在新的一行输入 END 回车："
            if ! read_pasted "$tmp/pasted"; then echo "没有内容。"; rm -rf "$tmp"; return; fi
-           result="$(transfer --account "$name" add --file "$tmp/pasted" 2>&1)" ;;
+           result="$(transfer --account "$name" add --file "$tmp/pasted" --clear-clipboard 2>&1)" ;;
         3) if ! read_path; then rm -rf "$tmp"; return; fi
            result="$(transfer --account "$name" add --file "$PICKED" 2>&1)" ;;
         4) rm -rf "$tmp"
@@ -334,6 +353,7 @@ add_account() {
     err="$(printf '%s' "$result" | json_field error)"
     if [ -n "$err" ] || [ -z "$result" ]; then import_error_text "${err:-$result}"; return; fi
     kind="$(printf '%s' "$result" | json_field imported)"
+    [ "$(printf '%s' "$result" | json_field clipboard_cleared)" = "True" ] && echo "剪贴板里的凭据已清掉。"
     if [ "$kind" = "token" ]; then
         echo "已为 $name 保存 SDK token。"
         read -r -p "现在用蓝牙配对它吗？[Y/n] " line
@@ -343,7 +363,6 @@ add_account() {
         return
     fi
     echo "已添加账号 $name。"
-    [ "$(printf '%s' "$result" | json_field clipboard_cleared)" = "True" ] && echo "剪贴板里的凭据已清掉。"
     if ! [ -f "$(account_state_dir "$name")/sdk_token" ]; then
         read -r -p "要顺便保存它的 SDK token 吗（以后重新配对用）？[y/N] " line
         if [[ "$line" =~ ^[Yy] ]]; then change_token "$name"; fi
@@ -357,16 +376,18 @@ change_token() {
     tmp="$(mktemp -d)"
     echo "粘贴 SDK token（mgst_ 开头），在新的一行输入 END 回车："
     if ! read_pasted "$tmp/token"; then echo "没有内容。"; rm -rf "$tmp"; return 1; fi
-    result="$(transfer --account "$name" import --expect token "$tmp/token" 2>&1)"
+    result="$(transfer --account "$name" import --expect token --clear-clipboard "$tmp/token" 2>&1)"
     rm -rf "$tmp"
     err="$(printf '%s' "$result" | json_field error)"
     if [ -n "$err" ]; then import_error_text "$err"; return 1; fi
     echo "已更换 $name 的 SDK token。"
+    [ "$(printf '%s' "$result" | json_field clipboard_cleared)" = "True" ] && echo "剪贴板里的凭据已清掉。"
+    return 0
 }
 
 # 替换一个账号的配对：只收配对文件，先确认（会断开并覆盖当前配对）。
 replace_pairing() {
-    local name="$1" tmp how result err line file
+    local name="$1" tmp how result err line file clear=""
     read -r -p "替换会断开 $name，并用新的配对覆盖它现在的配对（令牌保留）。继续吗？[y/N] " line
     [[ "$line" =~ ^[Yy] ]] || { echo "已取消。"; return; }
     tmp="$(mktemp -d)"
@@ -375,17 +396,18 @@ replace_pairing() {
         read_path || { rm -rf "$tmp"; return; }; file="$PICKED"
     else
         echo "粘贴 pairing.json 的全部内容，粘完在新的一行输入 END 回车："
-        read_pasted "$tmp/p" || { echo "没有内容。"; rm -rf "$tmp"; return; }; file="$tmp/p"
+        read_pasted "$tmp/p" || { echo "没有内容。"; rm -rf "$tmp"; return; }; file="$tmp/p"; clear="--clear-clipboard"
     fi
-    result="$(transfer --account "$name" import --expect pairing --replace "$file" 2>&1)"
+    result="$(transfer --account "$name" import --expect pairing --replace $clear "$file" 2>&1)"
     if [ -n "$(printf '%s' "$result" | json_field error)" ] && [[ "$result" == *"newer tokens"* ]]; then
         read -r -p "这台电脑上这份配对的令牌更新（旧令牌可能已作废）。仍用文件里的覆盖吗？[y/N] " line
-        [[ "$line" =~ ^[Yy] ]] && result="$(transfer --account "$name" import --expect pairing --replace --force "$file" 2>&1)"
+        [[ "$line" =~ ^[Yy] ]] && result="$(transfer --account "$name" import --expect pairing --replace --force $clear "$file" 2>&1)"
     fi
     rm -rf "$tmp"
     err="$(printf '%s' "$result" | json_field error)"
     if [ -n "$err" ]; then import_error_text "$err"; return; fi
     echo "已替换 $name 的配对。"
+    [ "$(printf '%s' "$result" | json_field clipboard_cleared)" = "True" ] && echo "剪贴板里的凭据已清掉。"
     after_import
 }
 
@@ -430,16 +452,21 @@ account_state_dir() {
 # 导出配对，拿到另一台电脑或手机上导入，不用重新配对。
 export_pairing() {
     ensure_deps || return
-    if [ -n "$1" ]; then ACCOUNT="$1"; else pick_account "导出哪个账号" || return; fi
+    if [ -n "${1:-}" ]; then ACCOUNT="$1"; else pick_account "导出哪个账号" || return; fi
     local out="$STATE/export/$ACCOUNT" r1 r2 line
     mkdir -p "$out" && chmod 700 "$out"
     MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" export --kind pairing --out "$out/pairing.json" >/dev/null; r1=$?
     MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" export --kind token --out "$out/sdk_token" >/dev/null; r2=$?
-    if [ $r1 -ne 0 ]; then echo "这个账号没有有效的配对，导出失败。"; return; fi
+    if [ $r1 -ne 0 ] && [ $r2 -ne 0 ]; then echo "这个账号没有有效的配对，也没有保存 SDK token，导出失败。"; return; fi
     chmod 600 "$out"/* 2>/dev/null
     echo "已导出到：$out"
-    echo "  pairing.json$([ $r2 -eq 0 ] && echo " 和 sdk_token")"
+    if [ $r1 -ne 0 ]; then
+        echo "  只有 sdk_token（这个账号还没有配对；到新设备上用它蓝牙配对）"
+    else
+        echo "  pairing.json$([ $r2 -eq 0 ] && echo " 和 sdk_token")"
+    fi
     echo "里面是这个账号的登录凭据，像密码一样保管，导入新设备后把这个文件夹删掉。"
+    [ $r1 -eq 0 ] || return 0
     read -r -p "要在新设备导入后用，现在就在这台电脑忘记 $ACCOUNT 的配对吗（同一份配对不能两边同时在线）？[y/N] " line
     if [[ "$line" =~ ^[Yy] ]]; then
         MUSEGADGET_STATE_DIR="$STATE" "$PY" -m musegadget.transfer --account "$ACCOUNT" forget >/dev/null && echo "已在这台电脑忘记 $ACCOUNT。"
