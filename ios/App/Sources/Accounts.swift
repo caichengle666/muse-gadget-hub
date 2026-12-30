@@ -409,8 +409,34 @@ final class Accounts: ObservableObject {
         case failed(String)
     }
 
+    /// An account is here once it has a folder, a pairing or a saved SDK token.
+    func exists(_ name: String) -> Bool { names.contains(name) || hasToken(name) || links[name]?.paired == true }
+
+    /// The name 添加账号 offers: the main account for the first one here, else dev1, dev2, …
+    func suggestName() -> String {
+        if names.isEmpty && !hasToken(Self.main) { return Self.main }
+        var n = 1
+        while exists("dev\(n)") { n += 1 }
+        return "dev\(n)"
+    }
+
+    /// 添加账号 › 导入: a new account from a pasted text or a file (pairing.json or token).
+    /// Never lands on an account already here; its own menu changes a token or a pairing.
+    func addAccount(_ name: String, text: String, force: Bool = false) -> ImportResult {
+        guard Self.validName(name) else { return .failed("账号名只能是 1–32 个英文字母、数字、- 或 _") }
+        if exists(name) { return .failed("已经有叫 \(name) 的账号了。添加不会覆盖已有账号；要换它的令牌或配对，用它的 ⋯ 菜单") }
+        return importText(text, into: name, force: force)
+    }
+
+    /// 替换配对 (the owner confirmed): only a pairing.json, over the one this account has.
+    func replacePairing(_ name: String, text: String) -> ImportResult {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
+        if Self.validToken(trimmed) { return .failed("这是 SDK 令牌，不是配对文件。换令牌请用「更换 SDK 令牌」") }
+        return importText(trimmed, into: name, force: true, replace: true)
+    }
+
     /// Take one file from another device (or this one): an SDK token or a pairing.json.
-    func importText(_ text: String, into name: String, force: Bool = false) -> ImportResult {
+    func importText(_ text: String, into name: String, force: Bool = false, replace: Bool = false) -> ImportResult {
         guard Self.validName(name) else { return .failed("账号名只能是 1–32 个英文字母、数字、- 或 _") }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
         if Self.validToken(trimmed) {
@@ -422,14 +448,14 @@ final class Accounts: ObservableObject {
         }
         try? FileManager.default.createDirectory(at: Self.dir(name), withIntermediateDirectories: true)
         let link = links[name] ?? MuseLink(account: name)
-        if let problem = link.importPairing(trimmed, force: force) {
+        if let problem = link.importPairing(trimmed, force: force, replace: replace) {
             return problem == MuseLink.olderTokens ? .olderTokens : .failed(problem)
         }
         let firstPaired = pairedNames.isEmpty
         reload()
         if firstPaired || readPrimary().isEmpty { _ = setPrimary(name) }
         if online { connectIfPaired(name) }
-        EventLog.add("账号 \(name) 导入了配对")
+        EventLog.add(replace ? "账号 \(name) 替换了配对" : "账号 \(name) 导入了配对")
         return .pairing
     }
 
@@ -447,8 +473,9 @@ final class Accounts: ObservableObject {
         return nil
     }
 
-    /// Files written to Documents/<account>/ (visible in the Files app); the path shown.
-    func export(_ name: String, kind: String) -> Result<String, ExportError> {
+    /// A credential file written to a fresh temporary folder for the share sheet, which
+    /// deletes it afterwards (nothing is left in Documents, visible in Files and Finder).
+    func export(_ name: String, kind: String) -> Result<URL, ExportError> {
         let text: String
         let file: String
         if kind == "token" {
@@ -460,16 +487,17 @@ final class Accounts: ObservableObject {
             text = t
             file = "pairing.json"
         }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let folder = docs.appendingPathComponent(name, isDirectory: true)
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("export-" + UUID().uuidString, isDirectory: true)
+        let url = folder.appendingPathComponent(file)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data(text.utf8).write(to: folder.appendingPathComponent(file), options: .atomic)
+            try Data(text.utf8).write(to: url, options: [.atomic, .completeFileProtection])
         } catch {
             return .failure(.init("写入失败：\(error.localizedDescription)"))
         }
         EventLog.add("导出了账号 \(name) 的 \(file)")
-        return .success("文件 App › 我的 iPhone › Muse Gadget › \(name) › \(file)")
+        return .success(url)
     }
 
     struct ExportError: Error {

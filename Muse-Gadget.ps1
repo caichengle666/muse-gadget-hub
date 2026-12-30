@@ -770,22 +770,44 @@ function Set-NetworkRoute {
     Write-Host $hint
 }
 
-# 选导入到哪个账号：已有账号的编号，或新账号名字。没有账号时直接用 main。
-function Select-ImportAccount {
+# 添加账号时的新名字：导入只在添加账号时做，绝不落到已有账号上。没有账号时直接用 main。
+function Select-NewAccount {
     $views = @(Get-AccountView)
-    if ($views.Count -eq 0) { return "main" }
+    if ($views.Count -eq 0 -and -not (Test-Path (Join-Path $StateDir "sdk_token"))) { return "main" }
+    $suggested = "dev1"
+    try { $suggested = ((& python -m musegadget.transfer suggest-name 2>$null | Select-Object -Last 1) | ConvertFrom-Json).name } catch {}
+    $n = (Read-Host "新账号的名字（字母、数字、- 或 _，直接回车用 $suggested）").Trim()
+    if (-not $n) { $n = $suggested }
+    if ($n -notmatch '^[A-Za-z0-9_-]{1,32}$' -or $n -eq "main") { Write-Host "名字不合规。"; return "" }
+    $dir = Join-Path (Join-Path $StateDir "accounts") $n
+    if ((Test-Path (Join-Path $dir "pairing.json")) -or (Test-Path (Join-Path $dir "sdk_token"))) {
+        Write-Host "已经有叫 $n 的账号了。要改它的令牌或配对，选 3 管理账号。" -ForegroundColor Yellow
+        return ""
+    }
+    return $n
+}
+
+# 选一个已有账号；只有一个时直接选它。
+function Select-ExistingAccount([string]$Prompt = "选哪个账号") {
+    $views = @(Get-AccountView)
+    if ($views.Count -eq 0) { Write-Host "还没有配对的账号（先选 2 添加）。"; return "" }
+    if ($views.Count -eq 1) { return $views[0].name }
     for ($i = 0; $i -lt $views.Count; $i++) { Write-Host ("  {0}  {1}" -f ($i + 1), (Format-Account $views[$i])) }
-    $hasMain = @($views | Where-Object { $_.name -eq "main" }).Count -gt 0
-    $n = (Read-Host "导入到哪个账号？输入数字，或输入新账号名字（字母、数字、- 或 _）").Trim()
     $k = 0
-    if ([int]::TryParse($n, [ref]$k) -and $k -ge 1 -and $k -le $views.Count) { return $views[$k - 1].name }
-    if ($n -match '^[A-Za-z0-9_-]{1,32}$' -and -not ($n -eq "main" -and $hasMain)) { return $n }
+    if ([int]::TryParse((Read-Host "$Prompt？输入数字后回车").Trim(), [ref]$k) -and $k -ge 1 -and $k -le $views.Count) { return $views[$k - 1].name }
     Write-Host "已取消。"
     return ""
 }
 
+# 粘贴的凭据导入后不留在剪贴板（它会一直在那里，还可能同步到别的设备）。
+function Clear-ClipboardCredential {
+    try { Set-Clipboard -Value $null -ErrorAction Stop } catch { try { cmd /c "echo off | clip" } catch {} }
+}
+
 function Get-ImportErrorText([string]$Text) {
-    if ($Text -like "*already paired*") { return "这个账号已经配了另一个 Muse，不能覆盖。请导入到新账号名字。" }
+    if ($Text -like "*already paired*") { return "这个账号已经配了另一个 Muse 设备记录。确实要换，选 3 管理账号 › 替换配对。" }
+    if ($Text -like "*not an SDK token*") { return "这是配对文件，不是 SDK token。" }
+    if ($Text -like "*not a pairing file*") { return "这是 SDK token，不是配对文件。" }
     if ($Text -like "*newer tokens*") { return "这台电脑上这份配对的令牌比要导入的更新（令牌会轮换），没有用旧的覆盖。" }
     if ($Text -like "*not a pairing*") { return "内容不是 pairing.json 也不是 SDK token，检查是否复制完整。" }
     if ($Text -like "*cannot read*") { return "读不了这个文件。" }
@@ -793,9 +815,11 @@ function Get-ImportErrorText([string]$Text) {
 }
 
 # python -m musegadget.transfer 的结果：最后一行 JSON。
-function Invoke-TransferImport([string]$Account, [string[]]$Files, [switch]$Force) {
+function Invoke-TransferImport([string]$Account, [string[]]$Files, [switch]$Force, [string]$Expect = "", [switch]$Replace) {
     $arguments = @("-m", "musegadget.transfer", "--account", $Account, "import")
     if ($Force) { $arguments += "--force" }
+    if ($Expect) { $arguments += @("--expect", $Expect) }
+    if ($Replace) { $arguments += "--replace" }
     $lines = @(& python @arguments @Files 2>&1 | ForEach-Object { "$_" })
     $last = @($lines | Where-Object { $_.Trim().StartsWith("{") } | Select-Object -Last 1)
     if ($last.Count -eq 0) { return $null }
@@ -823,16 +847,38 @@ function Restart-Daemon {
 }
 
 # 导入另一台电脑或手机导出的 pairing.json 和 SDK token：直接粘贴内容，或给文件路径。
-function Import-Pairing {
+# 添加账号：读取剪贴板、粘贴、文件导入，或蓝牙配对。导入只在这里，绝不覆盖已有账号。
+function Add-Account {
     if (-not (Install-Deps)) { return }
-    $account = Select-ImportAccount
+    $account = Select-NewAccount
     if (-not $account) { return }
     Write-Host ""
-    Write-Host "  1  粘贴内容（pairing.json 的全部内容和 / 或 SDK token，可以一起粘贴）"
-    Write-Host "  2  输入文件路径"
-    Write-Host "  3  读取剪贴板（已经复制好内容时最方便）"
-    $how = (Read-Host "选哪种？直接回车 = 粘贴").Trim()
+    Write-Host "  1  读取剪贴板（另一台设备导出的 pairing.json 和 / 或 SDK token，已经复制好时最方便）"
+    Write-Host "  2  粘贴内容"
+    Write-Host "  3  输入文件路径"
+    Write-Host "  4  蓝牙配对（要这个账号的 SDK token）"
+    $how = (Read-Host "怎么添加？直接回车 = 读取剪贴板").Trim()
+    if ($how -eq "4") { Invoke-BluetoothPair $account; return }
+    if (-not $how) { $how = "1" }
+    # 1 剪贴板 → 3（下面的旧编号）；2 粘贴 → 1；3 文件 → 2
+    $how = @{ "1" = "3"; "2" = "1"; "3" = "2" }[$how]
+    if (-not $how) { Write-Host "已取消。"; return }
+    Import-Into $account $how
+}
+
+function Invoke-BluetoothPair([string]$Account) {
+    Write-Host ""
+    Write-Host "手机 Muse App - 添加设备 - 点 MuseGadget-XXXXXX。要求确认时在这个窗口按回车；SDK token 填这个账号的。"
+    Write-Host "国内直连不通时，先选 14 填中转域名（或代理），再来配对。"
+    if ($Account -eq "main") { python winpair.py --random-addr } else { python winpair.py --random-addr --account $Account }
+    if ($LASTEXITCODE -eq 0) { Write-Host "`n配对成功。" -ForegroundColor Green; if (Test-Running) { Restart-Daemon } }
+    else { Write-Host "`n配对失败，把上面的输出或 $(Join-Path $StateDir 'winpair.log') 发给我。" -ForegroundColor Red }
+}
+
+# 把粘贴 / 文件 / 剪贴板的内容导入到新账号 $account（$how：1 粘贴，2 文件，3 剪贴板）。
+function Import-Into([string]$account, [string]$how) {
     $files = @()
+    $fromClipboard = $how -eq "3"
     $tmp = Join-Path $StateDir ".paste-import"
     if ($how -eq "2") {
         Write-Host "输入文件路径，一行一个（可以在资源管理器里按住 Shift 右键 › 复制为路径），输完直接回车："
@@ -908,11 +954,15 @@ function Import-Pairing {
         Write-Host ("  " + [IO.Path]::GetFileName([string]$r.file) + "：" + (Get-ImportErrorText ([string]$r.error))) -ForegroundColor Red
     }
     if (-not $pairingDone -and -not $tokenDone) { return }
-    if ($pairingDone) { Write-Host "已导入到账号 $account。" -ForegroundColor Green }
+    if ($fromClipboard) { Clear-ClipboardCredential; Write-Host "剪贴板里的凭据已清掉。" }
+    if ($pairingDone) { Write-Host "已添加账号 $account。" -ForegroundColor Green }
     else { Write-Host "已保存账号 $account 的 SDK token。" -ForegroundColor Green }
     $dir = if ($account -eq "main") { $StateDir } else { Join-Path (Join-Path $StateDir "accounts") $account }
-    if (-not (Test-Path (Join-Path $dir "sdk_token"))) { Write-Host "还缺 SDK token：再选一次 3，把 token 也粘进来。" }
-    if (-not (Test-Path (Join-Path $dir "pairing.json"))) { Write-Host "还缺 pairing.json：再选一次 3 把它粘进来，或重新配对，才能上线。"; return }
+    if (-not (Test-Path (Join-Path $dir "pairing.json"))) {
+        if ((Read-Host "现在用蓝牙配对它吗？[Y/n]").Trim() -notmatch '^[Nn]') { Invoke-BluetoothPair $account }
+        return
+    }
+    if (-not (Test-Path (Join-Path $dir "sdk_token"))) { Write-Host "以后要重新配对时还需要 SDK token：选 3 管理账号 › 更换 SDK 令牌 保存它。" }
     Write-Host "导入后请在原来的设备上停用这个账号（同一份配对只能一台设备在线）。"
     if (Test-Running) {
         Write-Host "正在重启守护进程，让账号上线..."
@@ -925,8 +975,9 @@ function Import-Pairing {
 }
 
 # 导出配对，拿到另一台电脑或手机上导入，不用重新配对。
-function Export-Pairing {
+function Export-Pairing([string]$Given = "") {
     $views = @(Get-AccountView)
+    if ($Given) { $views = @($views | Where-Object { $_.name -eq $Given }) }
     if ($views.Count -eq 0) { Write-Host "还没有配对的账号。"; return }
     $pick = 0
     if ($views.Count -gt 1) {
@@ -946,8 +997,99 @@ function Export-Pairing {
     $withToken = $LASTEXITCODE -eq 0
     Write-Host "已导出到：$out" -ForegroundColor Green
     Write-Host ("  pairing.json" + $(if ($withToken) { " 和 sdk_token" } else { "" }))
-    Write-Host "里面是这个账号的登录凭据，像密码一样保管。在新设备导入后，记得在这台电脑停用它。"
+    Write-Host "里面是这个账号的登录凭据，像密码一样保管，导入新设备后把这个文件夹删掉。"
     Start-Process explorer.exe $out
+    if ((Read-Host "要在新设备上用的话，现在就在这台电脑忘记 $account 的配对吗（同一份配对不能两边同时在线）？[y/N]").Trim() -match '^[Yy]') {
+        $null = python -m musegadget.transfer --account $account forget 2>&1
+        if ($LASTEXITCODE -eq 0) { Write-Host "已在这台电脑忘记 $account。" -ForegroundColor Green; if (Test-Running) { Restart-Daemon } }
+    }
+}
+
+# 读一段粘贴的内容，粘完在新的一行输入 END 回车。
+function Read-Pasted([string]$Prompt) {
+    Write-Host $Prompt
+    $buffer = New-Object Text.StringBuilder
+    while ($true) {
+        $line = Read-Host
+        if ($null -eq $line -or $line.Trim() -eq "END") { break }
+        [void]$buffer.AppendLine($line)
+    }
+    return $buffer.ToString().Trim()
+}
+
+# 写一个只有自己能读的临时文件，交给 transfer；调用方负责删除。
+function Write-TempCredential([string]$Text) {
+    $f = Join-Path $StateDir (".import-" + [guid]::NewGuid().ToString("N"))
+    [IO.File]::WriteAllText($f, "$Text`n", (New-Object Text.UTF8Encoding $false))
+    return $f
+}
+
+# 管理一个已有账号：只做维护（换令牌、重新配对、替换配对、导出、忘记、删除），不在这里导入新账号。
+function Manage-Account {
+    if (-not (Install-Deps)) { return }
+    $account = Select-ExistingAccount "管理哪个账号"
+    if (-not $account) { return }
+    Write-Host ""
+    Write-Host "账号 $account："
+    Write-Host "  1  更换 SDK 令牌"
+    Write-Host "  2  重新蓝牙配对"
+    Write-Host "  3  替换配对（用另一台设备导出的 pairing.json）"
+    Write-Host "  4  导出（搬到别的设备）"
+    Write-Host "  5  忘记配对（保留令牌，之后可重新配对）"
+    Write-Host "  6  删除这个账号"
+    switch ((Read-Host "选哪个").Trim()) {
+        "1" {
+            $text = Read-Pasted "粘贴 SDK token（mgst_ 开头），在新的一行输入 END 回车："
+            if (-not $text) { Write-Host "没有内容。"; return }
+            $f = Write-TempCredential $text; $text = ""
+            try { $r = Invoke-TransferImport $account @($f) -Expect token } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+            if ($r -and -not $r.error) { Write-Host "已更换 $account 的 SDK token。" -ForegroundColor Green }
+            else { Write-Host (Get-ImportErrorText ([string]$(if ($r) { $r.error } else { "Python 没有给出结果" }))) -ForegroundColor Red }
+        }
+        "2" { Invoke-BluetoothPair $account }
+        "3" {
+            if ((Read-Host "替换会断开 $account，并用新的配对覆盖它现在的配对（令牌保留）。继续吗？[y/N]").Trim() -notmatch '^[Yy]') { Write-Host "已取消。"; return }
+            $how = (Read-Host "  1  粘贴内容   2  输入文件路径   ").Trim()
+            $f = ""; $temp = $false
+            if ($how -eq "2") {
+                $f = (Read-Host "文件").Trim().Trim('"').Trim("'")
+                if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Write-Host "找不到：$f"; return }
+            } else {
+                $text = Read-Pasted "粘贴 pairing.json 的全部内容，粘完在新的一行输入 END 回车："
+                if (-not $text) { Write-Host "没有内容。"; return }
+                $f = Write-TempCredential $text; $text = ""; $temp = $true
+            }
+            try {
+                $r = Invoke-TransferImport $account @($f) -Expect pairing -Replace
+                $row = if ($r) { @($r.results)[0] } else { $null }
+                if ($row -and $row.error -like "*newer tokens*" -and
+                    (Read-Host "这台电脑上这份配对的令牌更新（旧令牌可能已作废）。仍用文件里的覆盖吗？[y/N]").Trim() -match '^[Yy]') {
+                    $r = Invoke-TransferImport $account @($f) -Expect pairing -Replace -Force
+                    $row = if ($r) { @($r.results)[0] } else { $null }
+                }
+            } finally { if ($temp) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }
+            if ($row -and $row.imported -eq "pairing") {
+                Write-Host "已替换 $account 的配对。" -ForegroundColor Green
+                if (Test-Running) { Restart-Daemon }
+            } else { Write-Host (Get-ImportErrorText ([string]$(if ($row) { $row.error } else { "Python 没有给出结果" }))) -ForegroundColor Red }
+        }
+        "4" { Export-Pairing $account }
+        "5" {
+            if ((Read-Host "忘记 $account 的配对？Muse 云端的设备记录不受影响。[y/N]").Trim() -notmatch '^[Yy]') { Write-Host "已取消。"; return }
+            $null = python -m musegadget.transfer --account $account forget 2>&1
+            if ($LASTEXITCODE -eq 0) { Write-Host "已忘记，可以重新配对。" -ForegroundColor Green; if (Test-Running) { Restart-Daemon } }
+            else { Write-Host "没能忘记这个配对。" -ForegroundColor Red }
+        }
+        "6" {
+            if ((Read-Host "删除 $account 在这台电脑上的配对和令牌？无法撤销（除非导出过）。[y/N]").Trim() -notmatch '^[Yy]') { Write-Host "已取消。"; return }
+            $null = python -m musegadget.transfer --account $account delete 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "已删除 $account。Muse App 里的设备记录要在 App 里另外移除。" -ForegroundColor Green
+                if (Test-Running) { Restart-Daemon }
+            } else { Write-Host "删除失败。" -ForegroundColor Red }
+        }
+        default { Write-Host "已取消。" }
+    }
 }
 
 function Invoke-Item([string]$Number) {
@@ -966,19 +1108,8 @@ function Invoke-Item([string]$Number) {
                 Write-Host "`n配对失败，把上面的输出或 $(Join-Path $StateDir 'winpair.log') 发给我。" -ForegroundColor Red
             }
         }
-        "2" {
-            if (-not (Install-Deps)) { return }
-            $name = (Read-Host "给这个账号起个名字（字母、数字、- 或 _，如 work）").Trim()
-            if ($name -notmatch '^[A-Za-z0-9_-]{1,32}$' -or $name -eq "main") { Write-Host "名字不合规。"; return }
-            Write-Host "用另一个账号的手机 Muse App 添加设备，SDK token 填那个账号的。"
-            python winpair.py --random-addr --account $name
-            if ($LASTEXITCODE -eq 0) {
-                Write-Host "`n配对成功。重启守护进程（选 9 停止再选 9 开启，或重启电脑）后所有账号一起在线。" -ForegroundColor Green
-            } else {
-                Write-Host "`n配对失败，把上面的输出发给我。" -ForegroundColor Red
-            }
-        }
-        "3" { Import-Pairing }
+        "2" { Add-Account }
+        "3" { Manage-Account }
         "4" { Export-Pairing }
         "5" {
             $views = @(Get-AccountView)
@@ -1107,8 +1238,8 @@ while ($true) {
     Write-Host ""
     Write-Host "【账号】"
     Write-Host "  1  配对设备（只做一次，需先用 Zadig 换驱动）"
-    Write-Host "  2  再配对一个 Muse 账号（多账号控制这台电脑）"
-    Write-Host "  3  导入配对（粘贴或文件）"
+    Write-Host "  2  添加账号（剪贴板 / 粘贴 / 文件导入，或蓝牙配对）"
+    Write-Host "  3  管理账号（换令牌、重新配对、替换配对、导出、忘记、删除）"
     Write-Host "  4  导出配对（拿到另一台电脑或手机上导入）"
     Write-Host "  5  设定主账号（多账号时，它随时能拿到控制权）"
     Write-Host "  6  给账号写备注（显示在账号名字旁边）"

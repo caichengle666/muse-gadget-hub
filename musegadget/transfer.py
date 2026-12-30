@@ -2,6 +2,16 @@
 and SDK token. The Android app (droidapp) and the Windows control center
 (``python -m musegadget.transfer``) share these rules.
 
+Every screen (Windows control center, Linux menu, Mac dashboard, iPhone and
+Android apps) follows one model:
+
+- importing is how an account comes onto this device, so it happens only when
+  adding an account (``add``): pasted text, a picked file, or Bluetooth pairing
+  with a token. It never lands on an account that is already here;
+- an account already here is maintained, not imported into: its SDK token is
+  changed (``import --expect token``), and its pairing is replaced only after
+  the owner confirms (``import --expect pairing --replace``).
+
 A pairing moves with its owner: once imported elsewhere, the copy here must
 stop (forget) or the two devices fight over one Muse device record.
 identity.json is not part of it: its MAC only matters while pairing (the
@@ -19,12 +29,33 @@ from pathlib import Path
 from musegadget import config
 
 
-def import_text(directory: Path, text: str, force: bool = False) -> dict:
+def kind_of(text: str) -> str:
+    """What a pasted text or a file holds: "token", "pairing" or "" (neither)."""
+    from token_wizard import valid_token
+    text = (text or "").lstrip("\ufeff").strip()
+    if valid_token(text):
+        return "token"
+    try:
+        record = json.loads(text)
+    except ValueError:
+        return ""
+    return "pairing" if config.pairing_problem(record) is None else ""
+
+
+def import_text(directory: Path, text: str, force: bool = False, expect: str = "",
+                replace: bool = False) -> dict:
     """Take one file copied from another device: an SDK token or a pairing.json.
     A pairing of the owner already here whose saved tokens are older than the ones
-    here (they rotate) is refused unless ``force``: it would bring back revoked tokens."""
+    here (they rotate) is refused unless ``force``: it would bring back revoked tokens.
+    ``expect`` ("token" or "pairing") refuses the other kind, so a button that says
+    what it changes never does something else. A pairing of another Muse device record
+    is refused unless ``replace`` (the owner confirmed replacing it)."""
     from token_wizard import save_token as save, valid_token
     text = (text or "").lstrip("\ufeff").strip()
+    found = kind_of(text)
+    if expect and found and found != expect:
+        return {"error": f"this is {'a pairing file' if found == 'pairing' else 'an SDK token'}, not "
+                         f"{'a pairing file' if expect == 'pairing' else 'an SDK token'}"}
     try:
         if valid_token(text):
             save(directory, text)
@@ -39,7 +70,12 @@ def import_text(directory: Path, text: str, force: bool = False) -> dict:
             saved = config.load_json(config.PAIRING_FILE, directory)
             if (config.pairing_problem(saved) is None
                     and config.pairing_owner(saved) != config.pairing_owner(record)):
-                return {"error": "already paired"}
+                if not replace:
+                    return {"error": "already paired"}
+                # The owner confirmed: the old pairing goes, as "forget" would remove it.
+                for name in (config.PAIRING_SIDECAR, config.IDENTITY_FILE, config.MUSE_FILE):
+                    (Path(directory) / name).unlink(missing_ok=True)
+                force = True
             current = config.load_pairing(directory) if saved is not None else None
             if (not force and config.pairing_problem(current) is None
                     and config.pairing_owner(current) == config.pairing_owner(record)
@@ -53,6 +89,93 @@ def import_text(directory: Path, text: str, force: bool = False) -> dict:
     except (OSError, ValueError) as exc:
         return {"error": str(exc)}
     return {"imported": "pairing", "node_id": record["node_id"]}
+
+
+def account_exists(name: str, root: Path | None = None) -> bool:
+    """An account is here once it has a pairing or a saved SDK token."""
+    root = root or config.state_dir()
+    directory = config.account_dir(name, root)
+    return (directory / config.PAIRING_FILE).is_file() or (directory / config.SDK_TOKEN_FILE).is_file()
+
+
+def suggest_name(root: Path | None = None, stem: str = "dev") -> str:
+    """The first free account name dev1, dev2, … (what "add account" offers)."""
+    root = root or config.state_dir()
+    n = 1
+    while account_exists(f"{stem}{n}", root) or (root / config.ACCOUNTS_DIR / f"{stem}{n}").exists():
+        n += 1
+    return f"{stem}{n}"
+
+
+def add(name: str, text: str, root: Path | None = None, force: bool = False) -> dict:
+    """Add account ``name`` to this device from a pasted text or a file's contents (a
+    pairing.json or an SDK token). Refused when an account by that name is already
+    here: adding never overwrites; its own menu changes a token or replaces a pairing.
+    A folder made for a failed import is removed again."""
+    import shutil
+    root = root or config.state_dir()
+    try:
+        directory = config.account_dir(name, root)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if account_exists(name, root):
+        return {"error": f"account {name} already exists"}
+    if not kind_of(text):
+        return {"error": "not a pairing.json or SDK token file"}
+    made = not directory.exists()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"error": str(exc)}
+    result = import_text(directory, text, force=force)
+    if "error" in result:
+        if made and name != config.MAIN_ACCOUNT:
+            shutil.rmtree(directory, ignore_errors=True)
+        return result
+    order = [n for n, _ in config.accounts(root)]
+    if result["imported"] == "pairing" and not config.primary_account(root) and order == [name]:
+        try:
+            (root / config.PRIMARY_FILE).write_text(name + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return {"account": name, **result}
+
+
+def add_many(name: str, texts: list, root: Path | None = None, force: bool = False) -> list:
+    """Add account ``name`` from several files picked together (pairing.json and sdk_token):
+    the first usable one adds the account (a pairing first), the rest go into that new
+    account. One result per text, in the order given."""
+    root = root or config.state_dir()
+    order = sorted(range(len(texts)), key=lambda i: kind_of(texts[i] or "") != "pairing")
+    results: list = [None] * len(texts)
+    added = False
+    for i in order:
+        text = texts[i]
+        if text is None:
+            results[i] = {"error": "cannot read"}
+        elif not added:
+            results[i] = add(name, text, root, force)
+            added = "error" not in results[i]
+            if not added and "already exists" in results[i]["error"]:
+                for j in order:
+                    results[j] = results[j] or dict(results[i])
+                return results
+        else:
+            results[i] = import_text(config.account_dir(name, root), text, force=force)
+    return results
+
+
+def clear_clipboard_if(text: str) -> bool:
+    """After a pasted credential was taken: empty the clipboard when it still holds it
+    (it would stay there, and sync to the owner's other devices)."""
+    try:
+        from musegadget.clipboard import clipboard_get, clipboard_set
+        held = clipboard_get({}).get("text", "")
+        if held and held.strip().lstrip("\ufeff") == (text or "").strip().lstrip("\ufeff"):
+            return "error" not in clipboard_set({"text": ""})
+    except Exception:
+        pass
+    return False
 
 
 def export_text(directory: Path, kind: str) -> dict:
@@ -185,6 +308,20 @@ def main(argv: list[str] | None = None) -> int:
     imp.add_argument("files", nargs="+")
     imp.add_argument("--force", action="store_true",
                      help="replace this account's pairing even with older tokens")
+    imp.add_argument("--expect", choices=("pairing", "token"), default="",
+                     help="refuse a file of the other kind")
+    imp.add_argument("--replace", action="store_true",
+                     help="replace a pairing of another Muse device record (the owner confirmed)")
+    imp.add_argument("--clear-clipboard", action="store_true",
+                     help="empty the clipboard afterwards when it still holds the imported text")
+    ad = sub.add_parser("add", help="add a new account (--account) from a file, stdin or the clipboard")
+    src = ad.add_mutually_exclusive_group(required=True)
+    src.add_argument("--file")
+    src.add_argument("--stdin", action="store_true")
+    src.add_argument("--clipboard", action="store_true")
+    ad.add_argument("--force", action="store_true")
+    sub.add_parser("suggest-name", help="the first free account name (dev1, dev2, …)")
+    sub.add_parser("exists", help="whether --account is already on this device")
     exp = sub.add_parser("export", help="write one credential file")
     exp.add_argument("--kind", choices=("pairing", "token"), required=True)
     exp.add_argument("--out", required=True)
@@ -201,7 +338,30 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         result: dict = {"error": str(exc)}
     else:
-        if args.cmd == "delete":
+        if args.cmd == "suggest-name":
+            result = {"name": suggest_name()}
+        elif args.cmd == "exists":
+            result = {"account": args.account, "exists": account_exists(args.account)}
+        elif args.cmd == "add":
+            text = ""
+            try:
+                if args.file:
+                    text = Path(args.file).read_text(encoding="utf-8-sig")
+                elif args.stdin:
+                    text = sys.stdin.read()
+                else:
+                    from musegadget.clipboard import clipboard_get
+                    got = clipboard_get({})
+                    text = got.get("text", "") if "error" not in got else ""
+                    if not text:
+                        raise OSError(got.get("error") or "the clipboard is empty")
+            except (OSError, UnicodeDecodeError) as exc:
+                result = {"error": f"cannot read: {exc}"}
+            else:
+                result = add(args.account, text, force=args.force)
+                if "error" not in result and args.clipboard:
+                    result["clipboard_cleared"] = clear_clipboard_if(text)
+        elif args.cmd == "delete":
             result = delete(args.account)
         elif args.cmd == "note":
             result = note(args.account, args.text)
@@ -219,7 +379,10 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, UnicodeDecodeError) as exc:
                     results.append({"file": name, "error": f"cannot read: {exc}"})
                     continue
-                results.append({"file": name, **import_text(directory, text, args.force)})
+                results.append({"file": name, **import_text(directory, text, args.force, args.expect,
+                                                            args.replace)})
+                if args.clear_clipboard and "error" not in results[-1]:
+                    clear_clipboard_if(text)
             result = {"results": results}
             if any("error" in r for r in results):
                 result["error"] = "; ".join(f"{Path(r['file']).name}: {r['error']}"
