@@ -479,18 +479,56 @@ def test_resolve(tmp_path):
         ["/opt/bin/ffmpeg", "-version"]
 
 
+def _app_windows(*items, front=0):
+    return [{"id": i, "title": t, "exe": e, "pid": p, "foreground": i == front} for i, t, e, p in items], front
+
+
 def test_app_start_reports_new_front_window(mac):
+    from musegadget import outcome
     from musegadget.platforms.macos import mapps, mwindows
-    fronts = iter([{"id": 11, "title": "notes.txt", "exe": "TextEdit", "pid": 100},
-                   {"id": 50, "title": "Untitled", "exe": "TextEdit", "pid": 100},
-                   {"id": 50, "title": "Untitled", "exe": "TextEdit", "pid": 100}])
+    notes = (11, "notes.txt", "TextEdit", 100)
+    new = (50, "Untitled", "TextEdit", 100)
+    lists = iter([_app_windows(notes, front=11), _app_windows(notes, front=11),
+                  _app_windows(notes, new, front=50), _app_windows(notes, new, front=50)])
     launched = []
     clock = iter(range(100))
-    result = mapps.app_start({"name": "TextEdit"}, launch=launched.append, front=lambda: next(fronts),
+    result = mapps.app_start({"name": "TextEdit"}, launch=lambda argv: launched.append(argv) or 0,
+                             listed=lambda: next(lists), focus=lambda w: pytest.fail("already in front"),
                              sleep=lambda s: None, clock=lambda: next(clock) * 0.1)
-    assert launched and launched[0][:2] == ["open", "-a"]
-    assert result["new_window"] and result["foreground"]["hwnd"] == 50
+    assert launched == [["open", "-a", "TextEdit"]]
+    assert result["started"] == "TextEdit" and result["pid"] == 100          # the name asked for, as elsewhere
+    assert result["window"] == {"hwnd": 50, "title": "Untitled", "exe": "TextEdit", "new_window": True}
+    assert result["foreground"] == {"title": "Untitled", "exe": "TextEdit", "hwnd": 50}
+    assert (result["outcome"], result["outcome_reason"]) == (outcome.DONE, outcome.CONFIRMED)
     assert mwindows.TARGET.get()["id"] == 50
+
+
+def test_app_start_same_keys_as_windows_and_linux(mac):
+    from musegadget.platforms.macos import mapps
+    code = (60, "proj", "Code", 300)                 # "Visual Studio Code" lists its windows as Code
+    safari = (12, "Apple", "Safari", 200)
+    lists = iter([_app_windows(safari, front=12), _app_windows(safari, code, front=12),
+                  _app_windows(safari, code, front=60), _app_windows(safari, code, front=60)])
+    clock = iter(range(100))
+    result = mapps.app_start({"name": "vscode"}, launch=lambda argv: 0, listed=lambda: next(lists),
+                             sleep=lambda s: None, clock=lambda: next(clock) * 0.1)
+    assert result["window"]["hwnd"] == 60 and result["window"]["new_window"] and result["pid"] == 300
+    lists = iter([_app_windows(safari, front=12)] * 3)
+    clock = iter(range(100))
+    result = mapps.app_start({"name": "ffmpeg", "wait_ms": 300}, launch=lambda argv: 4321,
+                             listed=lambda: next(lists), sleep=lambda s: None, clock=lambda: next(clock) * 0.2)
+    assert set(result) == {"started", "pid", "foreground", "note"} and result["pid"] == 4321
+    assert "outcome" not in result and "no window" in result["note"]
+
+
+def test_app_start_failed_open_is_not_sent(monkeypatch):
+    import subprocess
+    from musegadget import outcome
+    from musegadget.platforms.macos import mapps
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=1, stderr=b"no app"))
+    with pytest.raises(mapps.MacError) as caught:
+        mapps._launch(["open", "-a", "Nope"])
+    assert caught.value.outcome_state == outcome.NOT_SENT
 
 
 # --- human input, clipboard, folder watch ------------------------------------------

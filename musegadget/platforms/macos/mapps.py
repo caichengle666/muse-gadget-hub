@@ -15,10 +15,8 @@ from musegadget import apps, outcome
 from musegadget.platforms.macos import mwindows
 from musegadget.platforms.macos.macsession import MacError
 
-DEFAULT_WAIT_MS = apps.DEFAULT_WAIT_MS
-MAX_WAIT_MS = apps.MAX_WAIT_MS
-POLL_S = 0.15
-SETTLE_S = 0.4
+POLL_S = apps.POLL_S
+SETTLE_S = apps.SETTLE_S
 # Names people use for a program that is not its macOS name.
 ALIASES = {
     "记事本": "TextEdit", "notepad": "TextEdit", "文本编辑": "TextEdit", "textedit": "TextEdit",
@@ -36,8 +34,9 @@ SPECS = {
         "description": (
             "Start a program on the Mac (Safari, TextEdit, \"Google Chrome\", 计算器, a .app path, or "
             "a command-line program) with optional args, or open a file or web page with its "
-            "default program (open). Waits for its window and returns the window now in front "
-            "(title, exe, hwnd = window id, new_window), which becomes the typing target. Check "
+            "default program (open). Waits for its window and returns it (window: hwnd = window id, "
+            "title, exe, new_window; brought to the front, now the typing target), pid and the "
+            "window in front (foreground). Check "
             "foreground.title before typing: a program may reopen earlier documents or bring an "
             "existing window forward."),
         "required": {
@@ -124,62 +123,128 @@ def _open_args(extra: list[str], exists) -> list[str]:
     return ["--args", *extra]
 
 
-def _launch(argv: list[str]) -> None:
+def _not_started(text: str) -> MacError:
+    error = MacError(text)
+    error.outcome_state = outcome.NOT_SENT      # nothing was started
+    return error
+
+
+def _launch(argv: list[str]) -> int:
+    """Start argv; the program's pid when it is run directly, 0 for ``open`` (it hands off)."""
     outcome.sending()
     if argv[0] == "open":
-        done = subprocess.run(argv, capture_output=True, timeout=30)
+        try:
+            done = subprocess.run(argv, capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MacError(f"open failed: {exc}") from None
         if done.returncode != 0:
             why = done.stderr.decode("utf-8", "replace").strip()
-            raise MacError(why[:300] or f"open failed (exit {done.returncode})")
-        return
+            raise _not_started(why[:300] or f"open failed (exit {done.returncode})")
+        return 0
     try:
-        subprocess.Popen(argv, cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return int(subprocess.Popen(argv, cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True).pid)
     except OSError as exc:
-        raise MacError(f"cannot start {argv[0]}: {exc}") from None
+        raise _not_started(f"cannot start {argv[0]}: {exc}") from None
 
 
-def _front() -> dict | None:
+def _listed() -> tuple[list[dict], int]:
+    """(the windows on screen, the id of the one in front or 0)."""
     try:
-        return next((i for i in mwindows._list() if i["foreground"]), None)
+        items = mwindows._list()
     except MacError:
-        return None
+        return [], 0
+    return items, next((w["id"] for w in items if w.get("foreground")), 0)
 
 
-def _brief(w: dict | None) -> dict | None:
-    if not w:
-        return None
-    return {"title": w["title"], "exe": w.get("exe", ""), "hwnd": w["id"], "pid": w.get("pid")}
-
-
-def app_start(params: dict, launch=None, front=None, sleep=time.sleep, clock=time.monotonic) -> dict:
-    argv = resolve(params.get("name"), params.get("args") or "")
+def _focus(window: dict) -> None:
     try:
-        wait_ms = max(0, min(int(params.get("wait_ms") or DEFAULT_WAIT_MS), MAX_WAIT_MS))
-    except (TypeError, ValueError):
-        raise MacError("wait_ms must be a number") from None
-    front = front or _front
-    before = front()
-    known = {before["id"]} if before else set()
-    (launch or _launch)(argv)
-    deadline = clock() + wait_ms / 1000
-    now = before
-    while clock() < deadline:
-        sleep(POLL_S)
-        now = front()
-        if now and (not before or now["id"] != before["id"]):
-            sleep(SETTLE_S)                 # let the title show the document's name
-            now = front() or now
+        mwindows.act(window, "focus", {})
+    except MacError:
+        pass
+
+
+def _brief(w: dict) -> dict:
+    return {"title": w.get("title", ""), "exe": w.get("exe", ""), "hwnd": w["id"]}
+
+
+def _stem_of(argv: list[str]) -> str:
+    """The program whose window to wait for, as the window list names it ("" for a file or
+    page handed to its default program: any window that comes up is it)."""
+    if argv[0] == "open":
+        return mwindows._stem(argv[2]) if len(argv) > 2 and argv[1] == "-a" else ""
+    return mwindows._stem(argv[0])
+
+
+def app_start(params: dict, launch=None, listed=None, focus=None,
+              clock=time.monotonic, sleep=time.sleep) -> dict:
+    """The same result as Windows and Linux: started (the name asked for), pid, the
+    program's window {hwnd, title, exe, new_window} (now the typing target), the window
+    in front, and outcome done/confirmed once its window was seen."""
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise MacError('name is required, e.g. "TextEdit" or "/Users/me/todo.txt"')
+    args = params.get("args") or ""
+    if not isinstance(args, str):
+        raise MacError("args must be a string")
+    try:
+        wait = apps.wait_param(params.get("wait_ms"))
+    except apps.AppError as exc:
+        raise MacError(str(exc)) from None
+    argv = resolve(name, args)
+    listed, focus = listed or _listed, focus or _focus
+    windows, front_before = listed()
+    before = {w["id"] for w in windows}
+    pid = (launch or _launch)(argv)
+    opener = argv[0] == "open"
+    stem = _stem_of(argv)
+
+    def ours(w: dict) -> bool:
+        return (bool(stem) and mwindows._stem(w.get("exe", "")) == stem) or (bool(pid) and w.get("pid") == pid)
+
+    def anyone(w: dict) -> bool:
+        return False
+    deadline = clock() + wait
+    while True:
+        windows, front = listed()
+        window, new_window = apps.pick_window(before, windows, stem, pid, front, front_before,
+                                              key="id", ours=ours)
+        if window is None and opener:
+            # open -a hands off: a program's window list name can differ from its bundle
+            # (Visual Studio Code is "Code"); the window open brought to the front is it
+            window, new_window = apps.pick_window(before, windows, "", 0, front, front_before,
+                                                  key="id", ours=anyone)
+        if window is not None or clock() >= deadline:
             break
-    result = {"started": argv, "foreground": _brief(now)}
-    if now:
-        result["new_window"] = now["id"] not in known
-        mwindows.TARGET.remember(now)
+        sleep(POLL_S)
+    if window is not None and opener:
+        pid = window.get("pid") or 0
+    result: dict = {"started": name, "pid": pid or None}
+    if window is None:
+        now = next((w for w in windows if w["id"] == front), None)
+        if now:
+            result["foreground"] = _brief(now)
+        result["note"] = apps.no_window_note(name, wait)
+        return result
+    if window["id"] != front:
+        focus(window)
+    sleep(SETTLE_S)                         # let the title show the document's name
+    windows, front = listed()
+    shown = next((w for w in windows if w["id"] == window["id"]), window)
+    mwindows.TARGET.remember(shown)
+    now = next((w for w in windows if w["id"] == front), shown)
+    result["window"] = {"hwnd": shown["id"], "title": shown.get("title", ""),
+                        "exe": shown.get("exe", ""), "new_window": new_window}
+    result["foreground"] = _brief(now)
+    # Its window was seen (the wait app.start always does): confirmed.
+    result.update(outcome.make(outcome.DONE, outcome.CONFIRMED))
+    if now["id"] != shown["id"]:
+        result["note"] = apps.behind_note(shown.get("title", ""), now.get("title", ""))
     else:
-        result["new_window"] = False
-        result["note"] = "no window came to the front (a command-line program, or still starting)"
-    if now and before and now["id"] == before["id"]:
-        result["note"] = "the window in front did not change; the program may have opened in the background"
+        note = apps.title_note(shown.get("title", ""), apps.opened_file(name, args), new_window)
+        if note:
+            result["note"] = note
     return result
 
 
