@@ -21,7 +21,7 @@ from musegadget.platforms.macos.macsession import MacError
 
 TARGET = focusguard.Target()
 ACTIONS = ("focus", "minimize", "maximize", "restore", "close", "move", "topmost", "untopmost")
-SETTLE_S = 0.25
+SETTLE_S = 0.15            # as winmgr on Windows: the window has moved or come forward
 
 SPECS = {
     "ui.windows": {
