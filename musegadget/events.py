@@ -306,9 +306,13 @@ class PollWatch:
         self.root, self.recursive, self.interval = directory, recursive, interval
         self.error: str | None = None
         self.closed = False
-        self.seen = self._listing()
+        self.overflowed = False
+        self.seen, truncated = self._listing()
+        if truncated:
+            raise EventError(f"too many files to watch (max {MAX_POLL_ENTRIES}); watch a smaller folder")
 
-    def _listing(self) -> dict:
+    def _listing(self) -> tuple[dict, bool]:
+        """(path -> (mtime, size), whether the listing stopped at MAX_POLL_ENTRIES)."""
         found: dict = {}
         if self.recursive:
             walker = os.walk(self.root)
@@ -316,7 +320,7 @@ class PollWatch:
             try:
                 names = os.listdir(self.root)
             except OSError:
-                return found
+                return found, False
             walker = [(self.root, [], names)]
         for here, dirs, files in walker:
             for name in list(dirs) + list(files):
@@ -326,9 +330,9 @@ class PollWatch:
                 except OSError:
                     continue
                 found[os.path.relpath(full, self.root)] = (st.st_mtime_ns, st.st_size)
-                if len(found) > MAX_DIRS * 10:
-                    return found
-        return found
+                if len(found) >= MAX_POLL_ENTRIES:
+                    return found, True
+        return found, False
 
     def drain(self, wait: float = 0.0) -> list[tuple[str, str]]:
         if self.closed:
@@ -340,7 +344,16 @@ class PollWatch:
                 self.error = "watching stopped; the folder was removed or moved"
                 return [("error", self.error)]
             return []
-        now = self._listing()
+        now, truncated = self._listing()
+        if truncated:
+            # A cut listing would report every file past the cut as removed (and back as
+            # added next time): report the overflow once, as inotify does, and keep the
+            # last whole listing.
+            if self.overflowed:
+                return []
+            self.overflowed = True
+            return [("overflow", "")]
+        self.overflowed = False
         out = [("added", n) for n in now if n not in self.seen]
         out += [("removed", n) for n in self.seen if n not in now]
         out += [("modified", n) for n, v in now.items() if n in self.seen and self.seen[n] != v]
@@ -358,6 +371,7 @@ IN_Q_OVERFLOW, IN_IGNORED, IN_ISDIR = 0x4000, 0x8000, 0x40000000
 _IN_MASK = (IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE
             | IN_DELETE_SELF | IN_MOVE_SELF)
 MAX_DIRS = 10_000           # recursive: folders watched at most
+MAX_POLL_ENTRIES = MAX_DIRS * 10     # PollWatch (macOS): files and folders listed at most
 
 
 def parse_inotify(buffer: bytes) -> list[tuple[int, int, int, str]]:

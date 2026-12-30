@@ -343,10 +343,11 @@ class Snapshot:
     def account(self, name: str) -> Account | None:
         return next((a for a in self.accounts if a.name == name), None)
 
-    def digest(self) -> tuple:
-        """What the window draws, to skip a redraw when nothing changed."""
+    def digest(self, clock: bool = True) -> tuple:
+        """What the window draws, to skip a redraw when nothing changed. ``clock=False``
+        leaves out the heartbeat time, which the overview updates in place."""
         return (self.snapshot_fresh, self.diagnostics_fresh, self.running, self.daemon_pid,
-                int(self.snapshot_updated_at), self.daemon_started_at, self.version, self.hostname,
+                int(self.snapshot_updated_at) if clock else 0, self.daemon_started_at, self.version, self.hostname,
                 self.proxy, self.relay, self.controller, self.control_left, self.launch_agent,
                 self.proxy_latency_ms, self.proxy_probe_failed,
                 tuple(tuple(vars(a).values()) for a in self.accounts),

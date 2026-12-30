@@ -36,7 +36,8 @@
 - 和 Windows 不同、刻意没做的：计划任务/管理员自启 → launchd 用户代理；Zadig / WinUSB / 恢复蓝牙驱动 → 不需要（CoreBluetooth）；远程桌面切换、管理员前台启动 → 没有对应概念；HCI Reset 选项 → Mac 自带蓝牙没有。代理和中转在一个表单里上下排列（Windows 是两个标签页）。
 
 ## 构建与安装
-- 菜单：`muse-gadget-mac.sh`（编号和 Linux 菜单一致；10 = launchd 用户代理 `~/Library/LaunchAgents/com.musegadget.daemon.plist`）。
+- 菜单：`muse-gadget-mac.sh`（编号和 Linux 菜单一致；10 = launchd 用户代理 `~/Library/LaunchAgents/com.musegadget.daemon.plist`）。App 用自己的 `com.musegadget.hub.daemon`，装登录自启时会移除脚本版的；两者不要同时开。
+- 环境变量：`MUSEGADGET_MAC_IME=switch|paste|off`（输入法开着时打字的方式），`MUSEGADGET_MAC_INDICATOR_HIDE=always|never`（截图时是否临时隐藏指示器；默认 macOS 15 起隐藏并改为静止边框）。
 - 发版：mac 用 linux zip（`muse-gadget-mac.sh` 也打进 linux zip）。
 
 ## 测试

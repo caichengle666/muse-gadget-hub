@@ -7,6 +7,7 @@ import ast
 import json
 import os
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -1240,3 +1241,99 @@ def test_osascript_errors_name_the_right_permission():
         macsession.osascript("x", run=fail("osascript is not allowed assistive access. (-25211)"))
     with pytest.raises(macsession.MacError, match="no such window"):
         macsession.osascript("x", run=fail("execution error: System Events got an error: Invalid index. (-1719)"))
+
+
+def test_mac_tls_takes_only_trusted_roots(monkeypatch):
+    import plistlib
+    from musegadget import tls
+    bundle = "/etc/ssl/certs/ca-certificates.crt"
+    if not os.path.exists(bundle):
+        pytest.skip("no system CA bundle to stand in for the keychain")
+    blocks = tls._pem_blocks(open(bundle).read())[:3]
+    apple, mdm, stray = blocks
+    sha = [tls._sha1(b) for b in blocks]
+    admin = plistlib.dumps({"trustList": {
+        sha[1]: {"trustSettings": [{"kSecTrustSettingsResult": 1}]},     # MDM root, trusted
+        sha[0]: {"trustSettings": [{"kSecTrustSettingsResult": 3}]},     # an Apple root marked Never Trust
+    }})
+
+    def security(argv):
+        return apple if "SystemRoot" in argv[-1] else mdm + stray
+    pem = tls._mac_roots_pem(run=security, export=lambda flag: admin if flag == "-d" else None)
+    assert mdm in pem and apple not in pem and stray not in pem
+    monkeypatch.setattr(tls, "_mac_pem", None)
+    assert tls._mac_roots_pem(run=lambda a: "") == ""     # injected run: nothing cached
+    assert tls._mac_pem is None
+
+
+def test_pairing_cancel_is_not_a_success():
+    from musegadget.platforms.macos import mpair
+    run_ = mpair.PairingRun(Path("/tmp/none"), "t")
+    run_.peripheral = types.SimpleNamespace(rotate=lambda: None)
+    run_.controller = types.SimpleNamespace(confirm_press=lambda: True)
+    run_.cancel()
+    assert run_.wait(timeout=1, pump=lambda s: None) is False
+    assert run_.confirm() is False                    # a confirm dialog outliving the run does nothing
+
+
+def test_pairing_stops_when_a_service_is_never_confirmed(monkeypatch):
+    from musegadget.platforms.macos import mble
+    p = mble.Peripheral("MuseGadget-1", "n", "1.0.0", on_setup_write=lambda d: None)
+
+    class Obj:
+        def __getattr__(self, name):
+            return lambda *a, **k: Obj()
+    cb = types.SimpleNamespace(CBMutableService=Obj(), CBMutableCharacteristic=Obj(), CBUUID=Obj())
+    p.cb, p.foundation = cb, None
+    p.manager = types.SimpleNamespace(addService_=lambda s: None)      # no didAddService ever comes
+    with pytest.raises(mble.BleError, match="did not confirm"):
+        p.serve(timeout=0.05, pump=lambda s: time.sleep(0.01))
+
+
+def test_poll_watch_reports_overflow_not_false_removals(tmp_path, monkeypatch):
+    from musegadget import events
+    for i in range(5):
+        (tmp_path / f"f{i}").write_text("x")
+    monkeypatch.setattr(events, "MAX_POLL_ENTRIES", 10)
+    watch = events.PollWatch(str(tmp_path), recursive=False)
+    for i in range(5, 12):
+        (tmp_path / f"f{i}").write_text("x")
+    assert watch.drain() == [("overflow", "")]
+    assert watch.drain() == []                         # once, and no "removed" for files past the cut
+    monkeypatch.setattr(events, "MAX_POLL_ENTRIES", 4)
+    with pytest.raises(events.EventError, match="too many files"):
+        events.PollWatch(str(tmp_path), recursive=False)
+
+
+def test_captured_daemon_logs_are_trimmed(tmp_path):
+    import windaemon
+    log = tmp_path / "launchd.log"
+    log.write_bytes(b"a" * 3000 + b"TAIL")
+    windaemon.trim_captured_logs(tmp_path, max_bytes=1000, keep=100)
+    data = log.read_bytes()
+    assert len(data) == 100 and data.endswith(b"TAIL")
+
+
+def test_indicator_on_macos_15_hides_for_captures_and_stays_still(monkeypatch):
+    from musegadget.platforms.macos import mindicator
+    monkeypatch.delenv("MUSEGADGET_MAC_INDICATOR_HIDE", raising=False)
+    assert mindicator.sharing_none_reliable(14) and not mindicator.sharing_none_reliable(15)
+    monkeypatch.setenv("MUSEGADGET_MAC_INDICATOR_HIDE", "never")
+    assert mindicator.sharing_none_reliable(15)
+    assert "--static" in mindicator.child_argv(1, static=True)
+    assert "--static" not in mindicator.child_argv(1, static=False)
+
+
+def test_indicator_strip_image_owns_its_pixels():
+    from musegadget.platforms.macos import mindicator
+    made = {}
+    q = types.SimpleNamespace(
+        CFDataCreate=lambda _a, data, n: made.setdefault("cfdata", bytes(data[:n])),
+        CGDataProviderCreateWithCFData=lambda cf: ("provider", cf),
+        CGDataProviderCreateWithData=lambda *a: pytest.fail("borrows a temporary buffer"),
+        kCGImageAlphaPremultipliedFirst=2, kCGBitmapByteOrder32Little=8192, kCGRenderingIntentDefault=0,
+        CGColorSpaceCreateDeviceRGB=lambda: "rgb",
+        CGImageCreate=lambda *a: ("image", a[7]))
+    strip = mindicator.edge_frames(((0, 0), (200, 100)))[0][0]
+    image = mindicator.strip_image(strip, 0.0, q)
+    assert image[1][0] == "provider" and made["cfdata"]

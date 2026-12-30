@@ -191,27 +191,105 @@ def _load_android_roots(context: ssl.SSLContext, dirs=ANDROID_CA_DIRS) -> int:
 
 MAC_KEYCHAINS = ("/System/Library/Keychains/SystemRootCertificates.keychain",   # Apple's roots
                  "/Library/Keychains/System.keychain")                          # added by the admin / MDM
+TRUST_DENY = 3                      # kSecTrustSettingsResultDeny
+TRUST_ROOT, TRUST_AS_ROOT = 1, 2    # kSecTrustSettingsResultTrustRoot / TrustAsRoot
 _mac_pem: str | None = None
 
 
-def _mac_roots_pem(run=None) -> str:
-    """Every certificate in the Mac's system keychains, as PEM (``security``, no new dependency)."""
+def _pem_blocks(text: str) -> list[str]:
+    out = []
+    for block in text.split("-----END CERTIFICATE-----"):
+        start = block.find("-----BEGIN CERTIFICATE-----")
+        if start >= 0:
+            out.append(block[start:] + "-----END CERTIFICATE-----\n")
+    return out
+
+
+def _sha1(block: str) -> str | None:
+    import hashlib
+    try:
+        return hashlib.sha1(ssl.PEM_cert_to_DER_cert(block)).hexdigest().upper()
+    except (ValueError, TypeError):
+        return None
+
+
+def _export_trust(flag: str) -> bytes | None:
+    """``security trust-settings-export`` of one domain (-d admin, -s system) as plist bytes."""
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "trust.plist")
+        try:
+            done = subprocess.run(["/usr/bin/security", "trust-settings-export", flag, out],
+                                  capture_output=True, timeout=20)
+        except Exception:
+            return None
+        if done.returncode or not os.path.exists(out):
+            return None             # no settings in that domain
+        with open(out, "rb") as f:
+            return f.read()
+
+
+def trust_settings(plists) -> tuple[set, set]:
+    """(certificates trusted as roots, certificates denied) by SHA-1, from trust-settings
+    plists. An entry with no settings means "always trust"; any Deny result denies."""
+    import plistlib
+    allowed, denied = set(), set()
+    for raw in plists:
+        if not raw:
+            continue
+        try:
+            data = plistlib.loads(raw)
+        except Exception:
+            continue
+        for sha1, entry in (data.get("trustList") or {}).items():
+            key = str(sha1).upper()
+            settings = entry.get("trustSettings")
+            if settings is None or settings == []:
+                allowed.add(key)
+                continue
+            results = [int(s.get("kSecTrustSettingsResult", TRUST_ROOT)) for s in settings if isinstance(s, dict)]
+            if TRUST_DENY in results:
+                denied.add(key)
+            elif any(r in (TRUST_ROOT, TRUST_AS_ROOT) for r in results):
+                allowed.add(key)
+    return allowed, denied
+
+
+def _mac_roots_pem(run=None, export=None) -> str:
+    """The roots this Mac trusts, as PEM (``security``, no new dependency): Apple's roots
+    and the roots the admin or an MDM marked trusted in System.keychain, without any the
+    trust settings deny ("Never Trust"). System.keychain also holds intermediates and
+    certificates nobody trusts: only those with a trust setting are taken from it."""
     global _mac_pem
     if _mac_pem is not None and run is None:
         return _mac_pem
     import subprocess
     real = run is None
     run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=20).stdout)
-    pem = []
+    export = export or (_export_trust if real else (lambda flag: None))
+    allowed, denied = trust_settings([export("-d"), export("-s")])
+    keep = []
     for keychain in MAC_KEYCHAINS:
         if real and not os.path.exists(keychain):
             continue
         try:
-            pem.append(run(["/usr/bin/security", "find-certificate", "-a", "-p", keychain]) or "")
+            text = run(["/usr/bin/security", "find-certificate", "-a", "-p", keychain]) or ""
         except Exception as exc:
             log.warning("could not read %s: %s", keychain, type(exc).__name__)
-    text = "\n".join(p for p in pem if "BEGIN CERTIFICATE" in p)
-    if real:
+            continue
+        apple = keychain == MAC_KEYCHAINS[0]
+        for block in _pem_blocks(text):
+            digest = _sha1(block)
+            if digest is None:
+                keep.append(block) if apple else None      # load_verify_locations sorts it out
+                continue
+            if digest in denied:
+                continue
+            if apple or digest in allowed:
+                keep.append(block)
+    text = "".join(keep)
+    if real and text:                   # a failed read is tried again next time
         _mac_pem = text
     return text
 
@@ -222,12 +300,9 @@ def _load_mac_roots(context: ssl.SSLContext, run=None) -> int:
         log.warning("no CA certificates found in the macOS keychains; TLS will fail")
         return 0
     loaded = 0
-    for block in pem.split("-----END CERTIFICATE-----"):
-        start = block.find("-----BEGIN CERTIFICATE-----")
-        if start < 0:
-            continue
+    for block in _pem_blocks(pem):
         try:                                # one bad entry never drops the rest
-            context.load_verify_locations(cadata=block[start:] + "-----END CERTIFICATE-----\n")
+            context.load_verify_locations(cadata=block)
             loaded += 1
         except ssl.SSLError:
             continue

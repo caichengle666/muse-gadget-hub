@@ -365,8 +365,8 @@ def _fake_rumps():
             self.started = False
 
     class App:
-        def __init__(self, name, title=None, quit_button=None):
-            self.name, self.title = name, title
+        def __init__(self, name, title=None, icon=None, template=None, quit_button=None):
+            self.name, self.title, self.icon, self.template = name, title, icon, template
             rumps.created.append(self)
 
         def run(self):
@@ -762,3 +762,20 @@ def test_window_pairing_streams_into_the_output_panel(window, monkeypatch):
 def test_dashboard_imports_without_appkit():
     from macos.app import dashboard
     assert hasattr(dashboard, "Dashboard") and callable(dashboard._classes)
+
+
+def test_menubar_icons_are_template_images():
+    from PIL import Image
+    from macos.app import menubar
+    for path in (menubar.ICON_RUNNING, menubar.ICON_STOPPED):
+        img = Image.open(path).convert("RGBA")
+        assert img.size == (36, 36)
+        assert {px[:3] for px in img.getdata() if px[3]} == {(0, 0, 0)}     # black on clear: a template
+
+
+def test_overview_digest_leaves_out_the_heartbeat_clock(tmp_path):
+    snap = ds.Snapshot()
+    snap.snapshot_updated_at = 1000.0
+    a = snap.digest(clock=False)
+    snap.snapshot_updated_at = 1004.0
+    assert snap.digest(clock=False) == a and snap.digest() != a

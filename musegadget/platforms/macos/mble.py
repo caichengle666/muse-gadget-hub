@@ -56,6 +56,35 @@ DEFAULT_MTU = 23
 ROTATE_S = 2.0
 NOTIFY_WAIT_S = 2.0
 MAX_WRITE_BYTES = 4096
+MAIN_CALL_WAIT_S = 5.0
+
+
+def on_main(fn, wait: float = MAIN_CALL_WAIT_S):
+    """Run ``fn`` on the main thread and return its result.
+
+    The peripheral manager is made with queue=None, so CoreBluetooth calls its delegate
+    on the main queue and expects to be driven from there too: advertising, rotating and
+    stopping from a pairing's own thread raced the delegate callbacks. From the main
+    thread ``fn`` runs at once (the command line pumps the run loop there)."""
+    if threading.current_thread() is threading.main_thread():
+        return fn()
+    from Foundation import NSOperationQueue
+    box: dict = {}
+    done = threading.Event()
+
+    def call():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:        # handed back to the caller's thread
+            box["error"] = exc
+        finally:
+            done.set()
+    NSOperationQueue.mainQueue().addOperationWithBlock_(call)
+    if not done.wait(wait):
+        raise BleError("the main thread did not run the Bluetooth call (is its run loop running?)")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
 
 
 def database(name: str, node_id: str, firmware: str) -> list[tuple[str, list[tuple]]]:
@@ -194,6 +223,9 @@ class Peripheral:
             self.added.clear()
             self.manager.addService_(service)
             self._wait(self.added.is_set, timeout, pump)
+            if not self.added.is_set():
+                raise BleError(f"CoreBluetooth did not confirm GATT service {service_uuid} "
+                               f"within {timeout:g} s; pairing stopped")
             if self.add_errors and self.add_errors[-1].startswith(service_uuid):
                 if service_uuid == u16(0x180A) or service_uuid == u16(0x180F):
                     self.log(f"macOS keeps service {service_uuid[4:8]} for itself; skipped")
@@ -205,14 +237,23 @@ class Peripheral:
 
     def advertise(self, setup_turn: bool = True) -> None:
         cb = self.cb
-        if self.advertising:
-            self.manager.stopAdvertising()
         uuid = SETUP_SERVICE if setup_turn else MG_SERVICE
-        self.manager.startAdvertising_({
-            cb.CBAdvertisementDataLocalNameKey: self.name,
-            cb.CBAdvertisementDataServiceUUIDsKey: [cb.CBUUID.UUIDWithString_(uuid)],
-        })
-        self.advertising = True
+
+        def go():
+            if self.connected:
+                return                          # a phone came in meanwhile: stay quiet
+            if self.advertising:
+                self.manager.stopAdvertising()
+            self.manager.startAdvertising_({
+                cb.CBAdvertisementDataLocalNameKey: self.name,
+                cb.CBAdvertisementDataServiceUUIDsKey: [cb.CBUUID.UUIDWithString_(uuid)],
+            })
+            self.advertising = True
+        self.call(go)
+
+    def call(self, fn):
+        """``fn`` on the manager's thread (see on_main)."""
+        return on_main(fn)
 
     def rotate(self) -> None:
         """While nobody is connected: the setup and musegadgets UUIDs in turn."""
@@ -223,9 +264,12 @@ class Peripheral:
     def stop(self) -> None:
         if self.manager is None:
             return
-        try:
+
+        def go():
             self.manager.stopAdvertising()
             self.manager.removeAllServices()
+        try:
+            self.call(go)
         except Exception:
             pass
         self.advertising = False
@@ -249,7 +293,8 @@ class Peripheral:
         while time.monotonic() < end:
             with self.lock:
                 self.ready.clear()
-                if self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(payload, ch, None):
+                if self.call(lambda: self.manager.updateValue_forCharacteristic_onSubscribedCentrals_(
+                        payload, ch, None)):
                     return True
             self.ready.wait(0.25)              # the queue is full: wait for "ready to update"
         raise BleError("the phone pairing with us did not take a notification")

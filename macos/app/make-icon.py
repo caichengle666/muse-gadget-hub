@@ -21,6 +21,26 @@ def draw(size: int) -> Image.Image:
     return img
 
 
+def draw_menubar(size: int, running: bool) -> Image.Image:
+    """The menu bar icon: black on clear, drawn by macOS as a template image (white in a
+    dark menu bar, black in a light one). A ring with a dot while the daemon runs, an
+    empty ring while it is stopped."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    m, w = size * 0.14, max(1, round(size * 0.1))
+    d.ellipse([m, m, size - m, size - m], outline=(0, 0, 0, 255), width=w)
+    if running:
+        c, dot = size / 2, size * 0.17
+        d.ellipse([c - dot, c - dot, c + dot, c + dot], fill=(0, 0, 0, 255))
+    return img
+
+
+def menubar_icons(folder: Path = HERE) -> None:
+    for running, name in ((True, "menubar-running.png"), (False, "menubar-stopped.png")):
+        draw_menubar(36, running).save(folder / name)      # 18 pt at 2x
+
+
+menubar_icons()
 for base in (16, 32, 128, 256, 512):
     draw(base).save(iconset / f"icon_{base}x{base}.png")
     draw(base * 2).save(iconset / f"icon_{base}x{base}@2x.png")

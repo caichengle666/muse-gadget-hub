@@ -32,6 +32,7 @@ class PairingRun:
         self.on_confirm_required = on_confirm_required
         self.log = log_line
         self.done = threading.Event()
+        self.cancelled = threading.Event()
         self.failed = ""
         self.phase = "starting"
         self.peripheral_factory = peripheral_factory or mble.Peripheral
@@ -88,22 +89,32 @@ class PairingRun:
         return name
 
     def confirm(self) -> bool:
-        """The owner's confirmation (an ESP32 gadget's button press)."""
+        """The owner's confirmation (an ESP32 gadget's button press); only while this run
+        is still waiting for it (a confirmation dialog may outlive a failed or timed-out run)."""
+        if self.cancelled.is_set() or self.done.is_set() or self.failed:
+            return False
         return bool(self.controller and self.controller.confirm_press())
 
     def wait(self, timeout: float = SETUP_WINDOW_S, pump=None, tick: float = mble.ROTATE_S) -> bool:
         """Rotate the advertisement until paired or the window closes (pump: run loop)."""
         end = time.monotonic() + timeout
         sleep = pump or time.sleep
-        while not self.done.is_set() and time.monotonic() < end:
+        while not self.done.is_set() and not self.cancelled.is_set() and time.monotonic() < end:
             sleep(tick)
             try:
                 self.peripheral.rotate()
             except Exception as exc:
                 self.log(f"rotate failed: {exc}")
+        if self.cancelled.is_set():
+            return False            # a cancel is never a success
         if self.done.is_set():
             sleep(1.5)              # let the phone read auth_ok
         return self.done.is_set()
+
+    def cancel(self) -> None:
+        self.phase = "cancelled"
+        self.failed = self.failed or "cancelled"
+        self.cancelled.set()
 
     def stop(self) -> None:
         if self.controller is not None:

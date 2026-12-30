@@ -85,6 +85,27 @@ def _classes() -> dict:
             if was and getattr(self, "enabled", True) and AppKit.NSPointInRect(point, self.bounds()):
                 AppHelper.callAfter(click)       # after the event: the page may be rebuilt
 
+        # Keyboard: Tab moves between buttons (with "Keyboard navigation" on in System
+        # Settings, as in every Mac app), Space or Return presses the focused one.
+        def acceptsFirstResponder(self):
+            return getattr(self, "click", None) is not None and getattr(self, "enabled", True)
+
+        def canBecomeKeyView(self):
+            return self.acceptsFirstResponder()
+
+        def keyDown_(self, event):
+            chars = str(event.charactersIgnoringModifiers() or "")
+            if self.acceptsFirstResponder() and chars in (" ", "\r", "\x03"):
+                AppHelper.callAfter(self.click)
+                return
+            objc.super(MGView, self).keyDown_(event)
+
+        def drawFocusRingMask(self):
+            AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(self.bounds(), 8, 8).fill()
+
+        def focusRingMaskBounds(self):
+            return self.bounds()
+
         def accessibilityPerformPress(self):
             click = getattr(self, "click", None)
             if click is not None and getattr(self, "enabled", True):
@@ -271,6 +292,7 @@ class Dashboard:
         w.setContentMinSize_(ak.NSMakeSize(*WINDOW_MIN))
         w.center()
         w.setFrameAutosaveName_("MuseGadgetDashboard")      # the last size and place, when saved
+        w.setAutorecalculatesKeyViewLoop_(True)             # Tab walks the buttons in place order
         self.delegate = k["MGWindowDelegate"].alloc().init()
         self.delegate.owner = self
         w.setDelegate_(self.delegate)
@@ -434,19 +456,33 @@ class Dashboard:
         if self.pair_start_pending and not self.pending:
             self.pair_start_pending = False
             self.restart_daemon(start_if_stopped=True)
-        digest = (snap.digest(), tuple(sorted(facts.items())) if facts else (), bluetooth,
+        digest = (snap.digest(clock=False), tuple(sorted(facts.items())) if facts else (), bluetooth,
                   tuple((p.action, p.start_target) for p in self.pending), self.settings.seen_map().get(ds.CHAT_ALL))
-        # The overview counts uptime and heartbeat every refresh; other pages redraw on change.
-        # Never while the user is pressing a button or selecting text: a rebuild swaps every
-        # view, so the button under the pointer is gone by mouse-up (the click is lost) and a
-        # selection in a label disappears. The next refresh catches up.
-        if (self.page == "home" or digest != self.last_digest) and not self._interacting():
+        # A page is rebuilt only when what it shows changed; the overview's uptime and
+        # heartbeat tick in place (rebuilding every 2 s lost clicks, keyboard focus and
+        # text selections). Never while the user is pressing a button or selecting text:
+        # a rebuild swaps every view. The next refresh catches up.
+        if digest != self.last_digest and not self._interacting():
             follow = self.page == "chat" and self.chat_open and self._at_bottom()
             self.last_digest = digest
             self.rebuild(keep_scroll=not follow, to_bottom=follow)
+        elif self.page == "home":
+            self._tick_home()
         self.root.setNeedsDisplay_(True)
 
     pair_start_pending = False
+    hero_values: list = []
+
+    def _tick_home(self) -> None:
+        """The overview's clock-driven texts (uptime, last heartbeat), changed in place."""
+        if self.snap is None or not self.hero_values:
+            return
+        for tf, (_label, value) in zip(self.hero_values, ds.hero_cells(self.snap)):
+            try:
+                if str(tf.stringValue()) != value and tf.currentEditor() is None:
+                    tf.setStringValue_(value)
+            except Exception:
+                pass
 
     def _interacting(self) -> bool:
         ak = _K["AppKit"]
@@ -739,6 +775,7 @@ class Dashboard:
         for v in list(self.doc.subviews()):
             v.removeFromSuperview()
         self.page_targets = []
+        self.hero_values = []
         width = max(560.0, self.scroll.contentSize().width)
         p = self.p
         self.doc.paint = lambda v, b: _round_rect(((0, 0), (b.size.width, b.size.height)), 0, fill=p["bg"])
@@ -815,10 +852,12 @@ class Dashboard:
         self._label(ds.hero_detail(snap), x + 50, y + 62, buttons_x - x - 62, 20,
                     ds.blend(ds.WHITE, p["head_a"], 215), 13)
         col_w = (w - 48) / 3
+        self.hero_values = []
         for i, (label, value) in enumerate(ds.hero_cells(snap)):
             cx = x + 24 + i * col_w
             self._label(label, cx, y + 114, col_w - 16, 18, ds.blend(ds.WHITE, p["head_a"], 170), 12)
-            self._label(value, cx, y + 134, col_w - 16, 22, ds.WHITE, 14, True, selectable=True)
+            self.hero_values.append(
+                self._label(value, cx, y + 134, col_w - 16, 22, ds.WHITE, 14, True, selectable=True))
         y += hero_h + 16
 
         gap = 16

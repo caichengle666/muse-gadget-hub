@@ -21,6 +21,15 @@ SCREEN_HINT = ("allow it in System Settings → Privacy & Security → Screen Re
 OSASCRIPT_TIMEOUT_S = 10
 
 
+def mac_major() -> int:
+    """macOS major version (15 for Sequoia), 0 when unknown or not a Mac."""
+    import platform
+    try:
+        return int((platform.mac_ver()[0] or "0").split(".")[0])
+    except ValueError:
+        return 0
+
+
 def autorelease():
     """An autorelease pool for Cocoa calls made off the main thread.
 

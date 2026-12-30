@@ -41,9 +41,33 @@ BOTTOM_GAP = 90
 ANIM_S = 0.05               # the rainbow frame repaints at 20 fps while shown
 
 
-def child_argv(parent: int) -> list[str]:
-    """How to start the child: the app runs ``-m`` itself (launcher), python too."""
-    return [sys.executable, "-m", "musegadget.platforms.macos.mindicator", "--parent", str(parent)]
+def sharing_none_reliable(major: int | None = None) -> bool:
+    """Whether NSWindowSharingNone keeps the windows out of every capture.
+
+    From macOS 15 the window server no longer promises it (ScreenCaptureKit and the
+    legacy CGWindowList capture may both show such windows). MUSEGADGET_MAC_INDICATOR_HIDE
+    = always / never overrides the guess."""
+    forced = (os.environ.get("MUSEGADGET_MAC_INDICATOR_HIDE") or "").strip().lower()
+    if forced == "always":
+        return False
+    if forced == "never":
+        return True
+    if major is None:
+        from musegadget.platforms.macos import macsession
+        major = macsession.mac_major()
+    return 0 < major < 15
+
+
+def child_argv(parent: int, static: bool | None = None) -> list[str]:
+    """How to start the child: the app runs ``-m`` itself (launcher), python too.
+
+    ``--static``: draw the glow once instead of animating it, so that where the overlay
+    might be captured, a screen with nothing else moving still reads as settled
+    (observe, ui.wait) and every capture of it is the same picture."""
+    argv = [sys.executable, "-m", "musegadget.platforms.macos.mindicator", "--parent", str(parent)]
+    if static if static is not None else not sharing_none_reliable():
+        argv.append("--static")
+    return argv
 
 
 class MacIndicator:
@@ -117,9 +141,13 @@ class MacIndicator:
         return {"backend": "macos-nswindow"}
 
     def capture_guard(self):
-        """The pill is NSWindowSharingNone, so mss (CGWindowListCreateImage) never sees
-        it: no hiding (triggers read the screen many times a second)."""
-        return contextlib.nullcontext()
+        """Up to macOS 14 the overlay is NSWindowSharingNone, so mss never sees it: no
+        hiding (triggers read the screen many times a second). From macOS 15 that is not
+        guaranteed: screen.capture, OCR and image search hide it for the moment of the
+        capture (the glow is drawn still there, so frequent readers see a settled screen)."""
+        if sharing_none_reliable():
+            return contextlib.nullcontext()
+        return self.hidden()
 
     @contextlib.contextmanager
     def hidden(self):
@@ -171,7 +199,10 @@ def strip_image(strip: dict, phase: float, quartz):
     pixels = indicator_draw.rainbow_strip(strip, phase)
     h, w = pixels.shape[:2]
     data = pixels.tobytes()
-    provider = quartz.CGDataProviderCreateWithData(None, data, len(data), None)
+    # CGDataProviderCreateWithData would keep a pointer into ``data``, a Python bytes freed
+    # when this function returns while the image is still drawn: garbage or a crash.
+    # CFData copies the bytes and the provider owns the copy.
+    provider = quartz.CGDataProviderCreateWithCFData(quartz.CFDataCreate(None, data, len(data)))
     info = quartz.kCGImageAlphaPremultipliedFirst | quartz.kCGBitmapByteOrder32Little
     return quartz.CGImageCreate(w, h, 8, 32, w * 4, quartz.CGColorSpaceCreateDeviceRGB(), info,
                                 provider, None, False, quartz.kCGRenderingIntentDefault)
@@ -188,6 +219,7 @@ def pill_frame(screen_frame, text_width: float) -> tuple[float, float, float, fl
 
 def main(argv: list[str]) -> int:
     parent = int(argv[argv.index("--parent") + 1]) if "--parent" in argv else 0
+    animate = "--static" not in argv
     import AppKit
     import Quartz
     from PyObjCTools import AppHelper
@@ -297,7 +329,8 @@ def main(argv: list[str]) -> int:
             window.orderFrontRegardless()       # the pill above the frame
             if not state["shown"]:
                 state["shown"] = True
-                AppHelper.callLater(ANIM_S, tick)
+                if animate:
+                    AppHelper.callLater(ANIM_S, tick)
         elif cmd == "hide":
             window.orderOut_(None)
             hide_edges()
@@ -333,7 +366,8 @@ def main(argv: list[str]) -> int:
 
     threading.Thread(target=reader, daemon=True).start()
     threading.Thread(target=watch_parent, daemon=True).start()
-    print(json.dumps({"event": "ready", "capture_excluded": True}), flush=True)
+    print(json.dumps({"event": "ready", "capture_excluded": sharing_none_reliable(),
+                      "animated": animate}), flush=True)
     AppHelper.runEventLoop(installInterrupt=False)
     return 0
 

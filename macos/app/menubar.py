@@ -35,6 +35,8 @@ SETTINGS = {
     "screen": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     "bluetooth": "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth",
 }
+ICON_RUNNING = Path(__file__).resolve().parent / "menubar-running.png"
+ICON_STOPPED = Path(__file__).resolve().parent / "menubar-stopped.png"
 DASHBOARD_ITEM = "打开控制面板"          # the control window (dashboard.py), first in the menu
 
 
@@ -218,7 +220,12 @@ def run(program: Path, show_window: bool = True) -> None:
 
     class App(rumps.App):
         def __init__(self) -> None:
-            super().__init__("Muse Gadget", title="◎", quit_button=None)
+            self.has_icons = ICON_RUNNING.exists() and ICON_STOPPED.exists()
+            if self.has_icons:
+                # template images: macOS tints them for a light or dark menu bar
+                super().__init__("Muse Gadget", icon=str(ICON_STOPPED), template=True, quit_button=None)
+            else:
+                super().__init__("Muse Gadget", title="◎", quit_button=None)
             self.program = program
             self.child: subprocess.Popen | None = None
             self.pairing = None
@@ -302,14 +309,27 @@ def run(program: Path, show_window: bool = True) -> None:
             else:
                 text = ("已配对" if paired else "未配对") + " · " + ("守护进程运行中" if running else "守护进程未运行")
             self.status_item.title = text
-            self.title = "●" if running else "◎"
+            if self.has_icons:
+                icon = str(ICON_RUNNING if running else ICON_STOPPED)
+                if self.icon != icon:
+                    self.icon = icon
+            else:
+                self.title = "●" if running else "◎"
             self.daemon_item.title = "停止守护进程" if running else "启动守护进程"
             self.login_item.state = PLIST.exists()
             if phase == "confirm" and not self.asked_confirm and not self.pair_ui:
                 self.asked_confirm = True
-                if rumps.alert("确认配对", "Muse App 要求在设备上确认。确认把这台 Mac 配对到你的 Muse 账号吗？",
-                               ok="确认", cancel="取消") == 1:
-                    self.pairing.confirm()
+                run_ = self.pairing
+                answer = rumps.alert("确认配对", "Muse App 要求在设备上确认。确认把这台 Mac 配对到你的 Muse 账号吗？",
+                                     ok="确认", cancel="取消")
+                # the dialog is modal: the run may have failed or timed out meanwhile
+                if self.pairing is run_ and run_ is not None:
+                    if answer == 1:
+                        if not run_.confirm():
+                            rumps.notification("Muse Gadget", "配对没有完成", "确认时配对已经结束，请重新配对。")
+                    else:
+                        self.cancel_pairing()
+                return
             if phase == "paired":
                 self.pairing = None
                 self.pair_result = "paired"
@@ -360,8 +380,10 @@ def run(program: Path, show_window: bool = True) -> None:
             self.pair_start_after, self.pair_result = start_after, ""
 
             def wait() -> None:
-                ok = run_.wait()
-                run_.stop()
+                try:
+                    ok = run_.wait()
+                finally:
+                    run_.stop()
                 if not ok and self.pairing is run_:
                     self.pair_result = run_.failed or "超时，可以再试一次。"     # before pairing goes
                     self.pairing = None
@@ -372,8 +394,7 @@ def run(program: Path, show_window: bool = True) -> None:
         def cancel_pairing(self) -> None:
             run_ = self.pairing
             if run_ is not None:
-                run_.phase = "cancelled"
-                run_.done.set()             # wait() returns; the pairing is stopped there
+                run_.cancel()               # wait() returns False; the pairing is stopped there
                 self.pair_result = "已取消配对。"
                 self.pairing = None
 

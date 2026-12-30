@@ -15,7 +15,7 @@ from musegadget.raw_input import InputError, to_screen_point
 
 MAX_TEXT_CHARS = 5000
 ACTIONS = ("click", "double", "right", "middle", "move", "down", "up", "scroll", "text", "keys")
-SETTLE_S = 0.25
+SETTLE_S = 0.15            # as on Windows: long enough for the window to redraw
 
 SPECS = {
     "input.post": {
