@@ -304,14 +304,51 @@ def _paste(text: str) -> int:
     return len(text)
 
 
+_CARBON: list = []
+
+
+def secure_input() -> bool:
+    """Whether Secure Event Input is on (a password field has focus, Terminal/iTerm's
+    Secure Keyboard Entry, some password managers): macOS then drops posted key events
+    without a word, so typing would report text that never arrived."""
+    try:
+        if not _CARBON:
+            import ctypes
+            lib = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Carbon.framework/Carbon")
+            fn = lib.IsSecureEventInputEnabled
+            fn.restype, fn.argtypes = ctypes.c_bool, []
+            _CARBON.append(fn)
+        return bool(_CARBON[0]())
+    except Exception:
+        return False
+
+
+SECURE_INPUT_ERROR = ("not typed: macOS secure input is on (a password field has focus, or Secure "
+                      "Keyboard Entry is on in Terminal/iTerm or a password manager), so typed keys "
+                      "would be dropped; nothing was sent. Type it by hand, or turn Secure Keyboard "
+                      "Entry off and focus a normal field")
+
+
+def check_secure_input() -> None:
+    """MacError (nothing sent) while Secure Event Input would swallow the typing."""
+    if secure_input():
+        err = MacError(SECURE_INPUT_ERROR)
+        err.outcome_reason = outcome.REFUSED
+        raise err
+
+
 def type_text(text: str, switch_input: bool = True) -> int:
     """Type ``text``; with switch_input, past an input method (see minputsource).
 
     Callers that type one character at a time (input.sequence) hold
-    ``minputsource.ascii_input()`` themselves and pass switch_input=False."""
+    ``minputsource.ascii_input()`` themselves, check ``check_secure_input`` once and
+    pass switch_input=False. Refused (MacError, nothing sent) while secure input is on."""
     text = text.replace("\r\n", "\n").replace("\r", "")
-    if not switch_input or not text:
+    if not text:
+        return 0
+    if not switch_input:
         return _type_keys(text)
+    check_secure_input()
     with minputsource.ascii_input() as ime:
         if ime["paste"]:
             count = 0
@@ -387,6 +424,8 @@ def keyboard(params: dict) -> dict:
             raise MacError(f"nothing typed: {exc}") from None
         if front:
             result["foreground"] = {"title": front["title"], "exe": front.get("exe", "")}
+    if text:
+        check_secure_input()                # before anything is sent, even a key-up
     released = release_modifiers()
     if released:
         result["released_modifiers"] = released
@@ -430,8 +469,32 @@ def _mouse_types(button: str):
     }[button]
 
 
+# Buttons pressed by a "down" (input.mouse action=down, an input.sequence down step)
+# and not yet let go: a move while one is held must be a *MouseDragged event, or
+# macOS apps see a hover and nothing drags (Finder, title bars, sliders, selection).
+HELD_BUTTONS: list[str] = []
+
+
+def held_button() -> str | None:
+    """The button a move drags with: the one a down left held (left first), else one
+    the window server says is down (a down from before the daemon restarted)."""
+    for name in _BUTTONS:
+        if name in HELD_BUTTONS:
+            return name
+    q = _q()
+    try:
+        state = q.kCGEventSourceStateCombinedSessionState
+        for name in _BUTTONS:
+            if q.CGEventSourceButtonState(state, _mouse_types(name)[3]):
+                return name
+    except Exception:
+        pass
+    return None
+
+
 def _move(x: float, y: float, smooth: bool = True, dragging: str | None = None) -> None:
     q = _q()
+    dragging = dragging or held_button()
     if dragging:
         kind, button = _mouse_types(dragging)[2], _mouse_types(dragging)[3]
     else:
@@ -440,7 +503,7 @@ def _move(x: float, y: float, smooth: bool = True, dragging: str | None = None) 
     def put(px, py):
         _post(q.CGEventCreateMouseEvent(None, kind, (float(px), float(py)), button))
 
-    if smooth and not dragging:
+    if smooth:                          # a drag glides too (each point a *MouseDragged)
         from musegadget import smoothmove
         smoothmove.glide(x, y, lambda: (cursor()["x"], cursor()["y"]), put)
     put(x, y)
@@ -452,6 +515,10 @@ def _button(button: str, down: bool, x: float, y: float, click_state: int = 1) -
     event = q.CGEventCreateMouseEvent(None, down_type if down else up_type, (float(x), float(y)), code)
     q.CGEventSetIntegerValueField(event, q.kCGMouseEventClickState, click_state)
     _post(event)
+    if down and button not in HELD_BUTTONS:
+        HELD_BUTTONS.append(button)
+    elif not down and button in HELD_BUTTONS:
+        HELD_BUTTONS.remove(button)
 
 
 def _click(button: str, clicks: int, x: float, y: float) -> None:
@@ -501,7 +568,7 @@ def mouse(params: dict) -> dict:
     scale = params.get("scale")
     ox, oy = params.get("origin_x") or 0, params.get("origin_y") or 0
     x = y = end_x = end_y = None
-    if params.get("ref") is not None:          # a ui.find / ui.tree element: its center now
+    if params.get("ref") is not None:          # a ui.find/ui.tree element (its centre now) or screen.ocr text
         from musegadget.platforms.macos import maccess
         x, y = maccess.ref_point(params["ref"], bool(params.get("stale_ok")))
     elif params.get("x") is not None or action not in ("scroll", "move_by", "up", "down"):

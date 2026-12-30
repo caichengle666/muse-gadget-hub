@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import time
 
-from musegadget import outcome
+from musegadget import focusguard, outcome
 from musegadget.platforms.macos import macsession, minput, minputsource, mscreen, mwindows
 from musegadget.platforms.macos.macsession import MacError
 from musegadget.raw_input import InputError, to_screen_point
@@ -32,7 +32,7 @@ SPECS = {
             "window": {"type": "string", "description": "Target window (title substring, program or id). Required unless ref is given."},
             "x": {"type": "integer", "description": "Screen x (points)."},
             "y": {"type": "integer", "description": "Screen y (points)."},
-            "ref": {"type": "integer", "description": "A ref from ui.find/ui.tree instead of x/y (its program is the target)."},
+            "ref": {"type": "integer", "description": "A ref from ui.find/ui.tree (its program is the target) or screen.ocr/screen.find_image (the window under it) instead of x/y."},
             "text": {"type": "string", "description": "text: characters to send (any language)."},
             "keys": {"type": "string", "description": "keys: key or combo, e.g. enter, cmd+s."},
             "notches": {"type": "integer", "description": "scroll: + up, - down. Default -3."},
@@ -111,10 +111,16 @@ def post(params: dict) -> dict:
         from musegadget import refs
         from musegadget.platforms.macos import maccess
         x, y = maccess.ref_point(params["ref"])
-        entry = refs.TABLE.get(int(params["ref"])) or {}
-        pid = int((entry.get("runtime_id") or (0,))[0])
-        window = next((w for w in mwindows._list() if w["pid"] == pid), {"pid": pid, "title": "", "exe": "",
-                                                                         "id": 0, "rect": None})
+        entry = refs.TABLE.get(maccess.ref_number(params["ref"])) or {}
+        if entry.get("kind") == "element":
+            pid = int((entry.get("runtime_id") or (0,))[0])
+            window = next((w for w in mwindows._list() if w["pid"] == pid),
+                          {"pid": pid, "title": "", "exe": "", "id": 0, "rect": None})
+        else:                               # screen.ocr / find_image text: the window under it
+            window = focusguard.window_at(mwindows._list(), x, y)
+            if window is None:
+                raise MacError(f"no window under ref {params['ref']} at {x},{y}; give window and x/y")
+            pid = int(window["pid"])
     else:
         if not params.get("window"):
             raise MacError("give window (title, program or id) or ref")

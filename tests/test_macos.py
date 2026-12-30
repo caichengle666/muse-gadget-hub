@@ -186,8 +186,14 @@ def mac(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(host, "WINDOWS", False)
     monkeypatch.setattr(host, "MACOS", True)
-    from musegadget.platforms.macos import macsession, minput, mwindows
+    from musegadget.platforms.macos import maccess, macsession, minput, mwindows
     monkeypatch.setattr(macsession, "accessibility", lambda: True)
+    monkeypatch.setattr(maccess, "WAKE_S", 0)
+    monkeypatch.setattr(maccess, "_MANUAL", {})
+    monkeypatch.setattr(maccess, "_ENHANCED", {})
+    monkeypatch.setattr(minput, "HELD_BUTTONS", [])
+    monkeypatch.setattr(minput, "secure_input", lambda: False)
+    monkeypatch.setattr(mwindows, "_APP_NAMES", {})
     monkeypatch.setattr(minput, "KEY_GAP_S", 0)
     monkeypatch.setattr(minput, "HOVER_S", 0)
     monkeypatch.setattr(minput, "HOLD_S", 0)
@@ -903,6 +909,9 @@ def test_mac_post_click_defaults_to_the_window_centre(mac, monkeypatch):
     assert mac.cursor == (10.0, 20.0)               # the real pointer never moved
 
 
+NOTES = (100, 100, 600, 400)        # where the window list has notes.txt (TextEdit, in front)
+
+
 class _El:
     def __init__(self, role, title="", kids=(), rect=(0, 0, 10, 10), value=None):
         self.a = {"AXRole": role, "AXTitle": title, "AXChildren": list(kids),
@@ -941,7 +950,7 @@ def _fake_ax(window):
 def test_mac_ui_find_and_act_press_a_button(mac, monkeypatch):
     ok = _El("AXButton", "OK", rect=(120, 150, 60, 24))
     field = _El("AXTextField", "", rect=(120, 120, 200, 22), value="old")
-    window = _El("AXWindow", "notes.txt", [field, _El("AXGroup", "", [ok])])
+    window = _El("AXWindow", "notes.txt", [field, _El("AXGroup", "", [ok])], rect=NOTES)
     monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(window))
     from musegadget import executor
     from musegadget.platforms.macos import maccess
@@ -961,7 +970,7 @@ def test_mac_ui_find_and_act_press_a_button(mac, monkeypatch):
 
 def test_mac_ui_expand_sets_expanded(mac, monkeypatch):
     row = _El("AXRow", "Folder", rect=(10, 10, 100, 20))
-    window = _El("AXWindow", "notes.txt", [row])
+    window = _El("AXWindow", "notes.txt", [row], rect=NOTES)
     monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(window))
     from musegadget.platforms.macos import maccess
     ref = maccess.find({"name": "Folder"})["elements"][0]["ref"]
@@ -973,7 +982,7 @@ def test_mac_ui_expand_sets_expanded(mac, monkeypatch):
 
 def test_mac_ax_walk_stops_when_the_program_stops_answering(mac, monkeypatch):
     late = [_El("AXButton", f"b{i}") for i in range(50)]
-    window = _El("AXWindow", "notes.txt", [_El("AXButton", "first"), _El("AXGroup", "", late)])
+    window = _El("AXWindow", "notes.txt", [_El("AXButton", "first"), _El("AXGroup", "", late)], rect=NOTES)
     ax = _fake_ax(window)
     timeouts, calls = [], []
     ax.AXUIElementSetMessagingTimeout = lambda el, s: timeouts.append(s) or 0
@@ -998,7 +1007,7 @@ def test_mac_ax_walk_stops_when_the_program_stops_answering(mac, monkeypatch):
 
 def test_mac_ref_goes_stale_when_the_element_changes(mac, monkeypatch):
     ok = _El("AXButton", "OK", rect=(120, 150, 60, 24))
-    window = _El("AXWindow", "notes.txt", [ok])
+    window = _El("AXWindow", "notes.txt", [ok], rect=NOTES)
     monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(window))
     from musegadget.platforms.macos import maccess
     ref = maccess.find({"name": "OK"})["elements"][0]["ref"]
@@ -1202,7 +1211,7 @@ def test_front_window_skips_the_daemons_own_windows(mac, monkeypatch):
 def test_mac_lost_ref_is_ref_stale(mac, monkeypatch):
     from musegadget import outcome
     ok = _El("AXButton", "OK", rect=(120, 150, 60, 24))
-    window = _El("AXWindow", "notes.txt", [ok])
+    window = _El("AXWindow", "notes.txt", [ok], rect=NOTES)
     ax = _fake_ax(window)
     monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
     from musegadget.platforms.macos import maccess
@@ -1626,3 +1635,352 @@ def test_indicator_strip_image_owns_its_pixels():
     strip = mindicator.edge_frames(((0, 0), (200, 100)))[0][0]
     image = mindicator.strip_image(strip, 0.0, q)
     assert image[1][0] == "provider" and made["cfdata"]
+
+
+# --- macOS input/accessibility fixes (2026-12-30) -----------------------------------
+
+def _mouse_events(q):
+    return [(e["type"], e["at"], e["button"]) for e in q.posted if e.get("kind") == "mouse"]
+
+
+def test_mouse_down_move_up_drags_with_the_held_button(mac):
+    from musegadget.platforms.macos import minput
+    minput.mouse({"action": "down", "x": 150, "y": 150})
+    minput.mouse({"action": "move", "x": 300, "y": 200})
+    minput.mouse({"action": "up", "x": 320, "y": 210})
+    kinds = [t for t, _at, _b in _mouse_events(mac)]
+    assert kinds == [mac.kCGEventMouseMoved, mac.kCGEventLeftMouseDown, mac.kCGEventLeftMouseDragged,
+                     mac.kCGEventLeftMouseDragged, mac.kCGEventLeftMouseUp]
+    assert minput.HELD_BUTTONS == []
+    mac.posted.clear()
+    minput.mouse({"action": "move", "x": 10, "y": 10})             # nothing held: a plain move
+    assert [t for t, _a, _b in _mouse_events(mac)] == [mac.kCGEventMouseMoved]
+
+
+def test_right_button_held_moves_are_right_drags(mac):
+    from musegadget.platforms.macos import minput
+    minput.mouse({"action": "down", "button": "right", "x": 150, "y": 150})
+    minput.mouse({"action": "move", "x": 200, "y": 160})
+    assert _mouse_events(mac)[-1] == (mac.kCGEventRightMouseDragged, (200.0, 160.0), mac.kCGMouseButtonRight)
+    minput.mouse({"action": "up", "button": "right"})
+    assert minput.HELD_BUTTONS == []
+
+
+def test_held_button_seen_by_the_window_server_drags_too(mac):
+    from musegadget.platforms.macos import minput
+    mac.kCGEventSourceStateCombinedSessionState = 0
+    mac.CGEventSourceButtonState = lambda _state, button: button == mac.kCGMouseButtonCenter
+    minput._move(40, 50)
+    assert _mouse_events(mac)[-1] == (mac.kCGEventOtherMouseDragged, (40.0, 50.0), mac.kCGMouseButtonCenter)
+
+
+def test_sequence_down_move_up_drags(mac):
+    from musegadget import sequence
+    from musegadget.platforms.macos import msteps
+    steps = sequence.parse_steps([{"do": "down", "x": 150, "y": 150}, {"do": "move", "x": 400, "y": 300},
+                                  {"do": "up", "x": 410, "y": 310}])
+    msteps.MacRunner().run(steps)
+    kinds = [t for t, _a, _b in _mouse_events(mac)]
+    assert kinds[-3:] == [mac.kCGEventLeftMouseDragged, mac.kCGEventLeftMouseDragged, mac.kCGEventLeftMouseUp]
+    assert kinds.count(mac.kCGEventLeftMouseDown) == 1
+
+
+def test_ocr_and_image_refs_click_at_their_box(mac, monkeypatch):
+    from musegadget import refs
+    from musegadget.platforms.macos import maccess, minput, msteps
+    ref = refs.TABLE.add_text("Sign in zz-mac", {"left": 200, "top": 300, "width": 100, "height": 20})
+    assert maccess.ref_point(ref) == (250, 310)
+    assert maccess.ref_point(f"#{ref}") == (250, 310)
+    assert msteps._locate_ref(ref) == (250, 310)
+    out = minput.mouse({"ref": ref, "check_foreground": False})
+    assert (out["x"], out["y"]) == (250, 310)
+    assert _mouse_events(mac)[-1][:2] == (mac.kCGEventLeftMouseUp, (250.0, 310.0))
+    monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(_ax_window_at("notes.txt", NOTES)))
+    with pytest.raises(maccess.MacError, match="not a UI element"):
+        maccess.act({"action": "click", "ref": ref})
+
+
+def test_bad_refs_are_mac_errors_not_value_errors(mac):
+    from musegadget.platforms.macos import maccess, minput
+    for bad in ("abc", "#x", 0, True):
+        with pytest.raises(maccess.MacError):
+            maccess.ref_point(bad)
+    with pytest.raises(maccess.MacError):
+        minput.mouse({"ref": "#nope"})
+    with pytest.raises(maccess.MacError):
+        maccess.act({"action": "click", "ref": "twelve"})
+
+
+def test_post_to_an_ocr_ref_targets_the_window_under_it(mac, monkeypatch):
+    _post_to_pid(mac)
+    from musegadget import refs
+    from musegadget.platforms.macos import macsession, mpost
+    monkeypatch.setattr(macsession, "screen_recording", lambda: False)
+    ref = refs.TABLE.add_text("Go zz-post", {"left": 1000, "top": 600, "width": 40, "height": 20})
+    out = mpost.post({"action": "click", "ref": ref, "verify": False})
+    assert out["window"]["pid"] == 200 and (out["x"], out["y"]) == (1020, 610)     # Safari is there
+    assert {p for p, _e in mac.to_pid} == {200}
+
+
+def _ax_window_at(title, rect, kids=()):
+    return _El("AXWindow", title, list(kids), rect=rect)
+
+
+def test_root_matches_the_window_by_place_not_title(mac, monkeypatch):
+    first = _ax_window_at("notes.txt", (300, 300, 400, 300), [_El("AXButton", "Wrong")])
+    second = _ax_window_at("notes.txt", NOTES, [_El("AXButton", "Right")])
+    ax = _fake_ax(first)
+    ax.AXUIElementCreateApplication = lambda pid: types.SimpleNamespace(
+        a={"AXWindows": [first, second], "AXFocusedWindow": first})
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess
+    names = [e["name"] for e in maccess.tree({})["elements"]]
+    assert "Right" in names and "Wrong" not in names
+
+
+def test_root_refuses_when_no_ax_window_is_at_the_window(mac, monkeypatch):
+    elsewhere = _ax_window_at("notes.txt", (0, 0, 10, 10), [_El("AXButton", "OK")])
+    monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(elsewhere))
+    from musegadget.platforms.macos import maccess
+    with pytest.raises(maccess.MacError, match="no window at 100,100 600x400"):
+        maccess.find({"name": "OK"})
+
+
+def test_ax_api_disabled_is_the_accessibility_permission(mac, monkeypatch):
+    from musegadget import outcome
+    window = _ax_window_at("notes.txt", NOTES, [_El("AXButton", "OK")])
+    ax = _fake_ax(window)
+    ax.AXUIElementCopyAttributeValue = lambda el, name, n: (-25211, None)
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess
+    with pytest.raises(maccess.MacError, match="Accessibility") as err:
+        maccess.find({"name": "OK"})
+    assert outcome.reason_for(err.value) == outcome.PERMISSION
+
+
+def test_ui_wait_gone_does_not_succeed_when_ax_is_unavailable(mac, monkeypatch):
+    window = _ax_window_at("notes.txt", NOTES, [_El("AXButton", "OK")])
+    ax = _fake_ax(window)
+    ax.AXUIElementCopyAttributeValue = lambda el, name, n: (-25211, None)
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess
+    with pytest.raises(maccess.MacError, match="Accessibility"):
+        maccess.wait({"name": "OK", "gone": True, "timeout_ms": 100}, sleep=lambda s: None)
+    finder = maccess.ElementFinder({"name": "OK"})
+    with pytest.raises(maccess.MacError):
+        finder()
+
+
+def test_unresponsive_program_is_not_gone(mac, monkeypatch):
+    window = _ax_window_at("notes.txt", NOTES, [_El("AXButton", "OK")])
+    ax = _fake_ax(window)
+    copy = ax.AXUIElementCopyAttributeValue
+    ax.AXUIElementCopyAttributeValue = lambda el, name, n: (-25204, None) if el is window and name == "AXChildren" \
+        else copy(el, name, n)
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess
+    with pytest.raises(maccess.Unresponsive):
+        maccess.wait({"name": "OK", "gone": True, "timeout_ms": 100}, sleep=lambda s: None)
+
+
+def test_element_in_a_window_not_open_is_absent_not_an_error(mac, monkeypatch):
+    monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(_ax_window_at("notes.txt", NOTES)))
+    from musegadget.platforms.macos import maccess
+    assert maccess.ElementFinder({"name": "OK", "window": "no-such-window"})() is None
+    out = maccess.wait({"name": "OK", "window": "no-such-window", "gone": True, "timeout_ms": 100},
+                       sleep=lambda s: None)
+    assert out["ok"] and out["gone"]
+
+
+def test_trigger_element_check_raises_instead_of_reporting_gone(mac, monkeypatch):
+    window = _ax_window_at("notes.txt", NOTES, [_El("AXButton", "OK")])
+    ax = _fake_ax(window)
+    ax.AXUIElementCopyAttributeValue = lambda el, name, n: (-25211, None)
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget import triggers
+    from musegadget.platforms.macos import maccess
+    condition = triggers.Element({"name": "OK", "gone": True})
+    with pytest.raises(maccess.MacError):
+        condition.check()                       # the trigger loop skips this tick
+
+
+def test_chromium_is_asked_for_its_tree_once(mac, monkeypatch):
+    web = _ax_window_at("Apple", (50, 50, 1200, 800), [_El("AXGroup", "")])
+    ax = _fake_ax(web)
+    app = types.SimpleNamespace(a={"AXWindows": [web], "AXFocusedWindow": web})
+    ax.AXUIElementCreateApplication = lambda pid: app
+    sets = []
+    real_set = ax.AXUIElementSetAttributeValue
+    ax.AXUIElementSetAttributeValue = lambda el, name, value: sets.append((el, name)) or real_set(el, name, value)
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess, mwindows
+    monkeypatch.setattr(mwindows, "_bundle_ids", lambda pids=(): {100: "com.apple.TextEdit",
+                                                                   200: "com.google.Chrome"})
+    maccess.tree({"window": "Apple"})
+    maccess.tree({"window": "Apple"})
+    assert [n for el, n in sets if el is app] == ["AXManualAccessibility", "AXEnhancedUserInterface"]
+
+
+def test_chromium_with_web_content_is_left_alone_and_others_not_enhanced(mac, monkeypatch):
+    web = _ax_window_at("Apple", (50, 50, 1200, 800), [_El("AXGroup", "", [_El("AXWebArea", "page")])])
+    ax = _fake_ax(web)
+    app = types.SimpleNamespace(a={"AXWindows": [web], "AXFocusedWindow": web})
+    ax.AXUIElementCreateApplication = lambda pid: app
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess, mwindows
+    monkeypatch.setattr(mwindows, "_bundle_ids", lambda pids=(): {200: "com.brave.Browser"})
+    maccess.tree({"window": "Apple"})
+    assert "AXEnhancedUserInterface" not in app.a and app.a["AXManualAccessibility"] is True
+    assert not maccess.chromium_family({"class_name": "com.apple.Safari", "pid": 200})
+    assert maccess.chromium_family({"class_name": "com.microsoft.edgemac.Beta", "pid": 1})
+
+
+def test_electron_app_is_chromium_family(mac, monkeypatch, tmp_path):
+    from musegadget.platforms.macos import maccess, mwindows
+    bundle = tmp_path / "Slack.app"
+    (bundle / "Contents" / "Frameworks" / "Electron Framework.framework").mkdir(parents=True)
+    monkeypatch.setattr(mwindows, "bundle_path", lambda pid: str(bundle))
+    assert maccess.chromium_family({"class_name": "com.tinyspeck.slackmacgap", "pid": 5})
+    monkeypatch.setattr(mwindows, "bundle_path", lambda pid: str(tmp_path / "Other.app"))
+    assert not maccess.chromium_family({"class_name": "com.example.other", "pid": 5})
+
+
+class _Url:
+    def __init__(self, path):
+        self._p = path
+
+    def path(self):
+        return self._p
+
+    def lastPathComponent(self):
+        return self._p.rsplit("/", 1)[-1]
+
+
+def _localized_mac(mac, monkeypatch):
+    """A Mac in Chinese: the window list names programs 文本编辑, 访达, 谷歌浏览器."""
+    mac.windows = [
+        _win(21, 100, "文本编辑", "未命名", 100, 100, 600, 400),
+        _win(22, 300, "Google Chrome", "新标签页", 50, 50, 1200, 800),
+        _win(23, 400, "访达", "下载", 200, 200, 500, 300),
+        _win(24, 500, "Safari浏览器", "Apple", 10, 10, 900, 700),
+    ]
+    paths = {100: "/System/Applications/TextEdit.app", 300: "/Applications/Google Chrome.app",
+             400: "/System/Library/CoreServices/Finder.app", 500: "/Applications/Safari.app"}
+    bundles = {100: "com.apple.TextEdit", 300: "com.google.Chrome", 400: "com.apple.finder",
+               500: "com.apple.Safari"}
+
+    class App(_App):
+        def bundleURL(self):
+            return _Url(paths[self.pid]) if self.pid in paths else None
+    mac.appkit.NSRunningApplication = types.SimpleNamespace(
+        runningApplicationWithProcessIdentifier_=lambda pid: App(pid, bundles.get(pid, "")))
+    from musegadget.platforms.macos import mwindows
+    monkeypatch.setattr(mwindows, "_bundle_ids", lambda pids=(): {p: bundles.get(p, "") for p in pids})
+
+
+def test_mac_windows_carry_the_unlocalized_app_name(mac, monkeypatch):
+    _localized_mac(mac, monkeypatch)
+    from musegadget.platforms.macos import mwindows
+    items = {i["id"]: i for i in mwindows.windows({})["windows"]}
+    assert items[21]["exe"] == "文本编辑" and items[21]["app"] == "TextEdit"
+    assert items[21]["class_name"] == "com.apple.TextEdit" and items[23]["app"] == "Finder"
+
+
+def test_mac_aliases_find_localized_programs(mac, monkeypatch):
+    _localized_mac(mac, monkeypatch)
+    from musegadget.platforms.macos import mwindows
+    items = mwindows._list()
+    pick = lambda **p: mwindows.pick(items, p)["id"]        # noqa: E731
+    assert pick(title="记事本") == 21 and pick(title="TextEdit") == 21 and pick(title="Notepad") == 21
+    assert pick(title="访达") == 23 and pick(title="Finder") == 23
+    assert pick(title="Chrome") == 22 and pick(title="Safari") == 24
+    assert pick(exe="TextEdit") == 21 and pick(exe="com.apple.finder") == 23 and pick(exe="文本编辑") == 21
+    assert {i["id"] for i in mwindows.match("浏览器", items)} == {22, 24}
+    assert [i["id"] for i in mwindows.match("Edge", items)] == []
+    from musegadget.platforms.macos import mwatch
+    assert [w["id"] for w in mwatch.WindowFinder()("记事本")] == [21]
+
+
+def test_mac_app_start_recognises_its_window_by_bundle_name(mac, monkeypatch):
+    _localized_mac(mac, monkeypatch)
+    from musegadget.platforms.macos import mwindows
+    item = next(i for i in mwindows._list() if i["id"] == 21)
+    assert "textedit" in mwindows.program_stems(item) and "文本编辑" in mwindows.program_stems(item)
+
+
+def test_windows_and_linux_aliases_unchanged():
+    from musegadget import winalias
+    assert winalias.matches("记事本", "无标题 - Notepad", "notepad.exe")
+    assert not winalias.matches("记事本", "x - Notepad++", "notepad++.exe")
+    assert not winalias.matches("Edge", "Edge cases - Google Chrome", "chrome.exe")
+    assert winalias.matches("浏览器", "x", "firefox")
+    assert not winalias.matches("微信", "企业微信", "WXWork.exe")
+    assert winalias.matches("Terminal", "bash", "gnome-terminal-server")
+
+
+def test_indicator_capture_guards_nest(mac):
+    from musegadget.platforms.macos import mindicator
+    sent = []
+
+    class Proc:
+        stdout = ()
+
+        def __init__(self):
+            self.stdin = types.SimpleNamespace(write=sent.append, flush=lambda: None)
+
+        def poll(self):
+            return None
+    backend = mindicator.MacIndicator(spawn=lambda a: Proc())
+    backend.show("one")
+    outer = backend.hidden()
+    outer.__enter__()                       # the ack never comes: waits ACK_WAIT_S at most
+    with backend.hidden():
+        backend.show("two")                 # during a capture: text only
+    cmds = [json.loads(line) for line in sent]
+    assert [c["cmd"] for c in cmds] == ["show", "hide_now", "show"]
+    assert cmds[-1].get("quiet") is True
+    outer.__exit__(None, None, None)
+    assert [json.loads(line)["cmd"] for line in sent][-1] == "restore"
+    assert backend.guards == 0
+    with backend.hidden():
+        pass
+    assert [json.loads(line)["cmd"] for line in sent][-2:] == ["hide_now", "restore"]
+
+
+def test_indicator_joins_full_screen_spaces():
+    src = (ROOT / "musegadget" / "platforms" / "macos" / "mindicator.py").read_text(encoding="utf-8")
+    assert "NSWindowCollectionBehaviorFullScreenAuxiliary" in src
+
+
+def test_typing_refused_while_secure_input_is_on(mac, monkeypatch):
+    from musegadget import outcome
+    from musegadget.platforms.macos import minput
+    monkeypatch.setattr(minput, "secure_input", lambda: True)
+    mac.flags_held = 0x20000                # a held shift would be let go: not even that is sent
+    with pytest.raises(minput.MacError, match="secure input") as err:
+        minput.keyboard({"text": "secret", "check_foreground": False})
+    assert mac.posted == [] and outcome.reason_for(err.value) == outcome.REFUSED
+    with pytest.raises(minput.MacError, match="secure input"):
+        minput.type_text("x")
+    minput.keyboard({"keys": "cmd+s", "check_foreground": False})   # keys still go
+    assert mac.posted
+
+
+def test_sequence_type_refused_while_secure_input_is_on(mac, monkeypatch):
+    from musegadget import sequence
+    from musegadget.platforms.macos import minput, msteps
+    monkeypatch.setattr(minput, "secure_input", lambda: True)
+    runner = msteps.MacRunner()
+    with pytest.raises(Exception, match="secure input"):
+        runner.run(sequence.parse_steps([{"do": "type", "text": "pw"}]))
+    assert not [e for e in mac.posted if e.get("text")]
+
+
+def test_secure_input_probe_is_false_without_carbon(monkeypatch):
+    from musegadget.platforms.macos import minput
+    monkeypatch.setattr(minput, "_CARBON", [])
+    import ctypes
+    monkeypatch.setattr(ctypes.cdll, "LoadLibrary", lambda path: (_ for _ in ()).throw(OSError("no Carbon")))
+    assert minput.secure_input() is False
+    monkeypatch.setattr(minput, "_CARBON", [lambda: True])
+    assert minput.secure_input() is True

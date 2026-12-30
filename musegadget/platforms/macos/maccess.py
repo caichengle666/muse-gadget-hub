@@ -26,12 +26,17 @@ _AX_ACTION = {"invoke": "AXPress", "click": "AXPress", "toggle": "AXPress",
               "select": "AXPick", "scroll_into_view": "AXScrollToVisible"}
 AX_TIMEOUT_S = 1.0              # per call to one program (the system default is 6 s)
 CANNOT_COMPLETE = -25204        # kAXErrorCannotComplete: the program did not answer in time
+API_DISABLED = -25211           # kAXErrorAPIDisabled: no Accessibility permission
+WINDOW_SLACK_PT = 2             # a window list rect and its AX window agree within this
+WAKE_S = 0.4                    # a Chromium/Electron app builds its tree after being asked
 
 _WHERE = "Coordinates are screen points (what input.mouse takes). "
+_WEB = ("Chrome, Edge, Brave and Electron apps are asked to expose their web content the first time "
+        "(AXManualAccessibility, else AXEnhancedUserInterface), so their pages read like other apps. ")
 SPECS = {
     "ui.tree": {
         "description": ("Read a Mac window's accessibility tree (AXUIElement): refs, roles, names, "
-                        "values and screen rectangles. Defaults to the window in front. " + _WHERE),
+                        "values and screen rectangles. Defaults to the window in front. " + _WHERE + _WEB),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Window title substring or program name; default the front window."},
@@ -42,7 +47,7 @@ SPECS = {
     },
     "ui.find": {
         "description": ("Find Mac UI elements by name (title/description/value substring) and/or role "
-                        "(AXButton, AXTextField, button...) and return refs, roles and rectangles. " + _WHERE),
+                        "(AXButton, AXTextField, button...) and return refs, roles and rectangles. " + _WHERE + _WEB),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Window title substring or program name; default the front window."},
@@ -54,7 +59,7 @@ SPECS = {
         },
     },
     "ui.act": {
-        "description": ("Act on a Mac UI element (a ref from ui.find/ui.tree, or name/role): click "
+        "description": ("Act on a Mac UI element (a ref from ui.find/ui.tree/ui.element_at, or name/role): click "
                         "(AXPress, else a mouse click at its center), focus, set_value/set_text, type, "
                         "get_text, toggle, expand, select, scroll_into_view, hover."),
         "required": {"action": {"type": "string", "description": "One of: " + "/".join(ACTIONS) + "."}},
@@ -73,7 +78,9 @@ SPECS = {
         "description": ("Wait until one condition holds (or, with gone=true, stops holding): a Mac UI "
                         "element (name/role, optionally inside window), a window (window alone: title "
                         "substring, id or program), or ocr_text on screen. Returns ok, waited_ms, gone, "
-                        "matched {kind: element/window/text, ...}. Errors on timeout."),
+                        "matched {kind: element/window/text, ...}. Errors on timeout, and at once when "
+                        "the element cannot be looked for (no Accessibility permission, the program "
+                        "not answering) instead of reporting it gone. " + _WEB),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Alone: wait for a window whose title contains this. With name/role: the window to search."},
@@ -110,6 +117,11 @@ def _ax():
     return ax
 
 
+class WindowNotOpen(MacError):
+    """The window named by window= is not open: for an element condition, the element is
+    not there (as AtspiFinder on Linux), not an error."""
+
+
 class Unresponsive(MacError):
     """The program stopped answering accessibility calls (kAXErrorCannotComplete): a walk
     stops there instead of waiting out the timeout on every element left."""
@@ -121,6 +133,9 @@ def attr(el, name: str, ax=None):
         err, value = ax.AXUIElementCopyAttributeValue(el, name, None)
     except Exception:
         return None
+    if err == API_DISABLED:
+        raise MacError(f"the accessibility tree needs the Accessibility permission: "
+                       f"{macsession.ACCESSIBILITY_HINT}")
     if err == CANNOT_COMPLETE:
         raise Unresponsive("the program is not answering accessibility requests (busy or hung); "
                            "try again, or use screen.capture")
@@ -129,9 +144,85 @@ def attr(el, name: str, ax=None):
 
 def app_element(pid: int, ax=None):
     """The program's AX element, its calls bounded to AX_TIMEOUT_S (a hung program would
-    otherwise hold every call for the system's 6 s)."""
+    otherwise hold every call for the system's 6 s). The first time, a Chromium or
+    Electron program is asked to build its tree (``_wake_manual``)."""
     ax = ax or _ax()
-    return _bounded_el(ax.AXUIElementCreateApplication(int(pid)), ax)
+    app = _bounded_el(ax.AXUIElementCreateApplication(int(pid)), ax)
+    _wake_manual(app, int(pid), ax)
+    return app
+
+
+# Programs already asked (pid -> True): Chromium and Electron build their accessibility
+# tree only for a screen reader. AXManualAccessibility asks for it without the side effects
+# of AXEnhancedUserInterface (which some window managers and animations dislike), so that
+# one is tried only when the tree still has no web content.
+_MANUAL: dict[int, bool] = {}
+_ENHANCED: dict[int, bool] = {}
+CHROMIUM_BUNDLES = ("com.google.chrome", "com.microsoft.edgemac", "com.brave.browser",
+                    "org.chromium.chromium", "com.vivaldi.vivaldi", "com.operasoftware.opera",
+                    "company.thebrowser.browser")
+
+
+def _set_flag(el, name: str, ax) -> bool:
+    try:
+        return ax.AXUIElementSetAttributeValue(el, name, True) == 0
+    except Exception:
+        return False
+
+
+def _wake_manual(app, pid: int, ax) -> None:
+    if pid in _MANUAL:
+        return
+    if len(_MANUAL) > 1000:
+        _MANUAL.clear()
+    _MANUAL[pid] = True
+    if _set_flag(app, "AXManualAccessibility", ax):     # only Chromium/Electron take it
+        time.sleep(WAKE_S)
+
+
+def chromium_family(window: dict) -> bool:
+    """Chrome, Edge, Brave and the like (by bundle id), or an Electron app (its bundle
+    carries Electron Framework)."""
+    bundle = str(window.get("class_name") or "").casefold()
+    if any(bundle.startswith(b) for b in CHROMIUM_BUNDLES):
+        return True
+    try:
+        path = mwindows.bundle_path(int(window.get("pid") or 0))
+    except Exception:
+        path = ""
+    if not path:
+        return False
+    import os
+    return os.path.isdir(os.path.join(path, "Contents", "Frameworks", "Electron Framework.framework"))
+
+
+def _has_web_area(el, ax, budget: int = 400) -> bool:
+    """Whether an AXWebArea shows up in the first ``budget`` elements (breadth first)."""
+    queue, seen = [el], 0
+    while queue and seen < budget:
+        node = queue.pop(0)
+        seen += 1
+        if str(attr(node, "AXRole", ax) or "") == "AXWebArea":
+            return True
+        queue.extend(children(node, ax))
+    return False
+
+
+def _wake_enhanced(win, window: dict, ax) -> None:
+    """A Chromium/Electron window whose tree has no web content yet: once per program,
+    AXEnhancedUserInterface (what VoiceOver sets), then a moment to build it."""
+    pid = int(window.get("pid") or 0)
+    if pid in _ENHANCED or not chromium_family(window):
+        return
+    _ENHANCED[pid] = True
+    try:
+        if _has_web_area(win, ax):
+            return
+    except MacError:
+        return
+    app = _bounded_el(ax.AXUIElementCreateApplication(pid), ax)
+    if _set_flag(app, "AXEnhancedUserInterface", ax):
+        time.sleep(WAKE_S)
 
 
 def _bounded_el(el, ax):
@@ -213,22 +304,66 @@ def root(params: dict, ax=None):
     """(the AX window element, pid, window description)."""
     ax = ax or _ax()
     macsession.need_accessibility("ui.tree")
-    window = mwindows.find_window({"title": params["window"]}) if params.get("window") \
-        else next((i for i in mwindows._list() if i["foreground"]), None)
+    if params.get("window"):
+        try:
+            window = mwindows.find_window({"title": params["window"]})
+        except MacError as exc:
+            raise WindowNotOpen(str(exc)) from None
+    else:
+        window = next((i for i in mwindows._list() if i["foreground"]), None)
     if window is None:
         raise MacError("no window in front; give window")
     app = app_element(int(window["pid"]), ax)
+    win = _ax_window(app, window, ax)
+    _wake_enhanced(win, window, ax)
+    return win, int(window["pid"]), window
+
+
+def _ax_window(app, window: dict, ax):
+    """The AX window that is ``window`` (a window list item): the one at the same place
+    and size (within WINDOW_SLACK_PT), the title deciding between several. Titles alone
+    mislead (two "Untitled" documents, an empty title without Screen Recording), and the
+    focused window may be another one of the program's windows, so neither stands in."""
     wins = windows_of(app, ax)
-    for w in wins:
-        if str(attr(w, "AXTitle", ax) or "") == window["title"]:
-            return w, int(window["pid"]), window
-    focused = attr(app, "AXFocusedWindow", ax)
-    if focused is not None:
-        _bounded_el(focused, ax)
-        return focused, int(window["pid"]), window
-    if wins:
-        return wins[0], int(window["pid"]), window
-    raise MacError(f"{window['exe']} shows no accessibility tree (no AX windows); use screen.capture")
+    r = window.get("rect")
+
+    def titled(cands):
+        return [w for w in cands if str(attr(w, "AXTitle", ax) or "") == window["title"]]
+
+    def placed(cands):
+        want = (r["left"], r["top"], r["width"], r["height"])
+        out = []
+        for w in cands:
+            pos, size = attr(w, "AXPosition", ax), attr(w, "AXSize", ax)
+            p = _point(pos, ax) if pos is not None else None
+            sz = _size(size, ax) if size is not None else None
+            if p and sz and all(abs(a - b) <= WINDOW_SLACK_PT
+                                for a, b in zip((p[0], p[1], sz[0], sz[1]), want)):
+                out.append(w)
+        return out
+
+    for attempt in (0, 1):
+        if attempt:                         # a window AXWindows leaves out (some apps)
+            focused = attr(app, "AXFocusedWindow", ax)
+            if focused is None or any(w == focused for w in wins):
+                break
+            wins = [_bounded_el(focused, ax)]
+        if not wins:
+            continue
+        hits = placed(wins) if r else titled(wins)
+        if len(hits) > 1 and r:
+            hits = titled(hits) or hits
+        if hits:
+            return hits[0]
+    if not windows_of(app, ax) and attr(app, "AXFocusedWindow", ax) is None:
+        raise MacError(f"{window['exe']} shows no accessibility tree (no AX windows); use screen.capture")
+    if not r:
+        raise MacError(f"no accessibility window of {window['exe']} is titled {window['title']!r}; "
+                       "use screen.capture")
+    raise MacError(f"the accessibility tree of {window['exe']} has no window at "
+                   f"{r['left']},{r['top']} {r['width']}x{r['height']} for {window['title']!r} "
+                   "(it may be still opening, moving, or on another Space); try again, "
+                   "or use screen.capture")
 
 
 def _window_index(pid: int, win, ax) -> int:
@@ -286,11 +421,26 @@ def _stale(ref, why: str) -> MacError:
     return err
 
 
-def resolve(ref: int, ax=None, stale_ok: bool = False):
+def ref_number(ref) -> int:
+    """A ref parameter (12, "12", "#12") as its number; MacError when it is not one."""
+    try:
+        number = refs.ref_param(ref)
+    except ValueError as exc:
+        raise MacError(str(exc)) from None
+    if number is None:
+        raise MacError("ref must be a number from ui.find, ui.tree or screen.ocr")
+    return number
+
+
+def resolve(ref, ax=None, stale_ok: bool = False):
     """(element, entry) for a ref, found again along its path."""
     ax = ax or _ax()
-    entry = refs.TABLE.get(int(ref))
-    if not entry or entry.get("kind") != "element" or len(entry.get("runtime_id") or ()) < 2:
+    ref = ref_number(ref)
+    entry = refs.TABLE.get(ref)
+    if entry and entry.get("kind") != "element":
+        raise MacError(f"ref {ref} is text or an image screen.ocr/screen.find_image found, not a UI "
+                       f"element: click it with input.mouse ref={ref}, or find the element with ui.find")
+    if not entry or len(entry.get("runtime_id") or ()) < 2:
         raise _stale(ref, "unknown ref: not from ui.find/ui.tree here, or the daemon restarted")
     pid, wi, *path = entry["runtime_id"]
     app = app_element(int(pid), ax)
@@ -314,7 +464,17 @@ def resolve(ref: int, ax=None, stale_ok: bool = False):
 
 
 def ref_point(ref, stale_ok: bool = False) -> tuple[int, int]:
-    _el, p = resolve(int(ref), stale_ok=stale_ok)
+    """Where to click a ref now: an element's live centre, or the centre of the box
+    screen.ocr / screen.find_image found (as uia.ref_point and xatspi.ref_point)."""
+    number = ref_number(ref)
+    entry = refs.TABLE.get(number)
+    if entry and entry.get("kind") != "element":
+        left, top, right, bottom = refs.box(entry.get("rect") or {})
+        if right <= left or bottom <= top:
+            raise MacError(f"ref {ref} has no position on screen")
+        point = refs.center(entry["rect"])
+        return point["x"], point["y"]
+    _el, p = resolve(number, stale_ok=stale_ok)
     r = p.get("rect")
     if not r:
         raise MacError(f"ref {ref} has no position on screen")
@@ -329,8 +489,8 @@ def tree(params: dict) -> dict:
     limit = _bounded(params, "limit", DEFAULT_LIMIT, MAX_LIMIT)
     out: list = []
     if params.get("ref"):
-        el, _p = resolve(int(params["ref"]), ax, stale_ok=True)
-        entry = refs.TABLE.get(int(params["ref"]))
+        el, _p = resolve(params["ref"], ax, stale_ok=True)
+        entry = refs.TABLE.get(ref_number(params["ref"]))
         result = {}
         _walk_or_stop(el, entry["runtime_id"][0], tuple(entry["runtime_id"][1:]), depth, limit, out, ax, result)
         return {"elements": out, "count": len(out), **result}
@@ -403,7 +563,9 @@ def find(params: dict) -> dict:
         if info:
             raise Unresponsive(info["note"])
         return {"elements": [], "count": 0, "reason": "not_found",
-                "hint": "ui.tree shows what this window exposes; some apps expose little: use screen.capture"}
+                "hint": ("ui.tree shows what this window exposes; some apps expose little: use "
+                         "screen.capture / screen.ocr. Chrome/Edge/Brave/Electron were asked to expose "
+                         "their pages; if still empty, read the page with browser.* or screen.ocr")}
     return {"elements": found, "count": len(found), **({"truncated": True, **info} if info else {})}
 
 
@@ -414,8 +576,8 @@ def act(params: dict) -> dict:
         raise MacError(f"action must be one of: {', '.join(ACTIONS)}")
     macsession.need_accessibility("ui.act")
     if params.get("ref"):
-        el, p = resolve(int(params["ref"]), ax, bool(params.get("stale_ok")))
-        ref = int(params["ref"])
+        ref = ref_number(params["ref"])
+        el, p = resolve(ref, ax, bool(params.get("stale_ok")))
     else:
         matches = _search(params, int(params.get("index") or 0) + 1, ax)
         if len(matches) <= int(params.get("index") or 0):
@@ -478,9 +640,12 @@ class ElementFinder:
             self.params["role"] = self.params["control_type"]
 
     def __call__(self):
+        """The match, None when there is none or its named window is not open; a MacError
+        (no Accessibility, the program not answering, no window in front, bad criteria)
+        is raised: ui.wait fails with it, a trigger skips that check."""
         try:
             found = _search(self.params, 1, _ax())
-        except MacError:
+        except WindowNotOpen:
             return None
         if not found:
             return None
@@ -573,8 +738,7 @@ def wait(params: dict, sleep=time.sleep, clock=time.monotonic) -> dict:
             found = ElementFinder(params)()
             return found and {"kind": "element", **found}
         if kind == "window":
-            from musegadget import winalias
-            hits = winalias.match_windows([{**w, "hwnd": w["id"]} for w in mwindows._list()], str(params["window"]))
+            hits = mwindows.match(str(params["window"]), mwindows._list())
             return hits and {"kind": "window", "title": hits[0]["title"], "exe": hits[0].get("exe", ""),
                              "hwnd": hits[0]["id"]}
         from musegadget import ocr

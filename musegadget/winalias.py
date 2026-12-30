@@ -33,21 +33,28 @@ USER_FILE = "window-aliases.json"
 #  programs: exe stems without .exe; words: looked up only, too common to look for in titles)
 # A specific name stands only for its own program: Edge is msedge, never Chrome.
 BUILTIN: list[tuple] = [
-    (("记事本", "Notepad"), ("notepad",)),
-    (("计算器", "Calculator"), ("calc", "calculatorapp", "gnome-calculator")),
+    (("记事本", "Notepad", "TextEdit"), ("notepad", "textedit", "com.apple.textedit")),
+    (("计算器", "Calculator"), ("calc", "calculatorapp", "gnome-calculator", "calculator",
+                                "com.apple.calculator")),
     (("画图", "Paint"), ("mspaint",)),
     (("文件资源管理器", "资源管理器", "File Explorer"), ("explorer",), ("Explorer",)),
     (("任务管理器", "Task Manager"), ("taskmgr",)),
     (("命令提示符", "Command Prompt"), ("cmd",)),
     (("终端", "Terminal", "Windows Terminal"),
-     ("windowsterminal", "gnome-terminal", "gnome-terminal-server", "konsole", "xterm")),
-    (("设置", "Settings"), ("systemsettings",)),
+     ("windowsterminal", "gnome-terminal", "gnome-terminal-server", "konsole", "xterm",
+      "terminal", "com.apple.terminal")),
+    (("设置", "Settings", "系统设置", "System Settings", "系统偏好设置", "System Preferences"),
+     ("systemsettings", "system settings", "system preferences", "com.apple.systempreferences")),
+    (("访达", "Finder"), ("finder", "com.apple.finder")),
     (("控制面板", "Control Panel"), ()),
-    (("Microsoft Edge",), ("msedge", "microsoft-edge", "microsoft-edge-stable"), ("Edge",)),
-    (("Google Chrome",), ("chrome", "google-chrome", "google-chrome-stable"), ("Chrome",)),
-    (("Mozilla Firefox",), ("firefox", "firefox-esr"), ("Firefox",)),
+    (("Microsoft Edge",), ("msedge", "microsoft-edge", "microsoft-edge-stable", "microsoft edge",
+                           "com.microsoft.edgemac"), ("Edge",)),
+    (("Google Chrome",), ("chrome", "google-chrome", "google-chrome-stable", "google chrome",
+                          "com.google.chrome"), ("Chrome",)),
+    (("Mozilla Firefox",), ("firefox", "firefox-esr", "org.mozilla.firefox"), ("Firefox",)),
+    ((), ("safari", "com.apple.safari"), ("Safari",)),
     (("Chromium",), ("chromium", "chromium-browser")),
-    (("微信", "WeChat", "Weixin"), ("wechat", "weixin")),
+    (("微信", "WeChat", "Weixin"), ("wechat", "weixin", "com.tencent.xinwechat")),
     (("QQ",), ("qq",)),
     (("企业微信", "WXWork", "WeCom"), ("wxwork",)),
     (("钉钉", "DingTalk"), ("dingtalk",)),
@@ -64,7 +71,10 @@ FAMILIES: list[tuple] = [
     (("浏览器", "网页浏览器", "Browser", "Web Browser"),
      ("Microsoft Edge", "Google Chrome", "Mozilla Firefox", "Chromium"),
      ("msedge", "microsoft-edge", "microsoft-edge-stable", "chrome", "google-chrome",
-      "google-chrome-stable", "firefox", "firefox-esr", "chromium", "chromium-browser")),
+      "google-chrome-stable", "firefox", "firefox-esr", "chromium", "chromium-browser",
+      # macOS: bundle names and ids (the window list's own names are localized)
+      "safari", "com.apple.safari", "google chrome", "com.google.chrome", "microsoft edge",
+      "com.microsoft.edgemac", "org.mozilla.firefox")),
 ]
 
 _lock = threading.Lock()

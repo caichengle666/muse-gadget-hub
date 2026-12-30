@@ -74,9 +74,8 @@ class WindowFinder:
     """title -> matching windows (front-most first), for the window condition."""
 
     def __call__(self, title: str) -> list[dict]:
-        from musegadget import winalias
         try:
-            return list(winalias.match_windows(list_windows(), title))
+            return list(mwindows.match(title, list_windows()))
         except MacError:
             return []
 

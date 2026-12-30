@@ -201,7 +201,7 @@ def app_start(params: dict, launch=None, listed=None, focus=None,
     stem = _stem_of(argv)
 
     def ours(w: dict) -> bool:
-        return (bool(stem) and mwindows._stem(w.get("exe", "")) == stem) or (bool(pid) and w.get("pid") == pid)
+        return (bool(stem) and stem in mwindows.program_stems(w)) or (bool(pid) and w.get("pid") == pid)
 
     def anyone(w: dict) -> bool:
         return False
