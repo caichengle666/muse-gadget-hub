@@ -404,6 +404,22 @@ def test_window_maximize_fills_visible_frame(mac):
     assert calls == [[100, "notes.txt", "move", 0, 25, 1440, 805, 100, 100, 600, 400]]   # below the menu bar, above the Dock
 
 
+def test_window_maximize_uses_current_displays_not_a_stale_nsscreen_list(mac):
+    from musegadget.platforms.macos import mwindows
+    # NSScreen still lists only the built-in screen; CoreGraphics knows the display plugged in since
+    mac.windows.append(_win(14, 100, "TextEdit", "far.txt", 1600, 100, 500, 400))
+    calls = []
+    mwindows.window({"action": "maximize", "title": "far.txt"},
+                    osascript=lambda script, args: calls.append(args) or "ok")
+    assert calls[0][3:7] == [1440, 0, 1920, 1080]
+    mac.displays = [(1, _Rect(0, 0, 1440, 900))]
+    mac.appkit.NSScreen = types.SimpleNamespace(screens=lambda: [])      # no NSScreen at all
+    calls.clear()
+    mwindows.window({"action": "maximize", "title": "notes"},
+                    osascript=lambda script, args: calls.append(args) or "ok")
+    assert calls[0][3:7] == [0, mwindows.MENU_BAR_PT, 1440, 900 - mwindows.MENU_BAR_PT]
+
+
 def test_window_move_and_topmost(mac):
     from musegadget.platforms.macos import mwindows
     calls = []

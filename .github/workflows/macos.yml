@@ -3,7 +3,7 @@ name: macOS
 on:
   push:
     branches: ["macos-port", "main"]
-    paths: ["macos/**", "musegadget/**", "*.py", "requirements.txt", "tests/test_macos.py", ".github/workflows/macos.yml"]
+    paths: ["macos/**", "musegadget/**", "*.py", "requirements.txt", "tests/test_macos.py", "tests/test_mac_dashboard.py", ".github/workflows/macos.yml"]
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
       - name: Install
         run: python -m pip install -r requirements.txt -r macos/app/requirements-app.txt pytest
       - name: macOS tests (fake and real pyobjc)
-        run: python -m pytest tests/test_macos.py -q
+        run: python -m pytest tests/test_macos.py tests/test_mac_dashboard.py -q
       - name: Real pyobjc smoke test
         run: |
           python - <<'PY'
@@ -59,12 +59,23 @@ jobs:
           from macos.app import dashboard, dashboard_state, menubar
           dashboard._classes()          # the real Objective-C classes of the window
           for name in ("AXUIElementCreateSystemWide", "AXUIElementCopyElementAtPosition", "AXUIElementGetPid",
-                       "AXValueGetValue", "kAXValueCGPointType"):
+                       "AXValueGetValue", "kAXValueCGPointType", "AXUIElementSetMessagingTimeout",
+                       "AXUIElementSetAttributeValue"):
               assert hasattr(ax, name), name
           for name in ("CGEventPostToPid", "CGEventKeyboardSetUnicodeString", "CGSessionCopyCurrentDictionary"):
               assert hasattr(Quartz, name), name
-          for name in ("NSWindowSharingNone", "NSStatusWindowLevel", "NSApplicationActivationPolicyAccessory"):
+          for name in ("NSWindowSharingNone", "NSStatusWindowLevel", "NSApplicationActivationPolicyAccessory",
+                       "NSPasteboardItem"):
               assert hasattr(AppKit, name), name
+          # the pasteboard round trip input.keyboard's paste fallback relies on (every item and type)
+          from musegadget.platforms.macos import minput, mwindows
+          board = minput._pasteboard()
+          board.clearContents()
+          board.setString_forType_("muse-before", minput.PASTE_TYPE)
+          with minput.pasting("muse-pasted", 0):
+              assert board.stringForType_(minput.PASTE_TYPE) == "muse-pasted"
+          assert board.stringForType_(minput.PASTE_TYPE) == "muse-before"
+          print("visible frame:", mwindows._visible_frame({"rect": {"left": 10, "top": 10, "width": 10, "height": 10}}))
           print("mac commands:", len(executor.command_specs(False, desktop=True, macos=True)))
           # Native OCR end to end: draw text, read it back with Vision.
           from PIL import Image, ImageDraw, ImageFont
