@@ -16,6 +16,7 @@ from musegadget.raw_input import InputError, to_screen_point
 MAX_TEXT_CHARS = 5000
 ACTIONS = ("click", "double", "right", "middle", "move", "down", "up", "scroll", "text", "keys")
 SETTLE_S = 0.15            # as on Windows: long enough for the window to redraw
+POST_PASTE_SETTLE_S = 0.6  # a background program reads the pasteboard when it gets to the cmd+v
 
 SPECS = {
     "input.post": {
@@ -76,29 +77,15 @@ def _char(pid: int, ch: str) -> None:
 
 
 def _paste_to(pid: int, text: str) -> None:
-    """Paste ``text`` into the program (clipboard + cmd+v), the clipboard's text put back."""
-    from musegadget import clipboard
-    try:
-        saved = clipboard._mac_get().get("text")
-    except Exception:
-        saved = None
-    try:
-        clipboard._mac_set(text)
-    except Exception as exc:
-        raise MacError(f"an input method is on and the clipboard cannot be set to paste: {exc}") from None
+    """Paste ``text`` into the program (pasteboard + cmd+v posted to its pid), the
+    pasteboard put back afterwards. A background program reads the pasteboard when it
+    gets to the event, so the wait before putting it back is longer than in front."""
     cmd_code, cmd_mask = minput.MODIFIERS["cmd"]
-    try:
+    with minput.pasting(text, POST_PASTE_SETTLE_S):
         _key(pid, cmd_code, True, cmd_mask)
         _key(pid, minput.KEYCODES["v"], True, cmd_mask)
         _key(pid, minput.KEYCODES["v"], False, cmd_mask)
         _key(pid, cmd_code, False, 0)
-        time.sleep(minput.PASTE_SETTLE_S)
-    finally:
-        if saved is not None:
-            try:
-                clipboard._mac_set(saved)
-            except Exception:
-                pass
 
 
 def _fingerprint(window: dict) -> str | None:

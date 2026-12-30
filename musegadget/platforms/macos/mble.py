@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import threading
 import time
 from typing import Callable
@@ -168,6 +169,9 @@ class Peripheral:
         self.turn = 0
         self.manager = None
         self.cb = None
+        self.setup_queue: queue.Queue = queue.Queue()
+        self.setup_lock = threading.Lock()      # not self.lock: notify holds that while it calls the main queue
+        self.setup_worker: threading.Thread | None = None
 
     # -- CoreBluetooth objects ---------------------------------------------------------
 
@@ -342,7 +346,16 @@ class Peripheral:
 
     def deliver(self, uuid: str, value: bytes) -> None:
         if uuid == SETUP_RX:
-            threading.Thread(target=self.on_setup_write, args=(value,), daemon=True).start()
+            # The setup chunks must reach the assembler in the order the phone wrote them,
+            # so they go through one FIFO worker (a thread per write could reorder them).
+            # Not inline: the delegate runs on the main queue, and answering a write
+            # notifies and waits for "ready to update", which also comes on the main queue.
+            self.setup_queue.put(value)
+            with self.setup_lock:
+                if self.setup_worker is None or not self.setup_worker.is_alive():
+                    self.setup_worker = threading.Thread(target=self._setup_loop, daemon=True,
+                                                         name="mble-setup-rx")
+                    self.setup_worker.start()
         elif uuid == MG_CONTROL:
             ch = self.chars.get(MG_CONTROL)
             answers = mg_control_answers(value)
@@ -355,6 +368,22 @@ class Peripheral:
                         return
             if answers:
                 threading.Thread(target=send, daemon=True).start()
+
+    def _setup_loop(self) -> None:
+        """Hand setup RX writes to ``on_setup_write`` one at a time, in arrival order."""
+        while True:
+            try:
+                value = self.setup_queue.get(timeout=30.0)
+            except queue.Empty:
+                with self.setup_lock:
+                    if self.setup_queue.empty():
+                        self.setup_worker = None
+                        return
+                continue
+            try:
+                self.on_setup_write(value)
+            except Exception:
+                log.exception("setup write handler failed")
 
     def unsubscribed(self, uuid: str) -> None:
         if uuid == SETUP_TX and self.connected:

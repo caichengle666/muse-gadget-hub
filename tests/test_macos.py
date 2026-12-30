@@ -605,6 +605,25 @@ def test_peripheral_reads_writes_and_disconnect():
     assert gone.is_set() and not p.connected
 
 
+def test_setup_writes_reach_the_handler_in_order():
+    import random
+    import threading
+    from musegadget.platforms.macos import mble
+    got, done = [], threading.Event()
+
+    def slow(value):
+        time.sleep(random.random() * 0.003)        # a thread per write would reorder these
+        got.append(value)
+        if len(got) == 40:
+            done.set()
+    p = mble.Peripheral("MuseGadget-X", "node", "1.0.0", on_setup_write=slow, log_line=lambda m: None)
+    for i in range(40):
+        p.deliver(mble.SETUP_RX, bytes([i]))
+    assert done.wait(5)
+    assert got == [bytes([i]) for i in range(40)]
+    assert p.setup_worker is not None and p.setup_worker.name == "mble-setup-rx"
+
+
 def test_pairing_run_wires_setup_controller(tmp_path, monkeypatch):
     from musegadget.platforms.macos import mpair
 
@@ -1063,25 +1082,105 @@ def test_ascii_input_switches_away_from_an_input_method_and_back(monkeypatch):
         assert ime["input_method"] is False
 
 
-def test_typing_pastes_when_the_input_method_cannot_be_switched(mac, monkeypatch):
-    import contextlib
-    from musegadget import clipboard
-    from musegadget.platforms.macos import minput, minputsource
-    board = {"text": "kept"}
-    monkeypatch.setattr(clipboard, "_mac_get", lambda: {"text": board["text"]})
-    monkeypatch.setattr(clipboard, "_mac_set", lambda t: board.update(text=t) or {"set": len(t)})
+class FakeData(bytes):
+    @classmethod
+    def dataWithBytes_length_(cls, data, n):
+        return cls(bytes(data)[:n])
+
+
+class FakeItem:
+    def __init__(self, data=None):
+        self.data = dict(data or {})
+
+    @classmethod
+    def alloc(cls):
+        return cls()
+
+    def init(self):
+        return self
+
+    def types(self):
+        return list(self.data)
+
+    def dataForType_(self, kind):
+        return self.data.get(kind)
+
+    def setData_forType_(self, data, kind):
+        self.data[kind] = bytes(data)
+
+
+class FakeBoard:
+    """NSPasteboard: items with several types each, and a change count."""
+    def __init__(self, items):
+        self.items, self.count = [FakeItem(i) for i in items], 1
+
+    def pasteboardItems(self):
+        return self.items
+
+    def changeCount(self):
+        return self.count
+
+    def clearContents(self):
+        self.items, self.count = [], self.count + 1
+
+    def setString_forType_(self, text, kind):
+        self.items.append(FakeItem({kind: text.encode()}))
+        return True
+
+    def writeObjects_(self, objects):
+        self.items.extend(objects)
+        return True
+
+    def text(self):
+        return [i.data.get("public.utf8-plain-text", b"").decode() for i in self.items]
+
+
+@pytest.fixture
+def board(mac, monkeypatch):
+    from musegadget.platforms.macos import minput
+    b = FakeBoard([{"public.utf8-plain-text": b"kept", "public.png": b"\x89PNG"},
+                   {"public.file-url": b"file:///a"}])
+    monkeypatch.setattr(minput, "_pasteboard", lambda: b)
     monkeypatch.setattr(minput, "PASTE_SETTLE_S", 0)
+    mac.appkit.NSPasteboardItem = FakeItem
+    monkeypatch.setitem(sys.modules, "Foundation", types.SimpleNamespace(NSData=FakeData))
+    return b
+
+
+def test_typing_pastes_when_the_input_method_cannot_be_switched(mac, board, monkeypatch):
+    import contextlib
+    from musegadget.platforms.macos import minput, minputsource
+    before = [dict(i.data) for i in board.items]
     pasted = []
-    monkeypatch.setattr(minput, "press_combo", lambda c: pasted.append((c, board["text"])))
+    monkeypatch.setattr(minput, "press_combo", lambda c: pasted.append((c, board.text())))
 
     @contextlib.contextmanager
     def stuck():
         yield {"input_method": True, "switched": False, "paste": True}
     monkeypatch.setattr(minputsource, "ascii_input", stuck)
     assert minput.type_text("你好\nab") == 5
-    assert pasted == [("cmd+v", "你好"), ("cmd+v", "ab")]
-    assert board["text"] == "kept"                  # the clipboard is put back
+    assert pasted == [("cmd+v", ["你好"]), ("cmd+v", ["ab"])]
+    assert [i.data for i in board.items] == before   # every item and type put back (image, file too)
     assert [(e["code"], e["down"]) for e in mac.posted] == [(36, True), (36, False)]
+
+
+def test_paste_keeps_a_clipboard_changed_meanwhile(board):
+    from musegadget.platforms.macos import minput
+    with minput.pasting("x" * 50000, 0):
+        assert board.text() == ["x" * 50000]                  # long text whole, no truncation
+        board.clearContents()
+        board.setString_forType_("the user's copy", "public.utf8-plain-text")
+    assert board.text() == ["the user's copy"]                # not overwritten by the old content
+
+
+def test_post_paste_waits_longer_and_restores(mac, board, monkeypatch):
+    from musegadget.platforms.macos import minput, mpost
+    waits = []
+    monkeypatch.setattr(mpost, "_key", lambda *a: None)
+    monkeypatch.setattr(minput.time, "sleep", waits.append)
+    mpost._paste_to(100, "你好")
+    assert waits == [mpost.POST_PASTE_SETTLE_S] and mpost.POST_PASTE_SETTLE_S > minput.PASTE_SETTLE_S
+    assert board.text() == ["kept", ""]
 
 
 def test_sequence_held_shift_reaches_later_keys_and_clicks(mac):
