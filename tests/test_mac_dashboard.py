@@ -242,7 +242,7 @@ def test_paste_import_parts():
     other = "mgst_" + "B" * 43
     assert ds.paste_parts(f"{TOKEN} {other}")[2].startswith("粘贴了不止一个 SDK token")
     assert ds.import_target_error("", "main", ["main"])[1].startswith("账号名称只能用")
-    assert ds.import_target_error("", "work", ["work"])[1] == "已经有叫 work 的账号了，请直接在列表里选它。"
+    assert ds.import_target_error("", "work", ["work"])[1] == "已经有叫 work 的账号了。添加不会覆盖已有账号；要换它的配对，请用“替换配对”。"
     assert ds.import_target_error("work", "", ["work"]) == ("work", "")
 
 
@@ -680,7 +680,7 @@ def test_window_draws_every_page(window):
     window.nav("accounts")
     texts = _texts(window)
     assert "账号管理" in texts and "大哥" in texts and "备注：书房那台" in texts
-    assert {"添加账号", "设置主账号", "账号备注", "修改设备名称", "导入配对", "粘贴导入", "导出配对", "删除账号",
+    assert {"添加账号", "设置主账号", "账号备注", "修改设备名称", "替换配对", "导出配对", "删除账号",
             "添加 Muse 账号：用另一个 Muse 账号控制这台电脑"} <= set(_buttons(window))
     assert _paint_all(window) > 20
     window.nav("settings")
@@ -779,3 +779,26 @@ def test_overview_digest_leaves_out_the_heartbeat_clock(tmp_path):
     a = snap.digest(clock=False)
     snap.snapshot_updated_at = 1004.0
     assert snap.digest(clock=False) == a and snap.digest() != a
+
+
+def test_add_account_import_is_always_a_new_account(tmp_path):
+    import json as _json
+    from musegadget import config
+    record = {"access_token": "a", "refresh_token": "r", "access_token_saved_at": 1, "node_id": "gadget-928b24"}
+    config.save_json(config.PAIRING_FILE, record, config.account_dir("work", tmp_path))
+    token_only = config.account_dir("spare", tmp_path); token_only.mkdir(parents=True)
+    (token_only / config.SDK_TOKEN_FILE).write_text("mgst_" + "A" * 43, encoding="utf-8")
+    assert "替换配对" in ds.import_target_error("", "work", ["work"], tmp_path)[1]
+    assert "替换配对" in ds.import_target_error("", "spare", [], tmp_path)[1]       # a token makes it here
+    assert ds.import_target_error("", "dev1", [], tmp_path) == ("dev1", "")
+    assert ds.suggest_name(tmp_path) == "dev1"
+    other = {**record, "pairing_id": "p2", "node_id": "gadget-000001"}
+    assert ds.replace_pairing(tmp_path, "work", _json.dumps(other))["node_id"] == "gadget-000001"
+    assert "not a pairing file" in ds.replace_pairing(tmp_path, "work", "mgst_" + "A" * 43)["error"]
+
+
+def test_dashboard_has_no_import_over_an_existing_account():
+    src = (Path(__file__).resolve().parent.parent / "macos" / "app" / "dashboard.py").read_text(encoding="utf-8")
+    assert '("导入配对", "normal"' not in src and '("粘贴导入", "normal"' not in src
+    assert '("替换配对", "normal", self.replace_pairing, True)' in src
+    assert "options.append(a.choice())" not in src.split("def _import_dialog")[1].split("def ")[0]

@@ -780,7 +780,10 @@ def save_device(state: Path, display: str, model_id: str, model_name: str) -> st
 
 
 TRANSFER_ERRORS = (
-    ("already paired", "这个账号已经配对了另一台 Muse 设备记录，不能覆盖。请导入到新账号，或先在这个账号上重新配对。"),
+    ("already paired", "这个账号已经配对了另一台 Muse 设备记录。确实要换，请用“替换配对”。"),
+    ("already exists", "已经有这个名字的账号了。添加不会覆盖已有账号；要换它的配对，请用“替换配对”。"),
+    ("not an SDK token", "这是配对文件，不是 SDK token。"),
+    ("not a pairing file", "这是 SDK token，不是配对文件。请粘贴 pairing.json 的全部内容。"),
     ("not a pairing.json or SDK token", "不是 pairing.json 或 SDK token 文件。"),
     ("newer tokens for this pairing", "这台设备上这份配对的令牌比要导入的文件更新（令牌会轮换），没有用旧文件覆盖。"),
     ("no valid pairing", "这个账号还没有有效的配对。"),
@@ -829,16 +832,40 @@ def paste_parts(text: str) -> tuple:
     return json_text, token, ""
 
 
-def import_target_error(choice: str, new_name: str, existing: list) -> tuple:
-    """(account, error) for the 导入到 picker ("" choice: a new account named new_name)."""
+def import_target_error(choice: str, new_name: str, existing: list, state: Path | None = None) -> tuple:
+    """(account, error) for 添加账号 › 导入 ("" choice: a new account named new_name).
+    Always a new account: one already here (paired, or with a saved token) is refused."""
     if choice:
         return choice, ""
     name = new_name.strip()
     if not valid_account_name(name):
         return name, "账号名称只能用 1–32 个字母、数字、- 或 _，且不能叫 main。"
-    if name in existing:
-        return name, f"已经有叫 {name} 的账号了，请直接在列表里选它。"
+    if name in existing or (state is not None and account_exists(state, name)):
+        return name, f"已经有叫 {name} 的账号了。添加不会覆盖已有账号；要换它的配对，请用“替换配对”。"
     return name, ""
+
+
+def account_exists(state: Path, name: str) -> bool:
+    from musegadget import transfer
+    try:
+        return transfer.account_exists(name, Path(state))
+    except ValueError:
+        return False
+
+
+def suggest_name(state: Path) -> str:
+    from musegadget import transfer
+    return transfer.suggest_name(Path(state))
+
+
+def replace_pairing(state: Path, account: str, text: str, force: bool = False) -> dict:
+    """替换配对 (confirmed): only a pairing.json, over the one ``account`` has."""
+    from musegadget import transfer
+    try:
+        directory = config.account_dir(account, Path(state))
+    except ValueError:
+        return {"error": "账号名称无效"}
+    return transfer.import_text(directory, text, force=force, expect="pairing", replace=True)
 
 
 def import_texts(state: Path, account: str, texts: list, force: bool = False) -> dict:

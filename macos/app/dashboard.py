@@ -1125,19 +1125,21 @@ class Dashboard:
     # 账号管理
     def build_accounts(self, width) -> float:
         p, snap = self.p, self.snap
-        y = self._heading(width, "账号管理", "配对、导入导出、备注或删除 Muse 账号，设置主账号与设备名称")
+        y = self._heading(width, "账号管理", "添加（导入或蓝牙配对）、导出、备注或删除 Muse 账号，设置主账号与设备名称")
         w, x = width - PAD * 2, PAD
         count = len(snap.accounts)
-        tools = [("配对主账号", "primary", lambda: self.pair(False), True) if not snap.has_main()
-                 else ("添加账号", "primary", lambda: self.pair(True), True)]
+        tools = [("配对主账号", "primary", lambda: self.add_account(False), True) if not snap.has_main()
+                 else ("添加账号", "primary", lambda: self.add_account(True), True)]
         if count >= 2:
             tools.append(("设置主账号", "normal", self.edit_primary, True))
         if count:
             tools.append(("账号备注", "normal", self.edit_note, True))
-        tools += [("修改设备名称", "normal", self.edit_device, True), ("导入配对", "normal", self.import_files, True),
-                  ("粘贴导入", "normal", self.paste_import, True)]
+        # Importing is a way of adding an account (inside 添加账号); an account already here is
+        # only maintained: its pairing is replaced after a confirmation, never imported over.
+        tools += [("修改设备名称", "normal", self.edit_device, True)]
         if count:
-            tools += [("导出配对", "normal", self.export_pairing, True), ("删除账号", "normal", self.delete_account, True)]
+            tools += [("替换配对", "normal", self.replace_pairing, True), ("导出配对", "normal", self.export_pairing, True),
+                      ("删除账号", "normal", self.delete_account, True)]
         y += self._flow(tools, x, y, w) + 18
         if not count:
             h = 176
@@ -1182,7 +1184,7 @@ class Dashboard:
                 total += 1
             y += ((total + cols - 1) // cols) * (card_h + gap)
         hint = ("主账号修改后几秒内生效；新增或导入账号后控制面板会自动重启守护进程让它上线。"
-                "导出的配对可以在另一台电脑或安卓 App 里导入，换设备不用重新配对。")
+                "导出的配对可以在另一台电脑、安卓或 iPhone 上「添加账号 › 导入」，换设备不用重新配对。")
         self._label(hint, x, y + 2, w, 40, p["hint"], 12, wrap=True)
         return y + 48
 
@@ -1752,7 +1754,7 @@ class Dashboard:
     def _primary_index(self, accounts: list) -> int:
         return next((i for i, a in enumerate(accounts) if a.primary), 0)
 
-    def pair(self, extra: bool) -> None:
+    def pair(self, extra: bool, preset: str = "") -> None:
         if self.host.pairing is not None:
             self.set_notice("上一次配对还没结束。", "warning")
             self.open_output("配对中", "pair", ds.pair_status(self.host.pairing.phase))
@@ -1761,10 +1763,12 @@ class Dashboard:
         main_has_token = (not extra) and (self.state / config.SDK_TOKEN_FILE).is_file()
         running = bool(self.snap and self.snap.running)
         fields = []
+        preset_has_token = extra and bool(preset) and ds.account_exists(self.state, preset)
         if extra:
-            fields.append(dict(kind="text", label="账号名称（字母、数字、- 或 _）", hint="例如 work"))
+            fields.append(dict(kind="text", label="账号名称（字母、数字、- 或 _）", hint="例如 work",
+                               value=preset or ds.suggest_name(self.state)))
         fields.append(dict(kind="secure", label="SDK token（Muse App › 设置 › 设备 › 开发者模式）",
-                           hint="留空则使用已保存的 token" if main_has_token else "mgst_ 开头，共 48 位"))
+                           hint="留空则使用已保存的 token" if main_has_token or preset_has_token else "mgst_ 开头，共 48 位"))
         fields.append(dict(kind="check", checked=True,
                            label="配对成功后在后台重启守护进程，让账号立即上线" if running else "配对成功后在后台启动守护进程"))
         existing = [a.name for a in self._accounts()]
@@ -1775,7 +1779,10 @@ class Dashboard:
         def validate(values):
             name = values[0] if extra else ""
             token = values[1 if extra else 0]
-            return ds.check_pair_form(extra, name, token, main_has_token, existing)
+            if extra and name.strip() != preset and ds.account_exists(self.state, name.strip()):
+                return f"已经有叫 {name.strip()} 的账号了（保存过 SDK token）。"
+            saved = main_has_token or (preset_has_token and name.strip() == preset)
+            return ds.check_pair_form(extra, name, token, saved, existing)
         values = self.form("添加 Muse 账号" if extra else "配对主账号", intro, fields, "开始配对", validate)
         if values is None:
             return
@@ -1920,6 +1927,104 @@ class Dashboard:
         if apply:
             self.restart_daemon()
 
+    # -- 添加账号: how the account comes here; importing lives only here --------------------
+    def add_account(self, extra: bool) -> None:
+        clip = self._clipboard()
+        options = ["粘贴或读取剪贴板（pairing.json 和 / 或 SDK token）", "选择文件（pairing.json、sdk_token）", "蓝牙配对"]
+        fields = [dict(kind="popup", label="怎么添加", options=options,
+                       selected=0 if ds.paste_parts(clip)[2] == "" else (2 if extra else 0))]
+        values = self.form("添加 Muse 账号" if extra else "添加第一个 Muse 账号",
+                           "另一台电脑、安卓或 iPhone 导出过这个账号的配对，就直接导入，不用重新配对；"
+                           "否则用蓝牙配对（需要这个账号的 SDK token）。", fields, "下一步")
+        if values is None:
+            return
+        if values[0] == 0:
+            self.paste_import()
+        elif values[0] == 1:
+            self.import_files()
+        else:
+            self.pair(extra)
+
+    def _clipboard(self) -> str:
+        try:
+            ak = _classes()["AppKit"]
+            text = ak.NSPasteboard.generalPasteboard().stringForType_(ak.NSPasteboardTypeString)
+            return str(text) if text is not None and len(text) < 65536 else ""
+        except Exception:
+            return ""
+
+    def _clear_clipboard_if(self, text: str) -> None:
+        """A pasted credential, once imported, does not stay on the clipboard (Universal
+        Clipboard would hand it to the owner's other devices)."""
+        held = self._clipboard()
+        if held and held.strip() == (text or "").strip():
+            try:
+                _classes()["AppKit"].NSPasteboard.generalPasteboard().clearContents()
+            except Exception:
+                pass
+
+    # -- 替换配对: an account already here takes another device's pairing.json, confirmed -----
+    def replace_pairing(self) -> None:
+        accounts = self._accounts()
+        if not accounts:
+            self.set_notice("还没有账号。先“添加账号”。", "info")
+            return
+        fields = [dict(kind="popup", label="替换哪个账号的配对", options=[a.choice() for a in accounts],
+                       selected=self._primary_index(accounts)),
+                  dict(kind="popup", label="新的配对从哪里来", options=["粘贴或读取剪贴板", "选择 pairing.json 文件"])]
+        values = self.form("替换配对", "用另一台设备导出的 pairing.json 替换这个账号现在的配对。这个账号会先断开，"
+                                     "原来的配对被覆盖（SDK token 保留）。只想加一个新账号，请用“添加账号”。", fields, "下一步")
+        if values is None:
+            return
+        account = accounts[values[0]]
+        text, pasted = "", values[1] == 0
+        if pasted:
+            clip = self._clipboard()
+            got = self.form("粘贴 pairing.json", f"替换 {account.choice()} 的配对。",
+                            [dict(kind="multiline", label="pairing.json 的全部内容", height=160,
+                                  value=clip if "node_id" in clip else "")], "下一步")
+            if got is None:
+                return
+            text = got[0]
+        else:
+            ak = _classes()["AppKit"]
+            panel = ak.NSOpenPanel.openPanel()
+            panel.setAllowsMultipleSelection_(False)
+            panel.setCanChooseDirectories_(False)
+            panel.setMessage_("选择 pairing.json")
+            if panel.runModal() != getattr(ak, "NSModalResponseOK", 1):
+                return
+            try:
+                path = Path(str(panel.URLs()[0].path()))
+                if path.stat().st_size > 1 << 20:
+                    self.set_notice("文件太大，不是配对文件。", "error")
+                    return
+                text = path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError, IndexError) as exc:
+                self.set_notice(f"读不了这个文件：{exc}", "error")
+                return
+        json_text, token, error = ds.paste_parts(text)
+        if error or not json_text:
+            self.set_notice(error or "没有找到 pairing.json 的内容。换 SDK token 请重新蓝牙配对。", "error")
+            return
+        if not self.confirm("替换配对", f"确定替换 {account.choice()} 的配对吗？\n\n它会断开，原来的配对被覆盖，"
+                                       "无法撤销（除非之前导出过）。", "替换"):
+            return
+        result = ds.replace_pairing(self.state, account.name, json_text)
+        if "newer tokens" in result.get("error", "") and self.confirm(
+                "仍要覆盖？", "这台 Mac 上这份配对的令牌比文件里的更新（令牌会轮换，旧令牌可能已经作废）。仍用文件覆盖吗？", "仍要覆盖"):
+            result = ds.replace_pairing(self.state, account.name, json_text, force=True)
+        if result.get("imported") != "pairing":
+            self.set_notice("没有替换：" + ds.transfer_error(result.get("error", "")), "error", 15)
+            return
+        if pasted:
+            self._clear_clipboard_if(text)
+        ds.log_action(self.state, f"替换了 {account.name} 的配对")
+        self.refresh_now()
+        self.set_notice(f"已替换账号 {account.choice()} 的配对。", "success", 15)
+        if self.snap and self.snap.running:
+            self.restart_daemon()
+
     def import_files(self) -> None:
         ak = _classes()["AppKit"]
         panel = ak.NSOpenPanel.openPanel()
@@ -1940,30 +2045,31 @@ class Dashboard:
         paste = not picked
         accounts = self._accounts()
         has_main = any(a.name == "main" for a in accounts)
+        # Always a new account: one already here is changed with 替换配对 (confirmed).
         options, ids = [], []
         if not has_main:
             options.append("main（主账号）")
             ids.append("main")
-        for a in accounts:
-            options.append(a.choice())
-            ids.append(a.name)
-        options.append("新账号…")
+        options.append("新账号（在下面起名字）")
         ids.append("")
         running = bool(self.snap and self.snap.running)
         listing = "".join(f"\n•  {p.name}" for p in picked)
         intro = ("把另一台电脑或安卓手机导出的 pairing.json 全部内容和 SDK token 粘贴到下面（可以一起粘贴，也可以只粘其中一样），不用重新配对。导入后请在原设备上停用这个账号。"
                  if paste else "把从另一台电脑或安卓手机导出的配对导入到这台 Mac，不用重新配对。导入后请在原设备上停用这个账号。" + listing)
-        fields = [dict(kind="popup", label="导入到", options=options, selected=len(options) - 1 if has_main else 0),
-                  dict(kind="text", label="新账号名称（选“新账号…”时填写：字母、数字、- 或 _）", hint="例如 work")]
+        fields = [dict(kind="popup", label="添加为", options=options, selected=0),
+                  dict(kind="text", label="新账号名称（字母、数字、- 或 _）", hint="例如 work",
+                       value=ds.suggest_name(self.state) if has_main else "")]
+        clip = self._clipboard() if paste else ""
         if paste:
-            fields.append(dict(kind="multiline", label="粘贴 pairing.json 内容和 / 或 SDK token（mgst_ 开头）", height=140))
+            fields.append(dict(kind="multiline", label="粘贴 pairing.json 内容和 / 或 SDK token（mgst_ 开头）", height=140,
+                               value=clip if not ds.paste_parts(clip)[2] else ""))
         fields.append(dict(kind="check", checked=True,
                            label="导入后在后台重启守护进程，让账号立即上线" if running else "导入后在后台启动守护进程"))
         result = {"pairing": False, "token": False, "account": ""}
         existing = [a.name for a in accounts]
 
         def validate(values):
-            account, error = ds.import_target_error(ids[values[0]], values[1], existing)
+            account, error = ds.import_target_error(ids[values[0]], values[1], existing, self.state)
             if error:
                 return error
             result["account"] = account
@@ -2003,7 +2109,9 @@ class Dashboard:
                     done = "已导入：" + ("配对 " if result["pairing"] else "") + ("token" if result["token"] else "") + "\n"
                 return done + "没有导入：" + "".join(f"\n{n}：{m}" for n, m in problems)
             return ""
-        values = self.form("粘贴导入配对" if paste else "导入配对", intro, fields, "导入", validate, width=480)
+        values = self.form("添加账号：粘贴导入" if paste else "添加账号：导入文件", intro, fields, "导入", validate, width=480)
+        if paste and values is not None and (result["pairing"] or result["token"]):
+            self._clear_clipboard_if(values[2])
         if values is None and not result["pairing"] and not result["token"]:
             return
         start = values[-1] if values is not None else False
@@ -2019,7 +2127,9 @@ class Dashboard:
             else:
                 self.set_notice(f"已导入账号 {account}。启动守护进程后即可上线。", "success", 15)
         elif result["token"]:
-            self.set_notice(f"已保存账号 {account} 的 SDK token。还需要导入 pairing.json 或重新配对才能上线。", "info", 15)
+            self.set_notice(f"已保存账号 {account} 的 SDK token。", "info", 15)
+            if self.confirm("添加账号", f"已为 {account} 保存 SDK token。现在用蓝牙配对它吗？", "蓝牙配对"):
+                self.pair(account != "main", preset=account)
 
     def export_pairing(self) -> None:
         accounts = self._accounts()
