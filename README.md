@@ -179,6 +179,25 @@ iPhone 看不到设备或连上就断时，依次试：
 3. 在 iPhone 上忘记这台设备，关开一次蓝牙再试。
 4. 还不行就抓一份日志附在 issue 里：终端 A 运行 `sudo btmon -i hci0 -w /tmp/pair.snoop`，终端 B 重新配对，连同 `winpair.log` 一起提交。
 
+## macOS（实验）
+
+macOS 12+，Intel 或 Apple 芯片都行。以**当前登录用户**运行（不是 root）：macOS 只让登录用户的会话截屏和模拟键鼠。有两种装法，选一种即可（不要两种同时开自启）：
+
+**A. App（推荐）**：从 Releases 下载 `Muse-Gadget-<版本>-macos-<arm64|x86_64>.dmg`，把 Muse Gadget 拖进「应用程序」，**从「应用程序」里打开**（直接在 dmg 或下载文件夹里运行时，macOS 会把它放进临时隔离位置，登录自启会失效）。菜单栏出现 ◎，控制面板里配对、启停守护进程、开登录自启。
+
+**B. 终端脚本**：
+
+```bash
+git clone https://github.com/caichengle666/muse-gadget-hub && cd muse-gadget-hub
+./macos/muse-gadget-mac.sh    # 菜单，编号和 Linux 一样；第一次会建 .venv 装依赖（含 pyobjc）
+```
+
+1. **配对**：用 Mac 自带蓝牙（CoreBluetooth），**不需要 USB 适配器，也不需要 sudo**：App 里点「配对」，或脚本菜单 1，然后在 Muse App 里添加设备、点 MuseGadget-XXXXXX 并确认。仍可用 USB 蓝牙适配器（`python3 macos/macpair.py --usb`），或在别的电脑 / 手机上配对后导入。
+2. **权限**：系统设置 → 隐私与安全性，给 Muse Gadget（脚本版是「终端」或运行守护进程的 python）勾选 **辅助功能**（键鼠、窗口、界面树）、**录屏与系统录音**（截图、窗口标题、OCR），第一次整理窗口时允许控制 **System Events**（自动化）；勾完重启守护进程。`device.health` 的 `mac_desktop` 会显示各项权限是否已开。
+3. **运行**：App 在控制面板里启停、开登录自启；脚本菜单 8 前台运行，9 后台开关，10 安装开机自启（launchd 用户代理，登录后自动运行）。
+
+状态目录：`~/Library/Application Support/MuseGadget`。已支持：`system.run`（bash）、`file.*`、`code.run`、`device.*`、`screen.capture`、`screen.ocr`（Apple Vision，离线；中文需 macOS 13+）与 `screen.find_image`、`ui.tree` / `ui.find` / `ui.act` / `ui.wait` / `ui.element_at`（辅助功能树）、`input.mouse` / `input.keyboard`（快捷键用 cmd，如 cmd+s；中文输入法开着也能打字）、`input.sequence` / `routine.*`、`input.post`（后台窗口）、`ui.windows` / `ui.window`、`app.start`、`clipboard.*`、`browser.*`、触发器（进程 / 文件 / 画面）、屏幕浮层 `device.indicator`、有人在用检测。坐标单位是「点」（Retina 像素的一半）。开发说明见 `musegadget/platforms/macos/DEVELOPMENT.md`。
+
 ## 安卓手机
 
 把一台安卓手机（7.0 以上，免 root）变成 Muse 能控制的设备。
@@ -609,6 +628,8 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 - Android: install `muse-gadget-android.apk` (32-bit: `-armv7.apk`), enable the accessibility service, save the token, pair or import `pairing.json` + `sdk_token`, tap Start. The phone also has offline Chinese/English `screen.ocr`, `screen.find_image`, `input.sequence`, `routine.*`, text/image triggers, and blocked apps, rules and custom commands managed in the app.
 - iPhone: see [ios/README.md](ios/README.md).
 - VPS without Bluetooth: USB passthrough, or import a pairing exported elsewhere.
+
+**macOS (experimental).** Install the app from the Releases dmg (drag it to Applications and open it from there), or run `./macos/muse-gadget-mac.sh` (same menu numbers as Linux; runs as the signed-in user, launchd autostart) — use one, not both. Pairing uses the Mac's own Bluetooth (no USB dongle, no sudo); a dongle (`macos/macpair.py --usb`) or an imported pairing also work. Allow Accessibility, Screen Recording and System Events automation for Muse Gadget (or the Terminal/python). Supported: system.run, file.*, code.run, device.*, screen.capture, screen.ocr (Apple Vision; Chinese needs macOS 13+), screen.find_image, ui.tree/find/act/wait/element_at, input.mouse/keyboard (works with Chinese input methods on), input.sequence, routine.*, input.post, ui.windows/window, app.start, clipboard, browser.*, process/file/screen triggers, the on-screen indicator.
 
 **Features** (details above, in Chinese): shell commands, files and Python snippets; clipboard; screenshots with a labelled coordinate grid; text recognition and image search; UI trees with short refs (`ui.tree/find/act/wait`); windows with Chinese names; mouse and touch gestures; keyboard incl. Chinese and media keys; background input (Windows, Linux X11); action sequences, saved routines and on-device triggers; app launch; browser control; health, guide and diagnose; self-update; custom commands; a guard hook; several Muse accounts with a control lock; messages between accounts; proxy pool and a self-hosted relay ([relay-worker/](relay-worker/README.md)).
 

@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 
-from musegadget import deadline, ocr_layout, refs, screen
+from musegadget import deadline, host, ocr_layout, refs, screen
 
 log = logging.getLogger(__name__)
 
@@ -432,9 +432,23 @@ def _has(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
+def native_mac() -> bool:
+    """A Mac reads with Apple's Vision (built in: no models to install), unless
+    MUSEGADGET_OCR_ENGINE names a RapidOCR engine and RapidOCR is installed."""
+    if not host.MACOS:
+        return False
+    forced = os.environ.get(ENGINE_ENV, "").strip().lower()
+    if forced in ENGINES and _has("rapidocr"):
+        return False
+    from musegadget.platforms.macos import mvision
+    return mvision.available()
+
+
 def missing() -> list[str]:
     """What is lacking: rapidocr, and one engine (onnxruntime or openvino)."""
     importlib.invalidate_caches()       # installed while the daemon runs: no restart needed
+    if native_mac():
+        return []
     out = [] if _has("rapidocr") else ["rapidocr"]
     if not any(_has(name) for name in ENGINES):
         out.append("onnxruntime")
@@ -661,6 +675,8 @@ def _version(name: str) -> str | None:
 
 def engine():
     """The RapidOCR engine, loading the models the first time (within the read's deadline)."""
+    if native_mac():
+        return _mac_vision
     if _engine is not None:
         return _engine
     if not _engine_lock.acquire(timeout=max(0.0, _remaining())):
@@ -893,8 +909,35 @@ def check_memory() -> None:
     engine()
 
 
+def mac_capture_warning() -> str | None:
+    """On a Mac without Screen Recording, OCR only sees the menu bar: say so in the result."""
+    if not host.MACOS:
+        return None
+    from musegadget.platforms.macos import macsession
+    if macsession.screen_recording() is False:
+        return ("Screen Recording is off for " + macsession.permission_owner() + ": windows read as "
+                "blank, only the menu bar and desktop have text. " + macsession.PERMISSION_HINT)
+    return None
+
+
+def _mac_vision(rgb, return_word_box=True):
+    """engine()'s stand-in on a Mac: Apple Vision on the picture the Gadget captured."""
+    from musegadget.platforms.macos import mvision
+    return mvision.read(rgb)
+
+
 def status() -> dict:
     """For device.health and the guide's capabilities; never loads the models."""
+    if native_mac():
+        from musegadget.platforms.macos import mvision
+        langs = mvision.languages()
+        out = {"engine": "apple-vision", "available": True, "loaded": True,
+               "inference": "Vision (VNRecognizeTextRequest)", "languages": langs,
+               "capture": "the Gadget's own screen capture (same as screen.capture)"}
+        if not any(lang.startswith("zh") for lang in langs):
+            out["note"] = ("this macOS's Vision reads no Chinese (macOS 13+ does); install rapidocr and "
+                           f"set {ENGINE_ENV}=onnxruntime for Chinese")
+        return out
     out: dict = {"engine": "paddleocr", "available": False}
     if _auto:
         out["auto_install"] = dict(_auto)
@@ -959,6 +1002,8 @@ def _set_aside(run, thread) -> None:
 def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
     """OCR a Pillow image of the screen area at ``origin``: lines in screen pixels."""
     width, height = image.size
+    if native_mac():
+        return _recognize_vision(image, origin, zoom)
     factor = zoom_for(width, height, MAX_SIDE, zoom)
     if factor != 1.0:
         from PIL import Image
@@ -1002,6 +1047,27 @@ def recognize(image, origin: dict, zoom: float | None = None) -> list[dict]:
         except Exception:
             pass            # a failed rebuild shows on the next read
     return lines
+
+
+def _recognize_vision(image, origin: dict, zoom: float | None) -> list[dict]:
+    """recognize() on a Mac: Vision reads full resolution; zoom only enlarges small text."""
+    factor = float(zoom) if zoom and zoom > 1 else 1.0
+    if factor != 1.0:
+        from PIL import Image
+        width, height = image.size
+        image = image.resize((max(1, round(width * factor)), max(1, round(height * factor))), Image.LANCZOS)
+    with _read_deadline():
+        limit = min(RECOGNIZE_TIMEOUT_S, _remaining())
+        if limit < min(MIN_RECOGNIZE_S, RECOGNIZE_TIMEOUT_S):
+            raise _busy("too little time left to recognize")
+        rgb = image.convert("RGB")
+        try:
+            raw = deadline.call(lambda: _mac_vision(rgb), limit, "OCR recognize")
+        except deadline.Stuck:
+            raise OcrError(f"Vision OCR did not finish within {limit:g} s") from None
+        except Exception as exc:
+            raise OcrError(f"OCR failed: {type(exc).__name__}: {exc}") from None
+    return build_lines(raw, factor, origin)
 
 
 def zoom_param(value) -> float | None:
@@ -1078,6 +1144,13 @@ def grab(area: dict):
         try:
             image, rect, _backend, _monitor = screen.grab_image(area)
         except screen.ScreenError as exc:
+            raise OcrError(str(exc)) from None
+        return image, rect
+    if host.MACOS:
+        from musegadget.platforms.macos import macsession, mscreen
+        try:
+            image, rect = mscreen.grab_image(area)
+        except (macsession.MacError, screen.ScreenError) as exc:
             raise OcrError(str(exc)) from None
         return image, rect
     from musegadget.platforms.linux import xscreen, xsession
@@ -1318,7 +1391,12 @@ def ocr(params: dict) -> dict:
     add_refs(result["lines"], find)
     result["area"] = rect
     result.update(timing)
-    if _engine_info.get("engine"):
+    if native_mac():
+        result["inference"] = "apple-vision"
+        warning = mac_capture_warning()
+        if warning:
+            result["warning"] = warning
+    elif _engine_info.get("engine"):
         result["inference"] = _engine_info["engine"]
     return result
 

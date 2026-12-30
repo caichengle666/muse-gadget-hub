@@ -36,7 +36,7 @@ import os
 import threading
 import time
 
-from musegadget import outcome
+from musegadget import host, outcome
 
 log = logging.getLogger(__name__)
 
@@ -310,6 +310,9 @@ def start(windows: bool = False, android: bool = False, desktop: bool = True) ->
             elif android:
                 from musegadget.platforms.android import droidhuman
                 _running = droidhuman.start(note_human, set_source)
+            elif desktop and host.MACOS:
+                from musegadget.platforms.macos import mhuman
+                _running = mhuman.start(note_human, set_source, muse_sending)
             elif desktop:
                 from musegadget.platforms.linux import xhuman
                 _running = xhuman.start(note_human, set_source, muse_sending)

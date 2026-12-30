@@ -23,6 +23,7 @@ import collections
 import fnmatch
 import logging
 import os
+import sys
 import struct
 import threading
 import time
@@ -287,7 +288,80 @@ class FileWatch:
 
 def file_watch(directory: str, recursive: bool):
     """The platform's folder watch: drain(wait), close(), error."""
-    return FileWatch(directory, recursive) if os.name == "nt" else InotifyWatch(directory, recursive)
+    if os.name == "nt":
+        return FileWatch(directory, recursive)
+    if sys.platform == "darwin":    # no inotify: compare listings
+        return PollWatch(directory, recursive)
+    return InotifyWatch(directory, recursive)
+
+
+class PollWatch:
+    """A folder watch by listing (macOS, where there is no inotify): each drain
+    compares names, sizes and modification times with the last listing. Renames
+    show as removed + added."""
+
+    def __init__(self, directory: str, recursive: bool, interval: float = 1.0) -> None:
+        if not os.path.isdir(directory):
+            raise EventError(f"cannot watch {directory}: not a folder")
+        self.root, self.recursive, self.interval = directory, recursive, interval
+        self.error: str | None = None
+        self.closed = False
+        self.overflowed = False
+        self.seen, truncated = self._listing()
+        if truncated:
+            raise EventError(f"too many files to watch (max {MAX_POLL_ENTRIES}); watch a smaller folder")
+
+    def _listing(self) -> tuple[dict, bool]:
+        """(path -> (mtime, size), whether the listing stopped at MAX_POLL_ENTRIES)."""
+        found: dict = {}
+        if self.recursive:
+            walker = os.walk(self.root)
+        else:
+            try:
+                names = os.listdir(self.root)
+            except OSError:
+                return found, False
+            walker = [(self.root, [], names)]
+        for here, dirs, files in walker:
+            for name in list(dirs) + list(files):
+                full = os.path.join(here, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                found[os.path.relpath(full, self.root)] = (st.st_mtime_ns, st.st_size)
+                if len(found) >= MAX_POLL_ENTRIES:
+                    return found, True
+        return found, False
+
+    def drain(self, wait: float = 0.0) -> list[tuple[str, str]]:
+        if self.closed:
+            return []
+        if wait > 0:
+            time.sleep(min(wait, self.interval))
+        if not os.path.isdir(self.root):
+            if self.error is None:
+                self.error = "watching stopped; the folder was removed or moved"
+                return [("error", self.error)]
+            return []
+        now, truncated = self._listing()
+        if truncated:
+            # A cut listing would report every file past the cut as removed (and back as
+            # added next time): report the overflow once, as inotify does, and keep the
+            # last whole listing.
+            if self.overflowed:
+                return []
+            self.overflowed = True
+            return [("overflow", "")]
+        self.overflowed = False
+        out = [("added", n) for n in now if n not in self.seen]
+        out += [("removed", n) for n in self.seen if n not in now]
+        out += [("modified", n) for n, v in now.items() if n in self.seen and self.seen[n] != v]
+        self.seen = now
+        return out
+
+    def close(self) -> None:
+        self.closed = True
 
 
 IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE = 0x2, 0x4, 0x8
@@ -297,6 +371,7 @@ IN_Q_OVERFLOW, IN_IGNORED, IN_ISDIR = 0x4000, 0x8000, 0x40000000
 _IN_MASK = (IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE
             | IN_DELETE_SELF | IN_MOVE_SELF)
 MAX_DIRS = 10_000           # recursive: folders watched at most
+MAX_POLL_ENTRIES = MAX_DIRS * 10     # PollWatch (macOS): files and folders listed at most
 
 
 def parse_inotify(buffer: bytes) -> list[tuple[int, int, int, str]]:

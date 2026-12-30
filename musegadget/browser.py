@@ -31,6 +31,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -39,7 +40,8 @@ from pathlib import Path
 
 from musegadget import config, outcome
 
-LINUX = os.name != "nt"
+LINUX = os.name != "nt"        # any POSIX desktop (a Mac too, with MAC's paths)
+MAC = sys.platform == "darwin"
 
 DEFAULT_PORT = 9222
 HOST = "127.0.0.1"
@@ -67,6 +69,15 @@ LINUX_BROWSERS = {      # name: (programs on PATH, common install paths)
              ("/opt/microsoft/msedge/msedge", "/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable")),
     "brave": (("brave-browser", "brave"),
               ("/opt/brave.com/brave/brave", "/usr/bin/brave-browser", "/snap/bin/brave")),
+}
+# Mac: user data under ~/Library/Application Support, programs inside their .app.
+MAC_USER_DATA = {"chrome": ("Google", "Chrome"), "chromium": ("Chromium",), "edge": ("Microsoft Edge",),
+                 "brave": ("BraveSoftware", "Brave-Browser")}
+MAC_BROWSERS = {
+    "chrome": "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "chromium": "Chromium.app/Contents/MacOS/Chromium",
+    "edge": "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "brave": "Brave Browser.app/Contents/MacOS/Brave Browser",
 }
 # Without it Chromium on Linux keeps its page tree off AT-SPI (ui.* sees nothing).
 LINUX_FLAGS = ("--force-renderer-accessibility",)
@@ -298,7 +309,10 @@ def user_data_dir(which: str | None) -> tuple[str, Path]:
     """(name, user data dir) of the browser to attach to: the one asked for,
     else the first whose remote debugging is on, else Chrome."""
     names = _check_which(which)
-    if LINUX:
+    if MAC:
+        support = Path.home() / "Library" / "Application Support"
+        dirs = {name: support.joinpath(*MAC_USER_DATA[name]) for name in names}
+    elif LINUX:
         home = desktop_home()
         dirs = {name: home.joinpath(*LINUX_USER_DATA[name]) for name in names}
     else:
@@ -759,8 +773,24 @@ def find_browser_linux(which: str | None, exists=_linux_executable, which_fn=Non
                        f"PATH and in {'; '.join(looked)}); install it{other}", "not_installed")
 
 
+def find_browser_mac(which: str | None, exists=os.path.isfile) -> tuple[str, str]:
+    """(name, program inside its .app) of the browser to start on a Mac."""
+    looked = []
+    for name in _check_which(which, linux=True):
+        for folder in ("/Applications", str(Path.home() / "Applications")):
+            path = os.path.join(folder, MAC_BROWSERS[name])
+            looked.append(path)
+            if exists(path):
+                return name, path
+    other = " or give another browser= (chrome, edge, chromium, brave)" if which else ""
+    raise BrowserError(f"{which or 'Chrome, Edge, Chromium or Brave'} is not installed (looked in "
+                       f"{'; '.join(looked)}); install it{other}", "not_installed")
+
+
 def find_browser(which: str | None, exists=None) -> tuple[str, str]:
     """(name, exe path) of the browser to start."""
+    if MAC:
+        return find_browser_mac(which, **({"exists": exists} if exists else {}))
     if LINUX:
         return find_browser_linux(which, **({"exists": exists} if exists else {}))
     exists = exists or os.path.isfile
@@ -1089,6 +1119,9 @@ _CHANGES = frozenset({"Page.navigate", "Page.reload", "Page.navigateToHistoryEnt
 
 def _spawn(args: list[str]):
     outcome.sending()       # a browser process starts
+    if MAC:
+        return subprocess.Popen(args, close_fds=True, start_new_session=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if LINUX:
         # on the desktop, as its user, with DISPLAY/XAUTHORITY/session bus
         from musegadget.platforms.linux import xsession

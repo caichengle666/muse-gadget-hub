@@ -251,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if bridge:
         dev = TcpHciDevice(*bridge, args.bridge_token, log)
-    elif os.name != "nt" and not usb_id:
+    elif os.name != "nt" and sys.platform != "darwin" and not usb_id:
         import hci_linux
         found = hci_linux.adapters()
         if args.hci < 0 and not found:
@@ -288,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         if patch is not None:
             log(f"firmware patch for {_vid:04x}:{_pid:04x}: {patch}")
     transport = HciTransport(dev, log)
-    if bridge or (os.name != "nt" and not usb_id):
+    if bridge or (os.name != "nt" and sys.platform != "darwin" and not usb_id):
         bd_addr = transport.start(no_reset=args.no_reset)
     else:
         bd_addr = transport.start(no_reset=reset_choice, patch=patch)
@@ -435,6 +435,9 @@ def main(argv: list[str] | None = None) -> int:
                       + ") to go online. Bluetooth is not needed any more: to get "
                       "Windows Bluetooth back, uninstall the adapter in Device "
                       "Manager with 'delete the driver' ticked, then reboot.")
+            elif sys.platform == "darwin":
+                print("Next: ./macos/muse-gadget-mac.sh, item 10 (autostart) or 8, to go online. "
+                      "The USB Bluetooth adapter is not needed any more: unplug it.")
             else:
                 print("Next: ./muse-gadget.sh, item 10 (autostart) or 8, to go online. "
                       "Bluetooth is back with BlueZ and not needed any more.")

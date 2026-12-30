@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import re
 import secrets
 import subprocess
@@ -79,6 +80,8 @@ def default_state_dir() -> Path:
     local = os.environ.get("LOCALAPPDATA")
     if local:
         return Path(local) / "MuseGadgetWin"
+    if sys.platform == "darwin":    # the signed-in user's (input and screen need their session)
+        return Path.home() / "Library" / "Application Support" / "MuseGadget"
     return Path(LINUX_STATE_DIR)     # Linux runs as root, like the official gadget
 
 

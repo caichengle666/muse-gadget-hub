@@ -155,12 +155,45 @@ retry).
 """
 
 
+MAC_GUIDE = """# Mac gadget
+
+The signed-in user's Mac (not root). Route priority: commands (`system.run`,
+`file.*`) > accessibility (`ui.*`, web: `browser.*`) > screen, OCR, points.
+
+- `system.run` is bash (`open`, `osascript`, `defaults`, `mdfind`).
+- `ui.tree`/`ui.find`/`ui.act`/`ui.wait`/`ui.element_at` read the window's
+  accessibility tree; `screen.ocr` (Apple Vision) and `screen.find_image`
+  find text and pictures. All return `ref`s; a `ref_stale` outcome means
+  find it again.
+- `ui.windows`/`ui.window` list and arrange windows. `app.start` opens a
+  program, file or page and returns the front window: check its title.
+- `input.mouse`/`input.keyboard` act like a person (text in any language,
+  past Chinese input methods); `input.post` acts on a back window.
+- Coordinates are points (Retina pixels halved); `screen.capture` dots are
+  labelled with screen x,y: click them as is. Shortcuts use cmd (cmd+s).
+- `input.sequence` (key_down shift/cmd hold for later steps) and
+  `trigger.*` run locally; `routine.*` replays steps; `code.run` runs
+  Python calling commands. `browser.start` then `browser.*` drives Chrome.
+- Actions return `outcome`: done (`sent` = unconfirmed), not_sent (fix,
+  retry), unknown (check screen, don't repeat). Person at the Mac:
+  not_sent `human_interference`; wait 3 s; `force=true` only if asked.
+- `device.health` (`mac_desktop`: permissions), `device.indicator`,
+  `device.update`. Owner commands exist; results have `duration_ms`.
+
+Limits: input and windows need Accessibility, pictures and titles Screen
+Recording, ui.window System Events (Automation); a locked screen blocks
+the desktop; no prompt can be answered.
+"""
+
+
 def default_guide() -> str:
     """This platform's own guide (upstream reads data/guide.md)."""
     if host.WINDOWS:
         return check(WINDOWS_GUIDE)
     if host.ANDROID:
         return check(ANDROID_GUIDE)
+    if host.MACOS:
+        return check(MAC_GUIDE)
     from musegadget.platforms.linux import xsession
     return check(LINUX_DESKTOP_GUIDE if xsession.desktop() else LINUX_GUIDE)
 

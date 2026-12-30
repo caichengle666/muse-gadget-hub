@@ -234,6 +234,12 @@ def close_steps(steps: list[dict] | None) -> None:
 
 def uia_keys(combo, where: str) -> list[int]:
     """Virtual-key codes on Windows, keysyms on Linux, in press order."""
+    if host.MACOS:
+        from musegadget.platforms.macos import msteps
+        try:
+            return msteps.parse_keys(combo)
+        except InputError as exc:
+            raise InputError(f"{where}: {exc}") from None
     if not host.WINDOWS:
         from musegadget.platforms.linux import xinput
         from musegadget.platforms.linux.xsession import XError
@@ -563,6 +569,9 @@ def make_runner() -> Runner:
     """The runner for this computer: SendInput on Windows, XTEST on Linux."""
     if host.WINDOWS:
         return Runner()
+    if host.MACOS:
+        from musegadget.platforms.macos import msteps
+        return msteps.MacRunner()
     from musegadget.platforms.linux import xsteps
     return xsteps.XRunner()
 
@@ -575,7 +584,12 @@ def run_sequence(params: dict, runner: Runner | None = None, observer=None) -> d
     from musegadget import observe
     scale, ox, oy = params.get("scale"), params.get("origin_x") or 0, params.get("origin_y") or 0
     observe_module = observe
-    if params.get("observe") and not host.WINDOWS:
+    if params.get("observe") and host.MACOS:
+        from musegadget.platforms.macos import macsession, mobserve
+        if not macsession.desktop():
+            raise InputError("observe needs the Mac's desktop session; use screen.capture after the steps")
+        observe_module = mobserve
+    elif params.get("observe") and not host.WINDOWS:
         from musegadget.platforms.linux import xsession, xobserve
         if not xsession.desktop():
             raise InputError("observe needs a Linux X11 desktop; use screen.capture after the steps")

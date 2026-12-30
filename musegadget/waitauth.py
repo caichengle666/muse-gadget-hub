@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 
@@ -74,6 +75,9 @@ def _window_titles() -> list[str] | None:
         if os.name == "nt":
             from musegadget.platforms.windows import winmgr
             return [w.get("title") or "" for w in winmgr.list_windows()]
+        if sys.platform == "darwin":
+            from musegadget.platforms.macos import mwindows
+            return [w.get("title") or "" for w in mwindows._list()]
         from musegadget.platforms.linux import xwindows
         return [w.get("title") or "" for w in xwindows.windows({}).get("windows", [])]
     except Exception:
@@ -97,7 +101,19 @@ def secure_desktop() -> bool | None:
         return _windows_secure_desktop()
     if host.ANDROID:
         return _android_dialog()
+    if host.MACOS:
+        return _mac_locked()
     return None
+
+
+def _mac_locked() -> bool | None:
+    """The Mac's screen is locked (or at the login window): only the person can clear it."""
+    try:
+        from musegadget.platforms.macos import macsession
+        info = macsession.quartz().CGSessionCopyCurrentDictionary() or {}
+    except Exception:
+        return None
+    return bool(info.get("CGSSessionScreenIsLocked")) or info.get("kCGSSessionOnConsoleKey") is False
 
 
 def text_present(text: str) -> bool | None:

@@ -264,7 +264,19 @@ def platform_backend():
     if sys.platform.startswith("linux") and _x11_desktop():
         from musegadget.platforms.linux import xindicator
         return xindicator.X11Indicator()
+    if sys.platform == "darwin" and _mac_desktop():
+        from musegadget.platforms.macos import mindicator
+        return mindicator.MacIndicator()
     return NullBackend()
+
+
+def _mac_desktop() -> bool:
+    """A Mac with its GUI session (and AppKit to draw with)."""
+    try:
+        from musegadget.platforms.macos import macsession
+        return macsession.desktop()
+    except Exception:
+        return False
 
 
 def _x11_desktop() -> bool:
@@ -465,7 +477,8 @@ class Indicator:
             out["note"] = self._failed
         elif backend is None:
             supported = (os.name == "nt" or self._factory is not platform_backend
-                         or (sys.platform.startswith("linux") and _x11_desktop()))
+                         or (sys.platform.startswith("linux") and _x11_desktop())
+                         or (sys.platform == "darwin" and _mac_desktop()))
             out["state"] = ON if supported else OFF
             if not supported:
                 out["note"] = "no indicator on this platform yet"

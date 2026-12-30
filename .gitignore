@@ -11,3 +11,8 @@ dist/
 *.res
 /Muse-Gadget-Gui.exe
 musegadget/build.json
+
+# macOS app build
+build/
+macos/app/MuseGadget.iconset/
+macos/app/MuseGadget.icns

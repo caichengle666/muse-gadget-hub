@@ -4,6 +4,7 @@ params and result keys as the phone (droidcmds): get -> {"text"}, set -> {"set":
 from __future__ import annotations
 
 import os
+import sys
 import shutil
 import subprocess
 import time
@@ -237,7 +238,36 @@ def _x_set(text: str) -> dict:
 
 # --- commands -------------------------------------------------------------------
 
+def _mac_env() -> dict:
+    return {**os.environ, "LANG": os.environ.get("LANG") or "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
+
+
+def _mac_get() -> dict:
+    try:
+        run = subprocess.run(["pbpaste"], capture_output=True, timeout=5, env=_mac_env())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ClipboardError(f"pbpaste failed: {exc}") from None
+    text = run.stdout.decode("utf-8", "replace")
+    out = {"text": text[:MAX_TEXT]}
+    if len(text) > MAX_TEXT:
+        out["text_length"] = len(text)
+    return out
+
+
+def _mac_set(text: str) -> dict:
+    try:
+        run = subprocess.run(["pbcopy"], input=text.encode("utf-8"), capture_output=True,
+                             timeout=5, env=_mac_env())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ClipboardError(f"pbcopy failed: {exc}") from None
+    if run.returncode:
+        raise ClipboardError(f"pbcopy failed (exit {run.returncode})")
+    return {"set": len(text)}
+
+
 def clipboard_get(_params: dict) -> dict:
+    if sys.platform == "darwin":
+        return _mac_get()
     return _win_get() if os.name == "nt" else _x_get()
 
 
@@ -247,6 +277,8 @@ def clipboard_set(params: dict) -> dict:
         raise ClipboardError("text must be a string")
     from musegadget import outcome
     outcome.sending()
+    if sys.platform == "darwin":
+        return _mac_set(text)
     return _win_set(text) if os.name == "nt" else _x_set(text)
 
 

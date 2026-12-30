@@ -1,0 +1,105 @@
+name: macOS
+
+on:
+  push:
+    branches: ["macos-port", "main"]
+    paths: ["macos/**", "musegadget/**", "*.py", "requirements.txt", "tests/test_macos.py", ".github/workflows/macos.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push cancels the build still running for the same branch.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dmg:
+    strategy:
+      fail-fast: false        # each architecture's dmg is uploaded as soon as it is built
+      matrix:
+        include:
+          - runner: macos-15-intel    # Intel (x86_64)
+            arch: x86_64
+          - runner: macos-14          # Apple silicon (arm64); the macos-15 arm64 queue was slow
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip                       # wheels (rumps, pyobjc...) kept between runs
+          cache-dependency-path: |
+            requirements.txt
+            macos/app/requirements-app.txt
+      - name: PyInstaller cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        with:
+          path: ~/Library/Application Support/pyinstaller
+          key: pyinstaller-${{ matrix.arch }}-${{ hashFiles('requirements.txt', 'macos/app/requirements-app.txt') }}
+      - name: Install
+        run: python -m pip install -r requirements.txt -r macos/app/requirements-app.txt pytest
+      - name: macOS tests (fake and real pyobjc)
+        run: python -m pytest tests/test_macos.py -q
+      - name: Real pyobjc smoke test
+        run: |
+          python - <<'PY'
+          import Quartz, AppKit, CoreBluetooth
+          from musegadget.platforms.macos import macsession, mble
+          print("displays:", macsession.displays())
+          print("facts:", macsession.facts())
+          print("services:", [s for s, _ in mble.database("MuseGadget-TEST", "x", "1.0.0")][:3])
+          import ApplicationServices as ax
+          from PyObjCTools import AppHelper
+          from musegadget import executor
+          from musegadget.platforms.macos import maccess, mindicator, mobserve, mpost, msteps, mwatch
+          from macos.app import dashboard, dashboard_state, menubar
+          dashboard._classes()          # the real Objective-C classes of the window
+          for name in ("AXUIElementCreateSystemWide", "AXUIElementCopyElementAtPosition", "AXUIElementGetPid",
+                       "AXValueGetValue", "kAXValueCGPointType"):
+              assert hasattr(ax, name), name
+          for name in ("CGEventPostToPid", "CGEventKeyboardSetUnicodeString", "CGSessionCopyCurrentDictionary"):
+              assert hasattr(Quartz, name), name
+          for name in ("NSWindowSharingNone", "NSStatusWindowLevel", "NSApplicationActivationPolicyAccessory"):
+              assert hasattr(AppKit, name), name
+          print("mac commands:", len(executor.command_specs(False, desktop=True, macos=True)))
+          # Native OCR end to end: draw text, read it back with Vision.
+          from PIL import Image, ImageDraw, ImageFont
+          from musegadget import ocr
+          from musegadget.platforms.macos import mvision
+          assert mvision.available() and ocr.native_mac()
+          img = Image.new("RGB", (900, 160), "white")
+          font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial.ttf", 48)
+          ImageDraw.Draw(img).text((20, 50), "Muse Gadget OCR 2026", fill="black", font=font)
+          lines = ocr.build_lines(mvision.read(img), 1.0, {"left": 0, "top": 0})
+          print("vision:", [(l["text"], l["rect"]) for l in lines])
+          assert any("Gadget" in l["text"] for l in lines), lines
+          # The indicator's rainbow frame renders with the real Quartz.
+          strip, frame = mindicator.edge_frames(((0, 0), (1440, 900)))[0]
+          image = mindicator.strip_image(strip, 0.1, Quartz)
+          assert Quartz.CGImageGetWidth(image) == 1440, image
+          print("edge frame:", frame)
+          PY
+      - name: Build app and dmg
+        run: bash macos/app/build-dmg.sh
+        env:
+          PYTHON: python
+          MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}           # one fixed certificate: permissions survive updates
+          MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+      - name: Render the control window
+        continue-on-error: true
+        run: python macos/app/render-dashboard.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: dashboard-screens-${{ matrix.arch }}
+          path: build/screens/*.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Muse-Gadget-macos-${{ matrix.arch }}
+          path: build/*.dmg
+          if-no-files-found: error

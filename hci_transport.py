@@ -10,6 +10,7 @@ the iOS Muse app to list the device, 2026-12-13, Intel 8087:0032).
 from __future__ import annotations
 
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -210,6 +211,14 @@ def open_device_auto(log: Callable[[str], None]):
             return dev, vid, pid
         except SystemExit:
             continue
+    if sys.platform == "darwin":
+        raise SystemExit(
+            "no USB Bluetooth adapter answered through libusb. Tried: "
+            + ", ".join(f"{v:04x}:{p:04x}" for v, p, _ in tried)
+            + ". On a Mac the built-in Bluetooth cannot be used: plug in a USB Bluetooth "
+              "dongle (CSR8510, TP-Link UB500, Realtek RTL8761B...), keep macOS off it with "
+              "'sudo nvram bluetoothHostControllerSwitchBehavior=never' (then replug), and pair "
+              "with sudo; or pair on another machine and import its pairing (menu 3).")
     raise SystemExit(
         "no Bluetooth adapter found via WinUSB. Tried: "
         + ", ".join(f"{v:04x}:{p:04x}" for v, p, _ in tried)

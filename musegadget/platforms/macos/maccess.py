@@ -1,0 +1,551 @@
+"""ui.tree / ui.find / ui.act on a Mac: the Accessibility API (AXUIElement), as
+AT-SPI is on Linux and UI Automation on Windows. Needs the Accessibility
+permission (the same one input needs).
+
+A ref (refs.TABLE) remembers how to find its element again: the program (pid),
+the path of child indexes from that program's window, and its role, name and
+rectangle; a ref whose element changed (role, name, moved > 8 px) is refused as
+stale unless stale_ok.
+"""
+
+from __future__ import annotations
+
+import time
+
+from musegadget import outcome, refs
+from musegadget.platforms.macos import macsession, mwindows
+from musegadget.platforms.macos.macsession import MacError
+
+DEFAULT_DEPTH, MAX_DEPTH = 4, 30
+DEFAULT_LIMIT, MAX_LIMIT = 300, 1000
+DEFAULT_FIND, MAX_FIND = 20, 100
+STALE_PX = 8
+ACTIONS = ("click", "invoke", "focus", "set_value", "set_text", "type", "get_text", "toggle",
+           "expand", "collapse", "select", "scroll_into_view", "hover")
+_AX_ACTION = {"invoke": "AXPress", "click": "AXPress", "toggle": "AXPress", "expand": "AXShowMenu",
+              "select": "AXPick", "scroll_into_view": "AXScrollToVisible"}
+
+_WHERE = "Coordinates are screen points (what input.mouse takes). "
+SPECS = {
+    "ui.tree": {
+        "description": ("Read a Mac window's accessibility tree (AXUIElement): refs, roles, names, "
+                        "values and screen rectangles. Defaults to the window in front. " + _WHERE),
+        "required": {},
+        "optional": {
+            "window": {"type": "string", "description": "Window title substring or program name; default the front window."},
+            "depth": {"type": "integer", "description": "Tree depth. Default 4, max 30."},
+            "limit": {"type": "integer", "description": "Max elements. Default 300, max 1000."},
+            "ref": {"type": "integer", "description": "Read under this element instead of the window."},
+        },
+    },
+    "ui.find": {
+        "description": ("Find Mac UI elements by name (title/description/value substring) and/or role "
+                        "(AXButton, AXTextField, button...) and return refs, roles and rectangles. " + _WHERE),
+        "required": {},
+        "optional": {
+            "window": {"type": "string", "description": "Window title substring or program name; default the front window."},
+            "name": {"type": "string", "description": "Name substring, case-insensitive."},
+            "role": {"type": "string", "description": "AX role, e.g. AXButton or button."},
+            "control_type": {"type": "string", "description": "Same as role."},
+            "exact": {"type": "boolean", "description": "Require an exact name match."},
+            "limit": {"type": "integer", "description": "Max results. Default 20, max 100."},
+        },
+    },
+    "ui.act": {
+        "description": ("Act on a Mac UI element (a ref from ui.find/ui.tree, or name/role): click "
+                        "(AXPress, else a mouse click at its center), focus, set_value/set_text, type, "
+                        "get_text, toggle, expand, select, scroll_into_view, hover."),
+        "required": {"action": {"type": "string", "description": "One of: " + "/".join(ACTIONS) + "."}},
+        "optional": {
+            "ref": {"type": "integer", "description": "Element ref from ui.find/ui.tree."},
+            "text": {"type": "string", "description": "For set_value/set_text and type."},
+            "window": {"type": "string", "description": "Window title substring."},
+            "name": {"type": "string", "description": "Name substring."},
+            "role": {"type": "string", "description": "AX role."},
+            "exact": {"type": "boolean", "description": "Require an exact name match."},
+            "index": {"type": "integer", "description": "Which match, 0-based."},
+            "stale_ok": {"type": "boolean", "description": "Act on the ref's live element even if it changed."},
+        },
+    },
+    "ui.wait": {
+        "description": ("Wait until one condition holds (or, with gone=true, stops holding): a Mac UI "
+                        "element (name/role, optionally inside window), a window (window alone: title "
+                        "substring, id or program), or ocr_text on screen. Returns ok, waited_ms, gone, "
+                        "matched {kind: element/window/text, ...}. Errors on timeout."),
+        "required": {},
+        "optional": {
+            "window": {"type": "string", "description": "Alone: wait for a window whose title contains this. With name/role: the window to search."},
+            "name": {"type": "string", "description": "Element name substring."},
+            "role": {"type": "string", "description": "AX role."},
+            "control_type": {"type": "string", "description": "Same as role."},
+            "exact": {"type": "boolean", "description": "Require an exact name match."},
+            "ocr_text": {"type": "string", "description": "Wait for this text in OCR of the screen (checked about once a second)."},
+            "x": {"type": "integer", "description": "ocr_text area: left (with y, width, height)."},
+            "y": {"type": "integer", "description": "ocr_text area: top."},
+            "width": {"type": "integer", "description": "ocr_text area: width."},
+            "height": {"type": "integer", "description": "ocr_text area: height."},
+            "gone": {"type": "boolean", "description": "Wait for the condition to go away instead."},
+            "timeout_ms": {"type": "integer", "description": "Default 10000, max 60000."},
+        },
+        "timeout_ms": 65_000,
+    },
+    "ui.element_at": {
+        "description": "Read the Mac UI element at a screen point (Accessibility), with a ref.",
+        "required": {"x": {"type": "number", "description": "Screen or screenshot X."},
+                     "y": {"type": "number", "description": "Screen or screenshot Y."}},
+        "optional": {"scale": {"type": "number", "description": "screen.capture scale."},
+                     "origin_x": {"type": "integer", "description": "screen.capture origin X."},
+                     "origin_y": {"type": "integer", "description": "screen.capture origin Y."}},
+    },
+}
+
+
+def _ax():
+    try:
+        import ApplicationServices as ax
+    except ImportError:
+        raise MacError("the accessibility tree needs pyobjc-framework-ApplicationServices") from None
+    return ax
+
+
+def attr(el, name: str, ax=None):
+    ax = ax or _ax()
+    try:
+        err, value = ax.AXUIElementCopyAttributeValue(el, name, None)
+    except Exception:
+        return None
+    return value if err == 0 else None
+
+
+def _point(value, ax):
+    try:
+        ok, p = ax.AXValueGetValue(value, ax.kAXValueCGPointType, None)
+        return (p.x, p.y) if ok else None
+    except Exception:
+        return None
+
+
+def _size(value, ax):
+    try:
+        ok, s = ax.AXValueGetValue(value, ax.kAXValueCGSizeType, None)
+        return (s.width, s.height) if ok else None
+    except Exception:
+        return None
+
+
+def props(el, ax=None) -> dict:
+    ax = ax or _ax()
+    role = str(attr(el, "AXRole", ax) or "")
+    title = attr(el, "AXTitle", ax)
+    desc = attr(el, "AXDescription", ax)
+    value = attr(el, "AXValue", ax)
+    name = str(title or desc or "")
+    out = {"role": role, "name": name}
+    sub = attr(el, "AXSubrole", ax)
+    if sub:
+        out["subrole"] = str(sub)
+    if desc and str(desc) != name:
+        out["description"] = str(desc)
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value) != name:
+        out["value"] = str(value)[:500]
+    elif isinstance(value, bool):
+        out["value"] = value
+    ident = attr(el, "AXIdentifier", ax)
+    if ident:
+        out["automation_id"] = str(ident)
+    pos, size = attr(el, "AXPosition", ax), attr(el, "AXSize", ax)
+    p = _point(pos, ax) if pos is not None else None
+    s = _size(size, ax) if size is not None else None
+    if p and s:
+        out["rect"] = {"left": int(p[0]), "top": int(p[1]), "width": int(s[0]), "height": int(s[1])}
+    if attr(el, "AXEnabled", ax) is False:
+        out["enabled"] = False
+    if attr(el, "AXFocused", ax):
+        out["focused"] = True
+    try:
+        err, names = ax.AXUIElementCopyActionNames(el, None)
+        if err == 0 and names:
+            out["ax_actions"] = [str(n) for n in names][:12]
+    except Exception:
+        pass
+    return out
+
+
+def children(el, ax=None) -> list:
+    return list(attr(el, "AXChildren", ax) or [])
+
+
+# --- the window to read -----------------------------------------------------------
+
+def root(params: dict, ax=None):
+    """(the AX window element, pid, window description)."""
+    ax = ax or _ax()
+    macsession.need_accessibility("ui.tree")
+    window = mwindows.find_window({"title": params["window"]}) if params.get("window") \
+        else next((i for i in mwindows._list() if i["foreground"]), None)
+    if window is None:
+        raise MacError("no window in front; give window")
+    app = ax.AXUIElementCreateApplication(int(window["pid"]))
+    wins = list(attr(app, "AXWindows", ax) or [])
+    for w in wins:
+        if str(attr(w, "AXTitle", ax) or "") == window["title"]:
+            return w, int(window["pid"]), window
+    focused = attr(app, "AXFocusedWindow", ax)
+    if focused is not None:
+        return focused, int(window["pid"]), window
+    if wins:
+        return wins[0], int(window["pid"]), window
+    raise MacError(f"{window['exe']} shows no accessibility tree (no AX windows); use screen.capture")
+
+
+def _window_index(pid: int, win, ax) -> int:
+    app = ax.AXUIElementCreateApplication(pid)
+    for i, w in enumerate(attr(app, "AXWindows", ax) or []):
+        if w == win:
+            return i
+    return 0
+
+
+def _remember(p: dict, pid: int, path: tuple) -> int:
+    entry_props = {"name": p.get("name"), "control_type": p.get("role"), "rect": _rb(p.get("rect")),
+                   "runtime_id": (pid,) + path, "automation_id": p.get("automation_id", "")}
+    return refs.TABLE.add_element(entry_props, pid, p.get("role", ""))
+
+
+def _rb(rect):
+    if not rect:
+        return {}
+    return {"left": rect["left"], "top": rect["top"], "right": rect["left"] + rect["width"],
+            "bottom": rect["top"] + rect["height"]}
+
+
+def walk(el, pid: int, path: tuple, depth: int, limit: int, out: list, ax) -> None:
+    if len(out) >= limit:
+        return
+    p = props(el, ax)
+    p["ref"] = _remember(p, pid, path)
+    p["depth"] = len(path) - 1
+    out.append(p)
+    if depth <= 0:
+        kids = children(el, ax)
+        if kids:
+            p["not_read"] = len(kids)
+        return
+    for i, kid in enumerate(children(el, ax)):
+        if len(out) >= limit:
+            p["truncated"] = True
+            return
+        walk(kid, pid, path + (i,), depth - 1, limit, out, ax)
+
+
+def _bounded(params, key, default, top) -> int:
+    try:
+        return max(1, min(int(params.get(key) or default), top))
+    except (TypeError, ValueError):
+        raise MacError(f"{key} must be a number") from None
+
+
+def _stale(ref, why: str) -> MacError:
+    """A ref that no longer finds its element: ref_stale, so Muse finds it again."""
+    err = MacError(f"ref {ref} no longer resolves ({why}); find it again with ui.find. "
+                   f"Recent refs: {', '.join(refs.TABLE.recent(5)) or 'none'}")
+    err.outcome_reason = outcome.REF_STALE
+    return err
+
+
+def resolve(ref: int, ax=None, stale_ok: bool = False):
+    """(element, entry) for a ref, found again along its path."""
+    ax = ax or _ax()
+    entry = refs.TABLE.get(int(ref))
+    if not entry or entry.get("kind") != "element" or len(entry.get("runtime_id") or ()) < 2:
+        raise _stale(ref, "unknown ref: not from ui.find/ui.tree here, or the daemon restarted")
+    pid, wi, *path = entry["runtime_id"]
+    app = ax.AXUIElementCreateApplication(int(pid))
+    wins = list(attr(app, "AXWindows", ax) or [])
+    if wi >= len(wins):
+        raise _stale(ref, "its window has closed")
+    el = wins[wi]
+    for i in path:
+        kids = children(el, ax)
+        if i >= len(kids):
+            raise _stale(ref, "its element is gone")
+        el = kids[i]
+    now = props(el, ax)
+    if not stale_ok:
+        if now.get("role") != entry.get("control_type") or (now.get("name") or "") != (entry.get("name") or ""):
+            raise _stale(ref, f"it is stale: now {now.get('role')} {now.get('name')!r}; or pass stale_ok")
+        old, new = entry.get("rect") or {}, _rb(now.get("rect"))
+        if old and new and any(abs(old[k] - new[k]) > STALE_PX for k in ("left", "top", "right", "bottom")):
+            raise _stale(ref, "it is stale: it moved; or pass stale_ok")
+    return el, now
+
+
+def ref_point(ref, stale_ok: bool = False) -> tuple[int, int]:
+    _el, p = resolve(int(ref), stale_ok=stale_ok)
+    r = p.get("rect")
+    if not r:
+        raise MacError(f"ref {ref} has no position on screen")
+    return r["left"] + r["width"] // 2, r["top"] + r["height"] // 2
+
+
+# --- commands ---------------------------------------------------------------------
+
+def tree(params: dict) -> dict:
+    ax = _ax()
+    depth = _bounded(params, "depth", DEFAULT_DEPTH, MAX_DEPTH)
+    limit = _bounded(params, "limit", DEFAULT_LIMIT, MAX_LIMIT)
+    out: list = []
+    if params.get("ref"):
+        el, _p = resolve(int(params["ref"]), ax, stale_ok=True)
+        entry = refs.TABLE.get(int(params["ref"]))
+        walk(el, entry["runtime_id"][0], tuple(entry["runtime_id"][1:]), depth, limit, out, ax)
+        return {"elements": out, "count": len(out)}
+    win, pid, window = root(params, ax)
+    walk(win, pid, (_window_index(pid, win, ax),), depth, limit, out, ax)
+    return {"window": {"title": window["title"], "exe": window["exe"], "hwnd": window["id"]},
+            "elements": out, "count": len(out)}
+
+
+def _role_matches(role: str, wanted: str) -> bool:
+    wanted = wanted.strip().lower().replace(" ", "")
+    role = role.lower()
+    return role == wanted or role == "ax" + wanted or wanted in role
+
+
+def _name_matches(p: dict, needle: str, exact: bool) -> bool:
+    texts = [p.get("name") or "", p.get("description") or "", str(p.get("value") or "")]
+    if exact:
+        return any(t == needle for t in texts)
+    low = needle.casefold()
+    return any(low in t.casefold() for t in texts)
+
+
+def _search(params: dict, limit: int, ax) -> list[dict]:
+    name = params.get("name")
+    role = params.get("role") or params.get("control_type")
+    if not name and not role:
+        raise MacError("give name and/or role")
+    win, pid, _window = root(params, ax)
+    found: list[dict] = []
+    seen = [0]
+
+    def go(el, path, depth):
+        if len(found) >= limit or seen[0] > 5000 or depth > MAX_DEPTH:
+            return
+        seen[0] += 1
+        p = props(el, ax)
+        if (not name or _name_matches(p, str(name), bool(params.get("exact")))) and \
+                (not role or _role_matches(p.get("role", ""), str(role))):
+            p["ref"] = _remember(p, pid, path)
+            found.append(p)
+        for i, kid in enumerate(children(el, ax)):
+            go(kid, path + (i,), depth + 1)
+    go(win, (_window_index(pid, win, ax),), 0)
+    return found
+
+
+def find(params: dict) -> dict:
+    ax = _ax()
+    limit = _bounded(params, "limit", DEFAULT_FIND, MAX_FIND)
+    found = _search(params, limit, ax)
+    if not found:
+        return {"elements": [], "count": 0, "reason": "not_found",
+                "hint": "ui.tree shows what this window exposes; some apps expose little: use screen.capture"}
+    return {"elements": found, "count": len(found)}
+
+
+def act(params: dict) -> dict:
+    ax = _ax()
+    action = str(params.get("action") or "").lower()
+    if action not in ACTIONS:
+        raise MacError(f"action must be one of: {', '.join(ACTIONS)}")
+    macsession.need_accessibility("ui.act")
+    if params.get("ref"):
+        el, p = resolve(int(params["ref"]), ax, bool(params.get("stale_ok")))
+        ref = int(params["ref"])
+    else:
+        matches = _search(params, int(params.get("index") or 0) + 1, ax)
+        if len(matches) <= int(params.get("index") or 0):
+            raise MacError("no element matches; ui.find first")
+        p = matches[int(params.get("index") or 0)]
+        ref = p["ref"]
+        el, p = resolve(ref, ax, True)
+    result = {"action": action, "ref": ref, "element": {k: p.get(k) for k in ("role", "name", "rect") if p.get(k)}}
+    if action == "get_text":
+        result["text"] = str(attr(el, "AXValue", ax) or p.get("name") or "")
+        return result
+    from musegadget import outcome
+    if action in ("set_value", "set_text"):
+        outcome.sending()
+        err = ax.AXUIElementSetAttributeValue(el, "AXValue", str(params.get("text") or ""))
+        if err != 0:
+            raise MacError(f"this element's value cannot be set (AX error {err}); try type")
+        return result
+    if action == "focus":
+        outcome.sending()
+        ax.AXUIElementSetAttributeValue(el, "AXFocused", True)
+        return result
+    if action == "type":
+        outcome.sending()
+        ax.AXUIElementSetAttributeValue(el, "AXFocused", True)
+        time.sleep(0.1)
+        from musegadget.platforms.macos import minput
+        result["typed"] = minput.type_text(str(params.get("text") or ""))
+        return result
+    if action == "collapse":
+        outcome.sending()
+        ax.AXUIElementSetAttributeValue(el, "AXExpanded", False)
+        return result
+    if action == "hover":
+        from musegadget.platforms.macos import minput
+        x, y = ref_point(ref, True)
+        minput._move(x, y)
+        return result
+    ax_action = _AX_ACTION.get(action, "AXPress")
+    outcome.sending()
+    err = ax.AXUIElementPerformAction(el, ax_action)
+    if err != 0 and action in ("click", "toggle"):
+        from musegadget.platforms.macos import minput
+        x, y = ref_point(ref, True)
+        minput._click("left", 1, x, y)
+        result["clicked_at"] = {"x": x, "y": y}
+    elif err != 0:
+        raise MacError(f"{action} is not supported by this element (AX error {err})")
+    return result
+
+
+class ElementFinder:
+    """The element condition of trigger.start/expect: the first match, in Element.check's shape."""
+
+    def __init__(self, criteria: dict) -> None:
+        self.params = dict(criteria)
+        if self.params.get("control_type") and not self.params.get("role"):
+            self.params["role"] = self.params["control_type"]
+
+    def __call__(self):
+        try:
+            found = _search(self.params, 1, _ax())
+        except MacError:
+            return None
+        if not found:
+            return None
+        p = found[0]
+        r = p.get("rect")
+        center = None if not r else {"x": r["left"] + r["width"] // 2, "y": r["top"] + r["height"] // 2}
+        return {"name": p.get("name", ""), "control_type": p.get("role", ""), "center": center}
+
+
+def element_at(params: dict) -> dict:
+    from musegadget.raw_input import InputError, to_screen_point
+    ax = _ax()
+    macsession.need_accessibility("ui.element_at")
+    try:
+        x, y = to_screen_point(params.get("x"), params.get("y"), params.get("scale"),
+                               params.get("origin_x") or 0, params.get("origin_y") or 0)
+    except InputError as exc:
+        raise MacError(str(exc)) from None
+    system = ax.AXUIElementCreateSystemWide()
+    err, el = ax.AXUIElementCopyElementAtPosition(system, float(x), float(y), None)
+    if err != 0 or el is None:
+        return {"x": x, "y": y, "element": None, "reason": "no_element"}
+    p = props(el, ax)
+    # Its path from its window, so the ref can be found again.
+    path, node = [], el
+    for _ in range(MAX_DEPTH + 5):
+        parent = attr(node, "AXParent", ax)
+        if parent is None or str(attr(node, "AXRole", ax) or "") == "AXWindow":
+            break
+        siblings = children(parent, ax)
+        index = next((i for i, kid in enumerate(siblings) if kid == node), None)
+        if index is None:
+            path = None
+            break
+        path.insert(0, index)
+        node = parent
+    try:
+        err, pid = ax.AXUIElementGetPid(el, None)
+    except Exception:
+        err, pid = 1, 0
+    if path is not None and err == 0 and str(attr(node, "AXRole", ax) or "") == "AXWindow":
+        p["ref"] = _remember(p, int(pid), (_window_index(int(pid), node, ax), *path))
+    return {"x": x, "y": y, "element": p}
+
+
+def text_snapshot(area: dict) -> list[dict]:
+    """The texts (names and values) of the front window's elements inside ``area``, for observe."""
+    ax = _ax()
+    win, _pid, _window = root({}, ax)
+    out: list[dict] = []
+    l, t = area["left"], area["top"]
+    r, b = l + area["width"], t + area["height"]
+
+    def go(el, depth):
+        if depth > 12 or len(out) >= 300:
+            return
+        p = props(el, ax)
+        rect = p.get("rect")
+        text = p.get("value") if isinstance(p.get("value"), str) else p.get("name")
+        if text and rect and rect["left"] < r and rect["left"] + rect["width"] > l \
+                and rect["top"] < b and rect["top"] + rect["height"] > t:
+            out.append({"text": str(text)[:300], "rect": rect, "role": p.get("role")})
+        for kid in children(el, ax):
+            go(kid, depth + 1)
+    go(win, 0)
+    return out
+
+
+def wait(params: dict, sleep=time.sleep, clock=time.monotonic) -> dict:
+    try:
+        timeout = max(0, min(int(params.get("timeout_ms") or 10000), 60000)) / 1000
+    except (TypeError, ValueError):
+        raise MacError("timeout_ms must be a number") from None
+    gone = bool(params.get("gone"))
+    element = params.get("name") or params.get("role") or params.get("control_type")
+    if params.get("ocr_text"):
+        kind = "text"
+    elif element:
+        kind = "element"
+    elif params.get("window"):
+        kind = "window"
+    else:
+        raise MacError("give name/role (an element), window, or ocr_text")
+
+    def look():
+        if kind == "element":
+            found = ElementFinder(params)()
+            return found and {"kind": "element", **found}
+        if kind == "window":
+            from musegadget import winalias
+            hits = winalias.match_windows([{**w, "hwnd": w["id"]} for w in mwindows._list()], str(params["window"]))
+            return hits and {"kind": "window", "title": hits[0]["title"], "exe": hits[0].get("exe", ""),
+                             "hwnd": hits[0]["id"]}
+        from musegadget import ocr
+        area = {k: params[k] for k in ("x", "y", "width", "height") if params.get(k) is not None}
+        query = {"region": [area["x"], area["y"], area["width"], area["height"]]} if len(area) == 4 else {}
+        result = ocr.ocr(query)
+        needle = "".join(str(params["ocr_text"]).split()).casefold()
+        for line in result.get("lines") or []:
+            if needle in "".join(str(line.get("text") or "").split()).casefold():
+                return {"kind": "text", "text": line.get("text"), "rect": line.get("rect")}
+        return None
+
+    began = clock()
+    was_present = False
+    interval = 1.0 if kind == "text" else 0.25
+    while True:
+        hit = look()
+        was_present = was_present or bool(hit)
+        if bool(hit) != gone:
+            out = {"ok": True, "waited_ms": int((clock() - began) * 1000), "gone": gone}
+            if gone:
+                out["was_present"] = was_present
+            else:
+                out["matched"] = hit
+            return out
+        if clock() - began >= timeout:
+            raise MacError(f"timed out after {int(timeout * 1000)} ms waiting for the {kind}"
+                           f"{' to go' if gone else ''}")
+        sleep(interval)
+
+
+OPERATIONS = {"ui.tree": tree, "ui.find": find, "ui.act": act, "ui.wait": wait, "ui.element_at": element_at}

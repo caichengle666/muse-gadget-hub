@@ -115,10 +115,45 @@ log = logging.getLogger("windaemon")
 LOG_FILE = "windaemon.log"
 
 
+CAPTURED_LOGS = ("launchd.log", "app-daemon.log")    # where a Mac's launchd / app keep our stderr
+CAPTURED_MAX = 1 << 20
+CAPTURED_KEEP = 256 << 10
+
+
+def trim_captured_logs(state: Path, max_bytes: int = CAPTURED_MAX, keep: int = CAPTURED_KEEP) -> None:
+    """Keep the stdout/stderr files launchd and the Mac app write for us from growing
+    for ever: past ``max_bytes`` only the last ``keep`` bytes stay (in place, so the
+    writer's append-mode descriptor keeps working)."""
+    for name in CAPTURED_LOGS:
+        path = state / name
+        try:
+            if path.stat().st_size <= max_bytes:
+                continue
+            with open(path, "r+b") as f:
+                f.seek(-keep, 2)
+                tail = f.read()
+                f.seek(0)
+                f.write(tail)
+                f.truncate()
+        except OSError:
+            continue
+
+
 def setup_logging(state: Path, verbose: bool) -> None:
-    """Console when there is one (not under pythonw) plus a rotating file."""
+    """Console when there is one (not under pythonw) plus a rotating file.
+
+    On a Mac, stderr is a console only in Terminal: under launchd or the app it is a
+    file (launchd.log, app-daemon.log), and logging there too wrote every line twice
+    into a file nothing rotates. That file keeps only what bypasses logging (crashes)."""
     handlers: list[logging.Handler] = []
-    if sys.stderr is not None:
+    console = sys.stderr is not None
+    if console and sys.platform == "darwin":
+        try:
+            console = sys.stderr.isatty()
+        except (AttributeError, ValueError):
+            console = False
+        trim_captured_logs(state)
+    if console:
         handlers.append(logging.StreamHandler())
     try:
         state.mkdir(parents=True, exist_ok=True)
@@ -253,6 +288,16 @@ def main(argv: list[str] | None = None) -> int:
     log.info("commands run as %s via %s; Ctrl+C to stop",
              os.environ.get("USERNAME") or os.environ.get("USER") or "current user",
              "PowerShell" if host.WINDOWS else "bash")
+    if host.MACOS:      # what this very process may do (the rights belong to the app's signature)
+        try:
+            from musegadget.platforms.macos import macsession
+            facts = macsession.facts()
+            log.info("macOS permissions for %s: screen_recording=%s accessibility=%s",
+                     facts.get("process"), facts.get("screen_recording"), facts.get("accessibility"))
+            if facts.get("fix"):
+                log.warning("%s", facts["fix"])
+        except Exception:
+            log.debug("macOS permission check failed", exc_info=True)
     executor = Executor(drop_ins=commands.load(commands.commands_dir(state)),
                         guard=guard.load(state))
     try:        # a person at the mouse/keyboard: Muse's actions wait (own thread, never fails startup)
