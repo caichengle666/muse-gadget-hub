@@ -8,6 +8,8 @@ Daemon side, ``MacIndicator`` (indicator.py's backend): starts
 on the first show and writes one JSON object per line to its stdin::
 
     {"cmd": "show", "title": "...", "text": "..."}   appear / change the text
+                                                       ("quiet": true while hidden for a capture:
+                                                       text only, shown by the next restore)
     {"cmd": "hide"}                                    disappear
     {"cmd": "hide_now", "seq": n}                      hide, answer {"event": "ack", "seq": n}
     {"cmd": "restore"}                                 show again after a screenshot
@@ -84,6 +86,9 @@ class MacIndicator:
         self.visible = False
         self.seq = 0
         self.acks: dict[int, threading.Event] = {}
+        self.guard_lock = threading.Lock()
+        self.guards = 0                 # captures hiding the overlay now (they nest/overlap)
+        self.hidden_ack: threading.Event | None = None
 
     # -- the child -----------------------------------------------------------------
     def _ensure(self):
@@ -122,7 +127,10 @@ class MacIndicator:
 
     # -- indicator.py's backend ----------------------------------------------------
     def show(self, text: str, title: str = "Muse 正在操作") -> None:
-        self._send({"cmd": "show", "title": title, "text": text})
+        with self.guard_lock:
+            # During a capture only the text changes; the last capture out shows it.
+            quiet = self.guards > 0
+            self._send({"cmd": "show", "title": title, "text": text, **({"quiet": True} if quiet else {})})
         self.visible = True
 
     def hide(self) -> None:
@@ -151,24 +159,41 @@ class MacIndicator:
 
     @contextlib.contextmanager
     def hidden(self):
-        """Hidden for a moment, then shown again (for capture paths that ignore sharingType)."""
-        if not self.visible or self.proc is None:
+        """Hidden for a moment, then shown again (for capture paths that ignore sharingType).
+
+        Captures nest and overlap (a trigger polling while screen.capture runs): the first
+        one in hides, the last one out shows again, so no capture sees the overlay."""
+        with self.guard_lock:
+            if not self.guards and (not self.visible or self.proc is None):
+                skip = True
+            else:
+                skip = False
+                self.guards += 1
+                if self.guards == 1:
+                    self.seq += 1
+                    seq, ev = self.seq, threading.Event()
+                    self.acks[seq] = ev
+                    self.hidden_ack = ev
+                    try:
+                        self._send({"cmd": "hide_now", "seq": seq})
+                    except RuntimeError:
+                        ev.set()
+                ev = self.hidden_ack
+        if skip:
             yield
             return
-        self.seq += 1
-        seq, ev = self.seq, threading.Event()
-        self.acks[seq] = ev
         try:
-            self._send({"cmd": "hide_now", "seq": seq})
-            ev.wait(ACK_WAIT_S)
-        except RuntimeError:
-            pass
-        try:
+            if ev is not None:
+                ev.wait(ACK_WAIT_S)
             yield
         finally:
-            with contextlib.suppress(RuntimeError):
-                if self.visible:
-                    self._send({"cmd": "restore"})
+            with self.guard_lock:
+                self.guards -= 1
+                if not self.guards:
+                    self.hidden_ack = None
+                    with contextlib.suppress(RuntimeError):
+                        if self.visible:
+                            self._send({"cmd": "restore"})
 
     def close(self) -> None:
         proc, self.proc = self.proc, None
@@ -238,7 +263,8 @@ def main(argv: list[str]) -> int:
     window.setSharingType_(AppKit.NSWindowSharingNone)
     window.setCollectionBehavior_(AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
                                   | AppKit.NSWindowCollectionBehaviorStationary
-                                  | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
+                                  | AppKit.NSWindowCollectionBehaviorIgnoresCycle
+                                  | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary)
     plate = AppKit.NSView.alloc().initWithFrame_(((0, 0), (300, PILL_HEIGHT)))
     plate.setWantsLayer_(True)
     plate.layer().setBackgroundColor_(AppKit.NSColor.colorWithCalibratedWhite_alpha_(0.08, 0.86).CGColor())
@@ -325,8 +351,9 @@ def main(argv: list[str]) -> int:
             state["text"] = f"● {message.get('title') or 'Muse 正在操作'} · {message.get('text') or ''}"
             label.setStringValue_(state["text"])
             place()
-            show_edges()
-            window.orderFrontRegardless()       # the pill above the frame
+            if not message.get("quiet"):        # quiet: a capture is on; "restore" shows it
+                show_edges()
+                window.orderFrontRegardless()   # the pill above the frame
             if not state["shown"]:
                 state["shown"] = True
                 if animate:

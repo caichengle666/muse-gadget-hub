@@ -26,7 +26,8 @@ SETTLE_S = 0.15            # as winmgr on Windows: the window has moved or come 
 SPECS = {
     "ui.windows": {
         "description": ("List app windows on the Mac desktop, front-most first: id, title, pid, exe "
-                        "(program name), class_name (bundle id), state, visible rect in points, "
+                        "(program name as the Mac shows it, maybe localized), app (the program's own bundle "
+                        "name, e.g. TextEdit), class_name (bundle id), state, visible rect in points, "
                         "foreground. Minimized windows and other Spaces are not listed."),
         "required": {},
         "optional": {},
@@ -44,7 +45,8 @@ SPECS = {
             "title": {"type": "string", "description": "Window title substring (case-insensitive); "
                       "when no title contains it, the program name (Safari, TextEdit), then an alias "
                       "(记事本 = TextEdit; 浏览器 = any browser)."},
-            "exe": {"type": "string", "description": "Program name as ui.windows shows it (Safari); "
+            "exe": {"type": "string", "description": "Program name as ui.windows shows it (Safari), its "
+                    "app name or bundle id; "
                     "with title, the window of that program whose title contains it."},
             "hwnd": {"type": "integer", "description": "Exact window id from ui.windows."},
             "id": {"type": "integer", "description": "Exact window id from ui.windows (same as hwnd)."},
@@ -117,7 +119,50 @@ def _bundle_ids(pids=()) -> dict:
     return out
 
 
-def describe(info: dict, front_pid: int | None, seen_front: set, bundles: dict) -> dict | None:
+_APP_NAMES: dict[int, tuple[float, str, str]] = {}      # pid -> (when read, name, bundle path)
+APP_NAME_TTL_S = 60.0
+
+
+def _bundle_names(pids=(), clock=time.monotonic) -> dict:
+    """pid -> the program's own (not localized) name: its bundle's file name without
+    .app ("TextEdit", "Google Chrome"), "" when it has no bundle. The window list names
+    programs in the Mac's language (文本编辑, 访达), which the aliases do not know."""
+    out = {}
+    now = clock()
+    ak = None
+    for pid in pids:
+        cached = _APP_NAMES.get(pid)
+        if cached and now - cached[0] < APP_NAME_TTL_S:
+            out[pid] = cached[1]
+            continue
+        name = path = ""
+        try:
+            ak = ak or macsession.appkit()
+            app = ak.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+            url = app.bundleURL() if app is not None else None
+            if url is not None:
+                path = str(url.path() or "")
+                name = str(url.lastPathComponent() or "")
+                if name.lower().endswith(".app"):
+                    name = name[:-4]
+        except Exception:
+            pass
+        if len(_APP_NAMES) > 500:
+            _APP_NAMES.clear()
+        _APP_NAMES[pid] = (now, name, path)
+        out[pid] = name
+    return out
+
+
+def bundle_path(pid: int) -> str:
+    """The program's .app path ("" when unknown), read with its name."""
+    if pid not in _APP_NAMES:
+        _bundle_names({pid})
+    return (_APP_NAMES.get(pid) or (0, "", ""))[2]
+
+
+def describe(info: dict, front_pid: int | None, seen_front: set, bundles: dict,
+             names: dict | None = None) -> dict | None:
     """One CGWindowList entry as the item every platform's ui.windows returns."""
     if not _is_app_window(info):
         return None
@@ -133,6 +178,7 @@ def describe(info: dict, front_pid: int | None, seen_front: set, bundles: dict) 
         "title": str(info.get("kCGWindowName") or ""),
         "pid": pid,
         "exe": owner,
+        "app": (names or {}).get(pid, "") or owner,
         "class_name": bundles.get(pid, ""),
         "state": "normal",
         "rect": {"left": int(bounds.get("X", 0)), "top": int(bounds.get("Y", 0)),
@@ -152,10 +198,12 @@ def _list() -> list[dict]:
     own = os.getpid()
     infos = [i for i in infos if int(i.get("kCGWindowOwnerPID", 0) or 0) != own]
     front, seen = front_pid(infos), set()
-    bundles = _bundle_ids({int(i.get("kCGWindowOwnerPID", 0) or 0) for i in infos})
+    pids = {int(i.get("kCGWindowOwnerPID", 0) or 0) for i in infos}
+    bundles = _bundle_ids(pids)
+    names = _bundle_names(pids)
     out = []
     for info in infos:
-        item = describe(dict(info), front, seen, bundles)
+        item = describe(dict(info), front, seen, bundles, names)
         if item is not None:
             out.append(item)
     return out
@@ -181,6 +229,48 @@ def _stem(exe) -> str:
     return name[:-4] if name.endswith(".app") else name
 
 
+PROGRAM_KEYS = ("exe", "app", "class_name")     # localized name, bundle name, bundle id
+
+
+def program_stems(item: dict) -> set:
+    """Every name the window's program goes by: the localized one the window list
+    shows (文本编辑), its bundle's (TextEdit) and its bundle id (com.apple.TextEdit)."""
+    return {_stem(item.get(k)) for k in PROGRAM_KEYS} - {""}
+
+
+def same_program(item: dict, name) -> bool:
+    stem = _stem(name)
+    return bool(stem) and stem in program_stems(item)
+
+
+def select(query: str, items: list[dict]) -> list[dict]:
+    """winalias.select's steps (title, then program name, then alias) with every name of
+    the window's program: the localized one the window list shows, its bundle name and
+    its bundle id. A title match is refused when any of them is a rival program."""
+    wanted = str(query or "").strip()
+    if not wanted:
+        return []
+
+    def names(item):
+        return [str(item.get(k) or "") for k in PROGRAM_KEYS if item.get(k)] or [""]
+    found = [i for i in items if all(winalias.plain(wanted, i.get("title") or "", p) for p in names(i))]
+    if found:
+        return found
+    found = [i for i in items if same_program(i, wanted)]
+    if found:
+        return found
+    return [i for i in items if any(winalias.matches(wanted, i.get("title") or "", p) for p in names(i))]
+
+
+def match(query: str, items: list[dict]) -> list[dict]:
+    """Windows ``query`` names (an id, a title, a program or an alias), front-most first."""
+    wid = winalias.as_hwnd(query)
+    if wid:
+        return [i for i in items if i["id"] == wid]
+    found = select(str(query or ""), items)
+    return sorted(found, key=lambda i: not i.get("foreground"))
+
+
 def pick(items: list[dict], params: dict) -> dict:
     """The window params name by id/hwnd, exe (and title) or title (front-most first)."""
     wid, title, exe = params.get("id"), params.get("title"), params.get("exe")
@@ -199,20 +289,18 @@ def pick(items: list[dict], params: dict) -> dict:
         raise MacError(f"no window with id {wid}")
     has_title = isinstance(title, str) and bool(title.strip())
     if exe not in (None, ""):
-        stem = _stem(exe)
-        matches = [i for i in items if stem and stem in (_stem(i.get("exe")), _stem(i.get("class_name")))]
+        matches = [i for i in items if same_program(i, exe)]
         if has_title:
-            matches = winalias.select(title, matches)
+            matches = select(title, matches)
         if not matches:
             titled = f" titled like {title!r}" if has_title else ""
             raise MacError(f"no window of program {exe!r}{titled}; ui.windows lists them")
     else:
         if not has_title:
             raise MacError("give title or id (hwnd), or exe")
-        matches = winalias.select(title, items)
+        matches = select(title, items)
         if not matches:
-            stem = _stem(title)
-            matches = [i for i in items if stem and _stem(i.get("exe")) == stem]
+            matches = [i for i in items if same_program(i, title)]
         if not matches:
             raise MacError(f"no window titled like {title!r}; ui.windows lists them")
     matches.sort(key=lambda i: not i["foreground"])

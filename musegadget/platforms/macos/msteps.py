@@ -109,6 +109,9 @@ def _locate_ref(ref, stale_ok: bool = False) -> tuple[int, int]:
 def type_text(text: str) -> None:
     from musegadget import inputlock
     text = text.replace("\r\n", "\n")
+    if not text:
+        return
+    minput.check_secure_input()             # secure input would drop every key: refuse
     with minputsource.ascii_input() as ime:
         if ime["paste"]:
             minput.type_text(text)              # no plain layout to switch to: pastes
