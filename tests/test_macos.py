@@ -807,7 +807,9 @@ def test_menu_script_writes_its_plist_with_plistlib(tmp_path):
     subprocess.run([sys.executable, "-c", code], env=env, check=True)
     data = plistlib.loads((tmp_path / "a.plist").read_bytes())
     assert data["ProgramArguments"] == [odd + "/python", odd + "/windaemon.py", "--no-token-prompt"]
-    assert data["EnvironmentVariables"] == {"MUSEGADGET_STATE_DIR": odd + "/state"}
+    assert data["EnvironmentVariables"] == {
+        "MUSEGADGET_STATE_DIR": odd + "/state", "LANG": "en_US.UTF-8",
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
     assert data["KeepAlive"] == {"SuccessfulExit": False} and data["StandardOutPath"] == odd + "/state/launchd.log"
 
 

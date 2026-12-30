@@ -17,12 +17,14 @@ How it is started:
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import importlib.machinery
 import os
 import runpy
 import shutil
 import sys
 import time
+import traceback
 from pathlib import Path
 
 APP_SUPPORT = Path.home() / "Library" / "Application Support"
@@ -196,6 +198,109 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+APP_LOG = "app.log"
+APP_LOG_MAX = 5 << 20        # trimmed at start past this
+APP_LOG_KEEP = 1 << 20       # to its last this many bytes
+
+
+def state_dir() -> Path:
+    """config.state_dir() on a Mac, without importing the program (not copied yet)."""
+    override = os.environ.get("MUSEGADGET_STATE_DIR")
+    return Path(override) if override else APP_SUPPORT / "MuseGadget"
+
+
+def is_gui(argv: list[str]) -> bool:
+    """The menu bar app (no arguments or --menubar). The other modes are the program's own
+    child processes, whose output their caller reads (a pipe is not a terminal either)."""
+    return not argv or argv[:1] == ["--menubar"]
+
+
+def _isatty(stream) -> bool:
+    try:
+        return bool(stream) and stream.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def trim_log(path: Path, max_bytes: int = APP_LOG_MAX, keep: int = APP_LOG_KEEP) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size <= max_bytes:
+        return
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, size - keep))
+            tail = f.read()
+        tmp = path.with_name(path.name + ".trim")
+        tmp.write_bytes(tail)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def redirect_output(path: Path, max_bytes: int = APP_LOG_MAX, keep: int = APP_LOG_KEEP, dup_fds: bool = True):
+    """Started from Finder, the app's stdout and stderr go nowhere: send them (and a crash's
+    faulthandler dump) to <state>/app.log, appended line by line. The open file, or None."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        trim_log(path, max_bytes, keep)
+        out = open(path, "a", buffering=1, encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if dup_fds:
+        for fd in (1, 2):           # C-level writes (pyobjc, rumps) and child processes too
+            try:
+                os.dup2(out.fileno(), fd)
+            except OSError:
+                pass
+    sys.stdout = sys.stderr = out
+    try:
+        faulthandler.enable(file=out)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    out.write(f"\n--- Muse Gadget started {time.strftime('%Y-%m-%d %H:%M:%S')} pid {os.getpid()} ---\n")
+    return out
+
+
+def show_alert(title: str, text: str) -> bool:
+    """An NSAlert when AppKit is there; False otherwise."""
+    try:
+        from AppKit import NSAlert, NSApplication
+    except Exception:
+        return False
+    try:
+        NSApplication.sharedApplication()
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_(title)
+        alert.setInformativeText_(text)
+        alert.runModal()
+        return True
+    except Exception:
+        return False
+
+
+def run(argv: list[str], log_path: Path | None = None, alert=show_alert) -> int:
+    """main() for the app: a Finder-launched menu bar app logs to <state>/app.log, and a
+    crash there is logged with its traceback and shown, instead of the app just vanishing."""
+    gui = is_gui(argv)
+    log_path = log_path or state_dir() / APP_LOG
+    if gui and not _isatty(sys.__stdout__):
+        redirect_output(log_path)
+    try:
+        return main(argv)
+    except Exception as exc:
+        traceback.print_exc()
+        try:
+            sys.stderr.flush()
+        except Exception:
+            pass
+        if gui:
+            alert("Muse Gadget 出错了", f"{type(exc).__name__}: {exc}\n\n详情见 {log_path}")
+        return 1
+
+
 if __name__ == "__main__":
     # macOS adds -psn_0_xxx when Finder starts an old-style app: not ours.
-    sys.exit(main([a for a in sys.argv[1:] if not a.startswith("-psn_")]))
+    sys.exit(run([a for a in sys.argv[1:] if not a.startswith("-psn_")]))

@@ -27,12 +27,24 @@ for app in "/Applications/Muse Gadget.app" "$HOME/Applications/Muse Gadget.app";
     [ -x "$app/Contents/MacOS/Muse Gadget" ] && { APP_RUNTIME="$app/Contents/MacOS/Muse Gadget"; break; }
 done
 
+# python3 without the Command Line Tools is /usr/bin/python3, a stub that opens the
+# "install the command line developer tools" dialog when run: only ask it once they are there.
+has_python3() {
+    local p
+    p="$(command -v python3 2>/dev/null)" || return 1
+    [ -n "$p" ] || return 1
+    if [ "$p" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; then
+        return 1
+    fi
+    return 0
+}
+python310() { has_python3 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; }
+
 # The Python every item uses, chosen once here (the status screen and account lists need it
 # before any item runs ensure_deps): this folder's venv when it is there or Python 3.10+ can
 # make it, else the app's own Python.
 PY="$VENV/bin/python"
-if [ ! -x "$PY" ] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null \
-        && [ -n "$APP_RUNTIME" ]; then
+if [ ! -x "$PY" ] && ! python310 && [ -n "$APP_RUNTIME" ]; then
     PY="$APP_RUNTIME"       # runs windaemon.py / macpair.py / -c / -m like python would
 fi
 
@@ -41,8 +53,10 @@ ensure_deps() {
         mac_hints           # the app carries every dependency
         return 0
     fi
-    if [ ! -x "$PY" ] && ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
-        echo "需要 Python 3.10 或更新（现在是 $(python3 --version 2>&1 || echo 没有)）。"
+    if [ ! -x "$PY" ] && ! python310; then
+        local now=没有
+        has_python3 && now="$(python3 --version 2>&1)"
+        echo "需要 Python 3.10 或更新（现在是 $now）。"
         echo "最简单：装 Muse Gadget.app（自带 Python）；或 brew install python@3.12"
         return 1
     fi
@@ -77,7 +91,13 @@ mac_hints() {
 
 # pgrep/pkill -f take a regular expression: escape the path ("…/Muse (copy)/windaemon.py").
 DAEMON_RE="$(printf '%s' "$DAEMON" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
-running() { pgrep -u "$(id -u)" -f "$DAEMON_RE" >/dev/null 2>&1; }
+script_running() { pgrep -u "$(id -u)" -f "$DAEMON_RE" >/dev/null 2>&1; }
+# Muse Gadget.app's daemon (its child, or its LaunchAgent com.musegadget.hub.daemon)
+app_running() {
+    pgrep -u "$(id -u)" -f 'Muse Gadget --daemon' >/dev/null 2>&1 && return 0
+    launchctl print "$DOMAIN/com.musegadget.hub.daemon" 2>/dev/null | grep -q 'state = running'
+}
+running() { script_running || app_running; }
 unit_installed() { [ -f "$PLIST" ]; }
 
 # Every paired account as all screens show it: id<TAB>shown name<TAB>note (shown = its
@@ -152,7 +172,9 @@ data = {
     "Label": e["PLIST_LABEL"],
     "ProgramArguments": [e["PLIST_PY"], e["PLIST_DAEMON"], "--no-token-prompt"],
     "WorkingDirectory": e["PLIST_HERE"],
-    "EnvironmentVariables": {"MUSEGADGET_STATE_DIR": e["PLIST_STATE"]},
+    "EnvironmentVariables": {"MUSEGADGET_STATE_DIR": e["PLIST_STATE"],
+                             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                             "LANG": "en_US.UTF-8"},
     "RunAtLoad": True,
     "KeepAlive": {"SuccessfulExit": False},
     "ThrottleInterval": 60,
@@ -180,10 +202,14 @@ uninstall_autostart() {
 }
 
 toggle_daemon() {
-    if running; then
+    if script_running; then
         stop_daemon
-        if running; then echo "没停掉，看 ps 里的 windaemon.py。"; else echo "已停止。"; fi
+        if script_running; then echo "没停掉，看 ps 里的 windaemon.py。"; else echo "已停止。"; fi
         return
+    fi
+    if app_running; then
+        echo "守护进程正由 Muse Gadget.app 运行：请在菜单栏的 Muse Gadget 图标里停止或启动（同一台 Mac 只能运行一个）。" >&2
+        return 1
     fi
     ensure_deps || return
     if unit_installed; then

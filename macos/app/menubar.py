@@ -30,6 +30,10 @@ LEGACY_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LEGACY_LABEL}.plist
 ALREADY_LOADED = (17, 37)
 NOT_LOADED = (3, 113)
 START_WAIT_S = 8.0
+STOP_WAIT_S = 8.0           # SIGTERM, then SIGKILL for what is still there
+KILL_WAIT_S = 2.0
+ALREADY_RUNNING = -17       # start_daemon: a daemon is running already (never two)
+LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SETTINGS = {
     "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
     "screen": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
@@ -119,7 +123,9 @@ def autostart_plist(argv: list[str], state: Path) -> bytes:
     return plistlib.dumps({
         "Label": LABEL,
         "ProgramArguments": argv,
-        "EnvironmentVariables": {"MUSEGADGET_STATE_DIR": str(state)},
+        # launchd's own PATH is /usr/bin:/bin:/usr/sbin:/sbin: Homebrew tools for system.run
+        "EnvironmentVariables": {"MUSEGADGET_STATE_DIR": str(state), "PATH": LAUNCHD_PATH,
+                                 "LANG": "en_US.UTF-8"},
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 60,
@@ -184,6 +190,57 @@ def legacy_is_app(plist: Path = LEGACY_PLIST) -> bool:
     except Exception:
         return False
     return bool(argv) and ".app/Contents/MacOS/" in str(argv[0])
+
+
+def stop_daemons(pids=None, kill=os.kill, sleep=time.sleep, clock=time.monotonic,
+                 reap=lambda: None, timeout: float = STOP_WAIT_S) -> list[int]:
+    """SIGTERM every daemon of this user, wait until none is left (up to ``timeout``),
+    then SIGKILL what is still there. The pids still running afterwards ([] when all went)."""
+    pids = pids or daemon_pids
+
+    def wait(seconds: float) -> list[int]:
+        deadline = clock() + seconds
+        while True:
+            reap()
+            left = pids()
+            if not left or clock() >= deadline:
+                return left
+            sleep(0.2)
+    for pid in pids():
+        try:
+            kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    left = wait(timeout)
+    if not left:
+        return []
+    for pid in left:
+        try:
+            kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return wait(KILL_WAIT_S)
+
+
+def bootstrap_agent(plist: Path | None = None, run=None, sleep=time.sleep) -> int:
+    """Load the login item: bootout, bootstrap (once more after a moment on 5, an
+    I/O error launchd gives while the old instance is still going away). A non-zero
+    bootstrap whose service is loaded anyway counts: it is kickstarted. 0 on success,
+    else launchctl's exit code."""
+    run = run or launchctl
+    plist = plist or PLIST
+    target = f"{_domain()}/{LABEL}"
+    run("bootout", target)
+    code = run("bootstrap", _domain(), str(plist))
+    if code == 5:
+        sleep(1.0)
+        code = run("bootstrap", _domain(), str(plist))
+    if code == 0:
+        return 0
+    if code in ALREADY_LOADED or launchd_loaded(run=run):
+        kick = run("kickstart", target)
+        return 0 if kick == 0 or code in ALREADY_LOADED else code
+    return code
 
 
 def wait_for_daemon(timeout: float = START_WAIT_S, sleep=time.sleep, clock=time.monotonic) -> bool:
@@ -446,7 +503,12 @@ def run(program: Path, show_window: bool = True) -> None:
 
         # -- daemon ------------------------------------------------------------
         def start_daemon(self) -> int:
-            """Start the daemon; 0 when it started, else a launchctl / exit code."""
+            """Start the daemon; 0 when it started, ALREADY_RUNNING when one runs (never
+            two with the same identity), else a launchctl / exit code."""
+            if self.child is not None and self.child.poll() is not None:
+                self.child = None           # reap one that exited by itself
+            if daemon_pids():
+                return ALREADY_RUNNING
             if PLIST.exists():
                 return launchd_start()
             state = _state()
@@ -458,29 +520,29 @@ def run(program: Path, show_window: bool = True) -> None:
             return 0
 
         def stop_daemon(self) -> int:
+            """Stop every daemon of this user and wait until none is left (SIGKILL after
+            STOP_WAIT_S); launchctl's code, or 1 when one could not be stopped."""
             code = launchd_stop() if PLIST.exists() else 0
-            for pid in daemon_pids():
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-            if self.child is not None:
-                try:
-                    self.child.wait(timeout=5)
-                except Exception:
-                    pass
+            child = self.child
+
+            def reap() -> None:
+                if child is not None:
+                    child.poll()
+            left = stop_daemons(reap=reap)
             self.child = None
-            return code
+            return code or (1 if left else 0)
 
         def restart_daemon(self) -> int:
             self.stop_daemon()
-            time.sleep(1)
             return self.start_daemon()
 
         def launch_daemon(self) -> int:
             """Start the daemon: through launchd when the login item is installed, else as a
             child. Raises RuntimeError when it did not come up."""
             code = self.start_daemon()
+            if code == ALREADY_RUNNING:
+                raise RuntimeError(f"守护进程已经在运行（PID {', '.join(map(str, daemon_pids()))}），"
+                                   "先停止它再启动")
             if code:
                 raise RuntimeError(f"launchctl 退出码 {code}（launchctl print {_domain()}/{LABEL} 可查原因）")
             if not wait_for_daemon():
@@ -507,7 +569,12 @@ def run(program: Path, show_window: bool = True) -> None:
                 if PLIST.exists():
                     self.remove_login()
                 else:
-                    self.install_login()
+                    code = self.install_login()
+                    if code:
+                        rumps.alert("登录自启没有打开",
+                                    f"launchctl bootstrap 退出码 {code}（launchctl print {_domain()}/{LABEL} "
+                                    "可查原因）。如果「系统设置 → 通用 → 登录项」里 Muse Gadget 的"
+                                    "「允许在后台」是关着的，请打开后再试。")
             except RuntimeError as exc:
                 rumps.alert("登录自启", str(exc))
             self.refresh(None)
@@ -518,13 +585,23 @@ def run(program: Path, show_window: bool = True) -> None:
             why = translocated(argv[0])
             if why:
                 raise RuntimeError(why)
+            was_running = bool(daemon_pids())
             self.stop_daemon()
             remove_legacy_autostart()
             PLIST.parent.mkdir(parents=True, exist_ok=True)
             PLIST.write_bytes(autostart_plist(argv, _state()))
-            launchctl("bootout", f"{_domain()}/{LABEL}")
-            code = launchctl("bootstrap", _domain(), str(PLIST))
-            return 0 if code in ALREADY_LOADED else code
+            code = bootstrap_agent(PLIST)
+            if code:
+                # not loaded: no login item (the checkmark stays off), and the daemon
+                # that ran before comes back as a child
+                launchctl("bootout", f"{_domain()}/{LABEL}")
+                try:
+                    PLIST.unlink()
+                except FileNotFoundError:
+                    pass
+                if was_running:
+                    self.start_daemon()
+            return code
 
         def remove_login(self) -> int:
             code = launchd_stop()
