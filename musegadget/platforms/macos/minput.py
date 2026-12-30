@@ -13,12 +13,16 @@ command/super/win/meta), option (also alt/opt), ctrl, shift, fn.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import time
 
 from musegadget import focusguard, inputlock, outcome
 from musegadget.platforms.macos import macsession, minputsource, mwindows
 from musegadget.platforms.macos.macsession import MacError
 from musegadget.raw_input import CLICKS, MAX_CLICKS, MAX_SCROLL_NOTCHES, InputError, to_screen_point
+
+log = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 20000
 DRAG_STEPS = 20
@@ -225,26 +229,78 @@ def _type_keys(text: str) -> int:
     return count
 
 
-def _paste(text: str) -> int:
-    """Type ``text`` by pasting it (cmd+v), the clipboard's text put back afterwards."""
-    from musegadget import clipboard
+PASTE_TYPE = "public.utf8-plain-text"        # NSPasteboardTypeString
+
+
+def _pasteboard():
     try:
-        saved = clipboard._mac_get().get("text")
-    except Exception:
+        from AppKit import NSPasteboard
+    except ImportError:
+        raise MacError("pasting needs pyobjc-framework-Cocoa") from None
+    return NSPasteboard.generalPasteboard()
+
+
+def board_snapshot(board) -> list[list[tuple[str, bytes]]]:
+    """Every item on the pasteboard with every type it carries (text, images, files, rich
+    text...), as bytes: what a paste must put back, not just the plain text."""
+    items = []
+    for item in list(board.pasteboardItems() or []):
+        entry = []
+        for kind in list(item.types() or []):
+            data = item.dataForType_(kind)
+            if data is not None:
+                entry.append((str(kind), bytes(data)))
+        items.append(entry)
+    return items
+
+
+def board_restore(board, items: list[list[tuple[str, bytes]]]) -> None:
+    from AppKit import NSPasteboardItem
+    from Foundation import NSData
+    board.clearContents()
+    objects = []
+    for entry in items:
+        item = NSPasteboardItem.alloc().init()
+        for kind, data in entry:
+            item.setData_forType_(NSData.dataWithBytes_length_(data, len(data)), kind)
+        objects.append(item)
+    if objects:
+        board.writeObjects_(objects)
+
+
+@contextlib.contextmanager
+def pasting(text: str, settle: float):
+    """The pasteboard holds ``text`` inside the block; ``settle`` seconds after it the
+    pasteboard is put back as it was (every item and type), unless something else
+    (the user, the program) changed it meanwhile: that newer content is kept."""
+    board = _pasteboard()
+    try:
+        saved = board_snapshot(board)
+    except Exception as exc:
+        log.warning("pasteboard snapshot failed, it is not put back: %s", exc)
         saved = None
     try:
-        clipboard._mac_set(text)
+        board.clearContents()
+        if not board.setString_forType_(text, PASTE_TYPE):
+            raise RuntimeError("setString refused")
+        ours = board.changeCount()
     except Exception as exc:
         raise MacError(f"an input method is on and the clipboard cannot be set to paste: {exc}") from None
     try:
-        press_combo("cmd+v")
-        time.sleep(PASTE_SETTLE_S)
+        yield
+        time.sleep(settle)
     finally:
-        if saved is not None:
+        if saved is not None and board.changeCount() == ours:
             try:
-                clipboard._mac_set(saved)
-            except Exception:
-                pass
+                board_restore(board, saved)
+            except Exception as exc:
+                log.warning("pasteboard restore failed: %s", exc)
+
+
+def _paste(text: str) -> int:
+    """Type ``text`` by pasting it (cmd+v), the pasteboard put back afterwards."""
+    with pasting(text, PASTE_SETTLE_S):
+        press_combo("cmd+v")
     return len(text)
 
 

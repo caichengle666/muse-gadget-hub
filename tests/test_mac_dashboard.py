@@ -802,3 +802,56 @@ def test_dashboard_has_no_import_over_an_existing_account():
     assert '("导入配对", "normal"' not in src and '("粘贴导入", "normal"' not in src
     assert '("替换配对", "normal", self.replace_pairing, True)' in src
     assert "options.append(a.choice())" not in src.split("def _import_dialog")[1].split("def ")[0]
+
+
+def _menubar_app(tmp_path, monkeypatch):
+    from macos.app import menubar
+    rumps = _fake_rumps()
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setenv("MUSEGADGET_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(menubar, "daemon_pids", lambda: [])
+    monkeypatch.setattr(menubar, "PLIST", tmp_path / "agent.plist")
+    menubar.run(tmp_path, show_window=False)
+    return rumps.created[0]
+
+
+def test_menubar_import_goes_to_add_account(tmp_path, monkeypatch):
+    from musegadget import transfer
+    app = _menubar_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(transfer, "import_text", lambda *a, **k: pytest.fail("imported straight into main"))
+    calls = []
+    app.dashboard = types.SimpleNamespace(show=lambda: calls.append("show"),
+                                          add_account=lambda extra: calls.append(("add", extra)))
+    item = next(i for i in app.menu if getattr(i, "title", "") and "导入" in i.title)
+    item.callback(None)
+    assert calls == ["show", ("add", False)]          # no main account yet: 配对主账号 / import as main
+    _write(tmp_path / "state" / "pairing.json", _pairing())
+    calls.clear()
+    item.callback(None)
+    assert calls == ["show", ("add", True)]           # adds another account, never overwrites main
+
+
+def test_menubar_pairing_start_is_guarded(tmp_path, monkeypatch):
+    from musegadget.platforms.macos import mble, mpair
+    app = _menubar_app(tmp_path, monkeypatch)
+    seen = {}
+
+    class Run:
+        def __init__(self, state, token, log_line=None, replace=False):
+            self.replace, self.stopped = replace, 0
+            import threading
+            self.cancelled = threading.Event()
+            self.phase = "starting"
+
+        def start(self, pump=None):
+            seen["sentinel"] = app.pairing is self
+            with pytest.raises(RuntimeError):                 # a second 开始配对 during the pump
+                app.begin_pairing(tmp_path, "t")
+            raise mble.BleError("Bluetooth is off")
+
+        def stop(self):
+            self.stopped += 1
+    monkeypatch.setattr(mpair, "PairingRun", Run)
+    with pytest.raises(mble.BleError):
+        app.begin_pairing(tmp_path, "t", replace=True)
+    assert seen["sentinel"] and app.pairing is None           # a failed start leaves nothing running

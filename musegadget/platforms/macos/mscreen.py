@@ -82,9 +82,12 @@ def _grab(rect: dict):
         from PIL import Image
     except ImportError:
         raise MacError("screen.capture needs mss and Pillow: pip install mss Pillow") from None
+    from musegadget import indicator
     area = {k: int(rect[k]) for k in ("left", "top", "width", "height")}
     try:
-        with mss.mss() as grabber:
+        # the overlay never in the shot: a no-op up to macOS 14 (NSWindowSharingNone),
+        # hidden for the moment of the grab from macOS 15 (mindicator.capture_guard)
+        with indicator.capture_guard(), mss.mss() as grabber:
             shot = grabber.grab(area)
     except Exception as exc:
         raise MacError(f"screen capture failed: {exc}") from None

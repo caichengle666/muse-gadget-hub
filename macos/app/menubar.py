@@ -215,7 +215,7 @@ def run(program: Path, show_window: bool = True) -> None:
     """The menu bar app; ``show_window``: open the control window once it is up
     (started from Finder / the Dock, not with --menubar)."""
     import rumps
-    from musegadget import config, transfer
+    from musegadget import config
     from musegadget.platforms.macos import macsession
 
     class App(rumps.App):
@@ -244,7 +244,7 @@ def run(program: Path, show_window: bool = True) -> None:
                 rumps.MenuItem("配对（Mac 自带蓝牙）…", callback=self.pair),
                 rumps.MenuItem("再配对一个 Muse 账号…", callback=self.pair_account),
                 rumps.MenuItem("设置 SDK token…", callback=self.set_token),
-                rumps.MenuItem("导入配对…", callback=self.import_pairing),
+                rumps.MenuItem("添加账号（导入配对）…", callback=self.import_pairing),
                 None,
                 self.daemon_item, self.login_item,
                 rumps.MenuItem("查看日志", callback=self.show_log),
@@ -304,7 +304,7 @@ def run(program: Path, show_window: bool = True) -> None:
             running = bool(daemon_pids())
             phase = self.pairing.phase if self.pairing is not None else ""
             if phase:
-                text = {"waiting": "配对中：在 Muse App 里点这台 Mac", "confirm": "配对中：请确认",
+                text = {"starting": "配对中：正在打开蓝牙", "waiting": "配对中：在 Muse App 里点这台 Mac", "confirm": "配对中：请确认",
                         "provisioning": "配对中：正在登记", "paired": "配对成功"}.get(phase, f"配对：{phase}")
             else:
                 text = ("已配对" if paired else "未配对") + " · " + ("守护进程运行中" if running else "守护进程未运行")
@@ -352,32 +352,44 @@ def run(program: Path, show_window: bool = True) -> None:
                 rumps.alert("正在配对", "上一次配对还没结束。")
                 return
             state = config.account_dir(account, _state()) if account else _state()
+            replace = False
             if config.load_json(config.PAIRING_FILE, state):
-                if rumps.alert("已经配对过", "要作为新设备重新配对吗？（旧配对作废）", ok="重新配对",
-                               cancel="取消") != 1:
+                if rumps.alert("已经配对过", "要作为新设备重新配对吗？（新配对成功后旧配对作废，失败则保留旧配对）",
+                               ok="重新配对", cancel="取消") != 1:
                     return
-                transfer.forget(state)
+                replace = True
             token = self._token(state)
             if not token:
                 return
             try:
-                name = self.begin_pairing(state, token)
+                name = self.begin_pairing(state, token, replace=replace)
             except Exception as exc:
                 rumps.alert("蓝牙", str(exc))
                 return
             rumps.alert("开始配对", f"打开手机 Muse App → 添加设备，点「{name}」。\n10 分钟内有效。")
 
         def begin_pairing(self, state: Path, token: str, log_line=lambda m: None, ui: bool = False,
-                          start_after: bool = True) -> str:
+                          start_after: bool = True, replace: bool = False) -> str:
             """Start one pairing on the main thread (CoreBluetooth answers on its run loop);
-            the advertised name. ``ui``: the control window asks for the confirmation."""
+            the advertised name. ``ui``: the control window asks for the confirmation.
+            ``replace``: pair again as a new device, the old pairing kept until it succeeds.
+            The run is ``self.pairing`` (phase "starting") before start() pumps the run loop,
+            so a second 开始配对 clicked meanwhile is refused; a failed start stops it."""
             if self.pairing is not None:
                 raise RuntimeError("上一次配对还没结束。")
             from musegadget.platforms.macos import mble, mpair
-            run_ = mpair.PairingRun(state, token, log_line=log_line)
-            name = run_.start(pump=mble.pump_run_loop)
+            run_ = mpair.PairingRun(state, token, log_line=log_line, replace=replace)
             self.pairing, self.asked_confirm, self.pair_ui = run_, False, ui
             self.pair_start_after, self.pair_result = start_after, ""
+            try:
+                name = run_.start(pump=mble.pump_run_loop)      # stops itself when it fails
+                if run_.cancelled.is_set():
+                    raise RuntimeError("已取消配对。")
+            except BaseException:
+                run_.stop()
+                if self.pairing is run_:
+                    self.pairing = None
+                raise
 
             def wait() -> None:
                 try:
@@ -425,14 +437,12 @@ def run(program: Path, show_window: bool = True) -> None:
             save_token(state, reply.text)
 
         def import_pairing(self, _sender) -> None:
-            reply = rumps.Window("粘贴从别的设备导出的 pairing.json 或 SDK token", "导入配对", ok="导入",
-                                 cancel="取消", dimensions=(360, 160)).run()
-            if reply.clicked and reply.text.strip():
-                result = transfer.import_text(_state(), reply.text)
-                rumps.alert("导入配对", f"已导入：{result['imported']}" if "imported" in result
-                            else f"没有导入：{result.get('error')}")
-                if "imported" in result:
-                    self.restart_daemon()
+            """Importing lives in the control window's 添加账号: it adds an account (never
+            overwrites one) and clears a pasted credential from the clipboard."""
+            self.open_dashboard()
+            if self.dashboard is not None:
+                has_main = any(n == config.MAIN_ACCOUNT for n, _ in config.accounts(_state()))
+                self.dashboard.add_account(has_main)      # as its own 添加账号 / 配对主账号 button
 
         # -- daemon ------------------------------------------------------------
         def start_daemon(self) -> int:

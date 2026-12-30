@@ -404,6 +404,22 @@ def test_window_maximize_fills_visible_frame(mac):
     assert calls == [[100, "notes.txt", "move", 0, 25, 1440, 805, 100, 100, 600, 400]]   # below the menu bar, above the Dock
 
 
+def test_window_maximize_uses_current_displays_not_a_stale_nsscreen_list(mac):
+    from musegadget.platforms.macos import mwindows
+    # NSScreen still lists only the built-in screen; CoreGraphics knows the display plugged in since
+    mac.windows.append(_win(14, 100, "TextEdit", "far.txt", 1600, 100, 500, 400))
+    calls = []
+    mwindows.window({"action": "maximize", "title": "far.txt"},
+                    osascript=lambda script, args: calls.append(args) or "ok")
+    assert calls[0][3:7] == [1440, 0, 1920, 1080]
+    mac.displays = [(1, _Rect(0, 0, 1440, 900))]
+    mac.appkit.NSScreen = types.SimpleNamespace(screens=lambda: [])      # no NSScreen at all
+    calls.clear()
+    mwindows.window({"action": "maximize", "title": "notes"},
+                    osascript=lambda script, args: calls.append(args) or "ok")
+    assert calls[0][3:7] == [0, mwindows.MENU_BAR_PT, 1440, 900 - mwindows.MENU_BAR_PT]
+
+
 def test_window_move_and_topmost(mac):
     from musegadget.platforms.macos import mwindows
     calls = []
@@ -479,18 +495,56 @@ def test_resolve(tmp_path):
         ["/opt/bin/ffmpeg", "-version"]
 
 
+def _app_windows(*items, front=0):
+    return [{"id": i, "title": t, "exe": e, "pid": p, "foreground": i == front} for i, t, e, p in items], front
+
+
 def test_app_start_reports_new_front_window(mac):
+    from musegadget import outcome
     from musegadget.platforms.macos import mapps, mwindows
-    fronts = iter([{"id": 11, "title": "notes.txt", "exe": "TextEdit", "pid": 100},
-                   {"id": 50, "title": "Untitled", "exe": "TextEdit", "pid": 100},
-                   {"id": 50, "title": "Untitled", "exe": "TextEdit", "pid": 100}])
+    notes = (11, "notes.txt", "TextEdit", 100)
+    new = (50, "Untitled", "TextEdit", 100)
+    lists = iter([_app_windows(notes, front=11), _app_windows(notes, front=11),
+                  _app_windows(notes, new, front=50), _app_windows(notes, new, front=50)])
     launched = []
     clock = iter(range(100))
-    result = mapps.app_start({"name": "TextEdit"}, launch=launched.append, front=lambda: next(fronts),
+    result = mapps.app_start({"name": "TextEdit"}, launch=lambda argv: launched.append(argv) or 0,
+                             listed=lambda: next(lists), focus=lambda w: pytest.fail("already in front"),
                              sleep=lambda s: None, clock=lambda: next(clock) * 0.1)
-    assert launched and launched[0][:2] == ["open", "-a"]
-    assert result["new_window"] and result["foreground"]["hwnd"] == 50
+    assert launched == [["open", "-a", "TextEdit"]]
+    assert result["started"] == "TextEdit" and result["pid"] == 100          # the name asked for, as elsewhere
+    assert result["window"] == {"hwnd": 50, "title": "Untitled", "exe": "TextEdit", "new_window": True}
+    assert result["foreground"] == {"title": "Untitled", "exe": "TextEdit", "hwnd": 50}
+    assert (result["outcome"], result["outcome_reason"]) == (outcome.DONE, outcome.CONFIRMED)
     assert mwindows.TARGET.get()["id"] == 50
+
+
+def test_app_start_same_keys_as_windows_and_linux(mac):
+    from musegadget.platforms.macos import mapps
+    code = (60, "proj", "Code", 300)                 # "Visual Studio Code" lists its windows as Code
+    safari = (12, "Apple", "Safari", 200)
+    lists = iter([_app_windows(safari, front=12), _app_windows(safari, code, front=12),
+                  _app_windows(safari, code, front=60), _app_windows(safari, code, front=60)])
+    clock = iter(range(100))
+    result = mapps.app_start({"name": "vscode"}, launch=lambda argv: 0, listed=lambda: next(lists),
+                             sleep=lambda s: None, clock=lambda: next(clock) * 0.1)
+    assert result["window"]["hwnd"] == 60 and result["window"]["new_window"] and result["pid"] == 300
+    lists = iter([_app_windows(safari, front=12)] * 3)
+    clock = iter(range(100))
+    result = mapps.app_start({"name": "ffmpeg", "wait_ms": 300}, launch=lambda argv: 4321,
+                             listed=lambda: next(lists), sleep=lambda s: None, clock=lambda: next(clock) * 0.2)
+    assert set(result) == {"started", "pid", "foreground", "note"} and result["pid"] == 4321
+    assert "outcome" not in result and "no window" in result["note"]
+
+
+def test_app_start_failed_open_is_not_sent(monkeypatch):
+    import subprocess
+    from musegadget import outcome
+    from musegadget.platforms.macos import mapps
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=1, stderr=b"no app"))
+    with pytest.raises(mapps.MacError) as caught:
+        mapps._launch(["open", "-a", "Nope"])
+    assert caught.value.outcome_state == outcome.NOT_SENT
 
 
 # --- human input, clipboard, folder watch ------------------------------------------
@@ -605,6 +659,25 @@ def test_peripheral_reads_writes_and_disconnect():
     assert gone.is_set() and not p.connected
 
 
+def test_setup_writes_reach_the_handler_in_order():
+    import random
+    import threading
+    from musegadget.platforms.macos import mble
+    got, done = [], threading.Event()
+
+    def slow(value):
+        time.sleep(random.random() * 0.003)        # a thread per write would reorder these
+        got.append(value)
+        if len(got) == 40:
+            done.set()
+    p = mble.Peripheral("MuseGadget-X", "node", "1.0.0", on_setup_write=slow, log_line=lambda m: None)
+    for i in range(40):
+        p.deliver(mble.SETUP_RX, bytes([i]))
+    assert done.wait(5)
+    assert got == [bytes([i]) for i in range(40)]
+    assert p.setup_worker is not None and p.setup_worker.name == "mble-setup-rx"
+
+
 def test_pairing_run_wires_setup_controller(tmp_path, monkeypatch):
     from musegadget.platforms.macos import mpair
 
@@ -648,6 +721,59 @@ def test_pairing_run_wires_setup_controller(tmp_path, monkeypatch):
     run.stop()
 
 
+def _repair_state(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "pairing.json").write_text('{"old": true}')
+    (state / "identity.json").write_text('{"mac": "old"}')
+    (state / "sdk_token").write_text("mgst_keep")
+    return state
+
+
+def test_repairing_keeps_the_old_pairing_until_the_new_one_succeeds(tmp_path):
+    from musegadget.platforms.macos import mpair
+    state = _repair_state(tmp_path)
+    mpair.set_aside(state)
+    assert not (state / "pairing.json").exists() and (state / "sdk_token").exists()
+    (state / "identity.json").write_text('{"mac": "new"}')          # the new run's identity
+    assert mpair.settle_aside(state) == "restored"                  # no new pairing: the old one back
+    assert (state / "pairing.json").read_text() == '{"old": true}'
+    assert (state / "identity.json").read_text() == '{"mac": "old"}'
+    mpair.set_aside(state)
+    (state / "pairing.json").write_text('{"new": true}')
+    assert mpair.settle_aside(state) == "dropped" and not (state / mpair.ASIDE_DIR).exists()
+    assert (state / "pairing.json").read_text() == '{"new": true}'
+    assert mpair.settle_aside(state) == ""
+
+
+def test_failed_start_stops_and_puts_the_old_pairing_back(tmp_path):
+    from musegadget.platforms.macos import mble, mpair
+    state = _repair_state(tmp_path)
+    stopped = []
+
+    class Broken:
+        def __init__(self, *a, **k):
+            pass
+
+        def open(self, pump=None):
+            pass
+
+        def serve(self, pump=None):
+            raise mble.BleError("service refused")
+
+        def advertise(self, setup_turn=True):
+            pytest.fail("advertised after a failed serve")
+
+        def stop(self):
+            stopped.append(True)
+    run_ = mpair.PairingRun(state, "mgst_" + "a" * 43, peripheral_factory=Broken, log_line=lambda m: None,
+                            replace=True)
+    with pytest.raises(mble.BleError):
+        run_.start()
+    assert stopped == [True]
+    assert (state / "pairing.json").read_text() == '{"old": true}' and not (state / mpair.ASIDE_DIR).exists()
+
+
 def test_launcher_copies_program_once(tmp_path, monkeypatch):
     sys.path.insert(0, str(ROOT))
     from macos.app import launcher
@@ -663,6 +789,48 @@ def test_launcher_copies_program_once(tmp_path, monkeypatch):
     (dest / "windaemon.py").write_text("changed\n")
     launcher.ensure_program(src, dest)                    # same version: left alone
     assert (dest / "windaemon.py").read_text() == "changed\n" and (dest / "proxy.txt").exists()
+
+
+def test_menu_script_writes_its_plist_with_plistlib(tmp_path):
+    import plistlib
+    import re
+    import subprocess
+    script = (ROOT / "macos" / "muse-gadget-mac.sh").read_text(encoding="utf-8")
+    assert "<plist" not in script                       # no plist pasted together from strings
+    code = re.search(r'PLIST_STATE="\$STATE" "\$PY" -c \'(.*?)\' \|\|', script, re.S).group(1)
+    odd = str(tmp_path / "Muse & <Co> \"x\"")
+    env = {**os.environ, "PLIST_OUT": str(tmp_path / "a.plist"), "PLIST_LABEL": "com.musegadget.daemon",
+           "PLIST_PY": odd + "/python", "PLIST_DAEMON": odd + "/windaemon.py", "PLIST_HERE": odd,
+           "PLIST_STATE": odd + "/state"}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+    data = plistlib.loads((tmp_path / "a.plist").read_bytes())
+    assert data["ProgramArguments"] == [odd + "/python", odd + "/windaemon.py", "--no-token-prompt"]
+    assert data["EnvironmentVariables"] == {"MUSEGADGET_STATE_DIR": odd + "/state"}
+    assert data["KeepAlive"] == {"SuccessfulExit": False} and data["StandardOutPath"] == odd + "/state/launchd.log"
+
+
+def test_menu_script_picks_its_python_before_any_item(tmp_path):
+    import subprocess
+    script = (ROOT / "macos" / "muse-gadget-mac.sh").read_text(encoding="utf-8")
+    top = script[:script.index("ensure_deps() {")]
+    import re as _re
+    rest = script[script.index("ensure_deps() {"):]
+    assert 'PY="$APP_RUNTIME"' in top and not _re.search(r"^\s*PY=", rest, _re.M)
+    # no venv and no Python 3.10+: the app's Python, chosen at the top (account lists use it)
+    app = tmp_path / "Applications" / "Muse Gadget.app" / "Contents" / "MacOS"
+    app.mkdir(parents=True)
+    (app / "Muse Gadget").write_text("#!/bin/sh\n")
+    (app / "Muse Gadget").chmod(0o755)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "python3").write_text("#!/bin/sh\nexit 1\n")         # macOS's 3.9
+    (bin_ / "python3").chmod(0o755)
+    probe = top + '\necho "PY=$PY"\n'
+    (tmp_path / "probe.sh").write_text(probe)
+    out = subprocess.run(["bash", str(tmp_path / "probe.sh")], capture_output=True, text=True,
+                         env={"HOME": str(tmp_path), "PATH": f"{bin_}:/usr/bin:/bin",
+                              "MUSEGADGET_STATE_DIR": str(tmp_path / "s")})
+    assert out.stdout.strip().endswith(f"PY={app / 'Muse Gadget'}"), out.stdout + out.stderr
 
 
 def test_autostart_plist():
@@ -785,6 +953,43 @@ def test_mac_ui_find_and_act_press_a_button(mac, monkeypatch):
     assert field.a["AXValue"] == "new"
     assert maccess.ref_point(ref) == (150, 162)
     assert "ui.wait" in executor.handlers(False, desktop=True, macos=True)
+
+
+def test_mac_ui_expand_sets_expanded(mac, monkeypatch):
+    row = _El("AXRow", "Folder", rect=(10, 10, 100, 20))
+    window = _El("AXWindow", "notes.txt", [row])
+    monkeypatch.setitem(sys.modules, "ApplicationServices", _fake_ax(window))
+    from musegadget.platforms.macos import maccess
+    ref = maccess.find({"name": "Folder"})["elements"][0]["ref"]
+    maccess.act({"action": "expand", "ref": ref})
+    assert row.a["AXExpanded"] is True and row.pressed == 0          # not AXShowMenu (a context menu)
+    maccess.act({"action": "collapse", "ref": ref})
+    assert row.a["AXExpanded"] is False
+
+
+def test_mac_ax_walk_stops_when_the_program_stops_answering(mac, monkeypatch):
+    late = [_El("AXButton", f"b{i}") for i in range(50)]
+    window = _El("AXWindow", "notes.txt", [_El("AXButton", "first"), _El("AXGroup", "", late)])
+    ax = _fake_ax(window)
+    timeouts, calls = [], []
+    ax.AXUIElementSetMessagingTimeout = lambda el, s: timeouts.append(s) or 0
+    copy = ax.AXUIElementCopyAttributeValue
+
+    def hung(el, name, n):
+        calls.append(name)
+        if el in late:
+            return (-25204, None)                   # kAXErrorCannotComplete
+        return copy(el, name, n)
+    ax.AXUIElementCopyAttributeValue = hung
+    monkeypatch.setitem(sys.modules, "ApplicationServices", ax)
+    from musegadget.platforms.macos import maccess
+    out = maccess.tree({"depth": 5})
+    assert len(timeouts) > 3 and set(timeouts) == {maccess.AX_TIMEOUT_S}   # app, windows, children
+    assert out["truncated"] and "not answering" in out["note"]
+    assert [e["name"] for e in out["elements"]] == ["notes.txt", "first", ""]
+    assert len(calls) < 40                                           # not 50 more timeouts
+    found = maccess.find({"name": "first"})
+    assert found["count"] == 1 and found["truncated"]
 
 
 def test_mac_ref_goes_stale_when_the_element_changes(mac, monkeypatch):
@@ -1063,25 +1268,105 @@ def test_ascii_input_switches_away_from_an_input_method_and_back(monkeypatch):
         assert ime["input_method"] is False
 
 
-def test_typing_pastes_when_the_input_method_cannot_be_switched(mac, monkeypatch):
-    import contextlib
-    from musegadget import clipboard
-    from musegadget.platforms.macos import minput, minputsource
-    board = {"text": "kept"}
-    monkeypatch.setattr(clipboard, "_mac_get", lambda: {"text": board["text"]})
-    monkeypatch.setattr(clipboard, "_mac_set", lambda t: board.update(text=t) or {"set": len(t)})
+class FakeData(bytes):
+    @classmethod
+    def dataWithBytes_length_(cls, data, n):
+        return cls(bytes(data)[:n])
+
+
+class FakeItem:
+    def __init__(self, data=None):
+        self.data = dict(data or {})
+
+    @classmethod
+    def alloc(cls):
+        return cls()
+
+    def init(self):
+        return self
+
+    def types(self):
+        return list(self.data)
+
+    def dataForType_(self, kind):
+        return self.data.get(kind)
+
+    def setData_forType_(self, data, kind):
+        self.data[kind] = bytes(data)
+
+
+class FakeBoard:
+    """NSPasteboard: items with several types each, and a change count."""
+    def __init__(self, items):
+        self.items, self.count = [FakeItem(i) for i in items], 1
+
+    def pasteboardItems(self):
+        return self.items
+
+    def changeCount(self):
+        return self.count
+
+    def clearContents(self):
+        self.items, self.count = [], self.count + 1
+
+    def setString_forType_(self, text, kind):
+        self.items.append(FakeItem({kind: text.encode()}))
+        return True
+
+    def writeObjects_(self, objects):
+        self.items.extend(objects)
+        return True
+
+    def text(self):
+        return [i.data.get("public.utf8-plain-text", b"").decode() for i in self.items]
+
+
+@pytest.fixture
+def board(mac, monkeypatch):
+    from musegadget.platforms.macos import minput
+    b = FakeBoard([{"public.utf8-plain-text": b"kept", "public.png": b"\x89PNG"},
+                   {"public.file-url": b"file:///a"}])
+    monkeypatch.setattr(minput, "_pasteboard", lambda: b)
     monkeypatch.setattr(minput, "PASTE_SETTLE_S", 0)
+    mac.appkit.NSPasteboardItem = FakeItem
+    monkeypatch.setitem(sys.modules, "Foundation", types.SimpleNamespace(NSData=FakeData))
+    return b
+
+
+def test_typing_pastes_when_the_input_method_cannot_be_switched(mac, board, monkeypatch):
+    import contextlib
+    from musegadget.platforms.macos import minput, minputsource
+    before = [dict(i.data) for i in board.items]
     pasted = []
-    monkeypatch.setattr(minput, "press_combo", lambda c: pasted.append((c, board["text"])))
+    monkeypatch.setattr(minput, "press_combo", lambda c: pasted.append((c, board.text())))
 
     @contextlib.contextmanager
     def stuck():
         yield {"input_method": True, "switched": False, "paste": True}
     monkeypatch.setattr(minputsource, "ascii_input", stuck)
     assert minput.type_text("你好\nab") == 5
-    assert pasted == [("cmd+v", "你好"), ("cmd+v", "ab")]
-    assert board["text"] == "kept"                  # the clipboard is put back
+    assert pasted == [("cmd+v", ["你好"]), ("cmd+v", ["ab"])]
+    assert [i.data for i in board.items] == before   # every item and type put back (image, file too)
     assert [(e["code"], e["down"]) for e in mac.posted] == [(36, True), (36, False)]
+
+
+def test_paste_keeps_a_clipboard_changed_meanwhile(board):
+    from musegadget.platforms.macos import minput
+    with minput.pasting("x" * 50000, 0):
+        assert board.text() == ["x" * 50000]                  # long text whole, no truncation
+        board.clearContents()
+        board.setString_forType_("the user's copy", "public.utf8-plain-text")
+    assert board.text() == ["the user's copy"]                # not overwritten by the old content
+
+
+def test_post_paste_waits_longer_and_restores(mac, board, monkeypatch):
+    from musegadget.platforms.macos import minput, mpost
+    waits = []
+    monkeypatch.setattr(mpost, "_key", lambda *a: None)
+    monkeypatch.setattr(minput.time, "sleep", waits.append)
+    mpost._paste_to(100, "你好")
+    assert waits == [mpost.POST_PASTE_SETTLE_S] and mpost.POST_PASTE_SETTLE_S > minput.PASTE_SETTLE_S
+    assert board.text() == ["kept", ""]
 
 
 def test_sequence_held_shift_reaches_later_keys_and_clicks(mac):

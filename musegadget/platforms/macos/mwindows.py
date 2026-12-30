@@ -382,26 +382,51 @@ end run
 '''
 
 
+MENU_BAR_PT = 25         # when no NSScreen describes the main display (fallback only)
+
+
 @macsession.pooled
 def _visible_frame(item: dict) -> dict:
-    """The visible area (no menu bar or Dock) of the screen the window is on, in points."""
-    ak = macsession.appkit()
-    screens = list(ak.NSScreen.screens() or [])
-    if not screens:
+    """The visible area (no menu bar or Dock) of the display the window is on, in points.
+    The displays come from CoreGraphics (macsession.displays): NSScreen's list is only
+    refreshed by AppKit's run loop, which the daemon does not run, so it goes stale when a
+    display is plugged in, removed or rearranged. The matching NSScreen gives only the menu
+    bar and Dock insets, when it still describes that display."""
+    displays = macsession.displays()
+    if not displays:
         raise MacError("no screen found")
-    main_height = screens[0].frame().size.height
     rect = item.get("rect") or {"left": 0, "top": 0, "width": 1, "height": 1}
     cx, cy = rect["left"] + rect["width"] / 2, rect["top"] + rect["height"] / 2
-    best = screens[0]
-    for s in screens:
-        f = s.frame()
-        top = main_height - (f.origin.y + f.size.height)
-        if f.origin.x <= cx < f.origin.x + f.size.width and top <= cy < top + f.size.height:
-            best = s
-            break
-    v = best.visibleFrame()
-    return {"left": int(v.origin.x), "top": int(main_height - (v.origin.y + v.size.height)),
-            "width": int(v.size.width), "height": int(v.size.height)}
+    best = next((d for d in displays if d["left"] <= cx < d["left"] + d["width"]
+                 and d["top"] <= cy < d["top"] + d["height"]), displays[0])
+    left, top, right, bottom = _insets(best, main=best is displays[0])
+    return {"left": int(best["left"] + left), "top": int(best["top"] + top),
+            "width": int(best["width"] - left - right), "height": int(best["height"] - top - bottom)}
+
+
+def _screen_number(screen) -> int | None:
+    try:
+        number = screen.deviceDescription().get("NSScreenNumber")
+        return None if number is None else int(number)
+    except Exception:
+        return None
+
+
+def _insets(display: dict, main: bool) -> tuple[float, float, float, float]:
+    """(left, top, right, bottom) the menu bar and Dock take on ``display``."""
+    try:
+        for screen in list(macsession.appkit().NSScreen.screens() or []):
+            f, v = screen.frame(), screen.visibleFrame()
+            number = _screen_number(screen)
+            if (number is None or number == display.get("id")) and \
+                    int(f.size.width) == display["width"] and int(f.size.height) == display["height"]:
+                return (v.origin.x - f.origin.x,
+                        (f.origin.y + f.size.height) - (v.origin.y + v.size.height),
+                        (f.origin.x + f.size.width) - (v.origin.x + v.size.width),
+                        v.origin.y - f.origin.y)
+    except Exception:
+        pass
+    return (0, MENU_BAR_PT if main else 0, 0, 0)
 
 
 @macsession.pooled

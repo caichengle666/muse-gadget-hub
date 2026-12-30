@@ -5,6 +5,8 @@ provisioning as winpair and the Android app."""
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -19,6 +21,49 @@ log = logging.getLogger(__name__)
 
 FIRMWARE = "1.0.0"          # what ESP32 gadgets report (winpair's gadget profile)
 SETUP_WINDOW_S = 600
+ASIDE_DIR = ".pairing-before-repair"
+# what transfer.forget removes: the files that make this folder one paired device
+PAIRING_FILES = (config.PAIRING_FILE, config.PAIRING_SIDECAR, config.IDENTITY_FILE,
+                 config.MUSE_FILE, config.INBOX_FILE)
+
+
+def set_aside(state: Path) -> None:
+    """Pairing again as a new device: the current pairing moves aside (not deleted) until
+    the new one succeeds; ``settle_aside`` drops it then or puts it back."""
+    state = Path(state)
+    aside = state / ASIDE_DIR
+    with config.owner_lock(state):
+        shutil.rmtree(aside, ignore_errors=True)
+        aside.mkdir(parents=True)
+        for name in PAIRING_FILES:
+            try:
+                os.replace(state / name, aside / name)
+            except FileNotFoundError:
+                pass
+
+
+def settle_aside(state: Path) -> str:
+    """After a re-pairing (or at the start of the next one, after a crash): a new
+    pairing.json means it succeeded and the old pairing goes; without one the old
+    pairing comes back whole. "" when nothing was aside, else "dropped" / "restored"."""
+    state = Path(state)
+    aside = state / ASIDE_DIR
+    if not aside.is_dir():
+        return ""
+    with config.owner_lock(state):
+        if config.load_json(config.PAIRING_FILE, state):
+            shutil.rmtree(aside, ignore_errors=True)
+            return "dropped"
+        for name in PAIRING_FILES:
+            try:
+                os.replace(aside / name, state / name)
+            except FileNotFoundError:
+                try:
+                    (state / name).unlink()       # e.g. the new run's identity: not the old device's
+                except FileNotFoundError:
+                    pass
+        shutil.rmtree(aside, ignore_errors=True)
+        return "restored"
 
 
 class PairingRun:
@@ -26,8 +71,11 @@ class PairingRun:
     is set on success, ``failed`` holds why it stopped otherwise."""
 
     def __init__(self, state: Path, sdk_token: str, on_confirm_required: Callable[[], None] = lambda: None,
-                 log_line: Callable[[str], None] = log.info, peripheral_factory=None) -> None:
+                 log_line: Callable[[str], None] = log.info, peripheral_factory=None,
+                 replace: bool = False) -> None:
         self.state = Path(state)
+        self.replace = replace          # pair again as a new device; the old pairing goes only on success
+        self.aside = False
         self.sdk_token = sdk_token
         self.on_confirm_required = on_confirm_required
         self.log = log_line
@@ -47,7 +95,19 @@ class PairingRun:
         return provision.random_identity(self.state)
 
     def start(self, pump=None) -> str:
-        """Open Bluetooth, serve and advertise; the advertised name."""
+        """Open Bluetooth, serve and advertise; the advertised name. A start that fails
+        stops what it opened (no advertising left behind) and puts an old pairing back."""
+        try:
+            return self._start(pump)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _start(self, pump) -> str:
+        settle_aside(self.state)            # a re-pairing that never finished (the app quit)
+        if self.replace and config.load_json(config.PAIRING_FILE, self.state):
+            set_aside(self.state)
+            self.aside = True
         ident = self.ident = self.identity()
         name = ident.advertised_name
         session = PairingSession(node_id=ident.setup_node_id, device_id=ident.device_id, mac=ident.mac,
@@ -123,4 +183,12 @@ class PairingRun:
             except Exception:
                 pass
         if self.peripheral is not None:
-            self.peripheral.stop()
+            try:
+                self.peripheral.stop()
+            except Exception as exc:
+                self.log(f"stop failed: {exc}")
+        if self.aside:
+            self.aside = False
+            outcome = settle_aside(self.state)
+            if outcome == "restored":
+                self.log("the earlier pairing is kept (the new one did not complete)")
