@@ -42,6 +42,17 @@ jobs:
           key: pyinstaller-${{ matrix.arch }}-${{ hashFiles('requirements.txt', 'macos/app/requirements-app.txt') }}
       - name: Install
         run: python -m pip install -r requirements.txt -r macos/app/requirements-app.txt pytest
+      - name: Wheels that run on macOS 13
+        # pip on a macOS 15 runner picks numpy's macosx_14_0 (Accelerate) wheels; the app must
+        # open on macOS 13, so take the same version's older-macOS wheel (OpenBLAS) instead.
+        run: |
+          set -e
+          V=$(python -c "import numpy; print(numpy.__version__)")
+          rm -rf /tmp/w13 && python -m pip download --no-deps --only-binary=:all: \
+            --platform macosx_13_0_${{ matrix.arch }} --python-version 3.12 -d /tmp/w13 "numpy==$V"
+          ls /tmp/w13
+          python -m pip install --force-reinstall --no-deps /tmp/w13/*.whl
+          python -c "import numpy; print(numpy.__version__, numpy.__file__)"
       - name: macOS tests (fake and real pyobjc)
         run: python -m pytest tests/test_macos.py tests/test_mac_dashboard.py tests/test_mac_pair_fix.py -q
       - name: Real pyobjc smoke test
@@ -104,6 +115,31 @@ jobs:
           PYTHON: python
           MAC_SIGN_P12: ${{ secrets.MAC_SIGN_P12 }}           # one fixed certificate: permissions survive updates
           MAC_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+      - name: Every binary in the app runs on macOS 13
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+          app = pathlib.Path("build/dist/Muse Gadget.app")
+          bad, seen = [], 0
+          for f in app.rglob("*"):
+              if not f.is_file() or f.is_symlink() or f.stat().st_size < 4096:
+                  continue
+              with open(f, "rb") as h:
+                  magic = h.read(4)
+              if magic not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xce\xfa\xed\xfe"):
+                  continue
+              out = subprocess.run(["otool", "-l", str(f)], capture_output=True, text=True).stdout
+              seen += 1
+              mins = re.findall(r"minos (\d+)\.(\d+)", out) + re.findall(
+                  r"LC_VERSION_MIN_MACOSX\s+cmdsize \d+\s+version (\d+)\.(\d+)", out)
+              for major, minor in mins:
+                  if (int(major), int(minor)) > (13, 0):
+                      bad.append(f"{f.relative_to(app)}: {major}.{minor}")
+                      break
+          print("Mach-O files checked:", seen)
+          if bad:
+              print("needs a newer macOS than 13.0:"); print("\n".join(bad)); sys.exit(1)
+          PY
       - name: Render the control window
         continue-on-error: true
         run: python macos/app/render-dashboard.py

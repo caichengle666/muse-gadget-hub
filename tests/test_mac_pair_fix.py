@@ -429,9 +429,9 @@ def test_menubar_refuses_a_second_daemon_and_checks_the_login_item():
 
 def test_minimum_macos_is_14():
     spec = (ROOT / "macos" / "app" / "MuseGadget.spec").read_text(encoding="utf-8")
-    assert '"LSMinimumSystemVersion": "14.0"' in spec
+    assert '"LSMinimumSystemVersion": "13.0"' in spec
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "macOS 14+" in readme and "Open Anyway" in readme and "仍要打开" in readme
+    assert "macOS 13+" in readme and "Open Anyway" in readme and "仍要打开" in readme
     assert readme.count("com.apple.quarantine") >= 2
 
 
