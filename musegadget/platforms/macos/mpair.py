@@ -160,6 +160,8 @@ class PairingRun:
         end = time.monotonic() + timeout
         sleep = pump or time.sleep
         while not self.done.is_set() and not self.cancelled.is_set() and time.monotonic() < end:
+            if self._bluetooth_failed():
+                return False
             sleep(tick)
             try:
                 self.peripheral.rotate()
@@ -167,9 +169,22 @@ class PairingRun:
                 self.log(f"rotate failed: {exc}")
         if self.cancelled.is_set():
             return False            # a cancel is never a success
+        if not self.done.is_set() and self._bluetooth_failed():
+            return False
         if self.done.is_set():
             sleep(1.5)              # let the phone read auth_ok
         return self.done.is_set()
+
+    def _bluetooth_failed(self) -> bool:
+        """The peripheral lost Bluetooth (turned off mid-run): stop with its reason."""
+        failure = getattr(self.peripheral, "failure", "") or ""
+        if not failure or not isinstance(failure, str):
+            return False
+        if not self.failed:
+            self.failed = failure
+            self.phase = "failed"
+            self.log(f"pairing stopped: {failure}")
+        return True
 
     def cancel(self) -> None:
         self.phase = "cancelled"

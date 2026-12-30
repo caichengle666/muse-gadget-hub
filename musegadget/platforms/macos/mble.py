@@ -5,14 +5,23 @@ does the same). The setup protocol itself is musegadget.ble_setup; this module
 only moves bytes, exactly like the Android app.
 
 What macOS does not allow, and how it is handled:
-- manufacturer data in the advertisement: only the local name and service UUIDs
-  are sent (the setup and musegadgets UUIDs in turn, as ESP32 gadgets do);
+- manufacturer data in the advertisement: the Android app's GadgetBle sends
+  manufacturer data (company 0xFFFF, payload 0x02) as ESP32 gadgets do, but
+  CoreBluetooth's peripheral role only advertises the local name and service UUIDs
+  (CBAdvertisementDataManufacturerDataKey is refused). So only those are sent (the
+  setup and musegadgets UUIDs in turn); a phone that insists on the manufacturer
+  data cannot find the Mac, and pairing over USB from another machine or importing
+  a pairing is the fallback. This is not worked around here;
 - the Device Information service (0x180A) is reserved: skipped when refused;
-- a peripheral cannot drop the central: ``disconnect`` stops answering and the
-  phone's own timeout ends the link; an unsubscribe from the setup TX
-  characteristic counts as the disconnect.
+- a peripheral cannot drop the central, and it is not told when one goes:
+  ``disconnect`` stops answering and the phone's own timeout ends the link. A phone
+  counts as connected only once it subscribes to the setup TX characteristic (a
+  phone that just connects and reads does not silence the Mac); an unsubscribe
+  from it counts as the disconnect, and so does a link with no subscriber left and
+  no request for IDLE_S seconds (advertising resumes).
 
-The first use asks for the Bluetooth permission (the app or Terminal that runs it).
+The first use asks for the Bluetooth permission (the app or Terminal that runs it):
+``open`` waits for the user's answer to that prompt (AUTH_PROMPT_WAIT_S).
 """
 
 from __future__ import annotations
@@ -53,6 +62,13 @@ P_READ, P_WRITE_NR, P_WRITE, P_NOTIFY = 0x02, 0x04, 0x08, 0x10
 PERM_READ, PERM_WRITE = 0x01, 0x02
 ATT_SUCCESS, ATT_INVALID_OFFSET, ATT_UNLIKELY = 0, 7, 14
 STATE_UNSUPPORTED, STATE_UNAUTHORIZED, STATE_OFF, STATE_ON = 2, 3, 4, 5
+# CBManagerAuthorization (CBManager.authorization, macOS 10.15+)
+AUTH_NOT_DETERMINED, AUTH_RESTRICTED, AUTH_DENIED, AUTH_ALLOWED = 0, 1, 2, 3
+AUTH_PROMPT_WAIT_S = 120.0
+IDLE_S = 8.0
+PERMISSION_DENIED = ("Bluetooth permission denied: System Settings → Privacy & Security → "
+                     "Bluetooth, allow Muse Gadget (or the Terminal), then pair again")
+BLUETOOTH_OFF_FAILURE = "蓝牙被关闭 (Bluetooth was turned off or became unavailable during pairing)"
 DEFAULT_MTU = 23
 ROTATE_S = 2.0
 NOTIFY_WAIT_S = 2.0
@@ -165,6 +181,10 @@ class Peripheral:
         self.central = None
         self.mtu_value = DEFAULT_MTU
         self.connected = False
+        self.subscribed_to: set[str] = set()    # characteristics a central subscribed to
+        self.last_request = 0.0                 # monotonic time of the last read/write/subscribe
+        self.opened = False
+        self.failure = ""                       # why serving stopped (Bluetooth turned off); PairingRun.wait checks it
         self.advertising = False
         self.turn = 0
         self.manager = None
@@ -190,19 +210,57 @@ class Peripheral:
         self.cb, self.foundation = cb, foundation
         delegate = _make_delegate(self, foundation)
         self.delegate = delegate
+        auth = self.authorization()
+        if auth in (AUTH_RESTRICTED, AUTH_DENIED):
+            raise BleError(PERMISSION_DENIED)
+        asking = auth == AUTH_NOT_DETERMINED
+        if asking:
+            self.log("allow the Bluetooth prompt (macOS asks once whether Muse Gadget may use "
+                     f"Bluetooth); waiting up to {AUTH_PROMPT_WAIT_S:g} s")
+            timeout = max(timeout, AUTH_PROMPT_WAIT_S)
         self.manager = cb.CBPeripheralManager.alloc().initWithDelegate_queue_(delegate, None)
-        self._wait(lambda: self.state in (STATE_ON, STATE_OFF, STATE_UNAUTHORIZED, STATE_UNSUPPORTED),
-                   timeout, pump)
-        if self.state == STATE_UNAUTHORIZED:
-            raise BleError("Bluetooth permission denied: System Settings → Privacy & Security → "
-                           "Bluetooth, allow Muse Gadget (or the Terminal), then pair again")
+
+        def settled() -> bool:
+            if self.state in (STATE_ON, STATE_OFF, STATE_UNSUPPORTED):
+                return True
+            if self.state == STATE_UNAUTHORIZED:
+                # while the prompt is up the state may read unauthorized: wait for the answer
+                return not asking or self.authorization() != AUTH_NOT_DETERMINED
+            return False
+        self._wait(settled, timeout, pump)
+        if self.state == STATE_UNAUTHORIZED or self.authorization() in (AUTH_RESTRICTED, AUTH_DENIED):
+            raise BleError(PERMISSION_DENIED)
+        if asking and self.state != STATE_ON and self.authorization() == AUTH_NOT_DETERMINED:
+            raise BleError("the Bluetooth permission prompt was not answered: allow Muse Gadget "
+                           "to use Bluetooth, then pair again")
         if self.state == STATE_UNSUPPORTED:
             raise BleError("this Mac cannot act as a Bluetooth LE peripheral")
         if self.state == STATE_OFF:
             raise BleError("Bluetooth is off: turn it on in Control Center, then pair again")
         if self.state != STATE_ON:
             raise BleError("Bluetooth did not get ready (no answer from CoreBluetooth)")
+        self.opened = True
 
+    def authorization(self) -> int:
+        """CBManager.authorization (a class method, macOS 10.15+); allowed when unknown."""
+        cls = getattr(self.cb, "CBPeripheralManager", None) if self.cb is not None else None
+        fn = getattr(cls, "authorization", None) if cls is not None else None
+        if fn is None:
+            return AUTH_ALLOWED
+        try:
+            return int(fn())
+        except Exception:
+            return AUTH_ALLOWED
+
+    def state_update(self, state: int) -> None:
+        """peripheralManagerDidUpdateState: Bluetooth leaving "on" after open ends the run."""
+        self.state = int(state)
+        self.state_changed.set()
+        if self.opened and self.state != STATE_ON and not self.failure:
+            self.failure = BLUETOOTH_OFF_FAILURE
+            self.connected = False
+            self.advertising = False
+            self.log(f"Bluetooth left the powered-on state (state {self.state}): pairing stops")
     @staticmethod
     def _wait(done, timeout: float, pump) -> None:
         end = time.monotonic() + timeout
@@ -260,16 +318,45 @@ class Peripheral:
         return on_main(fn)
 
     def rotate(self) -> None:
-        """While nobody is connected: the setup and musegadgets UUIDs in turn."""
+        """While nobody is connected: the setup and musegadgets UUIDs in turn. A phone
+        that left without an unsubscribe (no subscriber left, no request for IDLE_S)
+        no longer counts as connected, and advertising resumes."""
+        if self.failure:
+            return
+        if self.connected and not self._has_subscribers() \
+                and time.monotonic() - self.last_request >= IDLE_S:
+            self.connected = False
+            self.subscribed_to.clear()
+            self.log(f"phone gone (no subscriber, nothing for {IDLE_S:g} s): advertising again")
+            try:
+                self.on_disconnect()
+            except Exception:
+                log.exception("disconnect handler failed")
         if not self.connected:
             self.turn += 1
             self.advertise(self.turn % 2 == 0)
+
+    def _has_subscribers(self) -> bool:
+        """Whether any central still subscribes: CoreBluetooth's own list for the setup TX
+        characteristic when it answers, else what the delegate reported."""
+        ch = self.chars.get(SETUP_TX)
+        fn = getattr(ch, "subscribedCentrals", None) if ch is not None else None
+        if fn is not None:
+            try:
+                centrals = self.call(fn)
+                if centrals is not None:
+                    return len(list(centrals)) > 0
+            except Exception:
+                pass
+        return bool(self.subscribed_to)
 
     def stop(self) -> None:
         if self.manager is None:
             return
 
         def go():
+            if self.state != STATE_ON:
+                return                  # CoreBluetooth refuses (and logs) calls while not powered on
             self.manager.stopAdvertising()
             self.manager.removeAllServices()
         try:
@@ -313,16 +400,11 @@ class Peripheral:
     # -- delegate events -------------------------------------------------------------
 
     def _seen(self, central) -> None:
+        """Any request from a central: note it (MTU, time). Only a subscribe to the setup
+        TX characteristic makes the phone count as connected (see subscribed)."""
         if central is None:
             return
-        if not self.connected:
-            self.connected = True
-            self.log("phone connected")
-            try:
-                self.manager.stopAdvertising()
-                self.advertising = False
-            except Exception:
-                pass
+        self.last_request = time.monotonic()
         self.central = central
         try:
             self.mtu_value = int(central.maximumUpdateValueLength()) + 3
@@ -385,7 +467,21 @@ class Peripheral:
             except Exception:
                 log.exception("setup write handler failed")
 
+    def subscribed(self, uuid: str, central) -> None:
+        self._seen(central)
+        self.subscribed_to.add(uuid)
+        if uuid == SETUP_TX and not self.connected:
+            self.connected = True
+            self.log("phone connected")
+            try:
+                self.manager.stopAdvertising()
+                self.advertising = False
+            except Exception:
+                pass
+
     def unsubscribed(self, uuid: str) -> None:
+        self.subscribed_to.discard(uuid)
+        self.last_request = time.monotonic()
         if uuid == SETUP_TX and self.connected:
             self.connected = False
             self.log("phone disconnected")
@@ -407,8 +503,7 @@ def _make_delegate(owner: Peripheral, foundation):
                 return self
 
             def peripheralManagerDidUpdateState_(self, manager):
-                self.peripheral.state = int(manager.state())
-                self.peripheral.state_changed.set()
+                self.peripheral.state_update(int(manager.state()))
 
             def peripheralManager_didAddService_error_(self, manager, service, error):
                 if error is not None:
@@ -420,7 +515,7 @@ def _make_delegate(owner: Peripheral, foundation):
                     self.peripheral.log(f"advertising failed: {error}")
 
             def peripheralManager_central_didSubscribeToCharacteristic_(self, manager, central, ch):
-                self.peripheral._seen(central)
+                self.peripheral.subscribed(canonical(ch.UUID().UUIDString()), central)
 
             def peripheralManager_central_didUnsubscribeFromCharacteristic_(self, manager, central, ch):
                 self.peripheral.unsubscribed(canonical(ch.UUID().UUIDString()))

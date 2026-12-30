@@ -653,8 +653,10 @@ def test_peripheral_reads_writes_and_disconnect():
         def maximumUpdateValueLength(self):
             return 182
     p.manager = types.SimpleNamespace(stopAdvertising=lambda: None)
-    p._seen(Central())
-    assert p.connected and p.mtu() == 185
+    p._seen(Central())                          # a read: not yet connected
+    assert not p.connected and p.mtu() == 185
+    p.subscribed(mble.SETUP_TX, Central())
+    assert p.connected
     p.unsubscribed(mble.SETUP_TX)
     assert gone.is_set() and not p.connected
 
