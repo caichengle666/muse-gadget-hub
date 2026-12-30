@@ -92,6 +92,7 @@ def front_pid(infos=None) -> int | None:
 _front_pid = front_pid
 
 
+@macsession.pooled
 def _bundle_ids(pids=()) -> dict:
     """pid -> bundle id of every running program.
 
@@ -142,6 +143,7 @@ def describe(info: dict, front_pid: int | None, seen_front: set, bundles: dict) 
     }
 
 
+@macsession.pooled
 def _list() -> list[dict]:
     q = macsession.quartz()
     infos = q.CGWindowListCopyWindowInfo(
@@ -380,6 +382,7 @@ end run
 '''
 
 
+@macsession.pooled
 def _visible_frame(item: dict) -> dict:
     """The visible area (no menu bar or Dock) of the screen the window is on, in points."""
     ak = macsession.appkit()
@@ -401,6 +404,7 @@ def _visible_frame(item: dict) -> dict:
             "width": int(v.size.width), "height": int(v.size.height)}
 
 
+@macsession.pooled
 def _activate(pid: int) -> None:
     try:
         ak = macsession.appkit()

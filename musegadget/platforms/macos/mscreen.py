@@ -75,6 +75,7 @@ def to_points(image, rect: dict):
     return image.resize(size, Image.LANCZOS)
 
 
+@macsession.pooled
 def _grab(rect: dict):
     try:
         import mss

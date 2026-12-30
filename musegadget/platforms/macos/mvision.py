@@ -19,6 +19,7 @@ import io
 import re
 import threading
 
+from musegadget.platforms.macos import macsession
 from musegadget.platforms.macos.macsession import MacError
 
 LANGUAGES = ("zh-Hans", "zh-Hant", "en-US")
@@ -33,6 +34,36 @@ def available() -> bool:
     except ImportError:
         return False
     return hasattr(Vision, "VNRecognizeTextRequest")
+
+
+_supported: list | None = None
+
+
+def languages() -> list[str]:
+    """The ones of LANGUAGES this Mac's Vision really recognizes (asked once).
+
+    Older systems (macOS 12 among them) answer with English and European languages
+    only; setRecognitionLanguages_ then quietly falls back to English, so Chinese is
+    not claimed unless Vision lists it."""
+    global _supported
+    if _supported is not None:
+        return list(_supported)
+    found: list[str] = []
+    try:
+        Vision, _Foundation = _vision()
+        request = Vision.VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        if hasattr(request, "supportedRecognitionLanguagesAndReturnError_"):
+            listed, _err = request.supportedRecognitionLanguagesAndReturnError_(None)
+        else:
+            listed, _err = Vision.VNRecognizeTextRequest.supportedRecognitionLanguagesForTextRecognitionLevel_revision_error_(
+                Vision.VNRequestTextRecognitionLevelAccurate, Vision.VNRecognizeTextRequestRevision1, None)
+        listed = {str(x) for x in (listed or [])}
+        found = [lang for lang in LANGUAGES if lang in listed] or ["en-US"]
+    except Exception:
+        found = list(LANGUAGES)     # Vision would not say: ask for all, as before
+    _supported = found
+    return list(_supported)
 
 
 def _vision():
@@ -74,9 +105,12 @@ def _words(candidate, text: str, line_box, width: int, height: int, score: float
     return out
 
 
-def read(image, languages=LANGUAGES) -> list[tuple]:
+@macsession.pooled
+def read(image, languages=None) -> list[tuple]:
     """Recognize the text in a Pillow image (accurate level, language correction on)."""
     Vision, Foundation = _vision()
+    if languages is None:
+        languages = globals()["languages"]()
     width, height = image.size
     buf = io.BytesIO()
     image.convert("RGB").save(buf, format="PNG")

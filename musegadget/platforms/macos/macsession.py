@@ -21,6 +21,30 @@ SCREEN_HINT = ("allow it in System Settings → Privacy & Security → Screen Re
 OSASCRIPT_TIMEOUT_S = 10
 
 
+def autorelease():
+    """An autorelease pool for Cocoa calls made off the main thread.
+
+    The daemon's worker threads have none, so every autoreleased object (NSData,
+    Vision results, NSWorkspace arrays) of a call would live until the thread ends:
+    ui.wait reading the screen every second grew without bound."""
+    try:
+        import objc
+        return objc.autorelease_pool()
+    except Exception:
+        import contextlib
+        return contextlib.nullcontext()
+
+
+def pooled(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with autorelease():
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 class MacError(Exception):
     """A macOS desktop command could not be carried out (told to Muse as is)."""
 
@@ -149,11 +173,21 @@ def osascript(script: str, args: list[str] | tuple = (), timeout: float = OSASCR
         raise MacError(f"System Events did not answer within {timeout:g} s") from None
     if done.returncode != 0:
         why = done.stderr.decode("utf-8", "replace").strip()
-        if "-1719" in why or "-25211" in why or "assistive access" in why.lower() \
-                or "not allowed" in why.lower():
+        low = why.lower()
+        if "-1743" in why or "not authorized to send apple events" in low:
+            raise MacError(f"System Events refused: {AUTOMATION_HINT}")
+        if "-25211" in why or "assistive access" in low or "not allowed assistive" in low:
             raise MacError(f"System Events refused: {ACCESSIBILITY_HINT}")
+        if "-1719" in why or "-1728" in why:
+            # "Invalid index" / "Can't get": the window or program is not there (any more)
+            raise MacError(f"no such window: it closed or is not on this Space ({why[:160]})")
         raise MacError(why[:300] or f"osascript failed (exit {done.returncode})")
     return done.stdout.decode("utf-8", "replace").strip()
+
+
+AUTOMATION_HINT = ("the Automation permission is missing; allow controlling System Events: System Settings > Privacy & Security > Automation > "
+                   "Muse Gadget (or the Terminal / python running the daemon) > System Events, "
+                   "then try again")
 
 
 def facts() -> dict:

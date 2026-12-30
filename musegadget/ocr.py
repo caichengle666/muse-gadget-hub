@@ -929,9 +929,15 @@ def _mac_vision(rgb, return_word_box=True):
 def status() -> dict:
     """For device.health and the guide's capabilities; never loads the models."""
     if native_mac():
-        return {"engine": "apple-vision", "available": True, "loaded": True,
-                "inference": "Vision (VNRecognizeTextRequest)", "languages": ["zh-Hans", "zh-Hant", "en-US"],
-                "capture": "the Gadget's own screen capture (same as screen.capture)"}
+        from musegadget.platforms.macos import mvision
+        langs = mvision.languages()
+        out = {"engine": "apple-vision", "available": True, "loaded": True,
+               "inference": "Vision (VNRecognizeTextRequest)", "languages": langs,
+               "capture": "the Gadget's own screen capture (same as screen.capture)"}
+        if not any(lang.startswith("zh") for lang in langs):
+            out["note"] = ("this macOS's Vision reads no Chinese (macOS 13+ does); install rapidocr and "
+                           f"set {ENGINE_ENV}=onnxruntime for Chinese")
+        return out
     out: dict = {"engine": "paddleocr", "available": False}
     if _auto:
         out["auto_install"] = dict(_auto)

@@ -43,7 +43,7 @@ ensure_deps() {
         echo "正在建立 Python 环境..."
         python3 -m venv "$VENV" || { echo "建环境失败，看上面的报错。"; return 1; }
     fi
-    if ! "$PY" -c "import cryptography, websockets, mss, PIL, numpy, python_socks, Quartz, AppKit, ApplicationServices, CoreBluetooth" 2>/dev/null; then
+    if ! "$PY" -c "import cryptography, websockets, mss, PIL, numpy, python_socks, Quartz, AppKit, ApplicationServices, CoreBluetooth, Vision" 2>/dev/null; then
         echo "正在安装依赖..."
         "$PY" -m pip install -q --disable-pip-version-check -r "$HERE/requirements.txt" || {
             echo "依赖安装失败，看上面的报错。"
@@ -68,7 +68,9 @@ mac_hints() {
     return 0
 }
 
-running() { pgrep -u "$(id -u)" -f "$DAEMON" >/dev/null 2>&1; }
+# pgrep/pkill -f take a regular expression: escape the path ("…/Muse (copy)/windaemon.py").
+DAEMON_RE="$(printf '%s' "$DAEMON" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+running() { pgrep -u "$(id -u)" -f "$DAEMON_RE" >/dev/null 2>&1; }
 unit_installed() { [ -f "$PLIST" ]; }
 
 # Every paired account as all screens show it: id<TAB>shown name<TAB>note (shown = its
@@ -106,7 +108,7 @@ show_status() {
 
 stop_daemon() {
     if unit_installed; then launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null; fi
-    pkill -u "$(id -u)" -f "$DAEMON" 2>/dev/null
+    pkill -u "$(id -u)" -f "$DAEMON_RE" 2>/dev/null
     sleep 1
 }
 

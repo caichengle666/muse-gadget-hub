@@ -1205,3 +1205,38 @@ def test_ensure_program_swaps_in_a_whole_copy(tmp_path, monkeypatch):
     assert not (dest / "musegadget" / "old_only.py").exists()        # a whole new folder
     assert (dest / "proxy.txt").exists()
     assert not [p for p in dest.iterdir() if p.name.startswith(".staging")]
+
+
+def test_vision_languages_follow_what_this_mac_supports(monkeypatch):
+    from musegadget.platforms.macos import mvision
+
+    class Req:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+        def setRecognitionLevel_(self, _l):
+            pass
+
+        def supportedRecognitionLanguagesAndReturnError_(self, _e):
+            return ["en-US", "fr-FR", "de-DE"], None          # macOS 12: no Chinese
+    vision = types.SimpleNamespace(VNRecognizeTextRequest=Req, VNRequestTextRecognitionLevelAccurate=0)
+    monkeypatch.setattr(mvision, "_vision", lambda: (vision, None))
+    monkeypatch.setattr(mvision, "_supported", None)
+    assert mvision.languages() == ["en-US"]
+
+
+def test_osascript_errors_name_the_right_permission():
+    from musegadget.platforms.macos import macsession
+
+    def fail(text):
+        return lambda *a, **k: types.SimpleNamespace(returncode=1, stderr=text.encode(), stdout=b"")
+    with pytest.raises(macsession.MacError, match="Automation"):
+        macsession.osascript("x", run=fail("execution error: Not authorized to send Apple events to System Events. (-1743)"))
+    with pytest.raises(macsession.MacError, match="Accessibility"):
+        macsession.osascript("x", run=fail("osascript is not allowed assistive access. (-25211)"))
+    with pytest.raises(macsession.MacError, match="no such window"):
+        macsession.osascript("x", run=fail("execution error: System Events got an error: Invalid index. (-1719)"))
