@@ -31,7 +31,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.musegadget.ios
         PRODUCT_NAME: MuseGadget
-        MARKETING_VERSION: "0.2.20"   # = musegadget/__init__.py __version__ (test + ios.yml keep them equal)
+        MARKETING_VERSION: "0.2.21"   # = musegadget/__init__.py __version__ without an rc/b suffix (iOS takes numbers only)
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: App/Sources/MuseGadget-Bridging-Header.h
