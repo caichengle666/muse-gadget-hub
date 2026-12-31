@@ -199,7 +199,25 @@ class PairingRun:
         is still waiting for it (a confirmation dialog may outlive a failed or timed-out run)."""
         if self.cancelled.is_set() or self.done.is_set() or self.failed:
             return False
-        return bool(self.controller and self.controller.confirm_press())
+        if self.controller is None or self.phase != "confirm":
+            return False
+        if threading.current_thread() is not threading.main_thread():
+            return bool(self.controller.confirm_press())
+        # From the main thread (the 确认配对 button): the press answers the phone with an
+        # encrypted notification, and CoreBluetooth's "ready to update" for it arrives on the
+        # main queue. Sending from here blocked that queue, the notification never went out
+        # and the phone kept waiting at 按下设备按钮 (seen 2026-12-31). So send it off-thread.
+        controller = self.controller
+
+        def press() -> None:
+            try:
+                if not controller.confirm_press():
+                    self.log("确认没有生效：配对程序已不在等待确认")
+            except Exception as exc:
+                self.log(f"确认没发出去：{exc}")
+        self.phase = "confirming"
+        threading.Thread(target=press, daemon=True, name="mpair-confirm").start()
+        return True
 
     def wait(self, timeout: float = SETUP_WINDOW_S, pump=None, tick: float = mble.ROTATE_S) -> bool:
         """Rotate the advertisement until paired or the window closes (pump: run loop)."""

@@ -1371,7 +1371,7 @@ def mark_read(settings: UiSettings, messages: list, key: str, account_filter: st
 # --- pairing output (the link steps winpair / mble log) -----------------------------------------
 
 PAIR_PHASES = {"starting": "正在准备…", "waiting": "蓝牙广播中，等待手机连接…",
-               "confirm": "手机已请求确认：点“确认配对”。", "provisioning": "已确认，正在完成配对…",
+               "confirm": "手机已请求确认：点“确认配对”。", "confirming": "已确认，正在通知手机…", "provisioning": "已确认，正在完成配对…",
                "paired": "配对成功。"}
 
 
