@@ -1,10 +1,8 @@
 package com.musegadget.hub
 
-import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -38,8 +36,6 @@ class RulesActivity : Activity() {
         private const val IMPORT_RULES_REQUEST = 21
         private const val IMPORT_COMMANDS_REQUEST = 22
         private const val MAX_IMPORT_BYTES = 64 * 1024
-        private const val CAMERA_REQUEST = 23
-        private const val MIC_REQUEST = 24
     }
 
     private val ui = Ui(this)
@@ -54,11 +50,6 @@ class RulesActivity : Activity() {
     private lateinit var feedbackState: TextView
     private lateinit var feedbackButton: TextView
     private var feedbackChat = false
-    private lateinit var mediaState: TextView
-    private lateinit var cameraButton: TextView
-    private lateinit var micButton: TextView
-    private var cameraOn = false
-    private var micOn = false
     private lateinit var rulesState: TextView
     private lateinit var editor: EditText
     private lateinit var commandsState: TextView
@@ -81,7 +72,7 @@ class RulesActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Palette.BG) }
         val bar = ui.row().apply { setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8)) }
         bar.addView(ui.flat("‹ 返回", Palette.TEXT) { finish() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        bar.addView(ui.text("拦截规则与权限", 18f, Palette.TEXT, true).apply { gravity = Gravity.CENTER; maxLines = 1 },
+        bar.addView(ui.text("拦截规则与自定义命令", 18f, Palette.TEXT, true).apply { gravity = Gravity.CENTER; maxLines = 1 },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         bar.addView(View(this), LinearLayout.LayoutParams(ui.dp(64), 1))
         root.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -103,14 +94,7 @@ class RulesActivity : Activity() {
         feedbackButton = ui.secondary("打开") { setFeedback(!feedbackChat) }
         ui.add(fb, feedbackButton, 10)
 
-        // 摄像头与麦克风 (musegadget/media.py)
-        val media = ui.card(col, null, "摄像头与麦克风", "默认关闭。打开后 Muse 才能拍照、录像、录音（camera.capture / camera.record / audio.record），使用时屏幕上会显示提示。打开时系统会请你授权；随时可以在这里关掉，或在系统设置里收回权限。")
-        mediaState = ui.text("读取中…", 13f, Palette.SUB)
-        ui.add(media, mediaState, 12)
-        cameraButton = ui.secondary("允许使用摄像头") { toggleMedia("camera") }
-        ui.add(media, cameraButton, 10)
-        micButton = ui.secondary("允许使用麦克风") { toggleMedia("microphone") }
-        ui.add(media, micButton, 8)
+        // 摄像头与麦克风 moved to the main screen's 权限 card (MainActivity.mediaRow).
 
         // 禁止操作的 App
         val apps = ui.card(col, null, "禁止操作的 App", "选中的 App 不能被 Muse 打开；它在前台时 Muse 不能点击、输入（返回、主页键仍可用）；屏幕上有它的任何窗口时 Muse 不截图、不读屏。支付 App 出现时会通知你（JSON 里 payment_apps 可改，[] 关闭）。")
@@ -166,7 +150,6 @@ class RulesActivity : Activity() {
         loadRules(fillEditor = savedInstanceState == null)
         loadCommands()
         loadFeedback()
-        loadMedia()
     }
 
     override fun onDestroy() {
@@ -275,51 +258,6 @@ class RulesActivity : Activity() {
                 feedbackButton.text = if (feedbackChat) "关闭" else "打开"
             } else loadFeedback()
         }
-    }
-
-    // -- 摄像头与麦克风 ----------------------------------------------------------------
-
-    private fun loadMedia(): Unit = py({ Py.call("media_options") }) { r -> showMedia(r) }
-
-    private fun showMedia(r: JSONObject) {
-        cameraOn = r.optBoolean("camera")
-        micOn = r.optBoolean("microphone")
-        val camPerm = Media.granted(this, Manifest.permission.CAMERA)
-        val micPerm = Media.granted(this, Manifest.permission.RECORD_AUDIO)
-        fun line(name: String, on: Boolean, perm: Boolean) =
-            name + if (!on) "：关闭" else if (perm) "：已允许" else "：已打开，但系统权限被收回（再点一次重新授权）"
-        mediaState.text = if (r.has("error")) "没有保存：" + r.optString("error")
-            else line("摄像头", cameraOn, camPerm) + "\n" + line("麦克风", micOn, micPerm)
-        mediaState.setTextColor(if (r.has("error")) Palette.BAD else Palette.SUB)
-        cameraButton.text = if (cameraOn && camPerm) "关闭摄像头" else "允许使用摄像头"
-        micButton.text = if (micOn && micPerm) "关闭麦克风" else "允许使用麦克风"
-    }
-
-    private fun toggleMedia(kind: String) {
-        val permission = if (kind == "camera") Manifest.permission.CAMERA else Manifest.permission.RECORD_AUDIO
-        val on = if (kind == "camera") cameraOn else micOn
-        if (on && Media.granted(this, permission)) { saveMedia(kind, false); return }
-        if (!Media.granted(this, permission) && Build.VERSION.SDK_INT >= 23) {
-            requestPermissions(arrayOf(permission), if (kind == "camera") CAMERA_REQUEST else MIC_REQUEST)
-            return
-        }
-        saveMedia(kind, true)
-    }
-
-    private fun saveMedia(kind: String, on: Boolean) {
-        py({ Py.call("media_set", kind, if (on) "true" else "false") }) { r ->
-            showMedia(r)
-            if (r.has("error")) toast("没有保存：" + r.optString("error"))
-            // The daemon's foreground service picks up the camera / microphone types now.
-            else if (on) DaemonService.start(this)
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        val kind = when (requestCode) { CAMERA_REQUEST -> "camera"; MIC_REQUEST -> "microphone"; else -> return }
-        if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) saveMedia(kind, true)
-        else { toast("没有授权，" + (if (kind == "camera") "摄像头" else "麦克风") + "保持关闭"); loadMedia() }
     }
 
     private fun setPaused(on: Boolean) {

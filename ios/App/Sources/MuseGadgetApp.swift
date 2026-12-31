@@ -785,6 +785,7 @@ struct ContentView: View {
             .tabItem { Label("工具", systemImage: "wrench.and.screwdriver.fill") }.tag(3)
 
             page("设置") {
+                MediaToggles()
                 backgroundSection
                 Section {
                     NavigationLink {
@@ -799,7 +800,6 @@ struct ContentView: View {
                 }
                 AutoUnlockSection()
                 FeedbackToggle()
-                MediaToggles()
                 Section("外观") { LookPicker() }
             }
             .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)

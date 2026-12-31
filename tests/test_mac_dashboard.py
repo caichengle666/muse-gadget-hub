@@ -317,12 +317,29 @@ def test_palette_and_formatting():
 
 def test_permission_rows():
     rows = ds.permission_rows({"screen_recording": False, "accessibility": True}, 3)
-    assert [(r[0], r[3], r[4]) for r in rows] == [("screen", "未允许", "red"), ("accessibility", "已允许", "green"),
+    assert [(r[0], r[3], r[4]) for r in rows[:3]] == [("screen", "未允许", "red"), ("accessibility", "已允许", "green"),
                                                   ("bluetooth", "已允许", "green")]
     assert rows[0][5].endswith("Privacy_ScreenCapture") and rows[1][5].endswith("Privacy_Accessibility")
     assert rows[2][5].endswith("Privacy_Bluetooth")
-    assert [r[3] for r in ds.permission_rows({}, None)] == ["未知", "未知", "未知"]
+    assert [r[3] for r in ds.permission_rows({}, None)] == ["未知"] * 5
     assert ds.permission_rows({}, 0)[2][3] == "未请求"
+
+
+def test_permission_rows_camera_and_microphone():
+    rows = ds.permission_rows({}, 3, {"camera": 0, "microphone": 3})
+    assert [(r[0], r[1], r[2]) for r in rows[3:]] == [("camera", "摄像头", "拍照、录像"),
+                                                      ("microphone", "麦克风", "录音、录像的声音")]
+    assert [(r[3], r[4]) for r in rows[3:]] == [("未询问", "amber"), ("已允许", "green")]
+    assert rows[3][5].endswith("Privacy_Camera") and rows[4][5].endswith("Privacy_Microphone")
+    assert [r[3] for r in ds.permission_rows({}, 3, {"camera": 2, "microphone": 1})[3:]] == ["未允许", "受限制"]
+    assert ds.media_can_request({"camera": 0}, "camera") and not ds.media_can_request({"camera": 2}, "camera")
+    assert not ds.media_can_request(None, "microphone")
+    assert ds.MEDIA_OPTION_FOR == {"camera": "camera.enabled", "microphone": "microphone.enabled"}
+    rows = ds.permission_rows({"screen_recording": True, "accessibility": True}, 3, {"camera": 0, "microphone": 2})
+    # camera / microphone not allowed count only while 「允许 Muse 使用」 is on
+    assert ds.permissions_missing(rows, {"camera.enabled": False, "microphone.enabled": False}) == 0
+    assert ds.permissions_missing(rows, {"camera.enabled": True, "microphone.enabled": False}) == 1
+    assert ds.permissions_missing(rows, {"camera.enabled": True, "microphone.enabled": True}) == 2
 
 
 def test_terminal_scripts_quote_paths(tmp_path):
@@ -670,8 +687,11 @@ def _paint_all(board):
 
 def test_window_draws_every_page(window):
     texts = _texts(window)
-    for expected in ("设备总览", "账号", "最近命令", "权限", "录屏与系统录音", "辅助功能", "蓝牙", "网络代理", "守护进程", "最近心跳"):
+    for expected in ("设备总览", "账号", "最近命令", "权限", "录屏与系统录音", "辅助功能", "蓝牙", "摄像头", "麦克风",
+                     "拍照、录像", "录音、录像的声音", ds.MEDIA_NOTE, "网络代理", "守护进程", "最近心跳"):
         assert expected in texts, expected
+    assert {"允许 Muse 使用摄像头（已关闭）", "允许 Muse 使用麦克风（已关闭）", "请求摄像头权限",
+            "打开系统设置：摄像头", "打开系统设置：麦克风"} <= set(_buttons(window))
     assert "在线 · 1/2 个账号已连接" in texts and "PID 4242  ·  已运行 " in " ".join(texts)
     buttons = _buttons(window)
     assert {"停止守护进程", "重启守护进程", "刷新状态", "对话"} <= set(buttons)
@@ -688,6 +708,8 @@ def test_window_draws_every_page(window):
     for expected in ("外观", "启动方式", "网络代理与中转", "操作提示", "日志与文件", "高级", "登录自启：未安装",
                      "代理：10.0.0.2:1080 等 2 条（自动选最快）", "当前使用：代理"):
         assert expected in texts, expected
+    assert "摄像头与麦克风" not in texts                                  # merged into 权限
+    assert not [t for t in _buttons(window) if t.startswith("允许 Muse 使用")]
     assert {"安装登录自启（推荐）", "前台启动", "编辑代理和中转", "打开运行日志", "清除操作日志", "打开状态目录",
             "自定义命令文件夹", "打开菜单（数字管理菜单）", "退出（退出 Muse Gadget）", "完全退出（完全退出）", "背景 深色", "主题色 石墨"} <= set(_buttons(window))
     assert not _buttons(window)["前台启动"].enabled                    # the daemon runs already
@@ -856,3 +878,23 @@ def test_menubar_pairing_start_is_guarded(tmp_path, monkeypatch):
     with pytest.raises(mble.BleError):
         app.begin_pairing(tmp_path, "t", replace=True)
     assert seen["sentinel"] and app.pairing is None           # a failed start leaves nothing running
+
+
+def test_window_media_switch_in_the_permissions_card(window, monkeypatch):
+    asked = []
+    monkeypatch.setattr(window, "_request_media", lambda key: asked.append(key) or True)
+    window._apply(window.snap, window.facts, 3, {"camera": 0, "microphone": 2})
+    buttons = _buttons(window)
+    assert buttons["请求摄像头权限"].enabled and not buttons["请求麦克风权限"].enabled
+    buttons["允许 Muse 使用摄像头（已关闭）"].click()           # on + never asked: macOS asks too
+    assert json.loads((window.state / "options.json").read_text())["camera.enabled"] is True
+    assert asked == ["camera"] and "弹窗" in window.notice[0]
+    _buttons(window)["允许 Muse 使用麦克风（已关闭）"].click()   # on, but denied: points to 打开设置
+    assert json.loads((window.state / "options.json").read_text())["microphone.enabled"] is True
+    assert asked == ["camera"] and "打开设置" in window.notice[0]
+    assert {"允许 Muse 使用摄像头（已开启）", "允许 Muse 使用麦克风（已开启）"} <= set(_buttons(window))
+    _buttons(window)["允许 Muse 使用摄像头（已开启）"].click()
+    assert json.loads((window.state / "options.json").read_text())["camera.enabled"] is False
+    assert window.notice[0] == "允许 Muse 使用摄像头：已关闭，立即生效。"
+    _buttons(window)["请求摄像头权限"].click()
+    assert asked == ["camera", "camera"]

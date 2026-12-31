@@ -40,6 +40,8 @@ class MainActivity : Activity() {
         const val EXTRA_UPDATE = "update"
         private const val NOTIFICATION_REQUEST = 2
         private const val STORAGE_REQUEST = 3
+        private const val CAMERA_REQUEST = 23
+        private const val MIC_REQUEST = 24
         private const val STATE_EXPORT_KIND = "export_kind"
         private const val STATE_PENDING_ADD = "pending_add"
         private const val RELAY_WORKER_ASSET = "relay-worker/worker.js"
@@ -90,6 +92,10 @@ class MainActivity : Activity() {
     private val permRows = mutableMapOf<String, Pair<View, TextView>>()
     /** Each permission row's explanation line and its normal text (the screenshot row swaps it). */
     private val permWhy = mutableMapOf<String, Pair<TextView, String>>()
+    /** 摄像头 / 麦克风 rows: options.json camera.enabled / microphone.enabled (musegadget/media.py). */
+    private val mediaOn = mutableMapOf("camera" to false, "microphone" to false)
+    private val mediaSwitch = mutableMapOf<String, TextView>()
+    private val mediaAsk = mutableMapOf<String, TextView>()
     /** The cards the chips at the top jump to, by chip label. */
     private val sections = linkedMapOf<String, View>()
     private lateinit var scroll: ScrollView
@@ -166,6 +172,9 @@ class MainActivity : Activity() {
         permRow(perm, "screenshots", "截图备用", "无障碍截图不可用时，可授权独立屏幕录制；只支持截图，不支持远程点击") {
             requestProjection()
         }
+        mediaRow(perm, "camera", "摄像头", "拍照、录像")
+        mediaRow(perm, "microphone", "麦克风", "录音、录像的声音")
+        ui.add(perm, ui.text("摄像头和麦克风默认关闭：打开「允许 Muse 使用」后 Muse 才能拍照、录像、录音（系统还没问过时会同时请你授权）；使用时屏幕上会显示提示。", 12f, Palette.SUB), 8)
 
         val acct = ui.card(col, "2", "账号与令牌", "令牌在 Muse App 的开发者设置里，mgst_ 开头。")
         sections["账号"] = acct
@@ -474,7 +483,7 @@ class MainActivity : Activity() {
         add(rowB, "导出诊断", false) { confirmExportLog(diagnose = true) }
         ui.add(card, rowA, 12)
         ui.add(card, rowB, 8)
-        ui.add(card, ui.secondary("拦截规则、摄像头与自定义命令") { openRules() }, 8)
+        ui.add(card, ui.secondary("拦截规则与自定义命令") { openRules() }, 8)
     }
 
     /** Stop the daemon and start it again (all accounts go offline for a moment). */
@@ -766,6 +775,85 @@ class MainActivity : Activity() {
         }
         main.post(ticker)
         Prefs.updateError(this)?.let { Prefs.setUpdateError(this, null); showUpdateFailure(it) }
+        loadMedia()
+    }
+
+    // -- 权限 › 摄像头 / 麦克风 ------------------------------------------------------------
+
+    private fun mediaPermission(kind: String) =
+        if (kind == "camera") Manifest.permission.CAMERA else Manifest.permission.RECORD_AUDIO
+
+    /** A 权限 row (status), then 「允许 Muse 使用」, 请求 and 打开设置 under it. */
+    private fun mediaRow(parent: LinearLayout, kind: String, name: String, why: String) {
+        permRow(parent, kind, name, why, null)
+        val row = ui.row()
+        val switch = ui.chip("☐ 允许 Muse 使用") { toggleMedia(kind) }
+        row.addView(switch, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val ask = ui.chip("请求") { askMedia(kind) }
+        row.addView(ask, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = ui.dp(8) })
+        row.addView(ui.chip("打开设置") { Phone.openSettings(this, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, withPackage = true) },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = ui.dp(8) })
+        row.setPadding(ui.dp(21), 0, 0, 0)
+        ui.add(parent, row, 8)
+        mediaSwitch[kind] = switch
+        mediaAsk[kind] = ask
+    }
+
+    /** Android asks again after a refusal until the owner picks "don't ask again"; then only the settings page helps. */
+    private fun mediaCanAsk(kind: String): Boolean {
+        val permission = mediaPermission(kind)
+        if (Media.granted(this, permission)) return false
+        return !Prefs.askedMedia(this, kind) || shouldShowRequestPermissionRationale(permission)
+    }
+
+    private fun showMedia() {
+        for (kind in listOf("camera", "microphone")) {
+            val granted = Media.granted(this, mediaPermission(kind))
+            val asked = Prefs.askedMedia(this, kind)
+            val on = mediaOn[kind] == true
+            showPerm(kind, granted, false, if (granted) "已允许" else if (asked) "未允许" else "未询问")
+            permRows[kind]?.first?.background = ui.round(if (granted) Palette.OK else if (on) Palette.WARN else Palette.SUB, 99)
+            mediaSwitch[kind]?.apply {
+                text = if (on) "☑ 允许 Muse 使用" else "☐ 允许 Muse 使用"
+                setTextColor(if (on) Palette.ACCENT else Palette.TEXT)
+                contentDescription = "允许 Muse 使用" + (if (kind == "camera") "摄像头" else "麦克风") + (if (on) "（已开启）" else "（已关闭）")
+            }
+            val canAsk = mediaCanAsk(kind)
+            mediaAsk[kind]?.apply {
+                isEnabled = canAsk
+                alpha = if (canAsk) 1f else 0.45f
+            }
+        }
+    }
+
+    private fun loadMedia(): Unit = py({ Py.call("media_options") }) { r ->
+        if (!r.has("error")) { mediaOn["camera"] = r.optBoolean("camera"); mediaOn["microphone"] = r.optBoolean("microphone") }
+        showMedia()
+    }
+
+    private fun askMedia(kind: String) {
+        if (!mediaCanAsk(kind)) { showMedia(); return }
+        Prefs.setAskedMedia(this, kind, true)
+        requestPermissions(arrayOf(mediaPermission(kind)), if (kind == "camera") CAMERA_REQUEST else MIC_REQUEST)
+    }
+
+    /** 「允许 Muse 使用」: saved at once; turning it on also asks Android when it still can. */
+    private fun toggleMedia(kind: String) {
+        val on = mediaOn[kind] != true
+        py({ Py.call("media_set", kind, if (on) "true" else "false") }) { r ->
+            if (r.has("error")) { toast("没有保存：" + r.optString("error")); loadMedia(); return@py }
+            mediaOn["camera"] = r.optBoolean("camera"); mediaOn["microphone"] = r.optBoolean("microphone")
+            showMedia()
+            val name = if (kind == "camera") "摄像头" else "麦克风"
+            if (!on) { toast("已关闭${name}"); return@py }
+            // The daemon's foreground service picks up the camera / microphone types now.
+            DaemonService.start(this)
+            when {
+                Media.granted(this, mediaPermission(kind)) -> toast("已允许 Muse 使用${name}")
+                mediaCanAsk(kind) -> askMedia(kind)
+                else -> toast("已打开，但系统没有授权${name}：点“打开设置”在权限里允许")
+            }
+        }
     }
 
     private fun notificationsGranted(): Boolean =
@@ -1045,6 +1133,7 @@ class MainActivity : Activity() {
             isClickable = clickable
         }
         if (p.has("all_files")) showPerm("all_files", p.getBoolean("all_files"), true)
+        showMedia()
         val ps = snap.pair
         if (pairing && ps != null && ps.optString("phase") == "idle") {
             // Restored after the process died: the Python session and GadgetBle are gone.
@@ -1284,6 +1373,13 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startPairing()
         if (requestCode == NOTIFICATION_REQUEST || requestCode == STORAGE_REQUEST) refresh()
+        if (requestCode == CAMERA_REQUEST || requestCode == MIC_REQUEST) {
+            val kind = if (requestCode == CAMERA_REQUEST) "camera" else "microphone"
+            val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (ok && mediaOn[kind] == true) DaemonService.start(this)
+            if (!ok) toast("没有授权" + (if (kind == "camera") "摄像头" else "麦克风") + "：需要时点“打开设置”在权限里允许")
+            showMedia()
+        }
     }
 
     @Deprecated("Activity result API needs AndroidX; this app has none")

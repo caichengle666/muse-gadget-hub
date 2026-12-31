@@ -34,6 +34,10 @@ object Prefs {
     fun askedNotifications(c: Context): Boolean = prefs(c).getBoolean("asked_notifications", false)
     fun setAskedNotifications(c: Context, v: Boolean) = prefs(c).edit().putBoolean("asked_notifications", v).apply()
 
+    /** The camera / microphone permission ("camera" / "microphone") was asked for once on this install. */
+    fun askedMedia(c: Context, kind: String): Boolean = prefs(c).getBoolean("asked_${kind}", false)
+    fun setAskedMedia(c: Context, kind: String, v: Boolean) = prefs(c).edit().putBoolean("asked_${kind}", v).apply()
+
     /** The Bluetooth name the phone had before pairing renamed it. */
     fun savedBtName(c: Context): String? = prefs(c).getString("bt_name", null)
     fun setSavedBtName(c: Context, v: String?) = prefs(c).edit().putString("bt_name", v).apply()

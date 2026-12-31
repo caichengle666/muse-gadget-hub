@@ -20,8 +20,8 @@ targets:
         NSLocationWhenInUseUsageDescription: 定位保活：让 Muse Gadget 锁屏后也保持在线（位置不保存、不上传）
         NSLocationAlwaysAndWhenInUseUsageDescription: 定位保活：让 Muse Gadget 锁屏后也保持在线（位置不保存、不上传）
         NSBluetoothAlwaysUsageDescription: 用蓝牙和 Muse App 配对这台设备
-        NSCameraUsageDescription: Muse 拍照、录像（在 设置 › 摄像头与麦克风 打开后才会使用）
-        NSMicrophoneUsageDescription: Muse 录音、录像的声音（在 设置 › 摄像头与麦克风 打开后才会使用）
+        NSCameraUsageDescription: Muse 拍照、录像（在 设置 › 权限 里打开「允许 Muse 使用」后才会使用）
+        NSMicrophoneUsageDescription: Muse 录音、录像的声音（在 设置 › 权限 里打开「允许 Muse 使用」后才会使用）
         NSLocalNetworkUsageDescription: 查找并连接本机开发者服务（10.7.0.1）来截图和点按
         NSBonjourServices: [_remotepairing._tcp, _remotepairing-manual-pairing._tcp, _remotepairing-pairable-host._tcp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]

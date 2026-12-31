@@ -650,13 +650,24 @@ PERMISSION_URLS = {
     "screen": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
     "bluetooth": "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth",
+    "camera": "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+    "microphone": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
 }
 # CBManagerAuthorization: notDetermined, restricted, denied, allowedAlways
 BLUETOOTH_STATES = {0: ("未请求", "amber"), 1: ("受限制", "red"), 2: ("已拒绝", "red"), 3: ("已允许", "green")}
+# AVAuthorizationStatus: notDetermined, restricted, denied, authorized
+MEDIA_STATES = {0: ("未询问", "amber"), 1: ("受限制", "red"), 2: ("未允许", "red"), 3: ("已允许", "green")}
+# The 摄像头 / 麦克风 rows: (key, title, what it is for, the option behind 「允许 Muse 使用」)
+MEDIA_PERMISSIONS = (("camera", "摄像头", "拍照、录像", "camera.enabled"),
+                     ("microphone", "麦克风", "录音、录像的声音", "microphone.enabled"))
+MEDIA_OPTION_FOR = {key: option for key, _t, _w, option in MEDIA_PERMISSIONS}
+MEDIA_SWITCH_LABEL = "允许 Muse 使用"
 
 
-def permission_rows(facts: dict, bluetooth: int | None) -> list:
-    """[(key, title, what it is for, state, colour key, settings url)] for the 权限 card."""
+def permission_rows(facts: dict, bluetooth: int | None, media: dict | None = None) -> list:
+    """[(key, title, what it is for, state, colour key, settings url)] for the 权限 card.
+
+    media: AVAuthorizationStatus of "camera" / "microphone" (None or missing: 未知)."""
     def state(value):
         if value is True:
             return "已允许", "green"
@@ -670,11 +681,32 @@ def permission_rows(facts: dict, bluetooth: int | None) -> list:
     rows.append(("accessibility", "辅助功能", "键鼠输入、窗口和控件操作", s, c, PERMISSION_URLS["accessibility"]))
     s, c = BLUETOOTH_STATES.get(bluetooth, ("未知", "hint")) if bluetooth is not None else ("未知", "hint")
     rows.append(("bluetooth", "蓝牙", "用 Mac 自带蓝牙配对", s, c, PERMISSION_URLS["bluetooth"]))
+    for key, title, what, _option in MEDIA_PERMISSIONS:
+        status = (media or {}).get(key)
+        s, c = MEDIA_STATES.get(status, ("未知", "hint"))
+        rows.append((key, title, what, s, c, PERMISSION_URLS[key]))
     return rows
+
+
+def media_can_request(media: dict | None, key: str) -> bool:
+    """macOS shows its camera / microphone prompt only once: while the status is 未询问."""
+    return (media or {}).get(key) == 0
+
+
+def permissions_missing(rows: list, options: dict) -> int:
+    """Rows the 权限 card counts as 需要处理. 摄像头 / 麦克风 count only while 「允许 Muse 使用」 is on."""
+    missing = 0
+    for row in rows:
+        option = MEDIA_OPTION_FOR.get(row[0])
+        if row[4] != "green" and (option is None or options.get(option)):
+            missing += 1
+    return missing
 
 
 PERMISSION_NOTE = ("权限属于下面这个程序；改完后退出并重新打开 Muse Gadget，再重启守护进程。"
                    "签名不同的新版本需要重新授权：在列表里用 - 删掉 Muse Gadget，再用 + 加回来。")
+MEDIA_NOTE = ("摄像头和麦克风默认关闭：打开「允许 Muse 使用」后 Muse 才能拍照、录像、录音，"
+              "macOS 还没询问过时会同时弹出系统授权；使用时提示浮层显示「正在拍照 / 正在录像 / 正在录音」。")
 
 
 # --- 账号管理: validation and files (same rules and messages as Windows) -------------------------
@@ -980,13 +1012,13 @@ OPTION_LABELS = (
     ("indicator.enabled", "Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）", "操作提示浮层"),
     ("mouse.smooth", "平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）", "平滑移动鼠标"),
     ("feedback.chat", "操作反馈发到发起操作的那个聊天（关闭时只随 Muse 下一条回复）", "操作反馈发到聊天"),
-    # musegadget/media.py; macOS asks for Camera / Microphone the first time Muse uses them.
-    ("camera.enabled", "允许 Muse 使用摄像头（拍照、录像；使用时显示提示）", "允许使用摄像头"),
-    ("microphone.enabled", "允许 Muse 使用麦克风（录音、录像的声音；使用时显示提示）", "允许使用麦克风"),
+    # musegadget/media.py; shown as 「允许 Muse 使用」 in the 权限 card's 摄像头 / 麦克风 rows.
+    ("camera.enabled", "允许 Muse 使用摄像头（拍照、录像；使用时显示提示）", "允许 Muse 使用摄像头"),
+    ("microphone.enabled", "允许 Muse 使用麦克风（录音、录像的声音；使用时显示提示）", "允许 Muse 使用麦克风"),
 )
 
 
-MEDIA_OPTION_KEYS = ("camera.enabled", "microphone.enabled")     # their own card: 摄像头与麦克风
+MEDIA_OPTION_KEYS = ("camera.enabled", "microphone.enabled")     # in the 权限 card, not 操作提示
 
 
 def legacy_feedback_chat(state: Path) -> bool:

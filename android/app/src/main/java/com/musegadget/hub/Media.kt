@@ -47,7 +47,7 @@ object Media {
 
     private fun need(c: Context, permission: String, what: String) {
         if (!granted(c, permission)) throw BridgeError("the app has no $what permission: the owner allows it in Muse Gadget › " +
-            "拦截规则、摄像头与自定义命令 › 摄像头与麦克风")
+            "权限 › 摄像头 / 麦克风")
     }
 
     private fun cameras(c: Context): CameraManager = c.getSystemService(Context.CAMERA_SERVICE) as CameraManager

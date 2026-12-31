@@ -4,8 +4,9 @@ import UIKit
 
 /// camera.list / camera.capture / camera.record / audio.record, the same commands, params and
 /// result keys as musegadget/media.py on the computers and Android. Off until the owner turns
-/// them on in 设置 › 摄像头与麦克风 (iOS asks for the permission then). iOS gives the camera only
-/// to the app in front, and shows its own camera / microphone dot while they are in use.
+/// 「允许 Muse 使用」 on in 设置 › 权限 › 摄像头 / 麦克风 (iOS asks for the permission then if it never
+/// has). iOS gives the camera only to the app in front, and shows its own camera / microphone dot
+/// while they are in use.
 @MainActor
 final class MediaSettings: ObservableObject {
     static let shared = MediaSettings()
@@ -19,42 +20,104 @@ final class MediaSettings: ObservableObject {
         didSet { UserDefaults.standard.set(microphone, forKey: Self.microphoneKey) }
     }
     @Published var note = ""
+    /// Bumped after iOS answers and when the app comes back to the front, to redraw the permission rows.
+    @Published var statusTick = 0
 
-    /// The owner's switch: turning one on asks iOS for the permission first.
-    func set(_ video: Bool, _ on: Bool) {
-        guard on else {
-            if video { camera = false } else { microphone = false }
-            return
-        }
+    nonisolated static func status(_ video: Bool) -> AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: video ? .video : .audio)
+    }
+
+    /// iOS's own prompt; it shows only while the status is notDetermined (then only 设置 › Muse Gadget).
+    func request(_ video: Bool) {
         let type: AVMediaType = video ? .video : .audio
-        switch AVCaptureDevice.authorizationStatus(for: type) {
-        case .authorized:
-            if video { camera = true } else { microphone = true }
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: type) { granted in
-                Task { @MainActor in
-                    let s = MediaSettings.shared
-                    if video { s.camera = granted } else { s.microphone = granted }
-                    s.note = granted ? "" : "没有授权，保持关闭。"
-                }
+        guard AVCaptureDevice.authorizationStatus(for: type) == .notDetermined else { return }
+        AVCaptureDevice.requestAccess(for: type) { granted in
+            Task { @MainActor in
+                let s = MediaSettings.shared
+                s.statusTick += 1
+                s.note = granted ? "" : "没有授权：需要时到 设置 › Muse Gadget 里打开\(video ? "相机" : "麦克风")。"
             }
+        }
+    }
+
+    /// The owner's switch 「允许 Muse 使用」: saved at once; turning it on asks iOS too when it never has.
+    func set(_ video: Bool, _ on: Bool) {
+        if video { camera = on } else { microphone = on }
+        note = ""
+        guard on else { return }
+        switch Self.status(video) {
+        case .authorized:
+            break
+        case .notDetermined:
+            request(video)
         default:
-            if video { camera = false } else { microphone = false }
-            note = "iOS 不允许：到 设置 › Muse Gadget 里打开\(video ? "相机" : "麦克风")，再回来打开。"
+            note = "已打开，但 iOS 不允许：点“打开设置”，在 Muse Gadget 里打开\(video ? "相机" : "麦克风")。"
         }
     }
 }
 
+/// 设置 › 权限: 摄像头 and 麦克风, each with iOS's permission, 请求, 打开设置 and 「允许 Muse 使用」.
 struct MediaToggles: View {
     @ObservedObject var media = MediaSettings.shared
+    @Environment(\.scenePhase) private var phase
     var body: some View {
         Section {
-            Toggle("允许 Muse 使用摄像头", isOn: Binding(get: { media.camera }, set: { media.set(true, $0) }))
-            Toggle("允许 Muse 使用麦克风", isOn: Binding(get: { media.microphone }, set: { media.set(false, $0) }))
+            MediaPermissionRow(video: true, title: "摄像头", what: "拍照、录像", tick: media.statusTick,
+                               on: Binding(get: { media.camera }, set: { media.set(true, $0) }))
+            MediaPermissionRow(video: false, title: "麦克风", what: "录音、录像的声音", tick: media.statusTick,
+                               on: Binding(get: { media.microphone }, set: { media.set(false, $0) }))
         } header: {
-            Text("摄像头与麦克风")
+            Text("权限")
         } footer: {
-            Text((media.note.isEmpty ? "" : media.note + "\n") + "默认关闭。打开后 Muse 才能拍照、录像、录音；摄像头只在 Muse Gadget 开在前台时能用，使用时 iOS 会显示绿点 / 橙点。")
+            Text((media.note.isEmpty ? "" : media.note + "\n") + "摄像头和麦克风默认关闭：打开「允许 Muse 使用」后 Muse 才能拍照、录像、录音，iOS 还没询问过时会同时请你授权；摄像头只在 Muse Gadget 开在前台时能用，使用时 iOS 会显示绿点 / 橙点。")
+        }
+        .onChange(of: phase) { _, now in
+            if now == .active { media.statusTick += 1 }
+        }
+    }
+}
+
+private struct MediaPermissionRow: View {
+    let video: Bool
+    let title: String
+    let what: String
+    let tick: Int               // a new value redraws the row with iOS's current answer
+    @Binding var on: Bool
+
+    var body: some View {
+        let status = MediaSettings.status(video)
+        let look = Self.describe(status)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Circle().fill(look.1).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    Text(what).font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(look.0).font(.footnote.weight(.semibold)).foregroundStyle(look.1)
+            }
+            HStack {
+                Button("请求") { MediaSettings.shared.request(video) }
+                    .disabled(status != .notDetermined)
+                Button("打开设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+                Spacer()
+            }
+            .buttonStyle(.bordered)
+            .font(.footnote)
+            Toggle("允许 Muse 使用", isOn: $on)
+                .accessibilityLabel("允许 Muse 使用\(title)")
+        }
+    }
+
+    static func describe(_ status: AVAuthorizationStatus) -> (String, Color) {
+        switch status {
+        case .authorized: return ("已允许", Palette.ok)
+        case .notDetermined: return ("未询问", Palette.warn)
+        case .restricted: return ("受限制", Palette.bad)
+        default: return ("未允许", Palette.bad)
         }
     }
 }
@@ -177,8 +240,12 @@ enum MediaCommands {
 
     private static func require(_ video: Bool) throws {
         let s = MediaSettings.shared
-        if video ? s.camera : s.microphone { return }
-        throw Failure(text: "disabled: the \(video ? "camera" : "microphone") is off on this device; the owner turns it on in the device's settings (\(video ? "摄像头" : "麦克风"))")
+        guard video ? s.camera : s.microphone else {
+            throw Failure(text: "disabled: the \(video ? "camera" : "microphone") is off on this device; the owner turns it on in the device's settings (\(video ? "摄像头" : "麦克风"))")
+        }
+        if MediaSettings.status(video) != .authorized {
+            throw Failure(text: "the app has no \(video ? "camera" : "microphone") permission: the owner allows it in Muse Gadget › 设置 › 权限 › \(video ? "摄像头" : "麦克风")")
+        }
     }
 
     private static func int(_ p: [String: Any], _ key: String, _ lo: Int, _ hi: Int, _ d: Int) throws -> Int {

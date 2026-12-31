@@ -101,10 +101,10 @@ def main() -> int:
         data.writeToFile_atomically_(str(out / f"{name}.png"), True)
         print("saved", name)
 
-    board._apply(snap, facts, 3)
+    board._apply(snap, facts, 3, {"camera": 0, "microphone": 3})
     for page in ("home", "accounts", "chat", "settings"):
         board.nav(page)
-        board._apply(snap, facts, 3)
+        board._apply(snap, facts, 3, {"camera": 0, "microphone": 3})
         shot(page)
     keys = [t.key for t in ds.chat_threads(snap.chat, lambda key: 0)]   # seen: key -> seq
     if keys:

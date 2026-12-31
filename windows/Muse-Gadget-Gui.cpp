@@ -110,6 +110,7 @@ enum Action {
     ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_PASTE_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE, ACT_REPLACE_PAIRING,
     ACT_CLEAR_AI_CHAT, ACT_NAV_CHAT, ACT_OPEN_CHAT, ACT_CHAT_BACK,
     ACT_OPT_INDICATOR, ACT_OPT_SMOOTH_MOUSE, ACT_OPT_FEEDBACK_CHAT, ACT_OPT_CAMERA, ACT_OPT_MICROPHONE,
+    ACT_PRIV_CAMERA, ACT_PRIV_MICROPHONE,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -144,6 +145,30 @@ bool SystemPrefersDark() {
     LONG status = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type, reinterpret_cast<LPBYTE>(&light), &size);
     RegCloseKey(key);
     return status == ERROR_SUCCESS && type == REG_DWORD && light == 0;
+}
+// Windows' camera / microphone privacy switches (CapabilityAccessManager\ConsentStore\webcam|microphone):
+// the device-wide one (HKLM), "let apps access" (HKCU) and "let desktop apps access" (HKCU ...\NonPackaged).
+// Value is "Allow" or "Deny"; a missing value is Windows' default (Allow). Windows never asks a desktop
+// program, so there is no 请求 here: the state is these switches.
+enum PrivacyConsent { CONSENT_UNKNOWN, CONSENT_ALLOW, CONSENT_DENY };
+PrivacyConsent ReadConsentValue(HKEY root, const std::wstring& subkey) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) return CONSENT_UNKNOWN;
+    wchar_t value[32] = {}; DWORD size = sizeof(value) - sizeof(wchar_t), type = 0;
+    const LONG status = RegQueryValueExW(key, L"Value", nullptr, &type, reinterpret_cast<LPBYTE>(value), &size);
+    RegCloseKey(key);
+    if (status != ERROR_SUCCESS || type != REG_SZ) return CONSENT_UNKNOWN;
+    if (_wcsicmp(value, L"Deny") == 0) return CONSENT_DENY;
+    if (_wcsicmp(value, L"Allow") == 0) return CONSENT_ALLOW;
+    return CONSENT_UNKNOWN;
+}
+PrivacyConsent ReadPrivacyConsent(const wchar_t* capability) {
+    const std::wstring base = std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\") + capability;
+    const PrivacyConsent parts[3] = {ReadConsentValue(HKEY_LOCAL_MACHINE, base), ReadConsentValue(HKEY_CURRENT_USER, base),
+                                     ReadConsentValue(HKEY_CURRENT_USER, base + L"\\NonPackaged")};
+    bool any = false;
+    for (PrivacyConsent c : parts) { if (c == CONSENT_DENY) return CONSENT_DENY; if (c == CONSENT_ALLOW) any = true; }
+    return any ? CONSENT_ALLOW : CONSENT_UNKNOWN;
 }
 void ApplyThemePalette() {
     g_darkTheme = g_themeMode == THEME_DARK || (g_themeMode == THEME_SYSTEM && SystemPrefersDark());
@@ -1782,18 +1807,48 @@ int BuildSettings(HDC dc, int width) {
         TextL(dc, L"set.optHint", L"", L"改动立即生效，不用重启守护进程。", Rc(x + 22, y + 162, w - 44, 20), C_HINT, 12);
         y += h + gap;
     }
-    // Camera and microphone (musegadget/media.py): off until the owner turns them on
+    // 权限: Windows' camera / microphone privacy switches, each with 「允许 Muse 使用」 (options.json
+    // camera.enabled / microphone.enabled, musegadget/media.py; off until the owner turns them on).
     {
-        const bool cameraOn = ReadOption(L"camera.enabled", false), micOn = ReadOption(L"microphone.enabled", false);
-        const std::wstring cameraLabel = L"允许 Muse 使用摄像头（拍照、录像；使用时显示提示）";
-        const std::wstring micLabel = L"允许 Muse 使用麦克风（录音、录像的声音；使用时显示提示）";
-        const int h = 158; Card(dc, Rc(x, y, w, h));
-        TextL(dc, L"set.mediaTitle", L"", L"摄像头与麦克风", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
-        Place(dc, ACT_OPT_CAMERA, Rc(x + 22, y + 52, w - 44, 30), cameraLabel, STYLE_CHECK, C_CARD, true, cameraOn,
-              cameraLabel + (cameraOn ? L"（已开启）" : L"（已关闭）"));
-        Place(dc, ACT_OPT_MICROPHONE, Rc(x + 22, y + 88, w - 44, 30), micLabel, STYLE_CHECK, C_CARD, true, micOn,
-              micLabel + (micOn ? L"（已开启）" : L"（已关闭）"));
-        TextL(dc, L"set.mediaHint", L"", L"默认关闭。还要在 Windows 设置 › 隐私和安全性 › 摄像头 / 麦克风 里允许桌面应用。", Rc(x + 22, y + 126, w - 44, 20), C_HINT, 12);
+        struct MediaRow { const wchar_t* key; const wchar_t* title; const wchar_t* what; const wchar_t* option; const wchar_t* capability; Action toggle, open; };
+        const MediaRow rows[2] = {
+            {L"camera", L"摄像头", L"拍照、录像", L"camera.enabled", L"webcam", ACT_OPT_CAMERA, ACT_PRIV_CAMERA},
+            {L"microphone", L"麦克风", L"录音、录像的声音", L"microphone.enabled", L"microphone", ACT_OPT_MICROPHONE, ACT_PRIV_MICROPHONE},
+        };
+        const int rowH = 88, noteH = 40;
+        const int h = 50 + 2 * rowH + 12 + noteH + 18;
+        Card(dc, Rc(x, y, w, h));
+        TextL(dc, L"set.permTitle", L"", L"权限", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        int missing = 0;
+        for (int i = 0; i < 2; ++i) {
+            const MediaRow& r = rows[i];
+            const bool on = ReadOption(r.option, false);
+            const PrivacyConsent consent = ReadPrivacyConsent(r.capability);
+            const std::wstring state = consent == CONSENT_ALLOW ? L"已允许" : consent == CONSENT_DENY ? L"未允许" : L"未知";
+            const COLORREF c = consent == CONSENT_ALLOW ? C_GREEN : consent == CONSENT_DENY ? C_RED : C_HINT;
+            if (on && consent == CONSENT_DENY) ++missing;
+            const int ry = y + 50 + i * rowH;
+            const std::wstring id = std::wstring(L"set.perm.") + r.key;
+            if (dc) {
+                FillRect(dc, Rc(x + 22, ry, w - 44, 1), C_LINE);
+                Circle(dc, D(x + 30), D(ry + 28) - g_scrollPx, D(10), c);
+            }
+            TextL(dc, id + L".title", L"", r.title, Rc(x + 44, ry + 10, 220, 20), C_TEXT, 14, true);
+            TextL(dc, id + L".what", L"", std::wstring(r.what) + L"（Windows 不会弹窗询问桌面程序，在系统设置里开关）",
+                  Rc(x + 44, ry + 31, w - 44 - 22 - 96 - 10 - 72 - 30, 18), C_SUB, 12);
+            Badge(dc, Rc(x + w - 22 - 96 - 10 - 72, ry + 15, 72, 26), state, c);
+            TextL(dc, id + L".state", std::wstring(r.title) + L"权限：" + state, L"", Rc(x + w - 22 - 96 - 10 - 72, ry + 15, 72, 26), c, 12);
+            Place(dc, r.open, Rc(x + w - 22 - 96, ry + 12, 96, 32), L"打开设置", STYLE_NORMAL, C_CARD, true, false,
+                  std::wstring(L"打开系统设置：") + r.title);
+            Place(dc, r.toggle, Rc(x + 44, ry + 54, 220, 26), L"允许 Muse 使用", STYLE_CHECK, C_CARD, true, on,
+                  std::wstring(L"允许 Muse 使用") + r.title + (on ? L"（已开启）" : L"（已关闭）"));
+        }
+        const std::wstring summary = missing ? std::to_wstring(missing) + L" 项需要处理" : L"";
+        if (!summary.empty()) TextL(dc, L"set.permSummary", L"", summary, Rc(x + 80, y + 21, w - 300, 20), C_AMBER, 13, true);
+        TextL(dc, L"set.permHint", L"",
+              L"摄像头和麦克风默认关闭：打开「允许 Muse 使用」后 Muse 才能拍照、录像、录音；使用时提示浮层显示「正在拍照 / 正在录像 / 正在录音」。"
+              L"还要在 Windows 设置 › 隐私和安全性 › 摄像头 / 麦克风 里打开访问权限和「允许桌面应用访问」。",
+              Rc(x + 22, y + 50 + 2 * rowH + 12, w - 44, noteH), C_HINT, 12, false, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
         y += h + gap;
     }
     // Logs and files
@@ -2760,6 +2815,22 @@ void ToggleOption(const wchar_t* key, bool fallback, const wchar_t* name) {
     if (!error.empty()) { SetNotice(error, NOTICE_ERROR); return; }
     SetNotice(std::wstring(name) + (on ? L"：已开启" : L"：已关闭") + L"，立即生效。", NOTICE_SUCCESS, 4000);
     LayoutMain();
+}
+// 「允许 Muse 使用」 in the 权限 card's 摄像头 / 麦克风 rows. Windows has no prompt for a desktop
+// program: when its privacy switch is off, the notice points to 打开设置.
+void ToggleMedia(const wchar_t* key, const wchar_t* capability, const wchar_t* name) {
+    const bool on = !ReadOption(key, false);
+    const std::wstring error = SaveOption(key, on);
+    if (!error.empty()) { SetNotice(error, NOTICE_ERROR); return; }
+    if (on && ReadPrivacyConsent(capability) == CONSENT_DENY)
+        SetNotice(std::wstring(name) + L"：已开启，但 Windows 隐私设置还没允许：点“打开设置”打开访问权限和「允许桌面应用访问」。", NOTICE_WARNING, 12000);
+    else
+        SetNotice(std::wstring(name) + (on ? L"：已开启" : L"：已关闭") + L"，立即生效。", NOTICE_SUCCESS, 4000);
+    LayoutMain();
+}
+void OpenPrivacySettings(const wchar_t* uri) {
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(g_hwnd, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        SetNotice(L"无法打开 Windows 设置，请手动打开 设置 › 隐私和安全性。", NOTICE_WARNING);
 }
 void EditAccountNote() {
     if (g_state.accounts.empty()) { SetNotice(L"还没有可以备注的账号。", NOTICE_INFO); return; }
@@ -4249,8 +4320,10 @@ void Dispatch(Action action) {
         case ACT_OPT_INDICATOR: ToggleOption(L"indicator.enabled", true, L"操作提示浮层"); break;
         case ACT_OPT_SMOOTH_MOUSE: ToggleOption(L"mouse.smooth", false, L"平滑移动鼠标"); break;
         case ACT_OPT_FEEDBACK_CHAT: ToggleOption(L"feedback.chat", LegacyFeedbackChat(), L"操作反馈发到聊天"); break;
-        case ACT_OPT_CAMERA: ToggleOption(L"camera.enabled", false, L"允许使用摄像头"); break;
-        case ACT_OPT_MICROPHONE: ToggleOption(L"microphone.enabled", false, L"允许使用麦克风"); break;
+        case ACT_OPT_CAMERA: ToggleMedia(L"camera.enabled", L"webcam", L"允许 Muse 使用摄像头"); break;
+        case ACT_OPT_MICROPHONE: ToggleMedia(L"microphone.enabled", L"microphone", L"允许 Muse 使用麦克风"); break;
+        case ACT_PRIV_CAMERA: OpenPrivacySettings(L"ms-settings:privacy-webcam"); break;
+        case ACT_PRIV_MICROPHONE: OpenPrivacySettings(L"ms-settings:privacy-microphone"); break;
         case ACT_ZADIG: {
             BtAdapter adapter;
             if (PrepareAdapter(adapter)) SetNotice(L"“" + adapter.name + L"”已是 WinUSB，可以配对。", NOTICE_SUCCESS);

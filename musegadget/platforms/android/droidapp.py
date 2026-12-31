@@ -962,7 +962,7 @@ def feedback_set(on: str) -> dict:
 
 
 def media_options() -> dict:
-    """The 摄像头与麦克风 switches (options.json camera.enabled / microphone.enabled)."""
+    """「允许 Muse 使用」 in the app's 权限 card, 摄像头 / 麦克风 rows (options.json camera.enabled / microphone.enabled)."""
     from musegadget import media, options
     return {"camera": options.flag(media.OPT_CAMERA), "microphone": options.flag(media.OPT_MICROPHONE)}
 

@@ -3,7 +3,8 @@
 
     设备总览   daemon status, start / stop / restart / refresh, proxy, PID + uptime,
                last heartbeat, accounts with roles and live connection, recent command
-               per account, 权限 (Screen Recording / Accessibility / Bluetooth), 对话 preview
+               per account, 权限 (Screen Recording / Accessibility / Bluetooth / Camera and
+               Microphone with 「允许 Muse 使用」), 对话 preview
     对话       messages between this Mac's accounts (ai-chat.json): threads, 全部 with
                a per-account filter, unread counts, clear, back
     账号管理   pair the main account / add one (Mac's own Bluetooth), import / paste /
@@ -235,6 +236,7 @@ class Dashboard:
         self.seen_at_open: dict = {}
         self.facts: dict = {}
         self.bluetooth: int | None = None
+        self.media: dict = {}                     # AVAuthorizationStatus of "camera" / "microphone"
         self.window = None
         self.visible = False
         self.reading = False
@@ -421,11 +423,11 @@ class Dashboard:
             from macos.app import menubar
             snap = ds.read_snapshot(self.state, self.program, daemon_pids=menubar.daemon_pids,
                                     launch_agent=self.host.login_installed())
-            facts, bluetooth = self._probe_permissions()
+            facts, bluetooth, media = self._probe_permissions()
         except Exception as exc:
             sys.stderr.write(f"dashboard read: {exc!r}\n")
-            snap, facts, bluetooth = None, self.facts, self.bluetooth
-        _K["AppHelper"].callAfter(self._apply, snap, facts, bluetooth)
+            snap, facts, bluetooth, media = None, self.facts, self.bluetooth, self.media
+        _K["AppHelper"].callAfter(self._apply, snap, facts, bluetooth, media)
 
     @staticmethod
     def _probe_permissions() -> tuple:
@@ -440,13 +442,20 @@ class Dashboard:
             bluetooth = int(CoreBluetooth.CBManager.authorization())
         except Exception:
             pass
-        return facts, bluetooth
+        media = {}
+        try:
+            import AVFoundation
+            for key, kind in (("camera", AVFoundation.AVMediaTypeVideo), ("microphone", AVFoundation.AVMediaTypeAudio)):
+                media[key] = int(AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(kind))
+        except Exception:
+            pass
+        return facts, bluetooth, media
 
-    def _apply(self, snap, facts, bluetooth) -> None:
+    def _apply(self, snap, facts, bluetooth, media=None) -> None:
         self.reading = False
         if snap is None:
             return
-        self.snap, self.facts, self.bluetooth = snap, facts, bluetooth
+        self.snap, self.facts, self.bluetooth, self.media = snap, facts, bluetooth, dict(media or {})
         if self.settings.mode == ds.MODE_SYSTEM and self.system_dark() != self.p["dark"]:
             self.apply_theme()                  # macOS switched between light and dark
             self.last_digest = None
@@ -457,6 +466,7 @@ class Dashboard:
             self.pair_start_pending = False
             self.restart_daemon(start_if_stopped=True)
         digest = (snap.digest(clock=False), tuple(sorted(facts.items())) if facts else (), bluetooth,
+                  tuple(sorted(self.media.items())),
                   tuple((p.action, p.start_target) for p in self.pending), self.settings.seen_map().get(ds.CHAT_ALL))
         # A page is rebuilt only when what it shows changed; the overview's uptime and
         # heartbeat tick in place (rebuilding every 2 s lost clicks, keyboard focus and
@@ -905,33 +915,47 @@ class Dashboard:
         return self.build_chat_preview(x, y, w) + 12
 
     def build_permissions(self, x, y, w) -> float:
-        """权限: this app's Screen Recording / Accessibility / Bluetooth, live."""
+        """权限: this app's Screen Recording / Accessibility / Bluetooth / Camera / Microphone, live.
+
+        The 摄像头 / 麦克风 rows also carry 「允许 Muse 使用」 (options camera.enabled / microphone.enabled)."""
         p = self.p
-        rows = ds.permission_rows(self.facts, self.bluetooth)
+        rows = ds.permission_rows(self.facts, self.bluetooth, self.media)
+        options = {key: ds.read_option(self.state, key) for key in ds.MEDIA_OPTION_KEYS}
         owner = self.facts.get("process") or ""
-        row_h = 56
+        row_h, media_h = 56, 88
         note_h = self._wrapped_height(ds.PERMISSION_NOTE, w - 44, 12)
-        h = 50 + len(rows) * row_h + 12 + 20 + note_h + 18
+        media_note_h = self._wrapped_height(ds.MEDIA_NOTE, w - 44, 12)
+        heights = [media_h if r[0] in ds.MEDIA_OPTION_FOR else row_h for r in rows]
+        h = 50 + sum(heights) + 12 + 20 + note_h + 4 + media_note_h + 18
         self._card(x, y, w, h)
         self._label("权限", x + 22, y + 18, w - 44, 24, p["text"], 16, True)
-        missing = sum(1 for r in rows if r[4] != "green")
+        missing = ds.permissions_missing(rows, options)
         self._label("全部已允许" if not missing else f"{missing} 项需要处理", x + 80, y + 21, w - 300, 20,
                     p["green"] if not missing else p["amber"], 13, True)
-        for i, (key, title, what, state, ckey, url) in enumerate(rows):
-            ry = y + 50 + i * row_h
+        ry = y + 50
+        for (key, title, what, state, ckey, url), rh in zip(rows, heights):
+            option = ds.MEDIA_OPTION_FOR.get(key)
+            can_request = ds.media_can_request(self.media, key) if option else ckey != "green"
             self._hline(x + 22, ry, w - 44)
             self._dot(x + 30, ry + 28, 10, p[ckey])
             self._label(title, x + 44, ry + 10, 220, 20, p["text"], 14, True)
             self._label(what, x + 44, ry + 31, w - 420, 18, p["sub"], 12)
             self._badge(state, x + w - 22 - 96 - 10 - 96 - 10 - 72, ry + 15, 72, 26, p[ckey])
             self._make_button(self.doc, "请求", x + w - 22 - 96 - 10 - 96, ry + 12, 96, 32, "normal",
-                              lambda key=key: self.request_permission(key), enabled=ckey != "green",
+                              lambda key=key: self.request_permission(key), enabled=can_request,
                               accessible=f"请求{title}权限")
             self._make_button(self.doc, "打开设置", x + w - 22 - 96, ry + 12, 96, 32, "normal",
                               lambda url=url: self.open_url(url), accessible=f"打开系统设置：{title}")
-        ny = y + 50 + len(rows) * row_h + 12
+            if option:
+                on = options[option]
+                self._make_button(self.doc, ds.MEDIA_SWITCH_LABEL, x + 44, ry + 54, 220, 26, "check",
+                                  lambda key=key: self.toggle_media(key), selected=on,
+                                  accessible=f"允许 Muse 使用{title}" + ("（已开启）" if on else "（已关闭）"))
+            ry += rh
+        ny = ry + 12
         self._label(f"程序：{owner or '未知'}", x + 22, ny, w - 44, 18, p["sub"], 12, selectable=True)
         self._label(ds.PERMISSION_NOTE, x + 22, ny + 22, w - 44, note_h, p["hint"], 12, wrap=True)
+        self._label(ds.MEDIA_NOTE, x + 22, ny + 26 + note_h, w - 44, media_note_h, p["hint"], 12, wrap=True)
         return y + h
 
     def build_chat_preview(self, x, y, w) -> float:
@@ -1252,26 +1276,13 @@ class Dashboard:
         h = 194
         self._card(x, y, w, h)
         self._label("操作提示", x + 22, y + 18, w - 44, 24, p["text"], 16, True)
-        hints = [item for item in ds.OPTION_LABELS if item[0] not in ds.MEDIA_OPTION_KEYS]
-        media = [item for item in ds.OPTION_LABELS if item[0] in ds.MEDIA_OPTION_KEYS]
+        hints = [item for item in ds.OPTION_LABELS if item[0] not in ds.MEDIA_OPTION_KEYS]   # 摄像头/麦克风: 权限 card
         for i, (key, label, name) in enumerate(hints):
             on = ds.read_option(self.state, key)
             self._make_button(self.doc, label, x + 22, y + 52 + i * 36, w - 44, 30, "check",
                               lambda key=key, name=name: self.toggle_option(key, name), selected=on,
                               accessible=label + ("（已开启）" if on else "（已关闭）"))
         self._label("改动立即生效，不用重启守护进程。", x + 22, y + 162, w - 44, 20, p["hint"], 12)
-        y += h + gap
-        # 摄像头与麦克风 (musegadget/media.py): off until turned on
-        h = 158
-        self._card(x, y, w, h)
-        self._label("摄像头与麦克风", x + 22, y + 18, w - 44, 24, p["text"], 16, True)
-        for i, (key, label, name) in enumerate(media):
-            on = ds.read_option(self.state, key)
-            self._make_button(self.doc, label, x + 22, y + 52 + i * 36, w - 44, 30, "check",
-                              lambda key=key, name=name: self.toggle_option(key, name), selected=on,
-                              accessible=label + ("（已开启）" if on else "（已关闭）"))
-        self._label("默认关闭。第一次使用时 macOS 会询问摄像头 / 麦克风权限。", x + 22, y + 126, w - 44, 20,
-                    p["hint"], 12)
         y += h + gap
         # 日志与文件
         logs = ds.log_paths(self.state)
@@ -1568,9 +1579,44 @@ class Dashboard:
             except Exception as exc:
                 self.set_notice(f"无法请求蓝牙权限：{exc}", "error")
                 return
+        elif key in ds.MEDIA_OPTION_FOR:
+            if not self._request_media(key):
+                return
         ds.log_action(self.state, f"请求权限：{key}")
         self.set_notice("已请求权限。系统没有弹窗时，点“打开设置”手动打开开关，然后重新打开 Muse Gadget。", "info", 15)
         self.refresh_now()
+
+    def _request_media(self, key: str) -> bool:
+        """macOS's camera / microphone prompt (AVCaptureDevice); the answer refreshes the card."""
+        try:
+            import AVFoundation
+            kind = AVFoundation.AVMediaTypeVideo if key == "camera" else AVFoundation.AVMediaTypeAudio
+
+            def answered(granted):
+                _K["AppHelper"].callAfter(self.refresh_now)
+            AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(kind, answered)
+        except Exception as exc:
+            self.set_notice(f"无法请求{'摄像头' if key == 'camera' else '麦克风'}权限：{exc}", "error")
+            return False
+        return True
+
+    def toggle_media(self, key: str) -> None:
+        """「允许 Muse 使用」 in the 摄像头 / 麦克风 row; turning it on asks macOS first if it never has."""
+        option = ds.MEDIA_OPTION_FOR[key]
+        name = next(n for k, _label, n in ds.OPTION_LABELS if k == option)
+        on = not ds.read_option(self.state, option)
+        error = ds.save_option(self.state, option, on)
+        if error:
+            self.set_notice(error, "error")
+            return
+        ds.log_action(self.state, f"{name}：{'开启' if on else '关闭'}")
+        if on and ds.media_can_request(self.media, key) and self._request_media(key):
+            self.set_notice(f"{name}：已开启。请在 macOS 弹窗里点“允许”。", "success", 10)
+        elif on and self.media.get(key) in (1, 2):
+            self.set_notice(f"{name}：已开启，但 macOS 还没允许：点“打开设置”打开 Muse Gadget 的开关。", "info", 12)
+        else:
+            self.set_notice(ds.toggle_option_notice(name, on), "success", 4)
+        self.rebuild()
 
     def open_url(self, url: str) -> None:
         subprocess.Popen(["open", url])

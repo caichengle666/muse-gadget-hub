@@ -67,12 +67,19 @@ jobs:
           probe = mble.Peripheral("MuseGadget-TEST", "x", "1.0.0", on_setup_write=lambda d: None)
           probe.cb = CoreBluetooth
           print("bluetooth authorization:", probe.authorization())
+          import AVFoundation
+          print("camera / microphone authorization:",
+                AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(AVFoundation.AVMediaTypeVideo),
+                AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(AVFoundation.AVMediaTypeAudio))
           import ApplicationServices as ax
           from PyObjCTools import AppHelper
           from musegadget import executor
           from musegadget.platforms.macos import maccess, mindicator, mobserve, mpost, msteps, mwatch
           from macos.app import dashboard, dashboard_state, menubar
           dashboard._classes()          # the real Objective-C classes of the window
+          facts, bt, media = dashboard.Dashboard._probe_permissions()
+          print("dashboard media permissions:", media)
+          assert set(media) == {"camera", "microphone"}, media
           for name in ("AXUIElementCreateSystemWide", "AXUIElementCopyElementAtPosition", "AXUIElementGetPid",
                        "AXValueGetValue", "kAXValueCGPointType", "AXUIElementSetMessagingTimeout",
                        "AXUIElementSetAttributeValue"):
