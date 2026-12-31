@@ -25,6 +25,7 @@ targets:
         NSLocalNetworkUsageDescription: 查找并连接本机开发者服务（10.7.0.1）来截图和点按
         NSBonjourServices: [_remotepairing._tcp, _remotepairing-manual-pairing._tcp, _remotepairing-pairable-host._tcp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]   # iPad: every orientation (also what iPad multitasking needs); iPhone stays portrait
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
     settings:
