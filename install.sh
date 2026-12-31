@@ -11,6 +11,7 @@
 #   --version 标签     安装指定版本，如 v0.2.15           MUSEGADGET_VERSION=v0.2.15
 #   --no-menu          装完不打开菜单                     MUSEGADGET_NO_MENU=1
 #   --no-launcher      不建 /usr/local/bin/muse-gadget    MUSEGADGET_NO_LAUNCHER=1
+#   （有桌面的电脑会在应用菜单加「Muse Gadget」图形界面；不要：MUSEGADGET_NO_DESKTOP=1）
 # 配对数据在 /var/lib/muse-gadget，安装和更新都不会动它。
 # 整个脚本包在 main 里，下载不完整时什么也不会执行。
 
@@ -252,6 +253,17 @@ PY
             else
                 say "没能写入 $LAUNCHER，跳过。"
             fi
+        fi
+    fi
+
+    # ---- 7b. 应用菜单里的图形界面（linux/muse-gadget-gui.sh；没有桌面的服务器跳过） ----
+    local apps="${MUSEGADGET_APPS_DIR:-/usr/share/applications}"
+    if [ -z "${MUSEGADGET_NO_DESKTOP:-}" ] && [ -d "$apps" ] && [ -f "$DIR/linux/muse-gadget.desktop" ]; then
+        $AS chmod 755 "$DIR/linux/muse-gadget-gui.sh" 2>/dev/null || true
+        sed "s#@DIR@#$DIR#g" "$DIR/linux/muse-gadget.desktop" > "$WORK/muse-gadget.desktop"
+        if { [ -w "$apps" ] && install -m 644 "$WORK/muse-gadget.desktop" "$apps/muse-gadget.desktop"; } ||
+           { [ -n "$SUDO" ] && command -v sudo >/dev/null 2>&1 && sudo install -m 644 "$WORK/muse-gadget.desktop" "$apps/muse-gadget.desktop"; }; then
+            say "已在应用菜单加上「Muse Gadget」图形界面（也可以运行 bash \"$DIR/linux/muse-gadget-gui.sh\"）。"
         fi
     fi
 

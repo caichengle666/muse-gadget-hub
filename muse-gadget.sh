@@ -2,6 +2,7 @@
 # Muse Gadget Linux 菜单：账号（配对、导入导出、主账号、备注、设备名）、运行（启动、守护进程、
 # 开机自启、日志、对话）、设置（网络、自定义命令、操作提示）。编号和 Windows 菜单一致（16、17 是 Windows 专用）。
 # ./muse-gadget.sh <数字> 直接执行某一项（1-15）。和官方一样以 root 运行。
+# 图形界面（GTK 控制窗口）另有启动脚本：bash linux/muse-gadget-gui.sh（以桌面用户运行，不占菜单编号）。
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE" || exit 1

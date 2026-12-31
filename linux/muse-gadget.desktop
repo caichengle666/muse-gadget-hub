@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Muse Gadget
+Name[zh_CN]=Muse Gadget 控制窗口
+Comment=Muse Gadget control window: accounts, pairing, daemon, permissions, settings
+Comment[zh_CN]=Muse Gadget：账号、配对、守护进程、权限、设置
+Exec=bash "@DIR@/linux/muse-gadget-gui.sh"
+Icon=bluetooth
+Terminal=false
+Categories=Utility;Settings;
+Keywords=muse;gadget;bluetooth;
+StartupNotify=true
