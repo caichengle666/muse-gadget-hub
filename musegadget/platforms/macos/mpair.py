@@ -66,6 +66,32 @@ def settle_aside(state: Path) -> str:
         return "restored"
 
 
+# The setup protocol's own steps (RX action / TX status / confirm_required, from
+# musegadget.ble_setup and .pairing) go to the pairing output and to <state>/winpair.log,
+# as winpair.py does on Windows and Linux: without them a stalled pairing says nothing.
+SETUP_LOGGERS = ("musegadget.ble_setup", "musegadget.pairing", "musegadget.provision",
+                 "musegadget.platforms.macos.mble")
+PAIR_LOG = "winpair.log"
+
+
+class _LineHandler(logging.Handler):
+    def __init__(self, line: Callable[[str], None], path: Path | None) -> None:
+        super().__init__(logging.INFO)
+        self.line, self.path = line, path
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            text = record.getMessage()
+            if record.exc_info:
+                text += f" ({record.exc_info[1]})"
+            self.line(text)
+            if self.path is not None:
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(time.strftime("[%H:%M:%S] ") + record.name.rsplit(".", 1)[-1] + ": " + text + "\n")
+        except Exception:
+            pass
+
+
 class PairingRun:
     """Start it, let the phone tap the gadget, call ``confirm()`` when asked; ``done``
     is set on success, ``failed`` holds why it stopped otherwise."""
@@ -94,9 +120,27 @@ class PairingRun:
             return identity.load_or_create(self.state)
         return provision.random_identity(self.state)
 
+    def _attach_log(self) -> None:
+        if getattr(self, "_handler", None) is not None:
+            return
+        root = self.state.parent.parent if self.state.parent.name == config.ACCOUNTS_DIR else self.state
+        self._handler = _LineHandler(self.log, root / PAIR_LOG)
+        for name in SETUP_LOGGERS:
+            lg = logging.getLogger(name)
+            lg.addHandler(self._handler)
+            if lg.getEffectiveLevel() > logging.INFO:
+                lg.setLevel(logging.INFO)
+
+    def _detach_log(self) -> None:
+        handler, self._handler = getattr(self, "_handler", None), None
+        if handler is not None:
+            for name in SETUP_LOGGERS:
+                logging.getLogger(name).removeHandler(handler)
+
     def start(self, pump=None) -> str:
         """Open Bluetooth, serve and advertise; the advertised name. A start that fails
         stops what it opened (no advertising left behind) and puts an old pairing back."""
+        self._attach_log()
         try:
             return self._start(pump)
         except BaseException:
@@ -194,6 +238,7 @@ class PairingRun:
         self.cancelled.set()
 
     def stop(self) -> None:
+        self._detach_log()
         if self.controller is not None:
             try:
                 self.controller.stop()
