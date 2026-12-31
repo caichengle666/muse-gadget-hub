@@ -97,3 +97,11 @@ def test_winpair_removes_the_folder_it_made_when_pairing_fails(tmp_path, monkeyp
     monkeypatch.setattr(winpair, "_main", fake_main)
     assert winpair.main([]) == 1
     assert not made.exists()
+
+
+def test_mac_advertises_a_short_name_and_the_setup_uuid_only():
+    from musegadget.platforms.macos import mble
+    assert mble.short_name("MuseGadget-FC6AE1") == "MG-6AE1"
+    assert len(mble.short_name("MuseGadget-FC6AE1").encode()) <= 8
+    # flags 3 + one 128-bit UUID 18 + name (2 + len) must fit 31 bytes
+    assert 3 + 18 + 2 + len(mble.short_name("MuseGadget-ABCDEF")) <= 31

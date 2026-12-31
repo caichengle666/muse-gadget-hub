@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pair this Mac as a musegadget with the Mac's own Bluetooth (CoreBluetooth).
 
-No USB adapter, no sudo: the Mac advertises MuseGadget-XXXXXX and serves the
+No USB adapter, no sudo: the Mac advertises MG-XXXX (short, like the iPhone app's MG-ios) and serves the
 gadget's GATT services; tap it in the Muse app (Add Device), then press Enter
 here when asked to confirm. identity.json + pairing.json land in the state dir
 (~/Library/Application Support/MuseGadget by default).

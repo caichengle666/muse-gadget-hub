@@ -144,7 +144,7 @@ stop_daemon() {
 pair() {
     ensure_deps || return
     echo ""
-    echo "手机 Muse App - 添加设备 - 点 MuseGadget-XXXXXX。要求确认时在这里按回车。"
+    echo "手机 Muse App - 添加设备 - 点 MG-XXXX（Mac 自带蓝牙广播短名字；USB 适配器时是 MuseGadget-XXXXXX）。要求确认时在这里按回车。"
     echo "第一次会请求「蓝牙」权限，请允许。国内直连不通时，先选 14 填中转域名或代理，再来配对。"
     echo ""
     mkdir -p "$STATE"

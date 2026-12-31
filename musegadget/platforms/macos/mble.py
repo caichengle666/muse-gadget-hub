@@ -4,6 +4,14 @@ services the PC version does (gatt.py, ESP32 order; the Android app's GadgetBle
 does the same). The setup protocol itself is musegadget.ble_setup; this module
 only moves bytes, exactly like the Android app.
 
+How it advertises (the same as the iPhone app's MuseBLEPeripheral, which pairs fine with
+no manufacturer data): a short local name (``short_name``: MG-XXXX, like MG-ios) and the
+setup service UUID only. A 31-byte advertising packet holds the flags (3), one 128-bit UUID
+(18) and at most 8 name bytes; the long MuseGadget-XXXXXX does not fit, CoreBluetooth drops
+it, and the phone shows the Mac's own cached Bluetooth name instead, so the Muse app never
+lists the Mac (seen 2026-12-31 on a BCM20702 iMac with nRF Connect). Windows / Linux send
+the long name in a scan response through raw HCI, which CoreBluetooth does not offer.
+
 What macOS does not allow, and how it is handled:
 - manufacturer data in the advertisement: the Android app's GadgetBle sends
   manufacturer data (company 0xFFFF, payload 0x02) as ESP32 gadgets do, but
@@ -34,6 +42,13 @@ import time
 from typing import Callable
 
 log = logging.getLogger(__name__)
+
+
+def short_name(name: str) -> str:
+    """The advertised local name: MG- and the last four characters of the identity's
+    suffix (MuseGadget-FC6AE1 -> MG-6AE1), 7 bytes, so it fits beside one 128-bit UUID."""
+    tail = name.rsplit("-", 1)[-1][-4:].upper()
+    return f"MG-{tail}" if tail else "MG-mac"
 
 
 def u16(value: int) -> str:
@@ -166,6 +181,7 @@ class Peripheral:
                  on_setup_write: Callable[[bytes], None], on_disconnect: Callable[[], None] = lambda: None,
                  log_line: Callable[[str], None] = log.info) -> None:
         self.name, self.node_id, self.firmware = name, node_id, firmware
+        self.adv_name = short_name(name)        # what the phone lists (see the module doc)
         self.on_setup_write, self.on_disconnect = on_setup_write, on_disconnect
         self.log = log_line
         self.state = -1
@@ -298,8 +314,10 @@ class Peripheral:
     # -- advertising -----------------------------------------------------------------
 
     def advertise(self, setup_turn: bool = True) -> None:
+        """The short name and the setup UUID, as the iPhone app does: one 128-bit UUID and
+        the name fit one packet. ``setup_turn`` is kept for callers; both turns send setup."""
         cb = self.cb
-        uuid = SETUP_SERVICE if setup_turn else MG_SERVICE
+        uuid = SETUP_SERVICE
 
         def go():
             if self.connected:
@@ -307,7 +325,7 @@ class Peripheral:
             if self.advertising:
                 self.manager.stopAdvertising()
             self.manager.startAdvertising_({
-                cb.CBAdvertisementDataLocalNameKey: self.name,
+                cb.CBAdvertisementDataLocalNameKey: self.adv_name,
                 cb.CBAdvertisementDataServiceUUIDsKey: [cb.CBUUID.UUIDWithString_(uuid)],
             })
             self.advertising = True

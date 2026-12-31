@@ -145,8 +145,10 @@ class PairingRun:
         controller.start()
         peripheral.advertise(True)
         self.phase = "waiting"
-        self.log(f"identity {ident.mac} node_id={ident.setup_node_id}; advertising as {name}")
-        return name
+        # The phone lists the short advertised name (mble.short_name), not the identity's.
+        shown = getattr(peripheral, "adv_name", name)
+        self.log(f"identity {ident.mac} node_id={ident.setup_node_id}; advertising as {shown}")
+        return shown
 
     def confirm(self) -> bool:
         """The owner's confirmation (an ESP32 gadget's button press); only while this run
