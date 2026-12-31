@@ -115,8 +115,12 @@ class PairingRun:
         self.ident = None
 
     def identity(self) -> identity.Identity:
+        """A paired account keeps its identity (its tokens name that node id); otherwise every
+        pairing gets a fresh random one, like winpair --random-identity on Windows and Linux:
+        nothing was issued for an unpaired identity, and a new name also sidesteps the phone's
+        cache of an earlier attempt."""
         self.state.mkdir(parents=True, exist_ok=True)
-        if config.load_json(config.IDENTITY_FILE, self.state):
+        if config.load_json(config.PAIRING_FILE, self.state) and config.load_json(config.IDENTITY_FILE, self.state):
             return identity.load_or_create(self.state)
         return provision.random_identity(self.state)
 
