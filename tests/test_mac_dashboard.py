@@ -611,7 +611,7 @@ class _Host:
         self.calls.append("remove")
         return 0
 
-    def begin_pairing(self, state, token, log_line=None, ui=False, start_after=True):
+    def begin_pairing(self, state, token, log_line=None, ui=False, start_after=True, made_here=False):
         self.calls.append(("pair", Path(state).name, token, ui, start_after))
         self.pairing = types.SimpleNamespace(phase="waiting", confirm=lambda: True)
         log_line("advertising as MuseGadget-ABCDEF")
@@ -789,7 +789,8 @@ def test_add_account_import_is_always_a_new_account(tmp_path):
     token_only = config.account_dir("spare", tmp_path); token_only.mkdir(parents=True)
     (token_only / config.SDK_TOKEN_FILE).write_text("mgst_" + "A" * 43, encoding="utf-8")
     assert "替换配对" in ds.import_target_error("", "work", ["work"], tmp_path)[1]
-    assert "替换配对" in ds.import_target_error("", "spare", [], tmp_path)[1]       # a token makes it here
+    # an unfinished account (a token, no pairing.json) takes the import: only pairing.json counts
+    assert ds.import_target_error("", "spare", [], tmp_path) == ("spare", "")
     assert ds.import_target_error("", "dev1", [], tmp_path) == ("dev1", "")
     assert ds.suggest_name(tmp_path) == "dev1"
     other = {**record, "pairing_id": "p2", "node_id": "gadget-000001"}

@@ -1772,6 +1772,10 @@ class Dashboard:
     def _accounts(self) -> list:
         return list(self.snap.accounts) if self.snap else []
 
+    def _existing_accounts(self) -> list:
+        """Paired accounts plus ones with only an SDK token (delete, export, replace)."""
+        return ds.existing_accounts(self.state, self._accounts())
+
     def _primary_index(self, accounts: list) -> int:
         return next((i for i, a in enumerate(accounts) if a.primary), 0)
 
@@ -1800,9 +1804,10 @@ class Dashboard:
         def validate(values):
             name = values[0] if extra else ""
             token = values[1 if extra else 0]
-            if extra and name.strip() != preset and ds.account_exists(self.state, name.strip()):
-                return f"已经有叫 {name.strip()} 的账号了（保存过 SDK token）。"
-            saved = main_has_token or (preset_has_token and name.strip() == preset)
+            resume = extra and ds.unfinished_account(self.state, name.strip())
+            if extra and name.strip() != preset and not resume and ds.account_exists(self.state, name.strip()):
+                return f"已经有叫 {name.strip()} 的账号了。要换它的配对，请用“替换配对”。"
+            saved = main_has_token or (preset_has_token and name.strip() == preset) or resume
             return ds.check_pair_form(extra, name, token, saved, existing)
         values = self.form("添加 Muse 账号" if extra else "配对主账号", intro, fields, "开始配对", validate)
         if values is None:
@@ -1811,6 +1816,9 @@ class Dashboard:
         token = values[1 if extra else 0].strip()
         start_after = values[-1]
         state = config.account_dir(account, self.state)
+        # A new account's folder made by this attempt goes again when the pairing fails, times
+        # out or is cancelled, so the same name can simply be tried again (begin_pairing).
+        made_here = extra and not state.exists()
         if not token:
             token = config.sdk_token(state, use_env=False) or ""
         else:
@@ -1820,7 +1828,8 @@ class Dashboard:
         self.open_output("添加账号：配对中" if extra else "配对中", "pair", "正在准备…")
         ds.log_action(self.state, f"配对开始：{account}")
         try:
-            name = self.host.begin_pairing(state, token, log_line=self.append_output, ui=True, start_after=start_after)
+            name = self.host.begin_pairing(state, token, log_line=self.append_output, ui=True,
+                                           start_after=start_after, made_here=made_here)
         except Exception as exc:
             self.set_output_status(f"配对没有开始：{exc}")
             self.append_output(f"配对没有开始：{exc}")
@@ -1986,7 +1995,7 @@ class Dashboard:
 
     # -- 替换配对: an account already here takes another device's pairing.json, confirmed -----
     def replace_pairing(self) -> None:
-        accounts = self._accounts()
+        accounts = self._existing_accounts()
         if not accounts:
             self.set_notice("还没有账号。先“添加账号”。", "info")
             return
@@ -2153,7 +2162,7 @@ class Dashboard:
                 self.pair(account != "main", preset=account)
 
     def export_pairing(self) -> None:
-        accounts = self._accounts()
+        accounts = self._existing_accounts()
         if not accounts:
             self.set_notice("还没有可以导出的账号。")
             return
@@ -2201,7 +2210,7 @@ class Dashboard:
         subprocess.Popen(["open", str(folder)])
 
     def delete_account(self) -> None:
-        accounts = self._accounts()
+        accounts = self._existing_accounts()
         if not accounts:
             self.set_notice("没有可以删除的账号。")
             return

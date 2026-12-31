@@ -616,6 +616,9 @@ std::vector<std::wstring> PairedNames() {
 }
 std::wstring Trim(std::wstring s);
 bool AccountExists(const std::wstring& name);
+bool UnfinishedAccount(const std::wstring& name);
+std::wstring AccountDir(const std::wstring& name);
+bool RemoveTree(const std::wstring& dir);
 std::vector<Account> ExistingAccounts();
 std::wstring SuggestAccountName();
 AppState ReadState(TaskCache& cache) {
@@ -3499,11 +3502,14 @@ void PairAccount(bool extra, const std::wstring& presetName = L"") {
             const std::wstring name = Trim(d.fields[0].value);
             if (!ValidAccountName(name)) return L"账号名称只能用 1–32 个字母、数字、- 或 _，且不能叫 main。";
             for (const auto& a : g_state.accounts) if (a.name == name) return L"已经有叫 " + name + L" 的账号了。";
-            if (name != presetName && AccountExists(name)) return L"已经有叫 " + name + L" 的账号了（保存过 SDK token）。";
+            // A token saved by an earlier attempt whose pairing never completed: pair it now.
+            if (name != presetName && AccountExists(name) && !UnfinishedAccount(name))
+                return L"已经有叫 " + name + L" 的账号了。要换它的配对请用“替换配对”。";
             i = 1;
         }
         const std::wstring t = Trim(d.fields[i].value);
-        const bool saved = mainHasToken || (presetHasToken && extra && Trim(d.fields[0].value) == presetName);
+        const bool saved = mainHasToken || (presetHasToken && extra && Trim(d.fields[0].value) == presetName)
+                           || (extra && UnfinishedAccount(Trim(d.fields[0].value)));
         if (t.empty() && !saved) return L"请填写 SDK token。";
         if (!t.empty() && !ValidToken(t)) return L"SDK token 格式不对：应以 mgst_ 开头，共 48 位。";
         return L"";
@@ -3515,6 +3521,9 @@ void PairAccount(bool extra, const std::wstring& presetName = L"") {
     const int resetMode = form.fields[tokenIndex + 1].selected;
     const bool startAfter = form.fields[tokenIndex + 2].checked;
     SaveResetMode(adapterKey, resetMode);
+    // A new account's folder made by this attempt (winpair saves the token first) goes again
+    // when the pairing fails or is cancelled, so the same name can simply be tried again.
+    const bool madeHere = extra && !Exists(AccountDir(account));
 
     // Step 2: progress with the live output of winpair.py.
     auto job = std::make_unique<PairJob>(); job->account = account; job->vid = adapter.vid; job->pid = adapter.pid;
@@ -3615,6 +3624,7 @@ void PairAccount(bool extra, const std::wstring& presetName = L"") {
     RunDialog(progress);
     if (!finished) { job.release(); return; }  // worker still running after a forced quit; let it finish on its own
     RequestRefresh();
+    if ((job->cancelled || !succeeded) && madeHere && !Exists(AccountDir(account) + L"\\pairing.json")) RemoveTree(AccountDir(account));
     if (job->cancelled) { SetNotice(L"已取消配对。", NOTICE_INFO); return; }
     if (!succeeded) { SetNotice(L"配对没有完成。", NOTICE_WARNING, 15000); return; }
     if (startAfter) { SetNotice(extra ? L"账号已添加，正在后台启动守护进程。" : L"配对成功，正在后台启动守护进程。", NOTICE_SUCCESS); g_pairStartPending = true; }
@@ -4025,7 +4035,8 @@ void RunImportDialog(const std::vector<std::wstring>& picked) {
         } else {
             account = choice;
         }
-        if (AccountExists(account)) return L"已经有叫 " + account + L" 的账号了。添加不会覆盖已有账号；要换它的配对请用“替换配对”。";
+        // Only a paired account (pairing.json) is refused; an unfinished one takes the files.
+        if (Exists(AccountDir(account) + L"\\pairing.json")) return L"已经有叫 " + account + L" 的账号了。添加不会覆盖已有账号；要换它的配对请用“替换配对”。";
         std::vector<std::wstring> files = picked;
         PastedFiles pasted;  // deleted when this attempt returns
         if (paste) {
@@ -4084,6 +4095,12 @@ void RunImportDialog(const std::vector<std::wstring>& picked) {
 bool AccountExists(const std::wstring& name) {
     const std::wstring dir = name == L"main" ? g_stateDir : g_stateDir + L"\\accounts\\" + name;
     return Exists(dir + L"\\pairing.json") || Exists(dir + L"\\sdk_token");
+}
+// Added with its SDK token, but the Bluetooth pairing never completed (musegadget.transfer.unfinished).
+bool UnfinishedAccount(const std::wstring& name) {
+    if (!ValidAccountName(name)) return false;
+    const std::wstring dir = g_stateDir + L"\\accounts\\" + name;
+    return Exists(dir + L"\\sdk_token") && !Exists(dir + L"\\pairing.json");
 }
 // Every account here by AccountExists (a pairing or a saved SDK token), the same test
 // "添加账号" uses to refuse a name (musegadget.transfer.existing_names): the paired ones as

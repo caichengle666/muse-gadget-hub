@@ -799,10 +799,12 @@ function Select-NewAccount {
     if (-not $n) { $n = $suggested }
     if ($n -notmatch '^[A-Za-z0-9_-]{1,32}$' -or $n -eq "main") { Write-Host "名字不合规。"; return "" }
     $dir = Join-Path (Join-Path $StateDir "accounts") $n
-    if ((Test-Path (Join-Path $dir "pairing.json")) -or (Test-Path (Join-Path $dir "sdk_token"))) {
+    # 只认 pairing.json：已配对的不覆盖；只有令牌、还没配对完的账号可以接着配对或导入。
+    if (Test-Path (Join-Path $dir "pairing.json")) {
         Write-Host "已经有叫 $n 的账号了。要改它的令牌或配对，选 3 管理账号。" -ForegroundColor Yellow
         return ""
     }
+    if (Test-Path (Join-Path $dir "sdk_token")) { Write-Host "账号 $n 还没配对完（只有 SDK token），接着配对或导入。" }
     return $n
 }
 

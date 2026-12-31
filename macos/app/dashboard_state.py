@@ -834,13 +834,13 @@ def paste_parts(text: str) -> tuple:
 
 def import_target_error(choice: str, new_name: str, existing: list, state: Path | None = None) -> tuple:
     """(account, error) for 添加账号 › 导入 ("" choice: a new account named new_name).
-    Always a new account: one already here (paired, or with a saved token) is refused."""
+    Never over a paired account; an unfinished one (a token, no pairing.json) takes the files."""
     if choice:
         return choice, ""
     name = new_name.strip()
     if not valid_account_name(name):
         return name, "账号名称只能用 1–32 个字母、数字、- 或 _，且不能叫 main。"
-    if name in existing or (state is not None and account_exists(state, name)):
+    if name in existing or (state is not None and account_state(state, name) == "paired"):
         return name, f"已经有叫 {name} 的账号了。添加不会覆盖已有账号；要换它的配对，请用“替换配对”。"
     return name, ""
 
@@ -851,6 +851,36 @@ def account_exists(state: Path, name: str) -> bool:
         return transfer.account_exists(name, Path(state))
     except ValueError:
         return False
+
+
+def account_state(state: Path, name: str) -> str:
+    """paired / unfinished / none: decided by pairing.json alone (musegadget.transfer)."""
+    from musegadget import transfer
+    return transfer.account_state(name, Path(state))
+
+
+def unfinished_account(state: Path, name: str) -> bool:
+    """A token saved by an earlier 添加账号 whose pairing never completed (no pairing.json)."""
+    from musegadget import transfer
+    return transfer.unfinished(name, Path(state))
+
+
+def discard_unfinished(state: Path, name: str) -> bool:
+    from musegadget import transfer
+    return transfer.discard_unfinished(name, Path(state))
+
+
+def existing_accounts(state: Path, paired: list) -> list:
+    """What pickers of an existing account list (Windows ExistingAccounts): the paired
+    accounts as the status shows them, then ones with only an SDK token, so an account
+    whose pairing failed can still be paired again, exported or deleted."""
+    from musegadget import transfer
+    listed = {a.name for a in paired}
+    extra = [Account(name=n, note="只有 SDK token，还没配对")
+             for n in transfer.existing_names(Path(state)) if n not in listed]
+    found = list(paired) + extra
+    found.sort(key=lambda a: a.name != config.MAIN_ACCOUNT)          # main first, else as listed
+    return found
 
 
 def suggest_name(state: Path) -> str:

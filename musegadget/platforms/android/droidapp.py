@@ -610,14 +610,21 @@ def pair_start(account: str = "", force: bool = False) -> dict:
             directory = _account_dir(account)
         except ValueError as exc:
             return {"error": str(exc)}
+        # A folder made for this pairing goes again when it does not complete (the same
+        # rule as the computers: musegadget.transfer.discard_unfinished_dir).
+        made_here = bool(account) and account != config.MAIN_ACCOUNT and not directory.exists()
         directory.mkdir(parents=True, exist_ok=True)
         if config.load_json(config.PAIRING_FILE, directory) and not force:
             return {"error": "already paired"}
         try:
             sdk_token = config.sdk_token(directory, use_env=False)
         except ValueError as exc:
+            if made_here:
+                transfer.discard_unfinished_dir(directory)
             return {"error": f"SDK token: {exc}"}
         if not sdk_token:
+            if made_here:
+                transfer.discard_unfinished_dir(directory)
             return {"error": "no SDK token: save the mgst_ token first"}
         if force:
             forget(account)
@@ -644,7 +651,7 @@ def pair_start(account: str = "", force: bool = False) -> dict:
             on_complete=done, gadget=True, on_confirm_required=confirm)
         controller.start()
         _pair.update(controller=controller, transport=transport, state=state,
-                     account=account or config.MAIN_ACCOUNT)
+                     account=account or config.MAIN_ACCOUNT, directory=directory, made_here=made_here)
         log.info("pairing ready: %s (%s)", ident.advertised_name, ident.setup_node_id)
         return {"name": ident.advertised_name, "node_id": ident.setup_node_id,
                 "serial": ident.suffix.upper(), "firmware": FIRMWARE}
@@ -710,6 +717,8 @@ def pair_stop() -> None:
     with _lock:
         if _pair:
             _pair["controller"].stop()
+            if _pair.get("made_here") and _pair["state"].get("phase") != "paired":
+                transfer.discard_unfinished_dir(_pair["directory"])
             _pair.clear()
 
 

@@ -123,7 +123,7 @@ def test_gui_offers_main_only_when_no_main_account_exists():
     assert 'const bool hasMain = AccountExists(L"main");' in body
     # the existence check runs for main too, not only for a typed name
     on_ok = body[body.index("ds.onOk"):]
-    assert on_ok.index("account = choice;") < on_ok.index("if (AccountExists(account))")
+    assert on_ok.index("account = choice;") < on_ok.index('if (Exists(AccountDir(account) + L"\\\\pairing.json"))')
     assert 'L" add"' in body and '" import"' not in body and "--force" not in body
 
 

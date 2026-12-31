@@ -318,9 +318,11 @@ add_account() {
         read -r -p "新账号的名字（字母、数字、- 或 _，回车用 ${suggested:-dev1}）：" name
         name="${name:-${suggested:-dev1}}"
         if ! [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || [ "$name" = "main" ]; then echo "名字不合规。"; return; fi
-        if [ "$(transfer --account "$name" exists | json_field exists)" = "True" ]; then
-            echo "已经有叫 $name 的账号了。要改它的令牌或配对，选 3 管理账号。"; return
-        fi
+        # 只认 pairing.json：已配对的不覆盖；只有令牌、还没配对完的账号可以接着配对或导入。
+        case "$(transfer --account "$name" exists | json_field state)" in
+            paired) echo "已经有叫 $name 的账号了。要改它的令牌或配对，选 3 管理账号。"; return ;;
+            unfinished) echo "账号 $name 还没配对完（只有 SDK token），接着配对或导入。" ;;
+        esac
     else
         name="main"                      # 这台电脑的第一个账号
     fi

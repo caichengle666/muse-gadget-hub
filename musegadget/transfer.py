@@ -98,6 +98,55 @@ def account_exists(name: str, root: Path | None = None) -> bool:
     return (directory / config.PAIRING_FILE).is_file() or (directory / config.SDK_TOKEN_FILE).is_file()
 
 
+# One rule on every platform (Windows, Linux, macOS, Android, iPhone): an account's state is
+# decided by its pairing.json alone; sdk_token and identity.json do not count.
+#   paired     - pairing.json is there
+#   unfinished - the folder holds other files (a token saved for a pairing that never
+#                completed): 添加账号 may take the name again and finish it
+#   none       - nothing there
+PAIRED, UNFINISHED, NONE = "paired", "unfinished", "none"
+
+
+def account_state(name: str, root: Path | None = None) -> str:
+    root = root or config.state_dir()
+    try:
+        directory = config.account_dir(name, root)
+    except ValueError:
+        return NONE
+    if (directory / config.PAIRING_FILE).is_file():
+        return PAIRED
+    if (directory / config.SDK_TOKEN_FILE).is_file():
+        return UNFINISHED
+    return NONE
+
+
+def unfinished(name: str, root: Path | None = None) -> bool:
+    return account_state(name, root) == UNFINISHED
+
+
+def discard_unfinished_dir(directory: Path) -> bool:
+    """Remove an account folder that a failed or cancelled pairing made: only a folder
+    under accounts/ (never main's state dir) with no pairing.json. True when removed."""
+    import shutil
+    directory = Path(directory)
+    if directory.parent.name != config.ACCOUNTS_DIR or not directory.is_dir():
+        return False
+    if (directory / config.PAIRING_FILE).exists():
+        return False
+    shutil.rmtree(directory, ignore_errors=True)
+    return not directory.exists()
+
+
+def discard_unfinished(name: str, root: Path | None = None) -> bool:
+    root = root or config.state_dir()
+    if name == config.MAIN_ACCOUNT:
+        return False
+    try:
+        return discard_unfinished_dir(config.account_dir(name, root))
+    except ValueError:
+        return False
+
+
 def existing_names(root: Path | None = None) -> list:
     """Every account here by the account_exists test (a pairing or a saved SDK token):
     main first, then the others by name. What screens that pick an existing account list,
@@ -127,16 +176,16 @@ def suggest_name(root: Path | None = None, stem: str = "dev") -> str:
 
 def add(name: str, text: str, root: Path | None = None, force: bool = False) -> dict:
     """Add account ``name`` to this device from a pasted text or a file's contents (a
-    pairing.json or an SDK token). Refused when an account by that name is already
-    here: adding never overwrites; its own menu changes a token or replaces a pairing.
-    A folder made for a failed import is removed again."""
+    pairing.json or an SDK token). Refused when a paired account by that name is here:
+    adding never overwrites a pairing (替换配对 does). An unfinished one (a token, no
+    pairing.json) takes the file. A folder made for a failed import is removed again."""
     import shutil
     root = root or config.state_dir()
     try:
         directory = config.account_dir(name, root)
     except ValueError as exc:
         return {"error": str(exc)}
-    if account_exists(name, root):
+    if account_state(name, root) == PAIRED:
         return {"error": f"account {name} already exists"}
     if not kind_of(text):
         return {"error": "not a pairing.json or SDK token file"}
@@ -352,7 +401,8 @@ def main(argv: list[str] | None = None) -> int:
     ad.add_argument("--clear-clipboard", action="store_true",
                     help="the text was pasted: empty the clipboard afterwards when it still holds it")
     sub.add_parser("suggest-name", help="the first free account name (dev1, dev2, …)")
-    sub.add_parser("exists", help="whether --account is already on this device")
+    sub.add_parser("exists", help="whether --account is already on this device, and its state "
+                                  "(paired / unfinished / none)")
     exp = sub.add_parser("export", help="write one credential file")
     exp.add_argument("--kind", choices=("pairing", "token"), required=True)
     exp.add_argument("--out", required=True)
@@ -374,7 +424,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "suggest-name":
             result = {"name": suggest_name()}
         elif args.cmd == "exists":
-            result = {"account": args.account, "exists": account_exists(args.account)}
+            result = {"account": args.account, "exists": account_exists(args.account),
+                      "state": account_state(args.account)}
         elif args.cmd == "add" and args.file and len(args.file) > 1:
             texts = []
             for name in args.file:

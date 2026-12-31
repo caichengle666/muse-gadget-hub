@@ -1376,7 +1376,7 @@ class MainActivity : Activity() {
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             }
             AlertDialog.Builder(this).setTitle("新账号的名字")
-                .setMessage("导入会新建这个账号，不会覆盖已有账号。要换已有账号的令牌或配对，点顶部的账号。")
+                .setMessage("导入会新建这个账号，不会覆盖已配对的账号（只有令牌、还没配对完的账号可以接着导入）。要换已有账号的令牌或配对，点顶部的账号。")
                 .setView(field)
                 .setPositiveButton("下一步") { _, _ ->
                     val name = field.text.toString().trim()

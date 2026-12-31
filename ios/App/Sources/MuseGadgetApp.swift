@@ -550,7 +550,10 @@ struct BluetoothPairing: View {
                     .font(.footnote).foregroundStyle(.orange)
             }
             if peripheral.isRunning {
-                Button("停止蓝牙配对", role: .destructive) { peripheral.stop() }
+                Button("停止蓝牙配对", role: .destructive) {
+                    peripheral.stop()
+                    accounts.discardIfMadeForPairing(target)
+                }
             } else {
                 Button("开始蓝牙配对") { begin() }
             }
@@ -561,6 +564,10 @@ struct BluetoothPairing: View {
         } footer: {
             Text("每个账号要用它自己 Muse 的 SDK 令牌。配对成功后这个账号自动上线（已打开「上线」时）。")
         }
+        .onChange(of: peripheral.phase) { _, phase in
+            // A failed pairing removes the account folder made for it (same rule as the computers).
+            if case .failed = phase { accounts.discardIfMadeForPairing(target) }
+        }
     }
 
     private func begin() {
@@ -569,7 +576,9 @@ struct BluetoothPairing: View {
         guard Accounts.validName(name) else { note = "账号名只能是 1–32 个英文字母、数字、- 或 _"; return }
         let typed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if !typed.isEmpty {
+            let fresh = !accounts.exists(name)
             if let e = accounts.saveToken(name, typed) { note = e; return }
+            if fresh { accounts.madeForPairing.insert(name) }
             token = ""
         }
         guard let use = Accounts.sdkToken(name) else { note = "先填这个账号的 SDK 令牌（mgst_ 开头）"; return }

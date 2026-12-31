@@ -413,6 +413,23 @@ final class Accounts: ObservableObject {
     /// An account is here once it has a folder, a pairing or a saved SDK token.
     func exists(_ name: String) -> Bool { names.contains(name) || hasToken(name) || links[name]?.paired == true }
 
+    // One rule on every platform (musegadget/transfer.py account_state): an account's state
+    // is decided by pairing.json alone. paired: it is there. unfinished: a token, no
+    // pairing.json (添加账号 may take the name again and finish it). none: nothing.
+    func paired(_ name: String) -> Bool {
+        Self.validName(name) && FileManager.default.fileExists(atPath: Self.dir(name).appendingPathComponent("pairing.json").path)
+    }
+    func unfinished(_ name: String) -> Bool { !paired(name) && hasToken(name) }
+
+    /// Accounts whose folder a Bluetooth pairing made (添加账号 saved their token just for it):
+    /// a pairing that fails or is stopped removes them again, so the same name can be retried.
+    var madeForPairing = Set<String>()
+
+    func discardIfMadeForPairing(_ name: String) {
+        guard madeForPairing.remove(name) != nil, !paired(name) else { return }
+        delete(name)
+    }
+
     /// The name 添加账号 offers: the main account for the first one here, else dev1, dev2, …
     func suggestName() -> String {
         if names.isEmpty && !hasToken(Self.main) { return Self.main }
@@ -422,10 +439,10 @@ final class Accounts: ObservableObject {
     }
 
     /// 添加账号 › 导入: a new account from a pasted text or a file (pairing.json or token).
-    /// Never lands on an account already here; its own menu changes a token or a pairing.
+    /// Never lands on a paired account; an unfinished one (a token, no pairing.json) takes it.
     func addAccount(_ name: String, text: String, force: Bool = false) -> ImportResult {
         guard Self.validName(name) else { return .failed("账号名只能是 1–32 个英文字母、数字、- 或 _") }
-        if exists(name) { return .failed("已经有叫 \(name) 的账号了。添加不会覆盖已有账号；要换它的令牌或配对，用它的 ⋯ 菜单") }
+        if paired(name) { return .failed("已经有叫 \(name) 的账号了。添加不会覆盖已有账号；要换它的令牌或配对，用它的 ⋯ 菜单") }
         return importText(text, into: name, force: force)
     }
 

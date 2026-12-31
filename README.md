@@ -607,6 +607,7 @@ Linux、安卓、iPhone 暂时没有浮层。
 # 故障排查
 
 - Muse App 里看不到设备：确认 Muse App 已开启「允许社群设备」；重新运行配对，手机上关开一次蓝牙。
+- 账号状态只看账号文件夹里有没有 `pairing.json`（所有平台一样）：有就是已配对；只有 sdk_token / identity.json 是「还没配对完」；都没有就是没有。添加账号用到「还没配对完」的名字时直接接着配对或导入，不会被拦；已配对的不会被添加覆盖，失效了用「替换配对」粘贴（剪贴板）或选文件换掉。这次配对新建的账号文件夹，配对失败、超时或取消都会自动删掉，同名可以直接重试；还没配对完的账号也出现在删除、导出、替换配对的列表里。
 - 点连接提示「需要更新固件」：更新到最新版本。
 - 提示 `SDK token: none`：还没填 token，按上面申请后重新运行，会提示输入。
 - 找不到适配器：确认已用 Zadig 换成 WinUSB 并重启；还不行用 `--vid/--pid` 指定适配器。
@@ -648,6 +649,8 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 **Features** (details above, in Chinese): shell commands, files and Python snippets; clipboard; screenshots with a labelled coordinate grid; text recognition and image search; UI trees with short refs (`ui.tree/find/act/wait`); windows with Chinese names; mouse and touch gestures; keyboard incl. Chinese and media keys; background input (Windows, Linux X11); action sequences, saved routines and on-device triggers; app launch; browser control; health, guide and diagnose; self-update; custom commands; a guard hook; several Muse accounts with a control lock; messages between accounts; proxy pool and a self-hosted relay ([relay-worker/](relay-worker/README.md)).
 
 **Camera and microphone** (off by default; only the owner turns them on, on the device: Windows control center and Mac window card 摄像头与麦克风, the number menus' 操作提示, the Android app's rules page, the iPhone app's settings; the OS then asks for its permission, and Muse has no command to turn them on): `camera.list`, `camera.capture` (a photo, returned like `screen.capture`), `camera.record` (MP4 up to 120 s, with sound when the microphone is on, plus still frames as `image_id`) and `audio.record` (M4A up to 300 s). Recordings stay in the state folder's `media` (newest 20) and are uploaded to Muse's files as `gadget-data/camera/<name>` unless `upload=false`. Windows, Linux and macOS record with ffmpeg (from `imageio-ffmpeg`), Android with Camera2/MediaRecorder (also in the background), iPhone with AVFoundation (camera only while the app is in front). The indicator shows 正在拍照 / 正在录像 / 正在录音 while they are in use.
+
+**Account state** (every platform) is decided by `pairing.json` alone: there = paired; only sdk_token / identity.json = unfinished; nothing = none. Adding an account under an unfinished name continues it (pairing or import); a paired one is never overwritten by adding (use replace pairing, paste/clipboard or file). A folder made for a pairing that fails, times out or is cancelled is removed, so the same name can be retried; unfinished accounts are listed by delete, export and replace pairing.
 
 **Security.** Pairing gives your Muse full command execution as the signed-in user (root on Linux). Pair only your own account and keep the SDK token, exported pairings and the state folder private. A relay sees API tokens, so it must be your own. Community device, not verified by Meta; use at your own risk.
 

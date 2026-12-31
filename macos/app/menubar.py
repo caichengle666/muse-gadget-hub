@@ -450,6 +450,7 @@ def run(program: Path, show_window: bool = True) -> None:
                 rumps.alert("正在配对", "上一次配对还没结束。")
                 return
             state = config.account_dir(account, _state()) if account else _state()
+            made_here = bool(account) and not state.exists()
             replace = False
             if config.load_json(config.PAIRING_FILE, state):
                 if rumps.alert("已经配对过", "要作为新设备重新配对吗？（新配对成功后旧配对作废，失败则保留旧配对）",
@@ -460,23 +461,31 @@ def run(program: Path, show_window: bool = True) -> None:
             if not token:
                 return
             try:
-                name = self.begin_pairing(state, token, replace=replace)
+                name = self.begin_pairing(state, token, replace=replace, made_here=made_here)
             except Exception as exc:
                 rumps.alert("蓝牙", str(exc))
                 return
             rumps.alert("开始配对", f"打开手机 Muse App → 添加设备，点「{name}」。\n10 分钟内有效。")
 
         def begin_pairing(self, state: Path, token: str, log_line=lambda m: None, ui: bool = False,
-                          start_after: bool = True, replace: bool = False) -> str:
+                          start_after: bool = True, replace: bool = False, made_here: bool = False) -> str:
             """Start one pairing on the main thread (CoreBluetooth answers on its run loop);
             the advertised name. ``ui``: the control window asks for the confirmation.
             ``replace``: pair again as a new device, the old pairing kept until it succeeds.
             The run is ``self.pairing`` (phase "starting") before start() pumps the run loop,
-            so a second 开始配对 clicked meanwhile is refused; a failed start stops it."""
+            so a second 开始配对 clicked meanwhile is refused; a failed start stops it.
+            ``made_here``: the account folder was made for this pairing; a failed, timed-out
+            or cancelled one removes it again (musegadget.transfer.discard_unfinished_dir)."""
             if self.pairing is not None:
                 raise RuntimeError("上一次配对还没结束。")
             from musegadget.platforms.macos import mble, mpair
+            from musegadget import transfer
             run_ = mpair.PairingRun(state, token, log_line=log_line, replace=replace)
+            run_.made_here = made_here
+
+            def discard() -> None:
+                if made_here:
+                    transfer.discard_unfinished_dir(state)
             self.pairing, self.asked_confirm, self.pair_ui = run_, False, ui
             self.pair_start_after, self.pair_result = start_after, ""
             try:
@@ -485,6 +494,7 @@ def run(program: Path, show_window: bool = True) -> None:
                     raise RuntimeError("已取消配对。")
             except BaseException:
                 run_.stop()
+                discard()
                 if self.pairing is run_:
                     self.pairing = None
                 raise
@@ -494,6 +504,8 @@ def run(program: Path, show_window: bool = True) -> None:
                     ok = run_.wait()
                 finally:
                     run_.stop()
+                if not ok:
+                    discard()                       # failed, timed out or cancelled
                 if not ok and self.pairing is run_:
                     self.pair_result = run_.failed or "超时，可以再试一次。"     # before pairing goes
                     self.pairing = None

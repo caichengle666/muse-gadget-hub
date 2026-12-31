@@ -125,7 +125,25 @@ def parse_host_port(text: str) -> tuple[str, int] | None:
     return host, int(port)
 
 
+# The account folder this run made (--account x with no folder yet): a run that ends without
+# pairing (failure, timeout, Ctrl+C) removes it again, so 添加账号 can retry the same name.
+_MADE_HERE: list = []
+
+
 def main(argv: list[str] | None = None) -> int:
+    _MADE_HERE.clear()
+    code = 1
+    try:
+        code = _main(argv)
+        return code
+    finally:
+        if code != 0 and _MADE_HERE:
+            from musegadget import transfer
+            if transfer.discard_unfinished_dir(_MADE_HERE[0]):
+                print(f"account folder {_MADE_HERE[0].name} removed (pairing did not complete)", flush=True)
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--vid", default="", help="USB vendor id hex; empty = auto-detect "
                     "(verified adapters first, then any USB Bluetooth controller)")
@@ -234,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             log(f"--account: {exc}")
             return 2
+    if args.account and not state.exists():
+        _MADE_HERE.append(state)
     state.mkdir(parents=True, exist_ok=True)
     log(f"state dir: {state}")
 

@@ -328,7 +328,7 @@ struct AddAccountSheet: View {
     private var nameProblem: String? {
         if trimmed.isEmpty { return "填一个账号名" }
         if !Accounts.validName(trimmed) { return "只用英文字母、数字、- 或 _，最多 32 个" }
-        if accounts.exists(trimmed) { return "已经有这个账号了。要换它的令牌或配对，回到列表用它的 ⋯ 菜单" }
+        if accounts.paired(trimmed) { return "已经有这个账号了。要换它的令牌或配对，回到列表用它的 ⋯ 菜单" }
         return nil
     }
 
@@ -339,7 +339,9 @@ struct AddAccountSheet: View {
                     TextField("账号名", text: $name)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                 } header: { Text("账号名") } footer: {
-                    if let p = nameProblem { Text(p).foregroundStyle(.red) } else { Text("只在这台 iPhone 上区分账号用。") }
+                    if let p = nameProblem { Text(p).foregroundStyle(.red) }
+                    else if accounts.unfinished(trimmed) { Text("这个账号还没配对完（只有 SDK 令牌），接着配对或导入。") }
+                    else { Text("只在这台 iPhone 上区分账号用。") }
                 }
                 if !bluetooth {
                     Section {
@@ -430,10 +432,12 @@ struct AddAccountSheet: View {
     @MainActor private func startBluetooth() {
         let account = trimmed
         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fresh = !accounts.exists(account)
         if let e = accounts.saveToken(account, t) {
             problem = e
             return
         }
+        if fresh { accounts.madeForPairing.insert(account) }
         // Only a token that was pasted and not edited since leaves the clipboard.
         if pastedToken == t { clearPasteboard(pastedAt: tokenPastedAt) }
         token = ""
