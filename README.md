@@ -282,6 +282,18 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 平台：Windows 全部 ✓。Linux（X11、Wayland）✓，没有 `background`。安卓 11+ ✓（整屏或区域，有网格，没有 `monitor`/`window`/`marks`/`background`）。iPhone：整屏截图（`max_width`、`quality`、`inline`、`skip_same=true` 画面没变时不传图），有网格（标签是截图上的像素，直接给 `input.touch` 用）。
 
+## 摄像头与麦克风
+
+默认关闭，只有设备的主人能打开：Windows 控制中心「设置 › 摄像头与麦克风」、Mac 控制窗口同名卡片、Linux / Windows 数字菜单「操作提示」、安卓 App「拦截规则、摄像头与自定义命令 › 摄像头与麦克风」、iPhone App「设置 › 摄像头与麦克风」。打开时系统会再请你授权（Windows 还要在 设置 › 隐私和安全性 › 摄像头 / 麦克风 里允许桌面应用）。Muse 没有命令能替你打开；关着时命令返回以 `disabled:` 开头的错误。使用时提示浮层显示「正在拍照 / 正在录像 / 正在录音」，一次只录一个。
+
+- `camera.list`：摄像头和麦克风（编号、名字、前置/后置/外接），以及两个开关现在的状态。
+- `camera.capture {camera?, max_width?, quality?, inline?, image_id?, keep?, save_path?}`：拍一张照片，返回方式和 `screen.capture` 一样（默认 `image_id`，`inline=true` 直接给图，`save_path` 存文件）。`camera` 填编号或名字的一部分。
+- `camera.record {seconds?, camera?, audio?, microphone?, frames?, frame_width?, save_path?, upload?}`：录一段视频（MP4，1–120 秒，默认 10），麦克风开着时带声音。返回文件路径、大小、时长、分辨率，另附几张截帧（`image_id`，`camera.capture image_id=...` 取回），默认把文件上传到 Muse 的文件 `gadget-data/camera/<文件名>`（50 MB 以内，`upload=false` 不传）。
+- `audio.record {seconds?, microphone?, save_path?, upload?}`：录音（M4A/AAC，1–300 秒），同样保存并上传。
+- 文件默认放在状态目录的 `media` 里，只留最新 20 个。
+
+平台：Windows（DirectShow）、Linux（V4L2 + PulseAudio/ALSA）、macOS（AVFoundation，第一次使用时系统会问摄像头 / 麦克风权限）都通过 ffmpeg（随 `imageio-ffmpeg` 安装；Linux 优先用系统的 ffmpeg）✓；安卓 ✓（Camera2 / MediaRecorder，后台也能用：授权后守护服务会带上摄像头 / 麦克风类型）；iPhone ✓，但 iOS 只把摄像头给前台 App，录像、拍照时要把 Muse Gadget 开在前台，iPhone 没有提示浮层（系统自己显示绿点 / 橙点）。
+
 ## 文字识别与以图找图
 
 **`screen.ocr {window? | x,y,width,height? | region?, find?, fuzzy?, min_score?, words?, zoom?, rotate?, vertical?, cache?, max_lines?}`** 识别屏幕上的中英文文字，返回每行的编号、文字、可信度和位置（编号可给 `ui.act` 点，位置可给鼠标点）。
@@ -634,6 +646,8 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 **macOS (experimental, macOS 13+; before replacing or deleting the app use the menu bar's 完全退出 (stop service): plain 退出 leaves the daemon running).** Install the app from the dmg built by the **macOS** GitHub Actions workflow (download the `Muse-Gadget-macos-<arm64|x86_64>` artifact from its run; releases do not carry the dmg; drag it to Applications and open it from there). Gatekeeper: the app is not notarized, and on macOS 15/26 right-click → Open no longer lets it through: open it once, then System Settings → Privacy & Security → Open Anyway (or run `xattr -dr com.apple.quarantine "/Applications/Muse Gadget.app"`). Alternatively run `./macos/muse-gadget-mac.sh` (same menu numbers as Linux; runs as the signed-in user, launchd autostart) — use one, not both. Pairing uses the Mac's own Bluetooth (no USB dongle, no sudo); a dongle (`macos/macpair.py --usb`) or an imported pairing also work. Allow Accessibility, Screen Recording and System Events automation for Muse Gadget (or the Terminal/python). Supported: system.run, file.*, code.run, device.*, screen.capture, screen.ocr (Apple Vision; Chinese needs macOS 13+), screen.find_image, ui.tree/find/act/wait/element_at, input.mouse/keyboard (works with Chinese input methods on), input.sequence, routine.*, input.post, ui.windows/window, app.start, clipboard, browser.*, process/file/screen triggers, the on-screen indicator.
 
 **Features** (details above, in Chinese): shell commands, files and Python snippets; clipboard; screenshots with a labelled coordinate grid; text recognition and image search; UI trees with short refs (`ui.tree/find/act/wait`); windows with Chinese names; mouse and touch gestures; keyboard incl. Chinese and media keys; background input (Windows, Linux X11); action sequences, saved routines and on-device triggers; app launch; browser control; health, guide and diagnose; self-update; custom commands; a guard hook; several Muse accounts with a control lock; messages between accounts; proxy pool and a self-hosted relay ([relay-worker/](relay-worker/README.md)).
+
+**Camera and microphone** (off by default; only the owner turns them on, on the device: Windows control center and Mac window card 摄像头与麦克风, the number menus' 操作提示, the Android app's rules page, the iPhone app's settings; the OS then asks for its permission, and Muse has no command to turn them on): `camera.list`, `camera.capture` (a photo, returned like `screen.capture`), `camera.record` (MP4 up to 120 s, with sound when the microphone is on, plus still frames as `image_id`) and `audio.record` (M4A up to 300 s). Recordings stay in the state folder's `media` (newest 20) and are uploaded to Muse's files as `gadget-data/camera/<name>` unless `upload=false`. Windows, Linux and macOS record with ffmpeg (from `imageio-ffmpeg`), Android with Camera2/MediaRecorder (also in the background), iPhone with AVFoundation (camera only while the app is in front). The indicator shows 正在拍照 / 正在录像 / 正在录音 while they are in use.
 
 **Security.** Pairing gives your Muse full command execution as the signed-in user (root on Linux). Pair only your own account and keep the SDK token, exported pairings and the state folder private. A relay sees API tokens, so it must be your own. Community device, not verified by Meta; use at your own risk.
 

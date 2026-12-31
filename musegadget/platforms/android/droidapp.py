@@ -952,6 +952,25 @@ def feedback_set(on: str) -> dict:
     return out
 
 
+def media_options() -> dict:
+    """The 摄像头与麦克风 switches (options.json camera.enabled / microphone.enabled)."""
+    from musegadget import media, options
+    return {"camera": options.flag(media.OPT_CAMERA), "microphone": options.flag(media.OPT_MICROPHONE)}
+
+
+def media_set(kind: str, on: str) -> dict:
+    """kind "camera" or "microphone", on "true"/"false"; only the owner, in the app, sets these."""
+    from musegadget import media, options
+    key = media.OPT_CAMERA if kind == "camera" else media.OPT_MICROPHONE
+    try:
+        options.set(key, str(on).lower() == "true")
+    except (OSError, ValueError) as exc:
+        out = media_options()
+        out["error"] = f"写入 options.json 失败：{exc}"
+        return out
+    return media_options()
+
+
 def custom_commands() -> dict:
     from musegadget.platforms.android import droidcustom
     return droidcustom.for_app(config.state_dir())

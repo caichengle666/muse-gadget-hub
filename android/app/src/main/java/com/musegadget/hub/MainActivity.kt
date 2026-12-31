@@ -474,7 +474,7 @@ class MainActivity : Activity() {
         add(rowB, "导出诊断", false) { confirmExportLog(diagnose = true) }
         ui.add(card, rowA, 12)
         ui.add(card, rowB, 8)
-        ui.add(card, ui.secondary("拦截规则与自定义命令") { openRules() }, 8)
+        ui.add(card, ui.secondary("拦截规则、摄像头与自定义命令") { openRules() }, 8)
     }
 
     /** Stop the daemon and start it again (all accounts go offline for a moment). */

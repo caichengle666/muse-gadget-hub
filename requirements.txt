@@ -10,6 +10,8 @@ mss
 Pillow
 numpy
 psutil
+# camera.* / audio.record on Windows, macOS and Linux (its own ffmpeg; Linux prefers the system's)
+imageio-ffmpeg
 python-socks[asyncio]
 python-xlib; sys_platform == "linux"
 pyobjc-framework-Quartz; sys_platform == "darwin"

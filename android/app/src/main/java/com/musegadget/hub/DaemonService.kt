@@ -231,10 +231,20 @@ class DaemonService : Service() {
      * (restore notification + stop) when that fails too.
      */
     private fun startInForeground(): Boolean {
+        val media = mediaTypes()
+        if (media != 0) try {
+            // camera.* / audio.record from the background need the camera / microphone types;
+            // Android 14+ refuses them in some states (started from the background): then without.
+            startForeground(Alerts.ID_DAEMON, build(shown.ifEmpty { STATE_CONNECTING }), baseType() or media)
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "foreground start with camera/microphone types refused", e)
+            if (Build.VERSION.SDK_INT >= 31 && e is android.app.ForegroundServiceStartNotAllowedException) return false
+        }
         try {
             val notification = build(shown.ifEmpty { STATE_CONNECTING })
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(Alerts.ID_DAEMON, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(Alerts.ID_DAEMON, notification, baseType())
             } else {
                 startForeground(Alerts.ID_DAEMON, notification)
             }
@@ -245,13 +255,30 @@ class DaemonService : Service() {
             if (Build.VERSION.SDK_INT >= 31 && e is android.app.ForegroundServiceStartNotAllowedException) return false
         }
         return try {
-            startForeground(Alerts.ID_DAEMON, builder().setContentTitle("Muse Gadget")
-                .setContentText("正在连接 Muse…").setSmallIcon(R.drawable.ic_stat_muse).setOngoing(true).build())
+            val plain = builder().setContentTitle("Muse Gadget")
+                .setContentText("正在连接 Muse…").setSmallIcon(R.drawable.ic_stat_muse).setOngoing(true).build()
+            if (Build.VERSION.SDK_INT >= 29) startForeground(Alerts.ID_DAEMON, plain, baseType())
+            else startForeground(Alerts.ID_DAEMON, plain)
             true
         } catch (e: Exception) {
             Log.w(TAG, "plain foreground start refused too", e)
             false
         }
+    }
+
+    /** specialUse on 14+; before that no type of its own (the manifest also lists camera and
+     *  microphone, which must not be claimed without their permissions). */
+    private fun baseType(): Int =
+        if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        else ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+
+    /** The camera / microphone types the owner has granted (Android 11+ enforces them). */
+    private fun mediaTypes(): Int {
+        if (Build.VERSION.SDK_INT < 30) return 0
+        var types = 0
+        if (Media.granted(this, android.Manifest.permission.CAMERA)) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        if (Media.granted(this, android.Manifest.permission.RECORD_AUDIO)) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        return types
     }
 
     /**
@@ -261,8 +288,9 @@ class DaemonService : Service() {
      */
     private fun leaveForeground() {
         try {
-            startForeground(Alerts.ID_DAEMON, builder().setContentTitle("Muse Gadget")
-                .setSmallIcon(R.drawable.ic_stat_muse).build())
+            val bare = builder().setContentTitle("Muse Gadget").setSmallIcon(R.drawable.ic_stat_muse).build()
+            if (Build.VERSION.SDK_INT >= 29) startForeground(Alerts.ID_DAEMON, bare, baseType())
+            else startForeground(Alerts.ID_DAEMON, bare)
         } catch (e: Exception) {
             Log.w(TAG, "minimal foreground start refused", e)
         }

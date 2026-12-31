@@ -944,12 +944,19 @@ def delete_account(state: Path, account: str) -> tuple:
 
 # --- 设置 -----------------------------------------------------------------------------------
 
-OPTION_DEFAULTS = {"indicator.enabled": True, "mouse.smooth": False, "feedback.chat": False}
+OPTION_DEFAULTS = {"indicator.enabled": True, "mouse.smooth": False, "feedback.chat": False,
+                   "camera.enabled": False, "microphone.enabled": False}
 OPTION_LABELS = (
     ("indicator.enabled", "Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）", "操作提示浮层"),
     ("mouse.smooth", "平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）", "平滑移动鼠标"),
     ("feedback.chat", "操作反馈发到发起操作的那个聊天（关闭时只随 Muse 下一条回复）", "操作反馈发到聊天"),
+    # musegadget/media.py; macOS asks for Camera / Microphone the first time Muse uses them.
+    ("camera.enabled", "允许 Muse 使用摄像头（拍照、录像；使用时显示提示）", "允许使用摄像头"),
+    ("microphone.enabled", "允许 Muse 使用麦克风（录音、录像的声音；使用时显示提示）", "允许使用麦克风"),
 )
+
+
+MEDIA_OPTION_KEYS = ("camera.enabled", "microphone.enabled")     # their own card: 摄像头与麦克风
 
 
 def legacy_feedback_chat(state: Path) -> bool:

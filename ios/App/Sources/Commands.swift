@@ -20,7 +20,7 @@ func isJSONBool(_ v: Any?) -> Bool { jsonBool(v) != nil }
 enum Commands {
     static var specs: [String: Any] {
         let all = baseSpecs.merging(moreSpecs) { a, _ in a }.merging(Messages.specs) { a, _ in a }
-            .merging(agentSpecs) { a, _ in a }
+            .merging(agentSpecs) { a, _ in a }.merging(MediaCommands.specs) { a, _ in a }
         return withForce(patchSpecs(all))
     }
 
@@ -379,6 +379,8 @@ enum Commands {
             return ok(p)
         case "message.send": return await Messages.send(params)
         case "message.inbox": return Messages.inboxCommand(params)
+        case "camera.list", "camera.capture", "camera.record", "audio.record":
+            return await MediaCommands.run(command, params, link: link)
         default:
             return await runMore(command, params, link: link)
         }

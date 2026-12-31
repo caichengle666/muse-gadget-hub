@@ -36,7 +36,7 @@ import subprocess
 import threading
 import time
 
-from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun,
+from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun, media,
                         control, deadline, device_guide, download, fileops, grid, humaninput, imagefind,
                         indicator, inputlock, network, notices, ocr, outcome, pixels, raw_input, routines,
                         screen, sequence, triggers, updater, waitauth)
@@ -224,7 +224,7 @@ WINDOWS_SPECS = {
 
 _DESKTOP_MODULES = (uia, uia_actions, winmgr, screen, raw_input, sequence, routines, ocr,
                     imagefind, triggers, background, browser, apps, clipboard, indicator, waitauth)
-_COMMON_MODULES = (updater, autoupdate, coderun, notices, download)
+_COMMON_MODULES = (updater, autoupdate, coderun, notices, download, media)
 # Linux with an X desktop (a cloud host's xrdp/VNC session, a workstation).
 from musegadget.platforms.linux import xapps, xatspi, xpost
 
@@ -339,9 +339,10 @@ ANDROID_SPECS = {
     **indicator.SPECS,
     **waitauth.SPECS,
     **notices.SPECS,
+    **media.SPECS,
 }
 _ANDROID_MODULES = (coderun, droidcmds, droidextra, droidvision, droidsteps, triggers, indicator,
-                    waitauth, notices, download)
+                    waitauth, notices, download, media)
 
 # Every action a person's input holds back takes force (outcome / humaninput).
 FORCE_SPEC = {"type": "boolean", "description": (
@@ -398,7 +399,7 @@ _USER_ERRORS = (uia.UiaError, winmgr.WindowError, screen.ScreenError, raw_input.
                 coderun.CodeError, xsession.XError, droid.DroidError, inputlock.InputBusy,
                 clipboard.ClipboardError, indicator.IndicatorError, waitauth.WaitAuthError,
                 notices.FeedbackError, download.DownloadError,
-                macsession.MacError, deadline.Stuck)
+                macsession.MacError, deadline.Stuck, media.MediaError)
 _FILE_OPS = {f"file.{name}" for name in fileops.OPERATIONS}
 
 

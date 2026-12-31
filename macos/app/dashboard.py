@@ -1252,12 +1252,26 @@ class Dashboard:
         h = 194
         self._card(x, y, w, h)
         self._label("操作提示", x + 22, y + 18, w - 44, 24, p["text"], 16, True)
-        for i, (key, label, name) in enumerate(ds.OPTION_LABELS):
+        hints = [item for item in ds.OPTION_LABELS if item[0] not in ds.MEDIA_OPTION_KEYS]
+        media = [item for item in ds.OPTION_LABELS if item[0] in ds.MEDIA_OPTION_KEYS]
+        for i, (key, label, name) in enumerate(hints):
             on = ds.read_option(self.state, key)
             self._make_button(self.doc, label, x + 22, y + 52 + i * 36, w - 44, 30, "check",
                               lambda key=key, name=name: self.toggle_option(key, name), selected=on,
                               accessible=label + ("（已开启）" if on else "（已关闭）"))
         self._label("改动立即生效，不用重启守护进程。", x + 22, y + 162, w - 44, 20, p["hint"], 12)
+        y += h + gap
+        # 摄像头与麦克风 (musegadget/media.py): off until turned on
+        h = 158
+        self._card(x, y, w, h)
+        self._label("摄像头与麦克风", x + 22, y + 18, w - 44, 24, p["text"], 16, True)
+        for i, (key, label, name) in enumerate(media):
+            on = ds.read_option(self.state, key)
+            self._make_button(self.doc, label, x + 22, y + 52 + i * 36, w - 44, 30, "check",
+                              lambda key=key, name=name: self.toggle_option(key, name), selected=on,
+                              accessible=label + ("（已开启）" if on else "（已关闭）"))
+        self._label("默认关闭。第一次使用时 macOS 会询问摄像头 / 麦克风权限。", x + 22, y + 126, w - 44, 20,
+                    p["hint"], 12)
         y += h + gap
         # 日志与文件
         logs = ds.log_paths(self.state)

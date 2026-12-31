@@ -48,6 +48,7 @@ from musegadget import options, outcome, textlen
 log = logging.getLogger(__name__)
 
 TITLE = "Muse 正在操作"
+BUSY_MARK = "\x01busy"            # _shown while media holds the overlay
 WAIT_TITLE = "Muse 在等你"          # device.wait_auth: the person's turn
 HIDE_DELAY_S = 15.0                 # AI think time between steps is often 5-15 s
 MAX_NAME = 32
@@ -429,23 +430,38 @@ class Indicator:
     @contextlib.contextmanager
     def waiting(self, reason: str):
         """device.wait_auth: "Muse 在等你 · reason" stays up until the wait ends."""
-        shown = False
+        with self._hold(reason, WAIT_TITLE):
+            yield
+
+    @contextlib.contextmanager
+    def busy(self, text: str):
+        """The camera or microphone in use (media): ``text`` stays up until it ends."""
+        with self._hold(text, None):
+            yield
+
+    @contextlib.contextmanager
+    def _hold(self, text: str, title: str | None):
+        """Show ``text`` (under ``title``, else the usual heading) for the length of the block."""
+        marker = (title or BUSY_MARK) + "\x00"
         with self._lock:
             self._active += 1
             self._cancel_timer()
             if self.enabled():
                 backend = self._get_backend()
                 if backend is not None:
-                    shown = self._safely(_show_titled, backend, reason, WAIT_TITLE)
-                    self._shown = f"{WAIT_TITLE}\x00{reason}" if shown else self._shown
+                    if title:
+                        shown = self._safely(_show_titled, backend, text, title)
+                    else:
+                        shown = self._safely(backend.show, text)
+                    self._shown = marker + text if shown else self._shown
         try:
             yield
         finally:
             with self._lock:
                 backend = self._backend
-                if self._shown.startswith(WAIT_TITLE + "\x00") and backend is not None:
-                    # The person's turn is over: "Muse 在等你" goes at once, or gives way
-                    # to what an action running meanwhile is doing.
+                if self._shown.startswith(marker) and backend is not None:
+                    # Over: the text goes at once, or gives way to what an action
+                    # running meanwhile is doing.
                     if self._active <= 1:
                         self._cancel_timer()
                         self._shown = ""
@@ -590,6 +606,11 @@ outcome.listeners.append(_on_sending)
 def waiting(reason: str):
     """device.wait_auth: "Muse 在等你 · reason" on screen for the length of the wait."""
     return _default.waiting(reason)
+
+
+def busy(text: str):
+    """The camera or microphone in use: ``text`` on screen for the length of it."""
+    return _default.busy(text)
 
 
 def capture_guard():

@@ -790,6 +790,7 @@ struct ContentView: View {
                 }
                 AutoUnlockSection()
                 FeedbackToggle()
+                MediaToggles()
                 Section("外观") { LookPicker() }
             }
             .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)

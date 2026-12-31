@@ -233,6 +233,8 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 IMAGE_MIME_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 REQUEST_CHUNK_BYTES = 16 * 1024
 MAX_INLINE_REQUEST_BYTES = 64 * 1024
+UPLOAD_PATH = "/fs/upload"         # the VM daemon's file upload (multipart)
+UPLOAD_TIMEOUT_S = 180
 # Matches JavaScript's encodeURIComponent, as the firmware does.
 _URI_COMPONENT_SAFE = "-_.!~*'()"
 # This platform's model, unless the owner names it in device.json.
@@ -759,6 +761,26 @@ class LinkSession:
             Header("x-request-id", str(uuid.uuid4())),
             Header("x-app-id", APP_ID),
         ]
+
+    async def upload_file(self, path: str, data: bytes, filename: str, mime_type: str, *,
+                          timeout: float = UPLOAD_TIMEOUT_S) -> dict:
+        """Put a file in the Muse's files at ``path`` (relative, e.g. gadget-data/camera/a.mp4),
+        replacing one there; the iPhone app uploads its screenshots the same way."""
+        if not self._running:
+            raise ConnectionError("Muse session is not connected")
+        boundary = "musegadget-" + uuid.uuid4().hex
+        safe = filename.replace('"', "_").replace("\r", "_").replace("\n", "_")
+        head = "".join(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            for name, value in (("path", path), ("overwrite", "true"), ("create_parent", "true")))
+        head += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe}"\r\n'
+                 f"Content-Type: {mime_type}\r\n\r\n")
+        body = head.encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        return await self._request(
+            "POST", UPLOAD_PATH, body,
+            headers=self._http_headers([Header("Content-Type", f"multipart/form-data; boundary={boundary}")]),
+            timeout=timeout, finish_sends=True,
+        )
 
     async def _post_chat(self, request_body: dict) -> dict:
         if not self._running:

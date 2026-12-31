@@ -14,7 +14,7 @@ with open(os.path.join(ROOT, "musegadget", "__init__.py"), encoding="utf-8") as 
 datas, binaries, hidden = [], [], []
 for package in ("cryptography", "websockets", "mss", "PIL", "numpy", "psutil", "python_socks", "rumps",
                 "objc", "PyObjCTools", "Foundation", "AppKit", "Quartz", "CoreBluetooth", "ApplicationServices", "Vision",
-                "HIServices", "usb", "libusb_package"):
+                "HIServices", "usb", "libusb_package", "imageio_ffmpeg"):
     try:
         d, b, h = collect_all(package)
     except Exception as exc:            # optional on this machine
@@ -82,6 +82,9 @@ app = BUNDLE(
         "NSBluetoothAlwaysUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
         "NSBluetoothPeripheralUsageDescription": "Muse Gadget pairs this Mac with the Muse app over Bluetooth.",
         "NSAppleEventsUsageDescription": "Muse Gadget arranges windows (System Events) when Muse asks.",
+        # camera.capture / camera.record / audio.record (off until turned on in the dashboard).
+        "NSCameraUsageDescription": "Muse Gadget takes photos and videos when Muse asks and you have turned the camera on.",
+        "NSMicrophoneUsageDescription": "Muse Gadget records sound when Muse asks and you have turned the microphone on.",
         # macOS 15 silently blocks connections to the local network (a proxy or relay at
         # 192.168.x.x) for an app that does not say why it needs them.
         "NSLocalNetworkUsageDescription": "Muse Gadget connects through the proxy or relay you set, which may be on your local network.",

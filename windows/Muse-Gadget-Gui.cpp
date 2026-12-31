@@ -109,7 +109,7 @@ enum Action {
     ACT_RDP, ACT_MENU, ACT_EXIT,
     ACT_RESTART, ACT_EDIT_PROXY, ACT_CLEAR_LOGS, ACT_CLEAR_ACTION_LOG, ACT_ZADIG, ACT_RESTORE_BT, ACT_ADD_TILE, ACT_IMPORT_PAIRING, ACT_PASTE_PAIRING, ACT_EXPORT_PAIRING, ACT_DELETE_ACCOUNT, ACT_ACCOUNT_NOTE, ACT_REPLACE_PAIRING,
     ACT_CLEAR_AI_CHAT, ACT_NAV_CHAT, ACT_OPEN_CHAT, ACT_CHAT_BACK,
-    ACT_OPT_INDICATOR, ACT_OPT_SMOOTH_MOUSE, ACT_OPT_FEEDBACK_CHAT,
+    ACT_OPT_INDICATOR, ACT_OPT_SMOOTH_MOUSE, ACT_OPT_FEEDBACK_CHAT, ACT_OPT_CAMERA, ACT_OPT_MICROPHONE,
     ACT_ACCENT_0 = 100,
     ACT_MODE_DARK = 120, ACT_MODE_LIGHT, ACT_MODE_SYSTEM,
     ACT_DLG_OK = 200, ACT_DLG_CANCEL, ACT_DLG_EXTRA,
@@ -439,7 +439,8 @@ bool JsonBool(const Json* j) { return j && j->kind == Json::Boolean && j->boolea
 double JsonNumber(const Json* j, double fallback = 0) { return j && j->kind == Json::Number ? j->number : fallback; }
 // options.json in the state dir: flat on/off options the daemon rereads when the file changes
 // (musegadget/options.py): "indicator.enabled" (default on), "mouse.smooth" (default off),
-// "feedback.chat" (default off: operation feedback rides on Muse's replies, not the chat).
+// "feedback.chat" (default off: operation feedback rides on Muse's replies, not the chat),
+// "camera.enabled" and "microphone.enabled" (default off: camera.* / audio.record refused).
 bool ReadOption(const wchar_t* key, bool fallback) {
     Json root;
     if (!ParseJsonFile(g_stateDir + L"\\options.json", root) || root.kind != Json::Object) return fallback;
@@ -1776,6 +1777,20 @@ int BuildSettings(HDC dc, int width) {
         Place(dc, ACT_OPT_FEEDBACK_CHAT, Rc(x + 22, y + 124, w - 44, 30), feedbackLabel, STYLE_CHECK, C_CARD, true, feedbackOn,
               feedbackLabel + (feedbackOn ? L"（已开启）" : L"（已关闭）"));
         TextL(dc, L"set.optHint", L"", L"改动立即生效，不用重启守护进程。", Rc(x + 22, y + 162, w - 44, 20), C_HINT, 12);
+        y += h + gap;
+    }
+    // Camera and microphone (musegadget/media.py): off until the owner turns them on
+    {
+        const bool cameraOn = ReadOption(L"camera.enabled", false), micOn = ReadOption(L"microphone.enabled", false);
+        const std::wstring cameraLabel = L"允许 Muse 使用摄像头（拍照、录像；使用时显示提示）";
+        const std::wstring micLabel = L"允许 Muse 使用麦克风（录音、录像的声音；使用时显示提示）";
+        const int h = 158; Card(dc, Rc(x, y, w, h));
+        TextL(dc, L"set.mediaTitle", L"", L"摄像头与麦克风", Rc(x + 22, y + 18, w - 44, 24), C_TEXT, 16, true);
+        Place(dc, ACT_OPT_CAMERA, Rc(x + 22, y + 52, w - 44, 30), cameraLabel, STYLE_CHECK, C_CARD, true, cameraOn,
+              cameraLabel + (cameraOn ? L"（已开启）" : L"（已关闭）"));
+        Place(dc, ACT_OPT_MICROPHONE, Rc(x + 22, y + 88, w - 44, 30), micLabel, STYLE_CHECK, C_CARD, true, micOn,
+              micLabel + (micOn ? L"（已开启）" : L"（已关闭）"));
+        TextL(dc, L"set.mediaHint", L"", L"默认关闭。还要在 Windows 设置 › 隐私和安全性 › 摄像头 / 麦克风 里允许桌面应用。", Rc(x + 22, y + 126, w - 44, 20), C_HINT, 12);
         y += h + gap;
     }
     // Logs and files
@@ -4217,6 +4232,8 @@ void Dispatch(Action action) {
         case ACT_OPT_INDICATOR: ToggleOption(L"indicator.enabled", true, L"操作提示浮层"); break;
         case ACT_OPT_SMOOTH_MOUSE: ToggleOption(L"mouse.smooth", false, L"平滑移动鼠标"); break;
         case ACT_OPT_FEEDBACK_CHAT: ToggleOption(L"feedback.chat", LegacyFeedbackChat(), L"操作反馈发到聊天"); break;
+        case ACT_OPT_CAMERA: ToggleOption(L"camera.enabled", false, L"允许使用摄像头"); break;
+        case ACT_OPT_MICROPHONE: ToggleOption(L"microphone.enabled", false, L"允许使用麦克风"); break;
         case ACT_ZADIG: {
             BtAdapter adapter;
             if (PrepareAdapter(adapter)) SetNotice(L"“" + adapter.name + L"”已是 WinUSB，可以配对。", NOTICE_SUCCESS);

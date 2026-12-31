@@ -64,7 +64,8 @@ MAX_NAME_LEN = 64
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
 # The SDK's own families, and this port's: a drop-in never shadows them.
 RESERVED_PREFIXES = ("system.", "file.", "device.", "link.",
-                     "ui.", "screen.", "input.", "trigger.", "browser.")
+                     "ui.", "screen.", "input.", "trigger.", "browser.",
+                     "camera.", "audio.")
 PARAM_TYPES = {
     "string": (str,),
     "integer": (int,),

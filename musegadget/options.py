@@ -24,6 +24,8 @@ DEFAULTS = {
     "indicator.enabled": True,      # the on-screen "Muse is operating" overlay
     "mouse.smooth": False,          # glide the cursor (~0.2 s) instead of jumping
     "feedback.chat": False,         # operation feedback (human_input_started) to the chat
+    "camera.enabled": False,        # camera.capture / camera.record (media)
+    "microphone.enabled": False,    # audio.record and sound in camera.record
 }
 
 _lock = threading.Lock()
@@ -98,6 +100,8 @@ LABELS = {
     "indicator.enabled": "Muse 操作时在屏幕底部显示提示浮层（截图里不会出现）",
     "mouse.smooth": "平滑移动鼠标（约 0.2 秒移到目标，不再瞬间跳过去）",
     "feedback.chat": "操作反馈发到发起操作的那个聊天（关闭时只随 Muse 下一条回复）",
+    "camera.enabled": "允许 Muse 使用摄像头（拍照、录像；使用时显示提示）",
+    "microphone.enabled": "允许 Muse 使用麦克风（录音、录像的声音；使用时显示提示）",
 }
 
 

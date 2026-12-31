@@ -289,3 +289,33 @@ def send_wait(message: str, chat: str | None, account: str) -> str:
     except Exception as exc:                # timed out or cancelled
         future.cancel()
         return f"notify failed: {type(exc).__name__}"
+
+
+UPLOAD_WAIT_S = 200
+
+
+def upload_wait(path: str, data: bytes, filename: str, mime_type: str,
+                account: str | None) -> str:
+    """Upload a file to the Muse's files from a worker thread; the error text, empty when
+    it is there."""
+    target = _target_for(account if account is not None else control.current())
+    if target is None:
+        return "not uploaded: not connected"
+    loop, session = target
+    if getattr(session, "registered_at", True) is None:
+        return "not uploaded: connected, not yet registered with Muse"
+    if not hasattr(session, "upload_file"):
+        return "not uploaded: this connection cannot upload files"
+    try:
+        future = asyncio.run_coroutine_threadsafe(
+            session.upload_file(path, data, filename, mime_type), loop)
+    except RuntimeError:
+        return "not uploaded: not connected"
+    try:
+        reply = future.result(UPLOAD_WAIT_S)
+    except Exception as exc:
+        future.cancel()
+        return f"not uploaded: {type(exc).__name__}: {exc}"[:300]
+    if isinstance(reply, dict) and not reply.get("ok", True):
+        return f"not uploaded: Muse answered HTTP {reply.get('status')}"
+    return ""
