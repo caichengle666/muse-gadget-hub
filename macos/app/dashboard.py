@@ -215,7 +215,30 @@ def _gradient(path, a, b, angle: float = 0.0):
     ak.NSGradient.alloc().initWithStartingColor_endingColor_(_color(a), _color(b)).drawInBezierPath_angle_(path, angle)
 
 
+# AVMediaTypeVideo / AVMediaTypeAudio (NSString constants "vide" / "soun").
+AV_MEDIA_TYPES = {"camera": "vide", "microphone": "soun"}
+_AV: dict = {}
+_AV_LOCK = threading.Lock()
+
+
+def _av_capture_device():
+    """AVCaptureDevice through the Objective-C runtime. Not pyobjc-framework-AVFoundation: it
+    imports pyobjc's CoreMedia, whose wheel does not load on every macOS (libswiftCoreMedia)."""
+    with _AV_LOCK:
+        if "device" not in _AV:
+            import objc
+            objc.loadBundle("AVFoundation", {}, bundle_path="/System/Library/Frameworks/AVFoundation.framework")
+            # + requestAccessForMediaType:completionHandler: takes a block (BOOL granted)
+            objc.registerMetaDataForSelector(
+                b"AVCaptureDevice", b"requestAccessForMediaType:completionHandler:",
+                {"arguments": {3: {"callable": {"retval": {"type": b"v"},
+                                                "arguments": {0: {"type": b"^v"}, 1: {"type": b"Z"}}}}}})
+            _AV["device"] = objc.lookUpClass("AVCaptureDevice")
+        return _AV["device"]
+
+
 # --- the window ------------------------------------------------------------------------------------
+
 
 class Dashboard:
     """The control window. ``host`` is the menu bar app (menubar.App): program, state_dir(),
@@ -444,9 +467,9 @@ class Dashboard:
             pass
         media = {}
         try:
-            import AVFoundation
-            for key, kind in (("camera", AVFoundation.AVMediaTypeVideo), ("microphone", AVFoundation.AVMediaTypeAudio)):
-                media[key] = int(AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(kind))
+            device = _av_capture_device()
+            for key, kind in AV_MEDIA_TYPES.items():
+                media[key] = int(device.authorizationStatusForMediaType_(kind))
         except Exception:
             pass
         return facts, bluetooth, media
@@ -1589,12 +1612,9 @@ class Dashboard:
     def _request_media(self, key: str) -> bool:
         """macOS's camera / microphone prompt (AVCaptureDevice); the answer refreshes the card."""
         try:
-            import AVFoundation
-            kind = AVFoundation.AVMediaTypeVideo if key == "camera" else AVFoundation.AVMediaTypeAudio
-
             def answered(granted):
                 _K["AppHelper"].callAfter(self.refresh_now)
-            AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(kind, answered)
+            _av_capture_device().requestAccessForMediaType_completionHandler_(AV_MEDIA_TYPES[key], answered)
         except Exception as exc:
             self.set_notice(f"无法请求{'摄像头' if key == 'camera' else '麦克风'}权限：{exc}", "error")
             return False
