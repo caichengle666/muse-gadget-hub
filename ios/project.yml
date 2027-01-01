@@ -69,7 +69,8 @@ targets:
         PRODUCT_MODULE_NAME: MuseGadgetRunner
         TEST_HOST: ""
         BUNDLE_LOADER: ""
-        LD_RUNPATH_SEARCH_PATHS: "/System/Developer/Library/Frameworks /System/Developer/Library/PrivateFrameworks @loader_path/Frameworks"
+        # XCTest links @rpath/XCTest.framework and @rpath/libXCTestSwiftSupport.dylib: both from the DDI.
+        LD_RUNPATH_SEARCH_PATHS: "/System/Developer/Library/Frameworks /System/Developer/Library/PrivateFrameworks /System/Developer/usr/lib @loader_path/Frameworks"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
         ENABLE_BITCODE: NO
