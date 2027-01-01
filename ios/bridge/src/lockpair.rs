@@ -28,6 +28,7 @@ pub(crate) const LOCKDOWN_FILE: &str = "lockdown_pairing.plist";
 const LOCKDOWN_PORT: u16 = 62078;
 const PROXY_SERVICE: &str = "com.apple.internal.devicecompute.CoreDeviceProxy";
 const HEARTBEAT_SERVICE: &str = "com.apple.mobile.heartbeat";
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The heartbeat of the current lockdown tunnel, stopped when a new one opens.
 static HEARTBEAT: StdMutex<Option<tokio::task::JoinHandle<()>>> = StdMutex::new(None);
@@ -77,18 +78,42 @@ pub(crate) async fn open(directory: &Path) -> Result<Conn, String> {
     let bytes = std::fs::read(directory.join(LOCKDOWN_FILE)).map_err(|_| crate::not_paired())?;
     let pf = PairingFile::from_bytes(&bytes).map_err(|e| format!("pairing file: {e:?}"))?;
 
-    let mut lockdown = LockdownClient::new(Idevice::new(Box::new(tcp(LOCKDOWN_PORT).await?), HOST_NAME));
-    lockdown
-        .start_session(&pf)
-        .await
-        .map_err(|e| format!("lockdown session failed (pairing file for another device, or the device was unpaired from that computer?): {e:?}"))?;
+    // Step by step, so a failure says where it stopped: the tunnel (before the
+    // pairing file is used at all), the wrong device, or the device refusing this host.
+    let stream = tcp(LOCKDOWN_PORT).await.map_err(|e| format!("[1/4 连 10.7.0.1:62078] {e}"))?;
+    let mut idev = Idevice::new(Box::new(stream), HOST_NAME);
+    match tokio::time::timeout(PROBE_TIMEOUT, idev.get_type()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(format!(
+            "[2/4 lockdown 应答] 连上了 62078 但 lockdown 没应答就断开（{e:?}）。这一步还没用到配对文件，问题在回环隧道：\
+             确认 iPad 已连 Wi-Fi、LocalDevVPN 显示已连接（断开再连一次）、没有别的 VPN 在用，再点「连接」")),
+        Err(_) => return Err("[2/4 lockdown 应答] 连上了 62078 但 lockdown 5 秒没应答。这一步还没用到配对文件：\
+             确认 iPad 已连 Wi-Fi、LocalDevVPN 已连接（断开再连一次），再点「连接」".to_string()),
+    }
+    let mut lockdown = LockdownClient::new(idev);
+    // Unauthenticated, so it works before the session: catches a file for another device.
+    if let (Ok(Ok(v)), Some(want)) = (
+        tokio::time::timeout(PROBE_TIMEOUT, lockdown.get_value(Some("UniqueDeviceID"), None)).await,
+        pf.udid.as_deref(),
+    ) {
+        if let Some(have) = v.as_string() {
+            if !have.eq_ignore_ascii_case(want) {
+                return Err(format!(
+                    "[3/4 核对设备] 配对文件是设备 {want} 的，这台是 {have}：在电脑上为这台设备重新生成或复制配对文件，到「工具 › 配对 › 换一个配对文件」导入"));
+            }
+        }
+    }
+    lockdown.start_session(&pf).await.map_err(|e| format!(
+        "[4/4 lockdown 会话] 隧道和 lockdown 都通了，但设备拒绝了这份配对记录（{e:?}）。\
+         常见原因：电脑上的信任已失效（iPad 上「还原位置与隐私」或「还原所有设置」后要重新点信任），或这份记录不允许无线连接。\
+         在电脑上用 idevice_pair 或 iloader 为这台 iPad 重新生成配对文件（会顺带打开无线连接）再导入"))?;
 
     start_heartbeat(&mut lockdown, &pf).await;
 
     let (port, ssl) = lockdown
         .start_service(PROXY_SERVICE)
         .await
-        .map_err(|e| format!("CoreDeviceProxy (Developer Mode on?): {e:?}"))?;
+        .map_err(|e| format!("[会话后] 开 CoreDeviceProxy 失败（开发者模式打开了吗？）：{e:?}"))?;
     let mut dev = Idevice::new(Box::new(tcp(port).await?), HOST_NAME);
     if ssl {
         dev.start_session(&pf, false).await.map_err(|e| format!("CoreDeviceProxy TLS: {e:?}"))?;
