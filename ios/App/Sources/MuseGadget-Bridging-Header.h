@@ -18,6 +18,8 @@ char *mg_status(void);
 char *mg_disconnect(void);
 char *mg_mount_ddi(const char *image, const char *trust_cache, const char *manifest);
 char *mg_unmount_ddi(void);
+/* iOS/iPadOS 26.4+: the DDI as a cryptex through cryptexd (restore_dir = doronz88 Xcode_iOS_DDI_Cryptex files). */
+char *mg_install_ddi_cryptex(const char *restore_dir);
 char *mg_screenshot(const char *path);
 char *mg_tap(uint16_t x, uint16_t y);
 char *mg_hid_surfaces(void);

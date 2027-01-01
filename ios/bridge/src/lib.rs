@@ -25,6 +25,7 @@ use idevice::core_device::{
     SenderReport,
 };
 use idevice::lockdown::LockdownClient;
+use idevice::cryptexd::{self, Cryptex1Assets, CryptexInstallRequest, CryptexdClient};
 use idevice::mobile_image_mounter::ImageMounter;
 use idevice::remote_pairing::{
     connect_tls_psk_tunnel_native, PairableHost, PairableHostInfo, RemotePairingClient, RpPairingFile,
@@ -952,22 +953,212 @@ pub extern "C" fn mg_mount_ddi(image: *const c_char, trust_cache: *const c_char,
     })
 }
 
-/// Unmount the Developer Disk Image (screenshots and input stop until 挂载).
+/// iOS/iPadOS 26.4+: install the Developer Disk Image as a cryptex through
+/// cryptexd (the way Xcode does there; the image mounter's Personalized mount
+/// "succeeds" but the phone starts none of its CoreDevice services). `restore_dir`
+/// holds BuildManifest.plist, Image.dmg, Image.dmg.trustcache,
+/// Image.dmg.cryptex_info and Image.dmg.root_hash (doronz88 Xcode_iOS_DDI_Cryptex).
+/// Needs internet for Apple's TSS (the Cryptex1 ticket).
+#[no_mangle]
+pub extern "C" fn mg_install_ddi_cryptex(restore_dir: *const c_char) -> *mut c_char {
+    let restore_dir = arg(restore_dir);
+    guarded(async move {
+        let mut reinstalled = false;
+        let mut unmounted_personalized = false;
+        for attempt in 0..2 {
+            let mut guard = conn().await?;
+            let c = guard.as_mut().unwrap();
+            let installed = tokio::time::timeout(
+                Duration::from_secs(10),
+                cryptexd::installed_ddi(&mut c.adapter, &mut c.handshake),
+            )
+            .await
+            .map_err(|_| "cryptexd 没有应答（10 秒）".to_string())?
+            .map_err(|e| cryptex_error("读取已装的 cryptex", e))?;
+            let missing = !none_missing(&service_summary(c));
+            if let Some(ref cx) = installed {
+                if !missing {
+                    return Ok(json!({"already": true, "method": "cryptex", "cryptex_version": cx.version}));
+                }
+                if attempt == 0 {
+                    // Installed, services missing: they may only be late. Reopen
+                    // over a few seconds before touching the cryptex.
+                    drop(guard);
+                    let mut v = settle_services(&[1000, 2500, 3500]).await;
+                    if none_missing(&v) {
+                        v["already"] = json!(true);
+                        v["settled"] = json!(true);
+                        v["method"] = json!("cryptex");
+                        return Ok(v);
+                    }
+                    continue;
+                }
+                // Still missing: uninstall and install again, which makes the phone
+                // start the image's services.
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    CryptexdClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                        .await?
+                        .uninstall(&cx.identifier, Some(&cx.version))
+                        .await
+                })
+                .await
+                .map_err(|_| "卸载旧的 DDI cryptex 超时（20 秒）".to_string())?
+                .map_err(|e| cryptex_error("卸载旧的 DDI cryptex（为了重装）", e))?;
+                reinstalled = true;
+            }
+            // A Personalized image mounted at /System/Developer by the image mounter
+            // can block the cryptex, which mounts at the same path: unmount it first.
+            if let Ok(Ok(mut mounter)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake),
+            )
+            .await
+            {
+                if let Ok(sig) = mounter.lookup_image("Personalized").await {
+                    if !sig.is_empty() {
+                        mounter
+                            .unmount_image("/System/Developer")
+                            .await
+                            .map_err(|e| format!("先卸载 Personalized 镜像失败（它会挡住 cryptex）：{e:?}"))?;
+                        unmounted_personalized = true;
+                    }
+                }
+            }
+            let assets = Cryptex1Assets::load(&restore_dir)
+                .await
+                .map_err(|e| format!("DDI cryptex 文件不完整（删掉 App 里的 DDI 文件夹后重新挂载会重新下载）：{e}"))?;
+            install_cryptex(&mut c.adapter, &mut c.handshake, &assets).await?;
+            // The service list is read when the tunnel opens: open fresh ones
+            // until the image's services are all listed (~12 s at most).
+            drop(guard);
+            let mut v = settle_services(&[1500, 2000, 2500, 3000, 3000]).await;
+            v["installed"] = json!(true);
+            v["method"] = json!("cryptex");
+            v["reinstalled"] = json!(reinstalled);
+            v["unmounted_personalized"] = json!(unmounted_personalized);
+            return Ok(v);
+        }
+        Err("DDI cryptex：重试次数用完".to_string())
+    })
+}
+
+/// cryptexd's install, step by step so a failure says which step (and whether
+/// it is the network): identifiers, nonce, Apple's TSS ticket, install.
+async fn install_cryptex(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    assets: &Cryptex1Assets,
+) -> Result<(), String> {
+    const STEP: Duration = Duration::from_secs(20);
+    let chip = tokio::time::timeout(STEP, async {
+        CryptexdClient::connect_rsd(adapter, handshake).await?.read_personalization_identifiers().await
+    })
+    .await
+    .map_err(|_| "cryptexd 读取设备标识超时".to_string())?
+    .map_err(|e| cryptex_error("读取设备标识", e))?;
+    let domain = assets.nonce_domain().map_err(|e| format!("DDI cryptex 清单有误：{e}"))?;
+    let nonce = tokio::time::timeout(STEP, async {
+        CryptexdClient::connect_rsd(adapter, handshake).await?.cryptex_nonce(domain).await
+    })
+    .await
+    .map_err(|_| "cryptexd 读取 nonce 超时".to_string())?
+    .map_err(|e| cryptex_error("读取 nonce", e))?;
+    let mut request = idevice::tss::TSSRequest::new();
+    request
+        .add_cryptex1_tags(&assets.build_identity, &chip, &nonce)
+        .map_err(|e| format!("DDI cryptex 签名请求组不起来：{e}"))?;
+    let response = tokio::time::timeout(Duration::from_secs(45), request.send())
+        .await
+        .map_err(|_| "Apple 签名服务器（TSS）45 秒没应答：要联网（Wi-Fi / 蜂窝数据能上网）后再挂载".to_string())?
+        .map_err(|e| match e {
+            idevice::IdeviceError::UnexpectedResponse(m) => format!("Apple 签名服务器（TSS）拒绝了：{m}"),
+            e => format!("连不上 Apple 签名服务器（TSS），要联网后再挂载：{e}"),
+        })?;
+    let im4m = response
+        .as_dictionary()
+        .and_then(|d| d.get("Cryptex1,Ticket").or_else(|| d.get("ApImg4Ticket")))
+        .and_then(|v| v.as_data())
+        .ok_or("Apple 签名服务器（TSS）的回复里没有 Cryptex1 票据")?
+        .to_vec();
+    let properties = assets.cryptex1_properties().map_err(|e| format!("DDI cryptex 清单有误：{e}"))?;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        CryptexdClient::connect_rsd(adapter, handshake)
+            .await?
+            .install(CryptexInstallRequest::new(
+                assets.image.clone(),
+                assets.trustcache.clone(),
+                im4m,
+                assets.info.clone(),
+                assets.volumehash.clone(),
+                properties,
+            ))
+            .await
+    })
+    .await
+    .map_err(|_| "cryptexd 安装 DDI 超时（120 秒）".to_string())?
+    .map_err(|e| cryptex_error("安装 DDI", e))
+}
+
+/// A cryptexd failure in words: which step, and the daemon's own reason.
+fn cryptex_error(step: &str, e: idevice::IdeviceError) -> String {
+    match e {
+        idevice::IdeviceError::ServiceNotFound => {
+            format!("{step}：这台 {} 的开发者服务里没有 cryptexd（iOS/iPadOS 26.4 以下用 Personalized 挂载）", device_word())
+        }
+        idevice::IdeviceError::Cryptexd(e) => format!("cryptexd 拒绝了（{step}）：{e}"),
+        e => format!("cryptexd {step} 失败：{e} ({e:?})"),
+    }
+}
+
+/// Unmount the Developer Disk Image (screenshots and input stop until 挂载):
+/// the DDI cryptex (26.4+) through cryptexd, and a Personalized image through
+/// the image mounter, whichever is there.
 #[no_mangle]
 pub extern "C" fn mg_unmount_ddi() -> *mut c_char {
     guarded(async {
         let mut guard = conn().await?;
         let c = guard.as_mut().unwrap();
+        let mut done: Vec<&str> = Vec::new();
+        // No cryptexd (below 26.4) or no DDI cryptex: nothing to uninstall there.
+        let installed = tokio::time::timeout(
+            Duration::from_secs(10),
+            cryptexd::installed_ddi(&mut c.adapter, &mut c.handshake),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
+        if let Some(cx) = installed {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                CryptexdClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                    .await?
+                    .uninstall(&cx.identifier, Some(&cx.version))
+                    .await
+            })
+            .await
+            .map_err(|_| "卸载 DDI cryptex 超时（20 秒）".to_string())?
+            .map_err(|e| cryptex_error("卸载 DDI cryptex", e))?;
+            done.push("cryptex");
+        }
         let mut mounter = ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake)
             .await
-            .map_err(|e| format!("image mounter: {e:?}"))?;
-        mounter
-            .unmount_image("/System/Developer")
-            .await
-            .map_err(|e| format!("unmount: {e:?}"))?;
+            .map_err(|e| format!("image mounter: {e:?}"));
+        let personalized = match mounter.as_mut() {
+            Ok(m) => m.lookup_image("Personalized").await.map(|s| !s.is_empty()).unwrap_or(true),
+            Err(_) => false,
+        };
+        if personalized || done.is_empty() {
+            let mut m = mounter?;
+            let r = m.unmount_image("/System/Developer").await;
+            match r {
+                Ok(()) => done.push("personalized"),
+                Err(e) if done.is_empty() => return Err(format!("unmount: {e:?}")),
+                Err(_) => {}
+            }
+        }
         drop(guard);
         drop_conn().await;
-        Ok(json!({"unmounted": true}))
+        Ok(json!({"unmounted": true, "method": done.join("+")}))
     })
 }
 

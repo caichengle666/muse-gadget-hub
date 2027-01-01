@@ -119,6 +119,10 @@ enum Bridge {
     static func mountDDI(image: URL, trustCache: URL, manifest: URL) -> [String: Any] {
         tunnel(repeatable: false) { mg_mount_ddi(image.path, trustCache.path, manifest.path) }
     }
+    /// iOS/iPadOS 26.4+: the DDI as a cryptex (dir holds the five Xcode_iOS_DDI_Cryptex files).
+    static func installDDICryptex(dir: URL) -> [String: Any] {
+        tunnel(repeatable: false) { mg_install_ddi_cryptex(dir.path) }
+    }
     static func screenshot(to url: URL) -> [String: Any] { tunnel(repeatable: true) { mg_screenshot(url.path) } }
     /// x, y as fractions of the screen (0...1).
     static func tap(_ x: Double, _ y: Double) -> [String: Any] { action() { mg_tap(unit(x), unit(y)) } }

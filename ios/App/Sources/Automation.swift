@@ -21,38 +21,152 @@ import UIKit
 
 /// The Developer Disk Image, mounted on demand so nobody has to remember the button.
 enum DDI {
-    /// Which Developer Disk Image, pinned per system version (doronz88/DeveloperDiskImage tags),
-    /// so an upstream update never changes what a device mounts:
-    ///   iOS/iPadOS 17–26 → Xcode 26.0 image, tag ddi-17A324
-    ///   iOS/iPadOS 27    → Xcode 27 image,   tag ddi-27C47
-    ///   28 and later     → main (newest), until a tag is pinned for it
-    /// The Xcode 27 image mounted on iPadOS 26.7.3 but its CoreDevice services
-    /// (appservice, HID) did not start.
-    static let table: [(upTo: Int, ref: String)] = [(26, "ddi-17A324"), (27, "ddi-27C47")]
-    static var ref: String {
-        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        return table.first(where: { major <= $0.upTo })?.ref ?? "main"
-    }
-    static var base: String { "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/\(ref)/PersonalizedImages/Xcode_iOS_DDI_Personalized/" }
+    enum Method: String { case cryptex, personalized }
+    struct Plan { let method: Method; let tag: String }
 
-    /// Download (once per image, kept in the app's folder) and mount. Blocking.
+    /// How the Developer Disk Image goes on, by system version (major, minor), and
+    /// which doronz88/DeveloperDiskImage tag, pinned so an upstream update never
+    /// changes what a device gets. First row whose `from` the version reaches wins:
+    ///
+    ///   version            method                              tag
+    ///   26.4 and later     cryptex through cryptexd            ddi-27C47 (Xcode_iOS_DDI_Cryptex)
+    ///   17.0 – 26.3.x      Personalized through image mounter  ddi-27C47 (Xcode_iOS_DDI_Personalized)
+    ///
+    /// From 26.4 iOS installs the DDI as a cryptex (pymobiledevice3 #1991 and
+    /// services/cryptexd.py, StikDebug: major > 26 || 26.4+). There a Personalized
+    /// mount "succeeds" but the phone starts no com.apple.coredevice.* service and no
+    /// testmanagerd (iPadOS 26.7.3, with the 27C47 and the 17A324 image alike).
+    /// Below 26.4 the Personalized mount, with the Xcode 27 image: newer images give
+    /// more CoreDevice services (pymobiledevice3 #1744), and only Xcode 27 images ship
+    /// the universalhidservice / screencapture daemons (#2197).
+    /// A failed cryptex install falls back once to the Personalized mount (iOS 27
+    /// iPhones were device-tested with it, December 2026), so nothing regresses.
+    static let table: [(from: (Int, Int), plan: Plan)] = [
+        ((26, 4), Plan(method: .cryptex, tag: "ddi-27C47")),
+        ((17, 0), Plan(method: .personalized, tag: "ddi-27C47")),
+    ]
+    static func plan(major: Int, minor: Int) -> Plan {
+        table.first(where: { (major, minor) >= $0.from })?.plan ?? table[table.count - 1].plan
+    }
+    static var current: Plan {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return plan(major: v.majorVersion, minor: v.minorVersion)
+    }
+
+    static let files: [Method: [String]] = [
+        .cryptex: ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache", "Image.dmg.cryptex_info", "Image.dmg.root_hash"],
+        .personalized: ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"],
+    ]
+    static func base(_ method: Method, _ tag: String) -> String {
+        let folder = method == .cryptex ? "Xcode_iOS_DDI_Cryptex" : "Xcode_iOS_DDI_Personalized"
+        return "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/\(tag)/PersonalizedImages/\(folder)/"
+    }
+    /// One folder per image and method, so switching never mixes files.
+    static func folder(_ method: Method, _ tag: String) -> String {
+        method == .cryptex ? "DDI-cryptex-\(tag)" : "DDI-\(tag)"
+    }
+
+    /// Download (once per image, kept in the app's folder) and mount, the way the
+    /// system version needs. Blocking. Result keys: image (tag), method, and on a
+    /// fallback cryptex_error (why the cryptex install failed).
     static func mount() -> [String: Any] {
-        // One folder per image, so switching versions never mixes files.
-        let dir = Bridge.supportDir.appendingPathComponent("DDI-\(ref)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        for name in ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"] {
-            let target = dir.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: target.path) { continue }
-            guard let url = URL(string: base + name), let data = try? Data(contentsOf: url) else {
-                return ["ok": false, "error": "下载 \(name) 失败（需要联网）"]
-            }
-            do { try data.write(to: target, options: .atomic) } catch { return ["ok": false, "error": "保存 \(name) 失败"] }
+        let plan = current
+        removeOldFolders(keep: [folder(.cryptex, plan.tag), folder(.personalized, plan.tag)])
+        if plan.method == .personalized { return personalized(plan.tag) }
+        var r = cryptex(plan.tag)
+        if (r["ok"] as? Bool) == true { return r }
+        // Once, the Personalized mount: nothing that worked before stops working.
+        let cryptexError = r["error"] as? String ?? "?"
+        var p = personalized(plan.tag)
+        p["cryptex_error"] = cryptexError
+        if (p["ok"] as? Bool) == true {
+            p["fallback"] = true
+            return p
+        }
+        r["error"] = "cryptex 安装失败：\(cryptexError)；改用 Personalized 挂载也失败：\(p["error"] as? String ?? "?")"
+        return r
+    }
+
+    private static func cryptex(_ tag: String) -> [String: Any] {
+        let dir: URL
+        switch fetch(.cryptex, tag) {
+        case .success(let d): dir = d
+        case .failure(let e): return ["ok": false, "error": e.text, "image": tag, "method": Method.cryptex.rawValue]
+        }
+        var r = Bridge.installDDICryptex(dir: dir)
+        r["image"] = tag
+        r["method"] = Method.cryptex.rawValue
+        return r
+    }
+
+    private static func personalized(_ tag: String) -> [String: Any] {
+        let dir: URL
+        switch fetch(.personalized, tag) {
+        case .success(let d): dir = d
+        case .failure(let e): return ["ok": false, "error": e.text, "image": tag, "method": Method.personalized.rawValue]
         }
         var r = Bridge.mountDDI(image: dir.appendingPathComponent("Image.dmg"),
                                 trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
                                 manifest: dir.appendingPathComponent("BuildManifest.plist"))
-        r["image"] = ref
+        r["image"] = tag
+        r["method"] = Method.personalized.rawValue
         return r
+    }
+
+    struct FetchError: Error { let text: String }
+
+    /// The image's files in their folder, downloading what is not there yet.
+    private static func fetch(_ method: Method, _ tag: String) -> Result<URL, FetchError> {
+        let dir = Bridge.supportDir.appendingPathComponent(folder(method, tag), isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for name in files[method] ?? [] {
+            let target = dir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: target.path) { continue }
+            guard let url = URL(string: base(method, tag) + name) else { return .failure(FetchError(text: "下载地址有误：\(name)")) }
+            switch download(url) {
+            case .failure(let e): return .failure(FetchError(text: "下载 \(name) 失败（需要联网）：\(e.text)"))
+            case .success(let data):
+                do { try data.write(to: target, options: .atomic) } catch { return .failure(FetchError(text: "保存 \(name) 失败：\(error.localizedDescription)")) }
+            }
+        }
+        return .success(dir)
+    }
+
+    private final class Box: @unchecked Sendable { var result: Result<Data, FetchError> = .failure(FetchError(text: "没有应答")) }
+
+    /// One file, 2 minutes at most; anything but HTTP 200 is a failure (never saved).
+    private static func download(_ url: URL) -> Result<Data, FetchError> {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.httpMethod = "GET"
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 120
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        session.dataTask(with: request) { data, response, error in
+            if let error = error {
+                box.result = .failure(FetchError(text: error.localizedDescription))
+            } else if let code = (response as? HTTPURLResponse)?.statusCode, code != 200 {
+                box.result = .failure(FetchError(text: "HTTP \(code)"))
+            } else if let data = data, !data.isEmpty {
+                box.result = .success(data)
+            } else {
+                box.result = .failure(FetchError(text: "内容为空"))
+            }
+            done.signal()
+        }.resume()
+        if done.wait(timeout: .now() + 130) == .timedOut { return .failure(FetchError(text: "超时")) }
+        return box.result
+    }
+
+    /// Images this app no longer uses (an older pin) take ~20 MB each.
+    private static func removeOldFolders(keep: Set<String>) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: Bridge.supportDir.path) else { return }
+        for name in names where name.hasPrefix("DDI-") && !keep.contains(name) {
+            try? fm.removeItem(at: Bridge.supportDir.appendingPathComponent(name))
+        }
     }
 
     /// nil = mounted (now or already), else why not. Blocking.
