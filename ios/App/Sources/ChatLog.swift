@@ -179,7 +179,7 @@ enum Messages {
 
     static let specs: [String: Any] = [
         "message.send": [
-            "description": "Send a chat message now to another account's Muse paired on this iPhone (to_account: its id or the name it is shown as), marked with who sent it. At most one every 5 s and 60 an hour to the same account.",
+            "description": "Send a chat message now to another account's Muse paired on this \(thisDevice) (to_account: its id or the name it is shown as), marked with who sent it. At most one every 5 s and 60 an hour to the same account.",
             "required": [
                 "to_account": ["type": "string", "description": "Account id (e.g. dev1) or shown name (e.g. 小马哥)."],
                 "text": ["type": "string", "description": "What to say."],
@@ -190,7 +190,7 @@ enum Messages {
             "timeout_ms": 45000,
         ] as [String: Any],
         "message.inbox": [
-            "description": "The default chat message.send lands in for an account on this iPhone (a device setting). chat = set it, clear = back to the main chat, neither = show. No params at all: every account's. You may set or clear only your own; any account's can be shown.",
+            "description": "The default chat message.send lands in for an account on this \(thisDevice) (a device setting). chat = set it, clear = back to the main chat, neither = show. No params at all: every account's. You may set or clear only your own; any account's can be shown.",
             "required": [String: Any](),
             "optional": [
                 "account": ["type": "string", "description": "Whose inbox to show: id or shown name. Default: yours. chat/clear: only your own."],
@@ -321,7 +321,7 @@ enum Messages {
         }
 
         if accounts.pairedNames.count < 2 {
-            return Commands.fail("to_account needs another account paired on this iPhone; there is only one")
+            return Commands.fail("to_account needs another account paired on this \(thisDevice); there is only one")
         }
         let target: String
         switch accounts.find(asked) {

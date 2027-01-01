@@ -134,7 +134,7 @@ struct HeaderCard: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Muse Gadget").font(.system(size: 21, weight: .bold)).foregroundStyle(.white)
-                    Text("让 Muse 操作这台 iPhone\(version.isEmpty ? "" : " · v\(version)")")
+                    Text("让 Muse 操作这台 \(thisDevice)\(version.isEmpty ? "" : " · v\(version)")")
                         .font(.caption).foregroundStyle(.white.opacity(0.8))
                 }
                 Spacer(minLength: 4)

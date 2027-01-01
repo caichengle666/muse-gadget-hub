@@ -101,7 +101,7 @@ final class HumanInput {
     /// The refusal for an action while someone uses the phone (nil: go ahead).
     func refusal(_ params: [String: Any]) -> [String: Any]? {
         guard let age = blockingAge(force: Self.forced(params)) else { return nil }
-        var r = Commands.fail("refused: someone is using this iPhone (\(lastSignal), \(age) ms ago); try again once they have stopped for 3 s, or pass force=true only when the user asked for it")
+        var r = Commands.fail("refused: someone is using this \(thisDevice) (\(lastSignal), \(age) ms ago); try again once they have stopped for 3 s, or pass force=true only when the user asked for it")
         r["reason"] = "human_interference"
         r["last_input_age_ms"] = age
         r["human_input_source"] = lastSignal
@@ -135,7 +135,7 @@ final class HumanInput {
         EventLog.add("有人在用手机（\(signal)）：Muse 的动作暂停，停手 3 秒后恢复")
         guard let account = lastActor, Date().timeIntervalSince(lastActionAt) < Self.tellWithin else { return }
         let link = Accounts.shared.link(account)
-        var message = "[human_input_started] 有人正在操作这台 iPhone（\(signal)）。Muse 接下来的动作会被拒绝（outcome=not_sent, human_interference），人停手 3 秒后恢复；只有用户明确要求时才用 force=true。"
+        var message = "[human_input_started] 有人正在操作这台 \(thisDevice)（\(signal)）。Muse 接下来的动作会被拒绝（outcome=not_sent, human_interference），人停手 3 秒后恢复；只有用户明确要求时才用 force=true。"
         let detail: [String: Any] = ["event": "human_input_started", "source": signal, "device": MuseLink.displayName]
         if let d = try? JSONSerialization.data(withJSONObject: detail, options: [.sortedKeys]) {
             message += "\n" + String(decoding: d, as: UTF8.self)

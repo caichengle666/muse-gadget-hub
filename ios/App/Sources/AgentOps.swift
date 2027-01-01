@@ -420,7 +420,13 @@ extension Commands {
         }
         await step("developer disk image") {
             let r = await off { Bridge.status() }
-            return ((r["ddi_mounted"] as? Bool) == true, (r["ddi_mounted"] as? Bool) == true ? "mounted" : "not mounted: open the app's 首页 and mount it")
+            if (r["ddi_mounted"] as? Bool) == true { return (true, "mounted") }
+            let missing = (r["missing"] as? [String]) ?? []
+            let names = (r["names"] as? [String]) ?? []
+            if !missing.isEmpty, (r["ok"] as? Bool) == true {
+                return (false, "missing \(missing.joined(separator: ", ")); services offered (\(names.count)): \(names.joined(separator: ", "))")
+            }
+            return (false, "not mounted: open the app's 首页 and mount it")
         }
         await step("screenshot") {
             let r = await off { Bridge.screenshot(to: Bridge.supportDir.appendingPathComponent("muse-selftest.png")) }
@@ -672,7 +678,7 @@ extension Commands {
         d["device.feedback"] = Notices.spec
         d["device.wait_auth"] = waitAuthSpec
         d["device.keep_awake"] = [
-            "description": "Keeps the iPhone from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no action (reads do not count), 30 min after the last action, or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks.",
+            "description": "Keeps the \(thisDevice) from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no action (reads do not count), 30 min after the last action, or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks.",
             "required": [String: Any](),
             "optional": [
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],

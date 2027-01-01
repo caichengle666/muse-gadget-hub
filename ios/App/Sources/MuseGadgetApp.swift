@@ -47,6 +47,10 @@ final class Lab: ObservableObject {
     private var vpnTimer: Timer?
     /// Services the phone did not offer at the last check (empty = all there).
     @Published var missing: [String] = []
+    /// The imported pairing the tunnel uses: "rp" (Remote pairing / on-device), "lockdown", nil = none.
+    @Published var pairingKind: String?
+    /// Service lists already written to 记录 (each distinct one once, at most a few).
+    private var loggedServiceLists: Set<String> = []
 
 
     init() {
@@ -55,6 +59,7 @@ final class Lab: ObservableObject {
         log = EventLog.recent(300)
         let r = Bridge.initialize()
         paired = (r["paired"] as? Bool) ?? false
+        pairingKind = r["kind"] as? String
         if paired { PairingVault.save(from: Bridge.supportDir) }
         say(paired ? (restored.contains("rp_pairing.plist") || restored.contains("lockdown_pairing.plist") ? "已从钥匙串恢复配对，可以直接点「连接」" : "已配对过，可以直接点「连接」")
                    : "还没配对：先开好回环 VPN 和 Wi-Fi，再点「配对」")
@@ -123,11 +128,23 @@ final class Lab: ObservableObject {
                     if !ok { self.say("开发者服务断开了：\(error ?? "")，点「连接」重试") }
                     else if !mounted, !missing.isEmpty { self.say("开发者服务不全：缺 \(missing.joined(separator: "、"))") }
                 }
+                if ok { self.noteServices(r) }
                 self.connected = ok
                 self.ddiMounted = mounted
                 self.missing = missing
             }
         }
+    }
+
+    /// Developer services missing: write the full RSD service list to 记录 (names
+    /// only, nothing secret), so a report shows what the device did offer. Each
+    /// distinct list once, at most 3 per launch.
+    func noteServices(_ r: [String: Any]) {
+        guard let missing = r["missing"] as? [String], !missing.isEmpty,
+              let names = r["names"] as? [String], !names.isEmpty else { return }
+        let key = names.joined(separator: ",")
+        guard loggedServiceLists.count < 3, loggedServiceLists.insert(key).inserted else { return }
+        say("开发者服务清单（诊断用，缺 \(missing.joined(separator: "、"))；共 \(names.count) 个）：\(names.joined(separator: ", "))")
     }
 
     func say(_ line: String) {
@@ -219,7 +236,7 @@ final class Lab: ObservableObject {
                 switch state {
                 case "waiting":
                     if let e = s["error"] as? String { say("配对这次没成：\(e)。还在等，可以在设置里再点一次配对") }
-                case "connected": say("配对：iPhone 已连上，等待配对码…")
+                case "connected": say("配对：\(thisDevice) 已连上，等待配对码…")
                 case "show_pin":
                     showPin = s["pin"] as? String ?? ""
                     say("配对码：\(showPin)（在设置里输入）")
@@ -249,14 +266,15 @@ final class Lab: ObservableObject {
         return "\(UIDevice.current.systemName) \(v.majorVersion).\(v.minorVersion)"
     }
 
-    /// 导入配对文件: the file a computer made for this device (iloader, jitterbugpair, idevice_pair).
+    /// 导入配对文件: the file a computer made for this device (idevice_pair's
+    /// 「Remote pairing」 recommended; lockdown files from iloader / jitterbugpair too).
     func importPairing(_ url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
             say("导入配对：读不了这个文件"); return
         }
-        _ = importPairing(data: data)
+        importPairing(data: data)
     }
 
     /// 从剪贴板导入: the pairing file's text copied on the Mac (Universal Clipboard),
@@ -278,27 +296,62 @@ final class Lab: ObservableObject {
         guard let data else {
             say("剪贴板里没有配对文件：在 Mac 上用文本编辑打开配对文件，全选复制（或终端 pbcopy < 文件），再点一次"); return
         }
-        if importPairing(data: data) { board.items = [] }
+        importPairing(data: data) { ok in if ok { UIPasteboard.general.items = [] } }
     }
 
-    @discardableResult
-    private func importPairing(data: Data) -> Bool {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("import-pairing.plist")
-        try? FileManager.default.removeItem(at: tmp)
+    /// Off the main thread: the bridge may ask the device for its UDID (3 s at most)
+    /// to refuse a lockdown file made for another device.
+    private func importPairing(data: Data, done: ((Bool) -> Void)? = nil) {
+        guard !busy else { say("导入配对：上一个操作还没完成，稍后再导入"); done?(false); return }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("import-pairing-\(UUID().uuidString).plist")
         guard (try? data.write(to: tmp, options: .completeFileProtection)) != nil else {
-            say("导入配对：存不了临时文件"); return false
+            say("导入配对：存不了临时文件"); done?(false); return
         }
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let r = Bridge.importPairing(tmp.path)
-        guard (r["ok"] as? Bool) == true else {
-            say("导入配对失败：\(r["error"] ?? "")"); return false
+        busy = true
+        let path = tmp.path
+        Task {
+            let r = await Bridge.run { Bridge.importPairing(path) }
+            try? FileManager.default.removeItem(at: tmp)
+            busy = false
+            let ok = (r["ok"] as? Bool) == true
+            if ok { importDone(r) } else { say("导入配对失败：\(r["error"] ?? "")") }
+            done?(ok)
         }
+    }
+
+    /// The device's UDID the bridge saved (device_udid.txt) belongs to this device
+    /// only: never in a backup, or a restore onto another device would refuse its
+    /// own pairing file at import.
+    static func keepUDIDLocal() {
+        var url = Bridge.supportDir.appendingPathComponent("device_udid.txt")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    private func importDone(_ r: [String: Any]) {
+        Lab.keepUDIDLocal()
         paired = true
+        let kind = r["kind"] as? String
+        pairingKind = kind
+        // The other kind's file is gone from the folder: take it out of the Keychain
+        // too, or the next launch's restore would bring it back.
+        var removed = ""
+        if let name = r["removed"] as? String {
+            PairingVault.remove(name)
+            removed = name == "rp_pairing.plist" ? "；之前导入的 Remote pairing 文件已删掉（钥匙串里的也删了）"
+                                                 : "；之前导入的 Lockdown 文件已删掉（钥匙串里的也删了）"
+        }
         PairingVault.save(from: Bridge.supportDir)
-        let udid = (r["udid"] as? String).map { "（设备 \($0)）" } ?? ""
-        say("配对文件已导入\(udid)，已存进钥匙串。开好回环 VPN 后点「连接」")
+        if kind == "lockdown" {
+            let udid = (r["udid"] as? String).map { "，设备 \($0)" } ?? ""
+            let unchecked = (r["device_udid_source"] as? String) == "unknown" ? "（这台的 UDID 暂时读不到，连接时第 3 步再核对）" : ""
+            say("配对文件已导入：Lockdown 类型\(udid)，已存进钥匙串\(removed)\(unchecked)。iOS/iPadOS 17–26 推荐用 idevice_pair 生成的「Remote pairing」文件：有些设备会在第 2 步拒绝 Lockdown 文件。开好回环 VPN 后点「连接」")
+        } else {
+            say("配对文件已导入：Remote pairing 文件，已存进钥匙串\(removed)。开好回环 VPN 后点「连接」")
+        }
         if connected { connect() }
-        return true
     }
 
     /// Find this phone's RemotePairing port over Bonjour, then pair on it.
@@ -394,6 +447,7 @@ final class Lab: ObservableObject {
             self.connected = (r["ok"] as? Bool) == true
             self.ddiMounted = self.connected && (r["ddi_mounted"] as? Bool) == true
             self.missing = (r["missing"] as? [String]) ?? []
+            if self.connected { self.noteServices(r); Lab.keepUDIDLocal() }
             if (r["ok"] as? Bool) == true, (r["ddi_mounted"] as? Bool) != true {
                 self.say("开发者磁盘镜像还没挂载：点「挂载 DDI」（需要联网，约 20 MB）")
             }
@@ -408,7 +462,12 @@ final class Lab: ObservableObject {
 
     func mount() {
         run("挂载 DDI", { DDI.mount() }) { r in
-            if (r["ok"] as? Bool) == true { self.recheck() }
+            guard (r["ok"] as? Bool) == true else { return }
+            if r["missing"] != nil {
+                self.missing = (r["missing"] as? [String]) ?? []
+                self.noteServices(r)
+            }
+            self.recheck()
         }
     }
 
@@ -747,7 +806,7 @@ struct MuseStepRow: View {
     @ObservedObject var accounts: Accounts
     var body: some View {
         StepRow(number: 4, title: "Muse 上线",
-                detail: accounts.anyConnected ? "\(accounts.onlineCount) 个账号在线，Muse 可以控制这台 iPhone"
+                detail: accounts.anyConnected ? "\(accounts.onlineCount) 个账号在线，Muse 可以控制这台 \(thisDevice)"
                     : (accounts.anyPaired ? "点上面的「上线」" : "先在下面「账号」里导入配对或蓝牙配对"),
                 done: accounts.anyConnected)
     }
@@ -912,7 +971,7 @@ struct ContentView: View {
         } footer: {
             Text(Lab.onDevicePairing
                  ? "配对丢了再用：点了 App 会重新广播，去「设置 › 隐私与安全性 › 开发者模式」点「与 Muse Gadget 配对」，配对码会显示在这里。也可以导入电脑生成的配对文件。"
-                 : "\(Lab.systemVersion) 没有本机配对：在电脑上用 iloader、jitterbugpair 或 idevice_pair 为这台设备生成配对文件，Mac 上复制文件内容后点「从剪贴板」（同一 Apple ID 的通用剪贴板，导入后自动清空），或隔空投送后选文件。")
+                 : "\(Lab.systemVersion) 没有本机配对：在电脑上用 idevice_pair 为这台 \(thisDevice) 生成「Remote pairing」配对文件（推荐）；iloader、jitterbugpair 生成的 Lockdown 文件作备用（有些设备会在第 2 步拒绝）。Mac 上复制文件内容后点「从剪贴板」（同一 Apple ID 的通用剪贴板，导入后自动清空），或隔空投送后选文件。换一个文件会替换掉之前导入的。")
         }
         if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
         Section("开发者镜像") {
@@ -987,8 +1046,9 @@ struct ContentView: View {
             } else {
                 // iOS / iPadOS 26 and older: Settings has no on-device pairing.
                 StepRow(number: 1, title: "导入配对文件",
-                        detail: lab.paired ? "已配对，只需一次"
-                            : "\(Lab.systemVersion) 没有本机配对（要 27 以上）。在电脑上用 iloader 等工具为这台设备生成配对文件（.mobiledevicepairing / .plist），在 Mac 上复制文件内容（通用剪贴板）或隔空投送过来，点「导入」",
+                        detail: lab.paired ? (lab.pairingKind == "lockdown" ? "已配对（Lockdown 文件）。第 2 步不通就换 idevice_pair 的「Remote pairing」文件"
+                                              : (lab.pairingKind == "rp" ? "已配对（Remote pairing 文件），只需一次" : "已配对，只需一次"))
+                            : "\(Lab.systemVersion) 没有本机配对（要 27 以上）。在电脑上用 idevice_pair 为这台 \(thisDevice) 生成「Remote pairing」配对文件（推荐；iloader、jitterbugpair 的 Lockdown 文件也能用，但有些设备会在第 2 步拒绝），在 Mac 上复制文件内容（通用剪贴板）或隔空投送过来，点「导入」",
                         done: lab.paired,
                         button: lab.paired ? nil : "导入",
                         disabled: lab.busy) { choosingImport = true }
@@ -1006,8 +1066,8 @@ struct ContentView: View {
                     button: lab.paired ? (lab.connected ? "重连" : "连接") : nil,
                     disabled: lab.busy) { lab.connect() }
             StepRow(number: 3, title: "挂载 DDI",
-                    detail: lab.ddiMounted ? "已挂载，重启手机后要再挂"
-                        : (lab.connected && !lab.missing.isEmpty ? "缺服务：\(lab.missing.joined(separator: "、"))。点「挂载」重新挂载，仍缺就重启 iPhone 后再挂载"
+                    detail: lab.ddiMounted ? "已挂载，重启 \(thisDevice) 后要再挂"
+                        : (lab.connected && !lab.missing.isEmpty ? "缺服务：\(lab.missing.joined(separator: "、"))。点「挂载」重新挂载；仍缺就重启这台 \(thisDevice)，重启后重新挂载（要联网）。还不行把运行记录（工具 › 运行记录 ›「复制全部」）发给我们"
                             : "开启截图和点按，需联网"),
                     done: lab.ddiMounted,
                     button: lab.needsMount ? "挂载" : (lab.connected && !lab.ddiMounted ? "重连" : nil),

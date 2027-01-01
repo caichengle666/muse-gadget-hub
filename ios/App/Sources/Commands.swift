@@ -26,7 +26,7 @@ enum Commands {
 
     static let forceSpec: [String: Any] = [
         "type": "boolean",
-        "description": "Run even while someone is using the iPhone (human_input.active). Only when the user asked for it.",
+        "description": "Run even while someone is using the \(thisDevice) (human_input.active). Only when the user asked for it.",
     ]
 
     /// Every action command takes force (the human_input check is in ActionOutcome.wrap).
@@ -44,7 +44,7 @@ enum Commands {
 
     static let baseSpecs: [String: Any] = [
         "screen.capture": [
-            "description": "Screenshot of the whole iPhone screen as a JPEG, with a coordinate grid drawn on it by default (grid=off for a clean picture). Returns width/height in image pixels; input.touch takes the same pixels, and the grid labels are those pixels. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
+            "description": "Screenshot of the whole \(thisDevice) screen as a JPEG, with a coordinate grid drawn on it by default (grid=off for a clean picture). Returns width/height in image pixels; input.touch takes the same pixels, and the grid labels are those pixels. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
             "required": [String: Any](),
             "optional": ([
                 "max_width": ["type": "integer", "description": "Max image width in pixels. Default 720."],
@@ -117,19 +117,19 @@ enum Commands {
             "timeout_ms": 150000,
         ],
         "clipboard.set": [
-            "description": "Put text on the iPhone clipboard.",
+            "description": "Put text on the \(thisDevice) clipboard.",
             "required": ["text": ["type": "string", "description": "Text."]],
             "optional": [String: Any](),
             "timeout_ms": 10000,
         ],
         "clipboard.get": [
-            "description": "Read the iPhone clipboard text (iOS may ask the user to allow pasting).",
+            "description": "Read the \(thisDevice) clipboard text (iOS may ask the user to allow pasting).",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 10000,
         ],
         "device.health": [
-            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this iPhone and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this iPhone can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text), control_ready (touch and ui.* usable now: developer services connected and DDI mounted) with control_reason when false, version_info {current, prerelease, latest_release, channel, auto_update_enabled, auto_update_off_by}.",
+            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this \(thisDevice) and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this \(thisDevice) can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text), control_ready (touch and ui.* usable now: developer services connected and DDI mounted) with control_reason when false, service_names + service_count (the developer services offered, only when some are missing), version_info {current, prerelease, latest_release, channel, auto_update_enabled, auto_update_off_by}.",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 15000,
@@ -362,6 +362,11 @@ enum Commands {
                                     "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background",
                                     "memory_mb": EventLog.memory().used, "memory_left_mb": EventLog.memory().left]
             if let e = r["error"] as? String { p["error"] = e }
+            // Services missing: the full RSD list (names only) tells why (late, or never offered).
+            if let m = r["missing"] as? [String], !m.isEmpty, let names = r["names"] as? [String] {
+                p["service_names"] = names
+                p["service_count"] = names.count
+            }
             if !lastError.isEmpty { p["last_error"] = lastError }
             // Same keys as every platform (musegadget/controlready.py): can touch and ui.* work now?
             let servicesUp = (r["ok"] as? Bool) == true, ddiUp = (r["ddi_mounted"] as? Bool) == true
@@ -369,7 +374,9 @@ enum Commands {
             if !servicesUp {
                 p["control_reason"] = "developer services not connected: " + ((r["error"] as? String) ?? "step 2 「连接」 in the app")
             } else if !ddiUp {
-                p["control_reason"] = "the Developer Disk Image is not mounted: step 3 「挂载」 in the app"
+                let m = (r["missing"] as? [String]) ?? []
+                p["control_reason"] = m.isEmpty ? "the Developer Disk Image is not mounted: step 3 「挂载」 in the app"
+                    : "developer services missing (\(m.joined(separator: ", "))): step 3 「挂载」 in the app; still missing: restart this \(thisDevice) and mount again (service_names lists what it offers)"
             }
             p["version_info"] = versionInfo()
             p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")

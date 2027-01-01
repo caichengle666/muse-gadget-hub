@@ -275,7 +275,7 @@ enum MediaCommands {
 
     private static func microphones() -> [Device] {
         let inputs = AVAudioSession.sharedInstance().availableInputs ?? []
-        if inputs.isEmpty { return [Device(index: 0, name: "iPhone 麦克风", facing: nil, camera: nil, input: nil)] }
+        if inputs.isEmpty { return [Device(index: 0, name: "\(thisDevice) 麦克风", facing: nil, camera: nil, input: nil)] }
         return inputs.enumerated().map { i, p in Device(index: i, name: p.portName, facing: nil, camera: nil, input: p) }
     }
 
@@ -300,7 +300,7 @@ enum MediaCommands {
     private static func claim(_ video: Bool) async throws {
         if busy { throw Failure(text: "busy: the camera or microphone is already recording on this device") }
         if video, !(await Commands.inFront()) {
-            throw Failure(text: "iOS gives the camera only to the app in front: open Muse Gadget on the iPhone (it stays usable while it is in front)")
+            throw Failure(text: "iOS gives the camera only to the app in front: open Muse Gadget on the \(thisDevice) (it stays usable while it is in front)")
         }
         busy = true
     }

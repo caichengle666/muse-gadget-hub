@@ -121,7 +121,7 @@ struct AccountsSection: View {
         } footer: {
             Text(accounts.names.count > 1
                  ? "点账号设为主账号。同一时间只有一个账号能点按和打字：用过的账号保持控制 60 秒，主账号可以直接接过来。"
-                 : "一台 iPhone 可以放多个 Muse 账号，各自配对、同时在线。")
+                 : "一台 \(thisDevice) 可以放多个 Muse 账号，各自配对、同时在线。")
         }
         .alert("提示", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("好", role: .cancel) {}
@@ -130,7 +130,7 @@ struct AccountsSection: View {
             TextField("最多 32 个字，留空删除", text: $noteText)
             Button("保存") { if let n = noteFor { say(accounts.setNote(n, noteText)) } }
             Button("取消", role: .cancel) {}
-        } message: { Text("备注只在这台 iPhone 上显示，方便区分账号。") }
+        } message: { Text("备注只在这台 \(thisDevice) 上显示，方便区分账号。") }
         .sheet(isPresented: $adding) {
             AddAccountSheet(accounts: accounts, pair: { name in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { pair(name) }
@@ -158,7 +158,7 @@ struct AccountsSection: View {
                 }
             }
         }
-        .confirmationDialog("在这台 iPhone 忘记这个配对？", isPresented: Binding(get: { forgetAfterShare != nil }, set: { if !$0 { forgetAfterShare = nil } }), titleVisibility: .visible) {
+        .confirmationDialog("在这台 \(thisDevice) 忘记这个配对？", isPresented: Binding(get: { forgetAfterShare != nil }, set: { if !$0 { forgetAfterShare = nil } }), titleVisibility: .visible) {
             Button("忘记配对", role: .destructive) {
                 if let n = forgetAfterShare {
                     let heir = accounts.forget(n)
@@ -341,7 +341,7 @@ struct AddAccountSheet: View {
                 } header: { Text("账号名") } footer: {
                     if let p = nameProblem { Text(p).foregroundStyle(.red) }
                     else if accounts.unfinished(trimmed) { Text("这个账号还没配对完（只有 SDK 令牌），接着配对或导入。") }
-                    else { Text("只在这台 iPhone 上区分账号用。") }
+                    else { Text("只在这台 \(thisDevice) 上区分账号用。") }
                 }
                 if !bluetooth {
                     Section {
@@ -359,7 +359,7 @@ struct AddAccountSheet: View {
                         }
                         .disabled(nameProblem != nil)
                     } header: { Text("从哪里来") } footer: {
-                        Text("电脑、安卓或另一台 iPhone 导出过这个账号，就粘贴或选择文件，不用重新配对；会自动识别是配对文件还是令牌。没有就用蓝牙配对。")
+                        Text("电脑、安卓或另一台 iPhone/iPad 导出过这个账号，就粘贴或选择文件，不用重新配对；会自动识别是配对文件还是令牌。没有就用蓝牙配对。")
                     }
                 } else {
                     Section {
@@ -410,7 +410,7 @@ struct AddAccountSheet: View {
     @MainActor private func take(_ text: String, pastedAt: Int?) {
         let account = trimmed
         guard credentialKind(text) != nil else {
-            problem = "不是配对文件或 SDK 令牌（要电脑、安卓或 iPhone「导出 / 分享配对」得到的 pairing.json 或 sdk_token）"
+            problem = "不是配对文件或 SDK 令牌（要电脑、安卓或 iPhone/iPad「导出 / 分享配对」得到的 pairing.json 或 sdk_token）"
             return
         }
         switch accounts.addAccount(account, text: text) {
@@ -670,7 +670,7 @@ struct ChatPage: View {
                     Section {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("还没有消息").font(.headline)
-                            Text("这台 iPhone 上有两个以上账号时，Muse 可以用 message.send 让一个账号给另一个账号的 Muse 发消息，记录会出现在这里（最多保留 200 条）。")
+                            Text("这台 \(thisDevice) 上有两个以上账号时，Muse 可以用 message.send 让一个账号给另一个账号的 Muse 发消息，记录会出现在这里（最多保留 200 条）。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 6)
@@ -690,7 +690,7 @@ struct ChatPage: View {
                             }
                         }
                     } footer: {
-                        Text("账号之间互发的消息，只存在这台 iPhone 上，最多保留 200 条，旧的自动删除。")
+                        Text("账号之间互发的消息，只存在这台 \(thisDevice) 上，最多保留 200 条，旧的自动删除。")
                     }
                 }
             }

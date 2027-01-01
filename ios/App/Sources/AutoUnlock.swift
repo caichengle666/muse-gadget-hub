@@ -227,7 +227,7 @@ final class AutoUnlock: ObservableObject {
         setEnabled(on)
         EventLog.add(on ? "自动解锁：AI 打开了「允许 AI 解锁」" : "自动解锁：AI 关闭了「允许 AI 解锁」")
         tell(on ? "auto_unlock_enabled" : "auto_unlock_disabled",
-             on ? "[自动解锁] AI 打开了「允许 AI 解锁」：之后 AI 可以用 App 里保存的密码解锁这台 iPhone。不需要的话到 App › 设置 › 自动解锁 关掉。"
+             on ? "[自动解锁] AI 打开了「允许 AI 解锁」：之后 AI 可以用 App 里保存的密码解锁这台 \(thisDevice)。不需要的话到 App › 设置 › 自动解锁 关掉。"
                 : "[自动解锁] AI 关闭了「允许 AI 解锁」。")
         return Commands.ok(["enabled": on, "changed": was != on, "passcode_saved": true])
     }
@@ -235,7 +235,7 @@ final class AutoUnlock: ObservableObject {
     // MARK: device.unlock
 
     static let unlockSpec: [String: Any] = [
-        "description": "Unlock the iPhone's lock screen with the passcode the owner saved in the app (never pass a passcode). Needs auto-unlock on (owner, or device.unlock_enable). Wakes the screen, opens the passcode pad, types it, checks the lock state; at most 2 tries; 2 wrong passcodes in a row with the pad seen (or 4 failures of any kind) turn auto-unlock off. Not locked: already_unlocked.",
+        "description": "Unlock the \(thisDevice)'s lock screen with the passcode the owner saved in the app (never pass a passcode). Needs auto-unlock on (owner, or device.unlock_enable). Wakes the screen, opens the passcode pad, types it, checks the lock state; at most 2 tries; 2 wrong passcodes in a row with the pad seen (or 4 failures of any kind) turn auto-unlock off. Not locked: already_unlocked.",
         "required": [String: Any](),
         "optional": [String: Any](),
         "timeout_ms": 60000,
@@ -266,7 +266,7 @@ final class AutoUnlock: ObservableObject {
         case .failure(.none):
             return Commands.fail("no passcode saved in the app")
         case .failure(.notYet):
-            return Commands.fail("the iPhone restarted and has not been unlocked since: iOS keeps the saved passcode unreadable until the owner unlocks it once by hand")
+            return Commands.fail("the \(thisDevice) restarted and has not been unlocked since: iOS keeps the saved passcode unreadable until the owner unlocks it once by hand")
         case .failure(.other(let st)):
             return Commands.fail("could not read the saved passcode from the Keychain (\(st))")
         }
@@ -311,7 +311,7 @@ final class AutoUnlock: ObservableObject {
                     setEnabled(false)
                     setLockedOut(true)
                     EventLog.add("自动解锁：连续失败（确认打错 \(failures) 次、未确认 \(unconfirmed) 次），已自动关闭「允许 AI 解锁」，需要机主在 App 里重新打开")
-                    tell("auto_unlock_locked_out", "[自动解锁] 连续多次没能解锁这台 iPhone（确认打错 \(failures) 次、没看到密码盘 \(unconfirmed) 次），已自动关闭「允许 AI 解锁」。请检查 App 里保存的密码是否正确，再到 App › 设置 › 自动解锁 重新打开。")
+                    tell("auto_unlock_locked_out", "[自动解锁] 连续多次没能解锁这台 \(thisDevice)（确认打错 \(failures) 次、没看到密码盘 \(unconfirmed) 次），已自动关闭「允许 AI 解锁」。请检查 App 里保存的密码是否正确，再到 App › 设置 › 自动解锁 重新打开。")
                     var f = Commands.fail("the phone stayed locked after \(attempt) attempt(s) (\(failures) wrong with the pad seen, \(unconfirmed) typed without seeing the pad, in a row), so auto-unlock was turned off: the owner must check the saved passcode and turn it on again in the app")
                     f["reason"] = "locked_out"
                     f["steps"] = steps
@@ -501,7 +501,7 @@ struct AutoUnlockSection: View {
         } header: {
             Text("自动解锁")
         } footer: {
-            Text("打开后 Muse 可以用这里保存的锁屏密码解开这台 iPhone（device.unlock）。密码只存在本机钥匙串（不同步 iCloud），不会发给 Muse，也不写进记录。看到密码盘连续 2 次打错（或加上盲打共 4 次没解开）会自动关闭，需要你在这里重新打开。手机重启后要先手动解锁一次才能用。")
+            Text("打开后 Muse 可以用这里保存的锁屏密码解开这台 \(thisDevice)（device.unlock）。密码只存在本机钥匙串（不同步 iCloud），不会发给 Muse，也不写进记录。看到密码盘连续 2 次打错（或加上盲打共 4 次没解开）会自动关闭，需要你在这里重新打开。手机重启后要先手动解锁一次才能用。")
         }
         .onAppear { unlock.refresh() }
     }

@@ -7,6 +7,10 @@
 import CryptoKit
 import Foundation
 
+/// "iPad" on an iPad, "iPhone" on an iPhone: the word every user-facing text uses
+/// for this device (MuseLink.isPad, by the model identifier; readable off any thread).
+let thisDevice: String = MuseLink.isPad ? "iPad" : "iPhone"
+
 /// The iPhone as a Muse gadget: VM lookup, token refresh, Noise XX WebSocket,
 /// link.register, link.invoke -> link.result, and /fs/upload for screenshots.
 @MainActor
@@ -147,7 +151,7 @@ final class MuseLink: ObservableObject {
         return parsed
     }
 
-    static let olderTokens = "这台 iPhone 上这个配对的令牌更新，导入旧文件会让它失效"
+    static let olderTokens = "这台 \(thisDevice) 上这个配对的令牌更新，导入旧文件会让它失效"
     static let otherPairing = "这个账号已经有另一份配对；要换，先「忘记配对」或换一个账号名"
 
     /// nil when imported, else why not. `force`: take it even when the tokens here are newer

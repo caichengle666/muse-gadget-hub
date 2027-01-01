@@ -169,7 +169,7 @@ extension Commands {
             "timeout_ms": 30000,
         ] as [String: Any]
         d["app.install"] = [
-            "description": "Install a signed .ipa from an https url, or from a file in this app's Documents folder (path). The ipa must be signed for this iPhone.",
+            "description": "Install a signed .ipa from an https url, or from a file in this app's Documents folder (path). The ipa must be signed for this \(thisDevice).",
             "required": [String: Any](),
             "optional": [
                 "url": ["type": "string", "description": "https link to the .ipa."],
@@ -211,7 +211,7 @@ extension Commands {
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 15000,
         ] as [String: Any]
         d["device.lock"] = [
-            "description": "Lock the iPhone (the side button: XCTest, then HID) and check SpringBoard's lock state; success only when it reads locked. Already locked: already_locked.",
+            "description": "Lock the \(thisDevice) (the side button: XCTest, then HID) and check SpringBoard's lock state; success only when it reads locked. Already locked: already_locked.",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
         ] as [String: Any]
         d["device.unlock"] = AutoUnlock.unlockSpec
@@ -1422,7 +1422,7 @@ extension Commands {
                 if what != "wait", let age = HumanInput.shared.blockingAge(force: force) {
                     results.append(["index": i, "do": what, "outcome": ActionOutcome.notSent, "outcome_reason": "human_interference",
                                     "last_input_age_ms": age, "repeats_done": k])
-                    return stopped(i, ActionOutcome.notSent, "human_interference", "someone is using this iPhone (\(age) ms ago)")
+                    return stopped(i, ActionOutcome.notSent, "human_interference", "someone is using this \(thisDevice) (\(age) ms ago)")
                 }
                 if what != "wait" {
                     sends += 1
@@ -1641,7 +1641,7 @@ extension Commands {
             }
         } else if let p = params["path"] as? String, let name = safeName((p as NSString).lastPathComponent) {
             file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent(name)
-            guard FileManager.default.fileExists(atPath: file.path) else { return fail("no file \(name) in this app's Documents folder (Files app › On My iPhone › Muse Gadget)") }
+            guard FileManager.default.fileExists(atPath: file.path) else { return fail("no file \(name) in this app's Documents folder (Files app › On My \(thisDevice) › Muse Gadget)") }
         } else {
             return fail("give url (https .ipa) or path (a file in this app's Documents folder)")
         }

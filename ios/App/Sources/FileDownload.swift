@@ -589,7 +589,7 @@ extension Commands {
         var d: [String: Any] = [:]
         d["file.download"] = [
             "description": "Download a large file from an https link into this app's Documents folder, as a background job: answers job_id and state running at once (or the final result when it finishes within wait_ms). Official Muse /files/ links go through the owner's relay when one is set, else direct. Writes dest.part and resumes it with Range when called again with the same urls; dest only appears when complete (and its sha256 matches). Several urls are volumes joined into one file.",
-            "required": ["dest": ["type": "string", "description": "Target path: relative = under this app's Documents folder (Files app › On My iPhone › Muse Gadget); absolute must be inside Documents."]],
+            "required": ["dest": ["type": "string", "description": "Target path: relative = under this app's Documents folder (Files app › On My \(thisDevice) › Muse Gadget); absolute must be inside Documents."]],
             "optional": [
                 "url": ["type": "string", "description": "https link (url or urls is required)."],
                 "urls": ["type": "array", "description": "https links of the volumes, downloaded in order and joined into one file."],

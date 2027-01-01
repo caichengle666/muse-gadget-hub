@@ -199,9 +199,10 @@ pub extern "C" fn mg_free(p: *mut c_char) {
 pub extern "C" fn mg_init(directory: *const c_char) -> *mut c_char {
     let d = PathBuf::from(arg(directory));
     let _ = std::fs::create_dir_all(&d);
-    let paired = d.join(PAIRING_FILE).exists() || lockpair::has_lockdown_file(&d);
+    let kind = lockpair::pairing_kind(&d);
+    let udid = lockpair::saved_udid(&d);
     *DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
-    out(json!({"ok": true, "paired": paired}))
+    out(json!({"ok": true, "paired": kind.is_some(), "kind": kind, "device_udid": udid}))
 }
 
 
@@ -490,6 +491,21 @@ pub(crate) fn os_major() -> u32 {
     text.trim_end_matches('\0').split('.').next().and_then(|m| m.trim().parse().ok()).unwrap_or(0)
 }
 
+/// "iPad" on an iPad, "iPhone" on an iPhone (uname machine, e.g. "iPad13,4"):
+/// the word user-facing texts use for this device.
+pub(crate) fn device_word() -> &'static str {
+    static WORD: Lazy<&'static str> = Lazy::new(|| {
+        // SAFETY: uname fills a zeroed utsname; machine is NUL-terminated.
+        let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+        if unsafe { libc::uname(&mut u) } != 0 {
+            return "iPhone";
+        }
+        let machine = unsafe { CStr::from_ptr(u.machine.as_ptr()) }.to_string_lossy();
+        if machine.starts_with("iPad") { "iPad" } else { "iPhone" }
+    });
+    *WORD
+}
+
 /// "Not paired yet", naming the exact place in the app for this system version:
 /// iOS/iPadOS 27+ pair on the device (step 1 「本机配对」), 26 and older import a
 /// pairing file a computer made (step 1 「导入配对文件」).
@@ -501,7 +517,7 @@ pub(crate) fn not_paired_for(major: u32) -> String {
     if major >= 27 {
         "not paired yet: in the app, step 1 「本机配对」 › tap 「配对」, then pick Muse Gadget under Settings › Developer Mode".to_string()
     } else {
-        "not paired yet (iOS/iPadOS 26 or older has no on-device pairing): in the app, step 1 「导入配对文件」 › tap 「导入」 › 「从剪贴板粘贴」 or 「选择文件」 (a pairing file made for this device on a computer: iloader, jitterbugpair or idevice_pair)".to_string()
+        "not paired yet (iOS/iPadOS 26 or older has no on-device pairing): in the app, step 1 「导入配对文件」 › tap 「导入」 › 「从剪贴板粘贴」 or 「选择文件」 (a pairing file made for this device on a computer: idevice_pair's 「Remote pairing」 file is recommended; a lockdown file from iloader or jitterbugpair is the fallback)".to_string()
     }
 }
 
@@ -727,9 +743,66 @@ fn service_summary(c: &Conn) -> Value {
 pub extern "C" fn mg_connect() -> *mut c_char {
     guarded(async {
         drop_conn().await;
-        let guard = conn().await?;
-        Ok(service_summary(guard.as_ref().unwrap()))
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let udid = remember_udid(c).await;
+        let mut v = service_summary(c);
+        if let Some(u) = udid {
+            v["device_udid"] = json!(u);
+        }
+        Ok(v)
     })
+}
+
+/// Read this device's UDID over the tunnel's lockdown and keep it, so an import
+/// can refuse a lockdown file made for another device. Best effort, 3 s at most.
+async fn remember_udid(c: &mut Conn) -> Option<String> {
+    let directory = dir().ok()?;
+    let udid = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut l = LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake).await.ok()?;
+        l.get_value(Some("UniqueDeviceID"), None).await.ok()?.as_string().map(str::to_string)
+    })
+    .await
+    .ok()
+    .flatten()?;
+    if udid.is_empty() {
+        return None;
+    }
+    lockpair::save_udid(&directory, &udid);
+    Some(udid)
+}
+
+fn none_missing(v: &Value) -> bool {
+    v["missing"].as_array().map(|m| m.is_empty()).unwrap_or(false)
+}
+
+/// After a mount the disk image's CoreDevice services (appservice, HID) can
+/// register a few seconds after DVT (instruments) does, and RSD lists only what
+/// is registered when the tunnel opens: reopen the tunnel after each wait until
+/// none is missing. The summary of the last tunnel, with how long it took.
+async fn settle_services(waits_ms: &[u64]) -> Value {
+    let started = std::time::Instant::now();
+    let mut last = json!({});
+    let mut tries = 0;
+    for w in waits_ms {
+        tokio::time::sleep(Duration::from_millis(*w)).await;
+        tries += 1;
+        drop_conn().await;
+        match conn().await {
+            Ok(guard) => {
+                last = service_summary(guard.as_ref().unwrap());
+                if none_missing(&last) {
+                    break;
+                }
+            }
+            Err(e) => last = json!({"settle_error": e}),
+        }
+    }
+    // mg_status need not reopen again at once for the same missing services.
+    *LAST_MISSING_REOPEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    last["settle_tries"] = json!(tries);
+    last["settle_ms"] = json!(started.elapsed().as_millis() as u64);
+    last
 }
 
 /// Last time mg_status reopened a working tunnel only because services were missing.
@@ -818,46 +891,64 @@ pub extern "C" fn mg_mount_ddi(image: *const c_char, trust_cache: *const c_char,
         let image = tokio::fs::read(&image).await.map_err(|e| format!("Image.dmg: {e}"))?;
         let trust_cache = tokio::fs::read(&trust_cache).await.map_err(|e| format!("trust cache: {e}"))?;
         let manifest = tokio::fs::read(&manifest).await.map_err(|e| format!("BuildManifest: {e}"))?;
-        let mut guard = conn().await?;
-        let c = guard.as_mut().unwrap();
-        let mut lockdown = LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)
-            .await
-            .map_err(|e| format!("lockdown: {e:?}"))?;
-        let chip = lockdown
-            .get_value(Some("UniqueChipID"), None)
-            .await
-            .map_err(|e| format!("UniqueChipID: {e:?}"))?
-            .as_unsigned_integer()
-            .ok_or("UniqueChipID is not a number")?;
-        let mut mounter = ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake)
-            .await
-            .map_err(|e| format!("image mounter: {e:?}"))?;
-        let missing = service_summary(c)["missing"].as_array().map(|m| !m.is_empty()).unwrap_or(false);
         let mut remounted = false;
-        if let Ok(sig) = mounter.lookup_image("Personalized").await {
-            if !sig.is_empty() {
-                if !missing {
-                    return Ok(json!({"already": true}));
+        for attempt in 0..2 {
+            let mut guard = conn().await?;
+            let c = guard.as_mut().unwrap();
+            let mut lockdown = LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                .await
+                .map_err(|e| format!("lockdown: {e:?}"))?;
+            let chip = lockdown
+                .get_value(Some("UniqueChipID"), None)
+                .await
+                .map_err(|e| format!("UniqueChipID: {e:?}"))?
+                .as_unsigned_integer()
+                .ok_or("UniqueChipID is not a number")?;
+            let mut mounter = ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake)
+                .await
+                .map_err(|e| format!("image mounter: {e:?}"))?;
+            let missing = !none_missing(&service_summary(c));
+            if let Ok(sig) = mounter.lookup_image("Personalized").await {
+                if !sig.is_empty() {
+                    if !missing {
+                        return Ok(json!({"already": true}));
+                    }
+                    if attempt == 0 {
+                        // Mounted, services missing: they may only be late (a mount a
+                        // moment ago). Reopen over a few seconds before touching the image.
+                        drop(mounter);
+                        drop(guard);
+                        let mut v = settle_services(&[1000, 2500, 3500]).await;
+                        if none_missing(&v) {
+                            v["already"] = json!(true);
+                            v["settled"] = json!(true);
+                            return Ok(v);
+                        }
+                        continue;
+                    }
+                    // Still none of the image's CoreDevice services (HID, appservice):
+                    // unmount and mount again, which makes the phone start them.
+                    mounter
+                        .unmount_image("/System/Developer")
+                        .await
+                        .map_err(|e| format!("unmount (to mount again): {e:?}"))?;
+                    remounted = true;
                 }
-                // Mounted, but the phone runs none of the image's CoreDevice
-                // services (HID, appservice): unmount and mount again, which
-                // makes it start them.
-                mounter
-                    .unmount_image("/System/Developer")
-                    .await
-                    .map_err(|e| format!("unmount (to mount again): {e:?}"))?;
-                remounted = true;
             }
+            let (adapter, handshake) = (&mut c.adapter, &mut c.handshake);
+            mounter
+                .mount_personalized_rsd(adapter, handshake, image, trust_cache, &manifest, None, chip)
+                .await
+                .map_err(|e| format!("mount failed: {e:?}"))?;
+            // The service list is read when the tunnel opens: open fresh ones
+            // until the image's services are all listed (~10 s at most).
+            drop(guard);
+            let mut v = settle_services(&[1500, 2000, 2500, 3000]).await;
+            v["mounted"] = json!(true);
+            v["remounted"] = json!(remounted);
+            return Ok(v);
         }
-        let (adapter, handshake) = (&mut c.adapter, &mut c.handshake);
-        mounter
-            .mount_personalized_rsd(adapter, handshake, image, trust_cache, &manifest, None, chip)
-            .await
-            .map_err(|e| format!("mount failed: {e:?}"))?;
-        // The service list is read when the tunnel opens: open a fresh one.
-        drop(guard);
-        drop_conn().await;
-        Ok(json!({"mounted": true, "remounted": remounted}))
+        Err("mount: no attempt left".to_string())
     })
 }
 

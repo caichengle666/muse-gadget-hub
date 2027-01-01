@@ -178,7 +178,7 @@ struct GuardRules: Equatable {
             return "blocked by the owner's rules: \(g.problem)"
         }
         if g.rules.blocksCommand(command) {
-            return "blocked by the owner's rules (拦截规则): \(command) is not allowed on this iPhone"
+            return "blocked by the owner's rules (拦截规则): \(command) is not allowed on this \(thisDevice)"
         }
         return nil
     }
@@ -373,7 +373,7 @@ struct GuardRulesView: View {
         } header: {
             Text("禁止的命令")
         } footer: {
-            Text("列出的命令一律拒绝（例如 app.install、app.uninstall、location.set）。格式和电脑版 guard.json 相同，但 iPhone 不能运行检查程序，所以列出即拒绝。")
+            Text("列出的命令一律拒绝（例如 app.install、app.uninstall、location.set）。格式和电脑版 guard.json 相同，但 \(thisDevice) 不能运行检查程序，所以列出即拒绝。")
         }
     }
 

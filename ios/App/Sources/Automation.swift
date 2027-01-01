@@ -48,7 +48,7 @@ enum DDI {
         let r = mount()
         if (r["ok"] as? Bool) != true { return "DDI: \(r["error"] as? String ?? "mount failed")" }
         let again = Bridge.status()
-        return (again["ddi_mounted"] as? Bool) == true ? nil : "DDI: mounted, but the services are still missing (restart the iPhone, then try again)"
+        return (again["ddi_mounted"] as? Bool) == true ? nil : "DDI: mounted, but the services are still missing (restart the \(thisDevice), then try again)"
     }
 }
 
@@ -555,7 +555,7 @@ actor XCTSession {
             return ("开发者服务没连上", "首页第 2 步点「连接」；先确认回环 VPN 和 Wi-Fi 都开着")
         }
         if l.hasPrefix("ddi") || l.contains("developer disk image") || l.contains("no xctest under") {
-            return ("开发者镜像（DDI）没挂上", "首页第 3 步点「挂载」（要联网）；还不行就重启 iPhone 再挂载")
+            return ("开发者镜像（DDI）没挂上", "首页第 3 步点「挂载」（要联网）；还不行就重启这台 \(thisDevice)，重启后再挂载（要联网）")
         }
         if l.contains("unknown:") || l.contains("no answer within") {
             return ("手机没回应开启自动化", "解锁手机看一眼：重启后第一次开启时 iOS 会要你输入锁屏密码，输入后再点「开启」")
