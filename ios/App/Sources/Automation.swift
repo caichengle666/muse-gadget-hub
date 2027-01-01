@@ -21,11 +21,16 @@ import UIKit
 
 /// The Developer Disk Image, mounted on demand so nobody has to remember the button.
 enum DDI {
-    static let base = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/"
+    /// Which Xcode's image: the newest (main) for iOS 27 and later; for 17–26 the
+    /// Xcode 26.0 image (tag ddi-17A324). The Xcode 27 image mounts on iPadOS 26.7
+    /// but its CoreDevice services (appservice, HID) did not start there (seen on iPadOS 26.7.3).
+    static var ref: String { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 ? "main" : "ddi-17A324" }
+    static var base: String { "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/\(ref)/PersonalizedImages/Xcode_iOS_DDI_Personalized/" }
 
-    /// Download (once, kept in the app's folder) and mount. Blocking.
+    /// Download (once per image, kept in the app's folder) and mount. Blocking.
     static func mount() -> [String: Any] {
-        let dir = Bridge.supportDir.appendingPathComponent("DDI", isDirectory: true)
+        // main keeps the old folder name, so an image already downloaded is reused.
+        let dir = Bridge.supportDir.appendingPathComponent(ref == "main" ? "DDI" : "DDI-\(ref)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for name in ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"] {
             let target = dir.appendingPathComponent(name)
@@ -35,9 +40,11 @@ enum DDI {
             }
             do { try data.write(to: target, options: .atomic) } catch { return ["ok": false, "error": "保存 \(name) 失败"] }
         }
-        return Bridge.mountDDI(image: dir.appendingPathComponent("Image.dmg"),
-                               trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
-                               manifest: dir.appendingPathComponent("BuildManifest.plist"))
+        var r = Bridge.mountDDI(image: dir.appendingPathComponent("Image.dmg"),
+                                trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
+                                manifest: dir.appendingPathComponent("BuildManifest.plist"))
+        r["image"] = ref
+        return r
     }
 
     /// nil = mounted (now or already), else why not. Blocking.
