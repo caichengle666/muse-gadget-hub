@@ -56,7 +56,7 @@ final class Lab: ObservableObject {
         let r = Bridge.initialize()
         paired = (r["paired"] as? Bool) ?? false
         if paired { PairingVault.save(from: Bridge.supportDir) }
-        say(paired ? (restored.contains("rp_pairing.plist") ? "已从钥匙串恢复配对，可以直接点「连接」" : "已配对过，可以直接点「连接」")
+        say(paired ? (restored.contains("rp_pairing.plist") || restored.contains("lockdown_pairing.plist") ? "已从钥匙串恢复配对，可以直接点「连接」" : "已配对过，可以直接点「连接」")
                    : "还没配对：先开好回环 VPN 和 Wi-Fi，再点「配对」")
         // The status rows must show what is true now, not what the last 连接 saw:
         // re-check each time the app comes to the front (VPN may have switched).
@@ -239,6 +239,35 @@ final class Lab: ObservableObject {
                 }
             }
         }
+    }
+
+    /// iOS / iPadOS 27 lists pairable hosts in Settings (on-device pairing); older
+    /// systems need a pairing file made on a computer.
+    static var onDevicePairing: Bool { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 }
+    static var systemVersion: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(UIDevice.current.systemName) \(v.majorVersion).\(v.minorVersion)"
+    }
+
+    /// 导入配对文件: the file a computer made for this device (iloader, jitterbugpair, idevice_pair).
+    func importPairing(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("import-pairing.plist")
+        try? FileManager.default.removeItem(at: tmp)
+        guard (try? FileManager.default.copyItem(at: url, to: tmp)) != nil else {
+            say("导入配对：读不了这个文件"); return
+        }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let r = Bridge.importPairing(tmp.path)
+        guard (r["ok"] as? Bool) == true else {
+            say("导入配对失败：\(r["error"] ?? "")"); return
+        }
+        paired = true
+        PairingVault.save(from: Bridge.supportDir)
+        let udid = (r["udid"] as? String).map { "（设备 \($0)）" } ?? ""
+        say("配对文件已导入\(udid)，已存进钥匙串。开好回环 VPN 后点「连接」")
+        if connected { connect() }
     }
 
     /// Find this phone's RemotePairing port over Bonjour, then pair on it.
@@ -739,6 +768,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var scheme
 
     @State private var tab = 0
+    @State private var importingPairing = false
     static let chatTab = 1
     static let museTab = 2
 
@@ -804,6 +834,12 @@ struct ContentView: View {
             }
             .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)
         }
+        .fileImporter(isPresented: $importingPairing, allowedContentTypes: [.propertyList, .xml, .data]) { result in
+            switch result {
+            case .success(let url): lab.importPairing(url)
+            case .failure(let e): lab.say("导入配对：没选到文件 \(e.localizedDescription)")
+            }
+        }
     }
 
     /// One tab: a titled, themed list.
@@ -830,15 +866,19 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var toolSections: some View {
-        if lab.paired {
-            Section {
+        Section {
+            if lab.paired && Lab.onDevicePairing {
                 Button(lab.hostPairing ? "等待配对中…" : "重新配对（本机）") { lab.pairOnDevice() }
                     .disabled(lab.busy)
-            } header: {
-                Text("配对")
-            } footer: {
-                Text("配对丢了再用：点了 App 会重新广播，去「设置 › 隐私与安全性 › 开发者模式」点「与 Muse Gadget 配对」，配对码会显示在这里。")
             }
+            Button(lab.paired ? "换一个配对文件（电脑生成）" : "导入配对文件（电脑生成）") { importingPairing = true }
+                .disabled(lab.busy)
+        } header: {
+            Text("配对")
+        } footer: {
+            Text(Lab.onDevicePairing
+                 ? "配对丢了再用：点了 App 会重新广播，去「设置 › 隐私与安全性 › 开发者模式」点「与 Muse Gadget 配对」，配对码会显示在这里。也可以导入电脑生成的配对文件。"
+                 : "\(Lab.systemVersion) 没有本机配对：在电脑上用 iloader、jitterbugpair 或 idevice_pair 为这台设备生成配对文件，再导入。")
         }
         if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
         Section("开发者镜像") {
@@ -904,11 +944,21 @@ struct ContentView: View {
 
     private var setupSection: some View {
         Section {
-            StepRow(number: 1, title: "本机配对",
-                    detail: lab.paired ? "已配对，只需一次" : "在设置的开发者模式里选 Muse Gadget",
-                    done: lab.paired,
-                    button: lab.paired ? nil : (lab.hostPairing ? "等待中" : "配对"),
-                    disabled: lab.busy) { lab.pairOnDevice() }
+            if Lab.onDevicePairing {
+                StepRow(number: 1, title: "本机配对",
+                        detail: lab.paired ? "已配对，只需一次" : "在设置的开发者模式里选 Muse Gadget",
+                        done: lab.paired,
+                        button: lab.paired ? nil : (lab.hostPairing ? "等待中" : "配对"),
+                        disabled: lab.busy) { lab.pairOnDevice() }
+            } else {
+                // iOS / iPadOS 26 and older: Settings has no on-device pairing.
+                StepRow(number: 1, title: "导入配对文件",
+                        detail: lab.paired ? "已配对，只需一次"
+                            : "\(Lab.systemVersion) 没有本机配对（要 27 以上）。在电脑上用 iloader 等工具为这台设备生成配对文件（.mobiledevicepairing / .plist），传过来后点「导入」",
+                        done: lab.paired,
+                        button: lab.paired ? nil : "导入",
+                        disabled: lab.busy) { importingPairing = true }
+            }
             StepRow(number: 2, title: "连接开发者服务",
                     detail: lab.connected ? "已连接" : "需要回环 VPN 和 Wi-Fi",
                     done: lab.connected,

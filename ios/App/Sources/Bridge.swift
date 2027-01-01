@@ -111,6 +111,8 @@ enum Bridge {
     static func setRpPort(_ port: UInt16) -> [String: Any] { call { mg_set_rp_port(port) } }
     static func hostPairBegin(_ name: String) -> [String: Any] { call { mg_host_pair_begin(name) } }
     static func hostAdvert(_ name: String) -> [String: Any] { call { mg_host_advert(name) } }
+    /// iOS 17–26: a pairing file a computer made (lockdown .mobiledevicepairing / .plist, or an RP pairing).
+    static func importPairing(_ path: String) -> [String: Any] { call { mg_import_pairing(path) } }
     static func connect() -> [String: Any] { tunnel(repeatable: true) { mg_connect() } }
     static func status() -> [String: Any] { tunnel(repeatable: true) { mg_status() } }
     static func unmountDDI() -> [String: Any] { call { mg_unmount_ddi() } }

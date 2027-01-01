@@ -12,6 +12,7 @@ char *mg_pair_state(void);
 char *mg_set_rp_port(unsigned short port);
 char *mg_host_pair_begin(const char *name);
 char *mg_host_advert(const char *name);
+char *mg_import_pairing(const char *path);
 char *mg_connect(void);
 char *mg_status(void);
 char *mg_disconnect(void);

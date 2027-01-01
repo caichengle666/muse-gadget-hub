@@ -231,7 +231,7 @@ git clone https://github.com/caichengle666/muse-gadget-hub && cd muse-gadget-hub
 
 ## iPhone（实验）
 
-iPhone 不用电脑也能被 Muse 控制：需要 iOS 17.4+、开发者模式、Wi-Fi，以及一个回环 VPN（如 LocalDevVPN）。从 Release 的 `ios-v*` 预发布下载 `MuseGadget-unsigned.ipa`，用 Sideloadly 签名安装，然后在 App 首页按步骤：本机配对 → 连接开发者服务 → 挂载 DDI → 添加账号（蓝牙配对新设备，或导入电脑 / 安卓导出的 `pairing.json`）→ Muse 上线。完整步骤和已知限制见 [ios/README.md](ios/README.md)。
+iPhone 不用电脑也能被 Muse 控制：需要 iOS 17.4+、开发者模式、Wi-Fi，以及一个回环 VPN（如 LocalDevVPN）。从 Release 的 `ios-v*` 预发布下载 `MuseGadget-unsigned.ipa`，用 Sideloadly 签名安装，然后在 App 首页按步骤：本机配对（iOS / iPadOS 26 及以下改为导入电脑生成的配对文件，App 自动识别）→ 连接开发者服务 → 挂载 DDI → 添加账号（蓝牙配对新设备，或导入电脑 / 安卓导出的 `pairing.json`）→ Muse 上线。完整步骤和已知限制见 [ios/README.md](ios/README.md)。
 
 ## VPS / 没蓝牙的机器
 

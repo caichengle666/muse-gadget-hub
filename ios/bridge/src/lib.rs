@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, Mutex};
 
+mod lockpair;
 mod more;
 
 const HOST_NAME: &str = "Muse Gadget";
@@ -198,7 +199,7 @@ pub extern "C" fn mg_free(p: *mut c_char) {
 pub extern "C" fn mg_init(directory: *const c_char) -> *mut c_char {
     let d = PathBuf::from(arg(directory));
     let _ = std::fs::create_dir_all(&d);
-    let paired = d.join(PAIRING_FILE).exists();
+    let paired = d.join(PAIRING_FILE).exists() || lockpair::has_lockdown_file(&d);
     *DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
     out(json!({"ok": true, "paired": paired}))
 }
@@ -596,10 +597,17 @@ async fn open_tunnel() -> Result<Conn, String> {
 }
 
 async fn open_tunnel_inner() -> Result<Conn, String> {
-    let path = dir()?.join(PAIRING_FILE);
-    RpPairingFile::read_from_file(&path)
-        .await
-        .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
+    let directory = dir()?;
+    let path = directory.join(PAIRING_FILE);
+    if RpPairingFile::read_from_file(&path).await.is_err() {
+        // iOS 17–26: the pairing file a computer made (imported), through lockdown.
+        if lockpair::has_lockdown_file(&directory) {
+            let c = lockpair::open(&directory).await?;
+            TUNNEL_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(c);
+        }
+        return Err("not paired yet: tap 配对 first (iOS 26 or older: import a pairing file)".to_string());
+    }
     let stream = tcp(rp_port()).await?;
     let c = tunnel_on(&path, stream).await.map_err(|e| {
         if e.contains("pair-verify") { format!("pair-verify failed (pair again?): {e}") } else { e }

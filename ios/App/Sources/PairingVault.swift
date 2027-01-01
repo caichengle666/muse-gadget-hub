@@ -7,7 +7,7 @@ import Security
 /// paired, with the same identity the phone knows. ThisDeviceOnly: never in a
 /// backup or iCloud, since a pairing belongs to this phone.
 enum PairingVault {
-    static let files = ["rp_pairing.plist", "host_identity.json", "host_alt_irk"]
+    static let files = ["rp_pairing.plist", "lockdown_pairing.plist", "host_identity.json", "host_alt_irk"]
     private static let service = "MuseGadget.pairing"
 
     private static func query(_ name: String) -> [String: Any] {
@@ -62,7 +62,7 @@ enum PairingVault {
         }
     }
 
-    static var stored: Bool { read("rp_pairing.plist") != nil }
+    static var stored: Bool { read("rp_pairing.plist") != nil || read("lockdown_pairing.plist") != nil }
 }
 
 /// The Muse accounts' credentials in the Keychain, one item per account and file
