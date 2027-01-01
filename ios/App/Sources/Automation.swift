@@ -57,9 +57,17 @@ enum DDI {
         .cryptex: ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache", "Image.dmg.cryptex_info", "Image.dmg.root_hash"],
         .personalized: ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"],
     ]
-    static func base(_ method: Method, _ tag: String) -> String {
-        let folder = method == .cryptex ? "Xcode_iOS_DDI_Cryptex" : "Xcode_iOS_DDI_Personalized"
-        return "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/\(tag)/PersonalizedImages/\(folder)/"
+    /// The same pinned files from GitHub and from jsDelivr's mirrors (which serve
+    /// GitHub tags unchanged), tried in order: raw.githubusercontent.com often times
+    /// out where GitHub is slow, and LocalDevVPN takes the VPN slot a proxy would use.
+    static func bases(_ method: Method, _ tag: String) -> [(host: String, url: String)] {
+        let path = "PersonalizedImages/\(method == .cryptex ? "Xcode_iOS_DDI_Cryptex" : "Xcode_iOS_DDI_Personalized")/"
+        return [
+            ("GitHub", "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/\(tag)/\(path)"),
+            ("jsDelivr", "https://cdn.jsdelivr.net/gh/doronz88/DeveloperDiskImage@\(tag)/\(path)"),
+            ("jsDelivr fastly", "https://fastly.jsdelivr.net/gh/doronz88/DeveloperDiskImage@\(tag)/\(path)"),
+            ("jsDelivr gcore", "https://gcore.jsdelivr.net/gh/doronz88/DeveloperDiskImage@\(tag)/\(path)"),
+        ]
     }
     /// One folder per image and method, so switching never mixes files.
     static func folder(_ method: Method, _ tag: String) -> String {
@@ -75,6 +83,8 @@ enum DDI {
         if plan.method == .personalized { return personalized(plan.tag) }
         var r = cryptex(plan.tag)
         if (r["ok"] as? Bool) == true { return r }
+        // Could not download: the Personalized image would fail the same way.
+        if (r["download_failed"] as? Bool) == true { return r }
         // Once, the Personalized mount: nothing that worked before stops working.
         let cryptexError = r["error"] as? String ?? "?"
         var p = personalized(plan.tag)
@@ -91,7 +101,7 @@ enum DDI {
         let dir: URL
         switch fetch(.cryptex, tag) {
         case .success(let d): dir = d
-        case .failure(let e): return ["ok": false, "error": e.text, "image": tag, "method": Method.cryptex.rawValue]
+        case .failure(let e): return ["ok": false, "error": e.text, "image": tag, "method": Method.cryptex.rawValue, "download_failed": true]
         }
         var r = Bridge.installDDICryptex(dir: dir)
         r["image"] = tag
@@ -122,24 +132,34 @@ enum DDI {
         for name in files[method] ?? [] {
             let target = dir.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: target.path) { continue }
-            guard let url = URL(string: base(method, tag) + name) else { return .failure(FetchError(text: "下载地址有误：\(name)")) }
-            switch download(url) {
-            case .failure(let e): return .failure(FetchError(text: "下载 \(name) 失败（需要联网）：\(e.text)"))
-            case .success(let data):
-                do { try data.write(to: target, options: .atomic) } catch { return .failure(FetchError(text: "保存 \(name) 失败：\(error.localizedDescription)")) }
+            var errors: [String] = []
+            var got: Data?
+            for source in bases(method, tag) {
+                guard let url = URL(string: source.url + name) else { continue }
+                switch download(url) {
+                case .success(let data): got = data
+                case .failure(let e): errors.append("\(source.host) \(e.text)")
+                }
+                if got != nil { break }
             }
+            guard let data = got else {
+                return .failure(FetchError(text: "下载 \(name) 失败（需要联网；GitHub 和 jsDelivr 镜像都试过）：\(errors.joined(separator: "；"))"))
+            }
+            do { try data.write(to: target, options: .atomic) } catch { return .failure(FetchError(text: "保存 \(name) 失败：\(error.localizedDescription)")) }
         }
         return .success(dir)
     }
 
     private final class Box: @unchecked Sendable { var result: Result<Data, FetchError> = .failure(FetchError(text: "没有应答")) }
 
-    /// One file, 2 minutes at most; anything but HTTP 200 is a failure (never saved).
+    /// One file from one source: gives up after 20 s with no data or 5 minutes in all
+    /// (Image.dmg is ~20 MB); anything but HTTP 200 is a failure (never saved).
     private static func download(_ url: URL) -> Result<Data, FetchError> {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.httpMethod = "GET"
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 300
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
         let box = Box()
@@ -156,7 +176,7 @@ enum DDI {
             }
             done.signal()
         }.resume()
-        if done.wait(timeout: .now() + 130) == .timedOut { return .failure(FetchError(text: "超时")) }
+        if done.wait(timeout: .now() + 310) == .timedOut { return .failure(FetchError(text: "超时")) }
         return box.result
     }
 
