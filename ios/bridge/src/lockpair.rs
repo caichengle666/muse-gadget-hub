@@ -84,6 +84,9 @@ pub(crate) async fn open(directory: &Path) -> Result<Conn, String> {
     let mut idev = Idevice::new(Box::new(stream), HOST_NAME);
     match tokio::time::timeout(PROBE_TIMEOUT, idev.get_type()).await {
         Ok(Ok(_)) => {}
+        Ok(Err(e)) if format!("{e:?}").contains("ConnectionReset") => return Err(format!(
+            "[2/4 lockdown 应答] 隧道是通的（62078 接受了连接），但 lockdown 一收到请求就断开（{e:?}）：这台设备还没开无线连接，不接受网络上的 lockdown。\
+             插 USB 到电脑开一次：Xcode「窗口 › 设备与模拟器」里选它勾「通过网络连接」，或用 idevice_pair 生成配对文件（会顺带打开）并重新导入，再点「连接」")),
         Ok(Err(e)) => return Err(format!(
             "[2/4 lockdown 应答] 连上了 62078 但 lockdown 没应答就断开（{e:?}）。这一步还没用到配对文件，问题在回环隧道：\
              确认 iPad 已连 Wi-Fi、LocalDevVPN 显示已连接（断开再连一次）、没有别的 VPN 在用，再点「连接」")),
