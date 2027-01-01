@@ -21,16 +21,24 @@ import UIKit
 
 /// The Developer Disk Image, mounted on demand so nobody has to remember the button.
 enum DDI {
-    /// Which Xcode's image: the newest (main) for iOS 27 and later; for 17–26 the
-    /// Xcode 26.0 image (tag ddi-17A324). The Xcode 27 image mounts on iPadOS 26.7
-    /// but its CoreDevice services (appservice, HID) did not start there (seen on iPadOS 26.7.3).
-    static var ref: String { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 ? "main" : "ddi-17A324" }
+    /// Which Developer Disk Image, pinned per system version (doronz88/DeveloperDiskImage tags),
+    /// so an upstream update never changes what a device mounts:
+    ///   iOS/iPadOS 17–26 → Xcode 26.0 image, tag ddi-17A324
+    ///   iOS/iPadOS 27    → Xcode 27 image,   tag ddi-27C47
+    ///   28 and later     → main (newest), until a tag is pinned for it
+    /// The Xcode 27 image mounted on iPadOS 26.7.3 but its CoreDevice services
+    /// (appservice, HID) did not start.
+    static let table: [(upTo: Int, ref: String)] = [(26, "ddi-17A324"), (27, "ddi-27C47")]
+    static var ref: String {
+        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        return table.first(where: { major <= $0.upTo })?.ref ?? "main"
+    }
     static var base: String { "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/\(ref)/PersonalizedImages/Xcode_iOS_DDI_Personalized/" }
 
     /// Download (once per image, kept in the app's folder) and mount. Blocking.
     static func mount() -> [String: Any] {
-        // main keeps the old folder name, so an image already downloaded is reused.
-        let dir = Bridge.supportDir.appendingPathComponent(ref == "main" ? "DDI" : "DDI-\(ref)", isDirectory: true)
+        // One folder per image, so switching versions never mixes files.
+        let dir = Bridge.supportDir.appendingPathComponent("DDI-\(ref)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for name in ["BuildManifest.plist", "Image.dmg", "Image.dmg.trustcache"] {
             let target = dir.appendingPathComponent(name)
