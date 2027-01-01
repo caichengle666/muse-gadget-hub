@@ -285,7 +285,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 `screen.capture {monitor?, window?, x?, y?, width?, height?, max_width?, quality?, save_path?, inline?, image_id?, keep?, grid…?, marks?, background?}`
 
-- 截整屏、某个显示器、某个窗口或一块区域。默认不存文件，返回一个 `image_id` 供取回；`inline=true` 直接返回图片，给 `save_path` 才保存到文件。
+- 截整屏、某个显示器、某个窗口或一块区域。默认不存文件，返回一个 `image_id` 供取回；`inline=true` 直接返回图片，给 `save_path` 才保存到文件。`save_path` 必须是绝对路径（守护进程的工作目录不固定，相对路径没有基准），出错时给出本平台的例子：Windows `C:\shots\a.jpg`、macOS `/Users/<用户名>/Desktop/a.jpg`、Linux `/home/<用户名>/a.jpg`、安卓 `/sdcard/Pictures/a.jpg`、iPhone App 的 Documents 目录（摄像头命令的 `save_path` 同样）。
 - **坐标网格**：图上默认画坐标点，每个点旁标着它的屏幕坐标，直接拿标签上的数字给点按命令用，不用换算。可调参数：`grid`（`"points"` 默认 / `"lines"` 格子 / `"off"`）、`grid_step`（点间距）、`grid_cols` / `grid_rows`、`grid_color`、`grid_dot_size`、`grid_alpha`、`grid_label_size`、`grid_label_format`（如 `"({x}, {y})"`）、`grid_label_bg_alpha`、`grid_ticks`。例：`screen.capture grid_step=100`。
 - `marks=true` 把窗口里能操作的控件框出来并编号，编号可直接给 `ui.act` 用。
 - `background=true`（配 `window`，仅 Windows）截被别的窗口挡住的窗口（最小化的不行）。
@@ -296,7 +296,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 默认关闭，只有设备的主人能打开。各平台都放在图形界面的「权限」卡片里：摄像头、麦克风各一行，显示系统权限状态（已允许 / 未允许 / 未询问），旁边是「请求」（弹出系统授权）、「打开设置」（系统的隐私设置），以及开关「允许 Muse 使用」。位置：Windows 控制中心「设置 › 权限」（Windows 不会给桌面程序弹窗，没有「请求」，状态读自 设置 › 隐私和安全性 › 摄像头 / 麦克风，还要打开「允许桌面应用访问」）、Mac 控制窗口「设备总览 › 权限」、安卓 App 首页「权限」、iPhone App「设置 › 权限」；Linux 控制窗口（`linux/muse-gadget-gui.sh`）「权限」（Linux 没有系统授权弹窗，显示有没有摄像头和录音设备），或数字菜单「操作提示」里的「允许 Muse 使用摄像头 / 麦克风」。系统还没询问过时，打开开关会同时弹出系统授权。Muse 没有命令能替你打开；关着时命令返回以 `disabled:` 开头的错误。使用时提示浮层显示「正在拍照 / 正在录像 / 正在录音」，一次只录一个。
 
-- `camera.list`：摄像头和麦克风（编号、名字、前置/后置/外接），以及两个开关现在的状态。
+- `camera.list`：摄像头和麦克风（编号、名字、前置/后置/外接），`camera_available` / `microphone_available`（找没找到设备），以及两个开关现在的状态（`camera_enabled` / `microphone_enabled` 只是主人的开关，不代表有没有设备）。一个都没找到时 `note` 说明原因：没接设备，或系统没授权（并给出本系统的权限位置）。
 - `camera.capture {camera?, max_width?, quality?, inline?, image_id?, keep?, save_path?}`：拍一张照片，返回方式和 `screen.capture` 一样（默认 `image_id`，`inline=true` 直接给图，`save_path` 存文件）。`camera` 填编号或名字的一部分。
 - `camera.record {seconds?, camera?, audio?, microphone?, frames?, frame_width?, save_path?, upload?}`：录一段视频（MP4，1–120 秒，默认 10），麦克风开着时带声音。返回文件路径、大小、时长、分辨率，另附几张截帧（`image_id`，`camera.capture image_id=...` 取回），默认把文件上传到 Muse 的文件 `gadget-data/camera/<文件名>`（50 MB 以内，`upload=false` 不传）。
 - `audio.record {seconds?, microphone?, save_path?, upload?}`：录音（M4A/AAC，1–300 秒），同样保存并上传。
@@ -312,6 +312,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 - 转了方向的文字用 `rotate`（90/180/270），竖排文字用 `vertical=true`；小字可用 `zoom` 放大或缩小识别区域。
 - 只识别需要的地方更快：`window` 读一个窗口，`region` 读一块。
 - 这是可选组件（约 240–330 MB）：没装时会提示安装命令；Windows 上会在后台自动安装。
+- **可信度只是粗略参考**：结果里的 `score_source` 说明分数来源，各平台同名。Windows / Linux 是 `rapidocr`（PaddleOCR 识别模型自己的置信度，较细，低于 0.3 的行直接丢掉）；macOS 和 iPhone 是 `vision`（原样转交 Apple Vision 的置信度，精确模式下只有 0.3 / 0.5 / 1.0 这样的粗档）；安卓是 `mlkit`（ML Kit 的行置信度，没有时为空）。分数高不代表文字一定对，筛选行为没有变化。
 
 **`screen.find_image {template | template_rect, save_as?, threshold?, max_matches?, scale?, list?, 区域?}`** 以图找图：在屏幕上找一小块图片，返回每处的编号、位置和相似度，支持 125%–200% 显示缩放。模板可以现在从屏幕截一块（`template_rect`，加 `save_as` 存下来）、用存过的名字，或图片文件；`list=true` 列出存过的模板。
 
@@ -332,6 +333,8 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
   - 安卓：click、long_click、set_text、clear、focus、scroll_forward、scroll_backward、check、expand、collapse、dismiss、select、copy、paste、cut、show_on_screen。
   - iPhone：click、long_click、set_text、clear、focus、scroll_forward、scroll_backward、check、select、show_on_screen。
 - **防误点**：界面变了（控件文字变了、移动了）时，旧编号会被拒绝并提示重新查找；确定要照样执行加 `stale_ok: true`。
+- **查找时限**（所有平台）：`ui.find`、`ui.act` 按条件查找和 `ui.tree` 最多找约 20 秒（低于命令的 30 秒超时），到时停下并返回已找到的结果，带 `truncated: true` 和 `note`；一个都没找到则 `count: 0`、`reason: "time_budget"`（不是 not_found）。结果里都有 `scanned`（看过多少个控件）。iPhone 一次读整棵树（10–15 秒内读完），读不完时同样返回 `reason: "time_budget"`。
+- **弹出菜单**：macOS 先找程序已打开的菜单（AXMenu：右键菜单、弹出按钮的列表），再找窗口，所以 `ui.find role=AXMenuItem name=桌面` 能找到已打开弹出菜单里的项。弹出按钮（AXPopUpButton）点一次（AXPress）打开菜单，再点一次关上：点一次，然后找 AXMenuItem。存储面板：⌘⇧D 到桌面，⌘⇧G 输入路径前往。Windows 先找目标程序的弹出菜单和下拉窗口（含伸出窗口外的 `#32768` 菜单）；Linux 先找程序单独的菜单 / 弹出窗口；安卓本来就搜所有窗口；iPhone 的弹窗和菜单本来就在 App 的树里。
 - **`find_text`**：不给编号，直接按文字找唯一可见的控件并操作（默认点击）；有多个匹配时列出候选。
 - **`ui.wait`** 等某个条件出现（`gone: true` 等它消失），超时报错：
   - Windows / Linux：控件、窗口，或 `ocr_text`（屏幕上出现某段文字）。
@@ -469,9 +472,11 @@ Linux、安卓、iPhone 暂时没有浮层。
 
 ## 设备状态与诊断
 
-- `device.health`：设备和守护进程的整体状态（系统、内存、磁盘、各账号连接、网络、是否以管理员运行等），排查问题时用。
+- `device.health`：设备和守护进程的整体状态（系统、内存、磁盘、各账号连接、网络、是否以管理员运行等），排查问题时用。所有平台都有：
+  - `control_ready`（现在能不能操作输入和界面）和 `control_reason`（不能时的原因）：macOS 看有没有辅助功能权限，Windows 看会话是否锁屏 / 断开，Linux 看有没有图形桌面，安卓看无障碍服务是否已连接，iPhone 看开发者服务是否已连接且 DDI 已挂载。
+  - `version_info`：`current`（当前版本）、`prerelease`（是否预发布版）、`latest_release`（自动更新上次检查看到的最新正式版，没查过为 null；health 不联网）、`channel`（release / prerelease）、`auto_update_enabled`、`auto_update_off_by`。安卓和 iPhone 由 App 自己更新，没有守护进程的自动更新。
 - `device.guide`：这台设备的说明和当前能力（本地时间、显示器、前台窗口、输入法、可用功能）。
-- `device.diagnose`：逐项检查并给出处理办法（账号连接、代理、令牌、磁盘等；安卓还有无障碍、电池优化、截图权限）。
+- `device.diagnose`：逐项检查并给出处理办法（账号连接、代理、令牌、磁盘等；安卓还有无障碍、电池优化、截图权限）。`ca_roots` 警告（系统证书列表里有已泄露的根证书）可以放心忽略：连接 Muse 时已经排除它；想让所有程序都不信任它，可手动处理：macOS「钥匙串访问 › 系统根证书 › 该证书 › 信任 › 始终不信任」，Windows `certmgr.msc` › 受信任的根证书颁发机构 › 停用或删除，Linux 从 ca-certificates 里去掉后运行 `update-ca-certificates`。
 - 操作指示器（安卓）：Muse 操作手机时整个屏幕四周亮起一圈七彩流动的发光边框，底部显示「Muse 正在操作 · 当前动作」，点按时有光标飞到点击位置；最后一个动作结束 2 秒后消失，截图里不会有它，打字只显示「输入文本（N 字）」不显示内容。`device.indicator {enabled: false}` 关闭、`{enabled: true}` 打开（保存，默认开），`device.health` 的 `indicator` 是 on / off / degraded。
 
 平台：`device.health`、`device.guide` 所有平台；`device.diagnose` 电脑和安卓；`device.info`、`device.log` 仅 iPhone。
@@ -658,6 +663,8 @@ muse-gadget-hub turns a Windows or Linux PC, an Android phone (7.0+, no root) or
 **macOS (experimental, macOS 13+; before replacing or deleting the app use the menu bar's 完全退出 (stop service): plain 退出 leaves the daemon running).** Install the app from the dmg built by the **macOS** GitHub Actions workflow (download the `Muse-Gadget-macos-<arm64|x86_64>` artifact from its run; releases do not carry the dmg; drag it to Applications and open it from there). Gatekeeper: the app is not notarized, and on macOS 15/26 right-click → Open no longer lets it through: open it once, then System Settings → Privacy & Security → Open Anyway (or run `xattr -dr com.apple.quarantine "/Applications/Muse Gadget.app"`). Alternatively run `./macos/muse-gadget-mac.sh` (same menu numbers as Linux; runs as the signed-in user, launchd autostart) — use one, not both. Pairing uses the Mac's own Bluetooth (no USB dongle, no sudo): tap `MG-XXXX` in the Muse app (a short name like the iPhone app's MG-ios; the long name does not fit CoreBluetooth's advertising packet); a dongle (`macos/macpair.py --usb`) or an imported pairing also work. Allow Accessibility, Screen Recording and System Events automation for Muse Gadget (or the Terminal/python). Supported: system.run, file.*, code.run, device.*, screen.capture, screen.ocr (Apple Vision; Chinese needs macOS 13+), screen.find_image, ui.tree/find/act/wait/element_at, input.mouse/keyboard (works with Chinese input methods on), input.sequence, routine.*, input.post, ui.windows/window, app.start, clipboard, browser.*, process/file/screen triggers, the on-screen indicator.
 
 **Features** (details above, in Chinese): shell commands, files and Python snippets; clipboard; screenshots with a labelled coordinate grid; text recognition and image search; UI trees with short refs (`ui.tree/find/act/wait`); windows with Chinese names; mouse and touch gestures; keyboard incl. Chinese and media keys; background input (Windows, Linux X11); action sequences, saved routines and on-device triggers; app launch; browser control; health, guide and diagnose; self-update; custom commands; a guard hook; several Muse accounts with a control lock; messages between accounts; proxy pool and a self-hosted relay ([relay-worker/](relay-worker/README.md)).
+
+**This round (all platforms).** `ui.find`, `ui.act`'s find and the `ui.tree` walk stop at a shared 20 s time budget (below the 30 s command timeout) and return what they found with `truncated: true` and a `note`; nothing found by then gives `count: 0`, `reason: "time_budget"`; every result has `scanned` (elements looked at). The program's open menus are searched first (macOS AXMenu, Windows popup/`#32768` menu windows, Linux menu windows; Android and iOS already search them), so `ui.find role=AXMenuItem name=...` finds an open pop-up's items; a pop-up button opens on one AXPress and closes on the next (macOS save panel: ⌘⇧D Desktop, ⌘⇧G go to path). `device.health` has `control_ready` / `control_reason` (macOS Accessibility, Windows locked/disconnected session, Linux no desktop, Android accessibility service, iOS developer services + DDI) and `version_info` {current, prerelease, latest_release (from the last update check, else null; no network call), channel, auto_update_enabled, auto_update_off_by}. `camera.list` adds `camera_available` / `microphone_available` and a `note` when none is found (not attached, or the OS permission). `screen.ocr` results carry `score_source`: `rapidocr` (Windows/Linux, the PaddleOCR recognizer's own confidence), `vision` (macOS and iOS: Apple Vision's confidence passed through, coarse steps like 0.3/0.5/1.0 in accurate mode), `mlkit` (Android) - a rough signal only. A relative `save_path` is refused with an example path for the platform. The diagnose `ca_roots` warning is safe to ignore (connections to Muse exclude the root); its hint gives the optional per-OS step to distrust it everywhere.
 
 **Camera and microphone** (off by default; only the owner turns them on, on the device, in each GUI's 权限 (permissions) card: one row each for 摄像头 and 麦克风 with the OS permission state (已允许 / 未允许 / 未询问), 请求 (the OS prompt), 打开设置 (the OS privacy page) and the switch 「允许 Muse 使用」. Windows control center 设置 › 权限 (no prompt for desktop programs, so no 请求; the state comes from Settings › Privacy & security › Camera / Microphone, which also needs "let desktop apps access"), the Mac window's overview 权限 card, the Android app's home-screen 权限 card, the iPhone app's 设置 › 权限; the Linux control window's 权限 (no OS prompt on Linux; shows whether a camera and a capture device exist) or 允许 Muse 使用摄像头 / 麦克风 in the number menu's 操作提示. Turning the switch on also asks the OS if it never has; Muse has no command to turn them on): `camera.list`, `camera.capture` (a photo, returned like `screen.capture`), `camera.record` (MP4 up to 120 s, with sound when the microphone is on, plus still frames as `image_id`) and `audio.record` (M4A up to 300 s). Recordings stay in the state folder's `media` (newest 20) and are uploaded to Muse's files as `gadget-data/camera/<name>` unless `upload=false`. Windows, Linux and macOS record with ffmpeg (from `imageio-ffmpeg`), Android with Camera2/MediaRecorder (also in the background), iPhone with AVFoundation (camera only while the app is in front). The indicator shows 正在拍照 / 正在录像 / 正在录音 while they are in use.
 

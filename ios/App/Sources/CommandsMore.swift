@@ -43,7 +43,7 @@ extension Commands {
             "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.find"] = [
-            "description": "Elements matching text/desc/id/class_name, with refs. No match: reason not_found (with a hint) or no_tree.",
+            "description": "Elements matching text/desc/id/class_name, with refs; scanned = elements read. Alerts, menus and pop-ups are in the app's tree. No match: reason not_found (with a hint) or no_tree; a tree the app does not hand over within its read time (10-15 s, below the shared 20 s search budget): count 0, reason time_budget.",
             "required": [String: Any](),
             "optional": matchSpec.merging([
                 "max": ["type": "integer", "description": "Default 20."],
@@ -76,7 +76,7 @@ extension Commands {
             "timeout_ms": 130000,
         ] as [String: Any]
         d["screen.ocr"] = [
-            "description": "Read the text on screen (Apple Vision on the phone, Chinese and English): lines with text, rect {x, y, width, height}, center in the pixels input.touch uses, and confidence. With text: only the lines containing it (found true/false).",
+            "description": "Read the text on screen (Apple Vision on the phone, Chinese and English): lines with text, rect {x, y, width, height}, center in the pixels input.touch uses, and confidence; score_source vision: Apple Vision's own confidence passed through (accurate mode gives coarse steps such as 0.3/0.5/1.0), a rough signal only. With text: only the lines containing it (found true/false).",
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Find this text (space- and case-insensitive)."],
@@ -813,7 +813,7 @@ extension Commands {
         }
         var payload: [String: Any] = ["nodes": out, "count": out.count, "skipped": skipped,
                    "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
-                   "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs,
+                   "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs, "scanned": nodes.count,
                    "max_children": Int(limits.maxChildren)]
         // A web view or a canvas: the tree has almost no text. Add what OCR reads, with
         // centers input.touch takes, so one call is enough.
@@ -842,26 +842,39 @@ extension Commands {
         ["text", "desc", "id", "class_name"].contains { !((p[$0] as? String) ?? "").isEmpty } || jsonBool(p["clickable"]) == true
     }
 
+    /// The search time budget every platform shares (musegadget/uibudget.py BUDGET_S).
+    /// Here one tree read is a single snapshot bounded by treeWait (10-15 s), below it:
+    /// a read that gets no answer in time has nothing partial to hand back.
+    static let searchBudgetS = 20.0
+
+    static func timeBudget(_ error: String) -> [String: Any]? {
+        guard error.contains("no answer within") else { return nil }
+        return ok(["nodes": [], "count": 0, "element_count": 0, "scanned": 0, "truncated": true, "reason": "time_budget",
+                   "note": "the search stopped at its time budget: the app did not hand over its tree in time (\(error))",
+                   "hint": "nothing matched before the time budget ran out: try again, or use screen.ocr for the text"])
+    }
+
     static func uiFind(_ params: [String: Any]) async -> [String: Any] {
         guard hasCriteria(params) else { return fail("give text, desc, id or class_name") }
         let (nodes, error) = await readTree()
-        if let error { return treeError(error) }
+        if let error { return timeBudget(error) ?? treeError(error) }
         lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
         let offscreen = jsonBool(params["include_offscreen"]) ?? false
         let maxN = clampInt(number(params["max"]), min: 1, max: 200, default: 20)
         let hits = nodes.filter { matches($0, params) && (offscreen || ($0.visible && onScreen($0.rect))) }
         if hits.isEmpty, let t = params["text"] as? String, !t.isEmpty, jsonBool(params["ocr_fallback"]) ?? true,
            let seen = await ocrItems(matching: t), !seen.isEmpty {
-            return ok(["nodes": [], "element_count": 0, "ocr_matches": seen,
+            return ok(["nodes": [], "element_count": 0, "scanned": nodes.count, "ocr_matches": seen,
                        "hint": "no element has this text, but it is on screen (drawn by the app): tap an ocr_matches center with input.touch"])
         }
         if hits.isEmpty {
             var r = fail("not_found")
             r["reason"] = "not_found"
+            r["scanned"] = nodes.count
             r["hint"] = "No element matched in \(activeApp["name"] ?? "the app in front"). Try a shorter text, ui.tree, or screen.ocr for text the app draws itself."
             return r
         }
-        return ok(["nodes": hits.prefix(maxN).map(describe), "element_count": hits.count])
+        return ok(["nodes": hits.prefix(maxN).map(describe), "element_count": hits.count, "scanned": nodes.count])
     }
 
     /// The element for ui.act now, checked against its snapshot. (node, error)
@@ -1106,7 +1119,8 @@ extension Commands {
         // Vision's fast level reads Latin script only: Chinese always uses accurate.
         let r = await ocr(area: area(params), fast: wantFast && !needle.isEmpty && needle.allSatisfy { $0.isASCII })
         if let e = r.error { return fail(e) }
-        var payload: [String: Any] = ["image_width": Int(imageSize.width), "image_height": Int(imageSize.height)]
+        var payload: [String: Any] = ["image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
+                                      "score_source": "vision"]
         if let t = params["text"] as? String, !t.isEmpty {
             let hits = r.lines.filter { squash($0.text).contains(squash(t)) }
             payload["found"] = !hits.isEmpty

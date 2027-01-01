@@ -197,7 +197,7 @@ class Nodes {
         return !r.isEmpty && above.any { it.contains(r.centerX(), r.centerY()) }
     }
 
-    fun tree(service: AccessibilityService, windowId: Int?, maxNodes: Int, all: Boolean): JSONObject {
+    fun tree(service: AccessibilityService, windowId: Int?, maxNodes: Int, all: Boolean, budgetMs: Long = 20_000L): JSONObject {
         val root = if (windowId == null) service.rootInActiveWindow
         else service.windows.firstOrNull { it.id == windowId }?.root
         root ?: throw BridgeError(if (windowId == null) "no active window (screen off or locked?)" else "no window $windowId")
@@ -207,8 +207,13 @@ class Nodes {
         val out = JSONArray()
         var truncated = false
         var budget = MAX_WALK
+        val began = android.os.SystemClock.uptimeMillis()
+        var scanned = 0
+        var timedOut = false
         fun walk(node: AccessibilityNodeInfo, depth: Int, scroller: AccessibilityNodeInfo?) {
-            if (out.length() >= maxNodes || budget-- <= 0) { truncated = true; return }
+            if (timedOut || out.length() >= maxNodes || budget-- <= 0) { truncated = true; return }
+            if (budgetMs > 0 && android.os.SystemClock.uptimeMillis() - began >= budgetMs) { timedOut = true; truncated = true; return }
+            scanned++
             val visible = node.isVisibleToUser
             if (!visible && !all) return
             // Hidden under a window above it: not read (all=true lists it, marked, without its text).
@@ -224,6 +229,7 @@ class Nodes {
         walk(root, 0, null)
         return JSONObject().put("package", root.packageName?.toString() ?: "")
             .put("nodes", out).put("count", out.length()).put("truncated", truncated)
+            .put("scanned", scanned).put("timed_out", timedOut)
             .put("snapshot", snapshot())
     }
 
@@ -247,6 +253,11 @@ class Nodes {
         val cover = covers(service)
         val out = JSONArray()
         var budget = MAX_WALK
+        // Wall-clock budget (uibudget.BUDGET_MS from Python): stop with what was found.
+        val budgetMs = a.optLong("budget_ms", 20_000L)
+        val began = android.os.SystemClock.uptimeMillis()
+        var scanned = 0
+        var timedOut = false
         // Accessibility overlays (this app's indicator) are never searched.
         val roots = service.windows.filter { (windowId == null || it.id == windowId) &&
             it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }.mapNotNull { it.root }
@@ -266,7 +277,9 @@ class Nodes {
             return includeOffscreen || (!offscreen(n, shown) && !covered(n, cover))
         }
         fun walk(n: AccessibilityNodeInfo, depth: Int, scroller: AccessibilityNodeInfo?) {
-            if (out.length() >= max || budget-- <= 0) return
+            if (timedOut || out.length() >= max || budget-- <= 0) return
+            if (budgetMs > 0 && android.os.SystemClock.uptimeMillis() - began >= budgetMs) { timedOut = true; return }
+            scanned++
             if (matches(n)) out.put(describe(n, depth, keepRefs, scroller, shown))
             val next = if (n.isScrollable) n else scroller
             for (i in 0 until n.childCount) walk(n.getChild(i) ?: continue, depth + 1, next)
@@ -276,6 +289,7 @@ class Nodes {
             walk(root, 0, null)
         }
         val o = JSONObject().put("nodes", out).put("count", out.length())
+            .put("scanned", scanned).put("timed_out", timedOut)
         if (keepRefs) o.put("snapshot", snapshot())
         return o
     }

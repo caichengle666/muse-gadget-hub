@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from musegadget import outcome, raw_input, refs
+from musegadget import outcome, raw_input, refs, uibudget
 from musegadget.platforms.linux.xsession import XError
 
 MAX_DEPTH = 30
@@ -163,7 +163,9 @@ SPECS = {
     "ui.find": {
         "description": ("Find Linux UI elements by AT-SPI name/role (or automation_id, class_name, "
                         "inside_class, action) and return refs, bounds, state, actions and exposed text. " + _WHERE +
+                        "The program's open menus and pop-ups (separate AT-SPI windows) are searched first. "
                         "No match: reason no_tree (the window has no AT-SPI tree: use screen.capture) or not_found, with a hint. "
+                        + uibudget.SPEC +
                         "Each result has a snapshot number; a ref is refused later if its element changed."),
         "required": {},
         "optional": {
@@ -765,26 +767,54 @@ def _is_match(props, params, ancestors: list[str] = ()):
     return True
 
 
-def _matches(params: dict, max_results: int, root=None):
-    """Up to max_results (node, path, props) params name, in tree order."""
+MENU_WINDOW_ROLES = ("menu", "popup menu", "window")
+
+
+def _open_menus(desktop, pyatspi, root_path: tuple) -> list:
+    """(node, path) of the program's open menus and pop-ups: on AT-SPI a menu is a
+    separate top-level window of the application, so a search of one frame would not
+    see it. Showing ones only, the frame itself left out."""
+    if len(root_path) < 2:
+        return []
+    app = next((c for i, c in _children(desktop) if i == root_path[0]), None)
+    if app is None:
+        return []
+    out = []
+    for index, child in _children(app):
+        if (root_path[0], index) == tuple(root_path[:2]):
+            continue
+        if _role(child).casefold() not in MENU_WINDOW_ROLES:
+            continue
+        if _state(child, pyatspi, "showing") or _state(child, pyatspi, "visible"):
+            out.append((child, (root_path[0], index)))
+    return out
+
+
+def _matches(params: dict, max_results: int, root=None, budget: uibudget.Budget | None = None):
+    """Up to max_results (node, path, props) params name, in tree order: the program's
+    open menus first when searching a window, until the time budget (uibudget)."""
     pyatspi, desktop = _api()
+    budget = budget if budget is not None else uibudget.Budget()
+    roots = []
     if root is None:
         root, root_path = _window_root(params, pyatspi, desktop)
+        roots = _open_menus(desktop, pyatspi, root_path)
     else:
         root, root_path = root
+    roots.append((root, root_path))
     full = _wants_full(params)
     narrow = bool(params.get("inside_class") or params.get("not_inside_class"))
     wanted_action = str(params.get("action") or "").strip().lower()
     classes: dict = {}          # path -> class, for inside_class
     found = []
     more = False
-    for node, path, _depth in _walk(root, root_path, MAX_DEPTH, MAX_SEARCH_NODES):
+    for node, path, top in _walk_roots(roots, budget):
         props = _props(node, pyatspi, path, full=full)
         ancestors = []
         if narrow:
             classes[path] = (props.get("class_name") or "").casefold()
             ancestors = [classes.get(path[:cut], "") for cut in
-                         range(len(path) - 1, max(len(root_path), len(path) - MAX_ANCESTOR_LEVELS) - 1, -1)]
+                         range(len(path) - 1, max(len(top), len(path) - MAX_ANCESTOR_LEVELS) - 1, -1)]
         if _is_match(props, params, ancestors):
             if wanted_action and wanted_action not in _capabilities(node, pyatspi, props)["actions"]:
                 continue
@@ -793,6 +823,16 @@ def _matches(params: dict, max_results: int, root=None):
                 break
             found.append((node, path, props))
     return pyatspi, found, more
+
+
+def _walk_roots(roots: list, budget: uibudget.Budget):
+    """(node, path, root path) under each root in turn, MAX_SEARCH_NODES in all,
+    until the time budget runs out."""
+    for root, root_path in roots:
+        for node, path, _depth in _walk(root, root_path, MAX_DEPTH, MAX_SEARCH_NODES):
+            if budget.scanned >= MAX_SEARCH_NODES or not budget.tick():
+                return
+            yield node, path, root_path
 
 
 @_serialized
@@ -818,10 +858,12 @@ def tree(params: dict) -> dict:
     snapshot = _next_snapshot()
     cuts: list = []             # (entry, children not read) where the limit stopped it
     at_depth = [0]
+    budget = uibudget.Budget()
 
     def build(node, path, depth):
         nonlocal count, more
         count += 1
+        budget.tick()
         props = _props(node, pyatspi, path)
         out = _public(node, pyatspi, props)
         out["ref"] = _hand_out(props, snapshot)
@@ -829,7 +871,7 @@ def tree(params: dict) -> dict:
         if depth < max_depth:
             kids = _children(node)
             for done, (index, child) in enumerate(kids):
-                if count >= limit:
+                if count >= limit or budget.over():
                     more = True
                     cuts.append((out, len(kids) - done))
                     break
@@ -863,21 +905,24 @@ def tree(params: dict) -> dict:
     elif at_depth[0] and max_depth < MAX_DEPTH:
         result["depth_reached"] = (f"{at_depth[0]} elements sit at depth {max_depth}; any children "
                                    "they have were not read (raise depth, or ui.tree ref=... on one)")
-    return result
+    extra = budget.fields(count)
+    extra.pop("count", None)
+    return uibudget.join_note(result, extra)
 
 
 @_serialized
 def find(params: dict) -> dict:
     limit = _int(params.get("limit"), "limit", 1, MAX_FIND, 20)
-    pyatspi, found, more = _matches(params, limit)
+    budget = uibudget.Budget()
+    pyatspi, found, more = _matches(params, limit, budget=budget)
     snapshot = _next_snapshot()
     out = {"elements": [_entry(node, pyatspi, path, snapshot) for node, path, _props_ in found],
-           "more": more, "backend": "atspi", "snapshot": snapshot}
+           "more": more, "backend": "atspi", "snapshot": snapshot, "count": len(found)}
     if params.get("raw"):
         out["note"] = "raw on Linux: the whole AT-SPI tree is searched, offscreen elements included"
-    if not found:
+    if not found and not budget.expired:
         out.update(_why_nothing(params, pyatspi))
-    return out
+    return uibudget.join_note(out, budget.fields(len(found)))
 
 
 THIN_TREE = 3           # a window with this few elements has no real accessibility tree
@@ -1105,8 +1150,12 @@ def act(params: dict) -> dict:
     else:
         index = _int(params.get("index"), "index", 0, MAX_FIND - 1, 0)
         criteria = {k: v for k, v in params.items() if k != "action"}     # not ui.find's filter
-        _pyatspi, found, _more = _matches(criteria, index + 1)
+        budget = uibudget.Budget()
+        _pyatspi, found, _more = _matches(criteria, index + 1, budget=budget)
         if len(found) <= index:
+            if budget.expired:
+                raise XError(f"no matching AT-SPI element found before the {uibudget.BUDGET_S:g} s "
+                             f"time budget ran out ({budget.scanned} elements scanned)")
             raise XError("no matching AT-SPI element found")
         node, path, _props_ = found[index]
     props = _props(node, pyatspi, path)

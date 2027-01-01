@@ -153,7 +153,7 @@ class Loop:
         self.due: float | None = None
         self.done = False                   # installed: the process is restarting
         self.status = {"last_check": None, "next_check": None, "last_result": None,
-                       "last_error": None}
+                       "last_error": None, "latest_release": None}
         self._lock = threading.Lock()
 
     # --- delays -------------------------------------------------------------
@@ -204,6 +204,8 @@ class Loop:
                 release = self.fetch()
                 tag = release["tag"]
                 latest = updater.plain_version(tag)
+                if not updater.is_prerelease(tag):
+                    self._set(latest_release=latest)
                 if updater.is_prerelease(tag):
                     result = f"latest {latest} is a pre-release; not installed"
                     newer = False
@@ -384,6 +386,10 @@ class Loop:
             if wait(min(due - now, WAIT_SLICE_S)):
                 break
 
+    def latest(self) -> str | None:
+        with self._lock:
+            return self.status.get("latest_release")
+
     def snapshot(self) -> dict:
         with self._lock:
             status = dict(self.status)
@@ -469,6 +475,27 @@ def status() -> dict:
         out.update(_loop.snapshot())
     else:
         out.update(last_check=None, next_check=None, last_result=None, last_error=None)
+    return out
+
+
+APP_UPDATES = "the app updates itself (no daemon auto-update here)"
+
+
+def version_info(android: bool = False) -> dict:
+    """device.health version_info, the same keys on every platform: the running version,
+    whether it is a pre-release, the newest final release the last check saw (None
+    before a check; no network call here), the channel (pre-release builds are on
+    "prerelease", else "release"; auto-update only ever installs final releases) and
+    whether automatic updates are on and, if not, why."""
+    pre = updater.is_prerelease(__version__)
+    out = {"current": __version__, "prerelease": pre,
+           "latest_release": _loop.latest() if _loop is not None and not android else None,
+           "channel": "prerelease" if pre else "release"}
+    if android:
+        out.update(auto_update_enabled=False, auto_update_off_by=APP_UPDATES)
+        return out
+    st = status()
+    out.update(auto_update_enabled=bool(st.get("enabled")), auto_update_off_by=st.get("off_by"))
     return out
 
 

@@ -474,6 +474,37 @@ fn host_pair_begin(name: String) -> *mut c_char {
     out(json!({"ok": true, "port": port, "service": identifier, "txt": txt}))
 }
 
+/// The system's major version (kern.osproductversion, "26.2" -> 26); 0 if unreadable.
+pub(crate) fn os_major() -> u32 {
+    let mut buf = [0u8; 32];
+    let mut len: libc::size_t = buf.len();
+    let name = b"kern.osproductversion\0";
+    // SAFETY: a NUL-terminated name and a buffer of `len` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(name.as_ptr() as *const c_char, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&buf[..len.min(buf.len())]);
+    text.trim_end_matches('\0').split('.').next().and_then(|m| m.trim().parse().ok()).unwrap_or(0)
+}
+
+/// "Not paired yet", naming the exact place in the app for this system version:
+/// iOS/iPadOS 27+ pair on the device (step 1 「本机配对」), 26 and older import a
+/// pairing file a computer made (step 1 「导入配对文件」).
+pub(crate) fn not_paired() -> String {
+    not_paired_for(os_major())
+}
+
+pub(crate) fn not_paired_for(major: u32) -> String {
+    if major >= 27 {
+        "not paired yet: in the app, step 1 「本机配对」 › tap 「配对」, then pick Muse Gadget under Settings › Developer Mode".to_string()
+    } else {
+        "not paired yet (iOS/iPadOS 26 or older has no on-device pairing): in the app, step 1 「导入配对文件」 › tap 「导入」 › 「从剪贴板粘贴」 or 「选择文件」 (a pairing file made for this device on a computer: iloader, jitterbugpair or idevice_pair)".to_string()
+    }
+}
+
 /// Listener behind the post-pairing advert (kept for the life of the app).
 /// Held while checking and binding, so two calls at once never start two listeners.
 static ADVERT_PORT: StdMutex<u16> = StdMutex::new(0);
@@ -497,12 +528,12 @@ fn host_advert(name: String) -> *mut c_char {
     let name = if name.trim().is_empty() { HOST_NAME.to_string() } else { name };
     let file = match block_bounded(Duration::from_secs(5), RpPairingFile::read_from_file(directory.join(PAIRING_FILE))) {
         Ok(Ok(f)) => f,
-        Ok(Err(_)) => return out(err("not paired yet")),
+        Ok(Err(_)) => return out(err(not_paired())),
         Err(e) => return out(err(format!("pairing file: {e}"))),
     };
     let irk = match std::fs::read(directory.join(HOST_IRK_FILE)) {
         Ok(b) if b.len() == 16 => b,
-        _ => return out(err("no host identity key (paired the old way?): pair again with 本机配对")),
+        _ => return out(err("no host identity key (paired the old way?): pair again: step 1 「本机配对」 › 「配对」")),
     };
     let mut info = PairableHostInfo::generate(name, HOST_MODEL);
     host_identity(&directory, &mut info);
@@ -606,7 +637,7 @@ async fn open_tunnel_inner() -> Result<Conn, String> {
             TUNNEL_UP.store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(c);
         }
-        return Err("not paired yet: tap 配对 first (iOS 26 or older: import a pairing file)".to_string());
+        return Err(not_paired());
     }
     let stream = tcp(rp_port()).await?;
     let c = tunnel_on(&path, stream).await.map_err(|e| {
@@ -619,7 +650,7 @@ async fn open_tunnel_inner() -> Result<Conn, String> {
 async fn tunnel_on(path: &std::path::Path, stream: tokio::net::TcpStream) -> Result<Conn, String> {
     let mut file = RpPairingFile::read_from_file(path)
         .await
-        .map_err(|_| "not paired yet: tap 配对 first".to_string())?;
+        .map_err(|_| not_paired())?;
     let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), HOST_NAME);
     rpc.connect(&mut file, || async { String::new() })
         .await

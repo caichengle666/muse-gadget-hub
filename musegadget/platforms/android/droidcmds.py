@@ -11,7 +11,7 @@ import base64
 import logging
 import time
 
-from musegadget import focusguard, grid, inputlock, raw_input, screen, textlen
+from musegadget import focusguard, grid, inputlock, raw_input, screen, textlen, uibudget
 from musegadget.platforms.android import droid, droidguard
 from musegadget.platforms.android.droid import DroidError
 
@@ -74,8 +74,9 @@ SPECS = {
         },
     },
     "ui.find": {
-        "description": ("Nodes matching text/desc/id/class in every window (or one), with refs and "
-                        "snapshot. No match: reason no_tree (the app draws its own UI) or not_found, with a hint."),
+        "description": ("Nodes matching text/desc/id/class in every window (or one; pop-ups and menus "
+                        "are windows too), with refs and snapshot. No match: reason no_tree (the app draws "
+                        "its own UI) or not_found, with a hint. " + uibudget.SPEC.strip()),
         "required": {},
         "optional": {**_MATCH, "max": {"type": "integer", "description": f"Default {DEFAULT_FIND}."},
                      "include_offscreen": {"type": "boolean", "description": (
@@ -243,20 +244,37 @@ def windows(_params: dict) -> dict:
 
 
 def tree(params: dict) -> dict:
-    return droid.call("tree", window=params.get("window"),
-                      max_nodes=_int(params, "max_nodes", DEFAULT_TREE_NODES, 1, MAX_NODES),
-                      all=bool(params.get("all")))
+    out = droid.call("tree", window=params.get("window"),
+                     max_nodes=_int(params, "max_nodes", DEFAULT_TREE_NODES, 1, MAX_NODES),
+                     all=bool(params.get("all")), budget_ms=uibudget.BUDGET_MS)
+    if isinstance(out, dict) and "scanned" in out:
+        extra = uibudget.fields(len(out.get("nodes") or []) or 1, int(out.get("scanned") or 0),
+                                bool(out.pop("timed_out", False)))
+        uibudget.join_note(out, extra)
+    return out
 
 
 def find(params: dict) -> dict:
     extra = {"include_offscreen": True} if params.get("include_offscreen") else {}
-    out = droid.call("find", max=_int(params, "max", DEFAULT_FIND, 1, MAX_NODES), **_match(params), **extra)
-    if isinstance(out, dict) and not out.get("nodes"):
+    out = droid.call("find", max=_int(params, "max", DEFAULT_FIND, 1, MAX_NODES),
+                     budget_ms=uibudget.BUDGET_MS, **_match(params), **extra)
+    if not isinstance(out, dict):
+        return out
+    return budget_fields(out, _why_nothing)
+
+
+def budget_fields(out: dict, why_nothing=None) -> dict:
+    """The app's scanned/timed_out as every platform's keys (uibudget): scanned, and
+    truncated/note or reason time_budget when the time budget ran out."""
+    timed_out = bool(out.pop("timed_out", False))
+    scanned = int(out.get("scanned") or 0)
+    found = len(out.get("nodes") or [])
+    if not found and not timed_out and why_nothing is not None:
         try:
-            out.update(_why_nothing())
+            out.update(why_nothing())
         except DroidError:
             pass
-    return out
+    return uibudget.join_note(out, uibudget.fields(found, scanned, timed_out))
 
 
 THIN_TREE = 3
@@ -356,8 +374,10 @@ def _find_one(params: dict) -> dict:
     needle = str(params["find_text"])
     # add: hand out refs without dropping the ones Muse already holds from ui.tree/ui.find.
     query = {"any_text": needle, "include_offscreen": True, "max": MAX_NODES, "add": True,
-             "class_name": params.get("role") or None, "window": _window_id(params.get("window"))}
-    nodes = droid.call("find", **query).get("nodes") or []
+             "class_name": params.get("role") or None, "window": _window_id(params.get("window")),
+             "budget_ms": uibudget.BUDGET_MS}
+    answer = droid.call("find", **query)
+    nodes = answer.get("nodes") or []
     visible = _outermost([n for n in nodes if not n.get("offscreen")])
     wanted = needle.strip().casefold()
     exact = [n for n in visible if wanted in (str(n.get("text") or "").strip().casefold(),
@@ -372,6 +392,9 @@ def _find_one(params: dict) -> dict:
     if not visible:
         hidden = len(nodes)
         hint = f"; {hidden} matches are offscreen; scroll first" if hidden else ""
+        if answer.get("timed_out"):
+            hint += (f"; the search stopped at its {uibudget.BUDGET_S:g} s time budget after "
+                     f"{answer.get('scanned', 0)} elements")
         raise DroidError(f"no visible element with text {needle!r}{hint}")
     pick = exact or visible
     listed = "; ".join(f"ref {n.get('ref')} {n.get('class', '')} {_label(n)[:40]!r} {n.get('bounds')}"

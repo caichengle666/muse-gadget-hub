@@ -63,6 +63,10 @@ MAX_DEFAULT_ZOOM = 2.0
 # Longest side handed to the models; RapidOCR's own default (2000) would
 # shrink a 4K screen and lose small text.
 MAX_SIDE = 4096
+# What a line's score is (score_source, the same key on every platform): the PaddleOCR
+# recognizer's confidence through RapidOCR, or Apple Vision's on a Mac (coarse steps).
+# Android's is ML Kit's ("mlkit"), the iOS app's Vision's ("vision").
+SCORE_SOURCE_RAPIDOCR, SCORE_SOURCE_VISION, SCORE_SOURCE_MLKIT = "rapidocr", "vision", "mlkit"
 # Lines the models score below this are dropped; min_score filters above it.
 ENGINE_MIN_SCORE = 0.3
 
@@ -84,7 +88,10 @@ _SPEC = {
     "description": (
         "Read the text on screen with PaddleOCR (Chinese and English). Returns lines with "
         "ref, text, score (0-1 confidence), rect and center in screen pixels; find keeps only "
-        "lines containing that text. Reading only a window (window=) or a part of the screen "
+        "lines containing that text. score_source names what the score is: rapidocr (Windows, "
+        "Linux: the PaddleOCR recognizer's own confidence, fine-grained; lines under 0.3 dropped) "
+        "or vision (macOS: Apple Vision's confidence passed through; accurate mode gives coarse "
+        "steps such as 0.3/0.5/1.0): a rough signal only, never proof the text is right. Reading only a window (window=) or a part of the screen "
         "(region=) is much faster than the whole screen. Turned text needs rotate; vertical columns of upright "
         "characters need vertical=true. Optional component: without it the error says how to install."
     ),
@@ -1390,6 +1397,7 @@ def ocr(params: dict) -> dict:
                     fuzzy=params.get("fuzzy", True) is not False, min_score=min_score)
     add_refs(result["lines"], find)
     result["area"] = rect
+    result["score_source"] = SCORE_SOURCE_VISION if native_mac() else SCORE_SOURCE_RAPIDOCR
     result.update(timing)
     if native_mac():
         result["inference"] = "apple-vision"

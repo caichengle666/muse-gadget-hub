@@ -65,6 +65,11 @@ _RESULT_ENVELOPE_BYTES = 1024
 # runs under pythonw, which has none, so each command would flash one).
 _CREATE_NO_WINDOW = 0x08000000
 
+# device.health keys every platform has (the iOS app's Commands.swift says the same).
+HEALTH_COMMON = ("control_ready (input and ui.* usable now) with control_reason when false; "
+                 "version_info {current, prerelease, latest_release (from the last update check, "
+                 "else null), channel, auto_update_enabled, auto_update_off_by}.")
+
 WINDOWS_SPECS = {
     "system.run": {
         "description": (
@@ -136,7 +141,7 @@ WINDOWS_SPECS = {
                         "uia (top-level windows UI Automation sees), keep_awake, "
                         "recent_messages (latest sends between accounts: who, when, ok; no text), "
                         "human_input (active: a person used mouse/keyboard in the last 3 s), "
-                        "indicator (the on-screen overlay: on/off/degraded)."),
+                        "indicator (the on-screen overlay: on/off/degraded). " + HEALTH_COMMON),
         "required": {},
         "optional": {},
     },
@@ -253,7 +258,7 @@ LINUX_SPECS = {
     "file.list": {**WINDOWS_SPECS["file.list"], "required": {
         "path": {"type": "string", "description": "Absolute directory path."}}},
     "device.health": {
-        "description": "Device status: hostname, OS, uptime, memory, disk, software version, user, root, recent_messages (sends between accounts; no text), human_input (a person's input in the last 3 s).",
+        "description": "Device status: hostname, OS, uptime, memory, disk, software version, user, root, recent_messages (sends between accounts; no text), human_input (a person's input in the last 3 s). " + HEALTH_COMMON,
         "required": {},
         "optional": {},
     },
@@ -318,7 +323,7 @@ ANDROID_SPECS = {
     **{name: LINUX_SPECS[name] for name in ("file.read", "file.write", "file.list")},
     **download.SPECS,
     "device.health": {
-        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated), indicator (on/off/degraded), last_exits (how the app's last runs ended: crash, anr, low_memory, killed by the system...).",
+        "description": "Phone status: version, Android, model, battery, screen, memory, storage, permissions, recent_messages (sends between accounts; no text), human_input (a person touching the phone, approximated), indicator (on/off/degraded), last_exits (how the app's last runs ended: crash, anr, low_memory, killed by the system...). " + HEALTH_COMMON,
         "required": {},
         "optional": {},
     },
@@ -1020,6 +1025,11 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
     if windows or android or ("device.indicator" in LINUX_DESKTOP_SPECS and
                               (macsession.desktop() if host.MACOS else xsession.desktop())):
         health["indicator"] = indicator.status()    # the on-screen overlay: on/off/degraded
+    from musegadget import controlready
+    health.update(controlready.judge(
+        health, windows, android, bool(host.MACOS and not windows and not android),
+        None if windows or android or host.MACOS else xsession.desktop()))
+    health["version_info"] = autoupdate.version_info(android=android)
     health.update(control.health())
     for account in health.get("accounts") or ():
         account["inbox"] = triggers.notify.inbox(account.get("name")) or "main"   # message.inbox

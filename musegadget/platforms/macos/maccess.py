@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 
-from musegadget import outcome, refs
+from musegadget import outcome, refs, uibudget
 from musegadget.platforms.macos import macsession, mwindows
 from musegadget.platforms.macos.macsession import MacError
 
@@ -47,7 +47,11 @@ SPECS = {
     },
     "ui.find": {
         "description": ("Find Mac UI elements by name (title/description/value substring) and/or role "
-                        "(AXButton, AXTextField, button...) and return refs, roles and rectangles. " + _WHERE + _WEB),
+                        "(AXButton, AXTextField, button...) and return refs, roles and rectangles. " + _WHERE + _WEB +
+                        "The program's open menus (AXMenu: a context menu, an open pop-up button's list) are "
+                        "searched first. A pop-up button opens its menu on click (AXPress) and closes it on a "
+                        "second click: click once, then ui.find role=AXMenuItem name=... "
+                        "Save panel: cmd+shift+D goes to Desktop, cmd+shift+G to a typed path. " + uibudget.SPEC),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Window title substring or program name; default the front window."},
@@ -61,7 +65,8 @@ SPECS = {
     "ui.act": {
         "description": ("Act on a Mac UI element (a ref from ui.find/ui.tree/ui.element_at, or name/role): click "
                         "(AXPress, else a mouse click at its center), focus, set_value/set_text, type, "
-                        "get_text, toggle, expand, select, scroll_into_view, hover."),
+                        "get_text, toggle, expand, select, scroll_into_view, hover. Clicking a pop-up "
+                        "button opens its menu (again closes it): then act on the AXMenuItem."),
         "required": {"action": {"type": "string", "description": "One of: " + "/".join(ACTIONS) + "."}},
         "optional": {
             "ref": {"type": "integer", "description": "Element ref from ui.find/ui.tree."},
@@ -251,7 +256,9 @@ def _size(value, ax):
         return None
 
 
-def props(el, ax=None) -> dict:
+def props(el, ax=None, actions: bool = True) -> dict:
+    """An element's properties. ``actions=False`` skips the action names (one more
+    call per element): a search reads them only for its matches (``add_actions``)."""
     ax = ax or _ax()
     role = str(attr(el, "AXRole", ax) or "")
     title = attr(el, "AXTitle", ax)
@@ -280,6 +287,12 @@ def props(el, ax=None) -> dict:
         out["enabled"] = False
     if attr(el, "AXFocused", ax):
         out["focused"] = True
+    if actions:
+        add_actions(el, out, ax)
+    return out
+
+
+def add_actions(el, out: dict, ax) -> dict:
     try:
         err, names = ax.AXUIElementCopyActionNames(el, None)
         if err == 0 and names:
@@ -387,8 +400,9 @@ def _rb(rect):
             "bottom": rect["top"] + rect["height"]}
 
 
-def walk(el, pid: int, path: tuple, depth: int, limit: int, out: list, ax) -> None:
-    if len(out) >= limit:
+def walk(el, pid: int, path: tuple, depth: int, limit: int, out: list, ax,
+         budget: uibudget.Budget | None = None) -> None:
+    if len(out) >= limit or (budget is not None and not budget.tick()):
         return
     p = props(el, ax)
     p["ref"] = _remember(p, pid, path)
@@ -403,7 +417,9 @@ def walk(el, pid: int, path: tuple, depth: int, limit: int, out: list, ax) -> No
         if len(out) >= limit:
             p["truncated"] = True
             return
-        walk(kid, pid, path + (i,), depth - 1, limit, out, ax)
+        if budget is not None and budget.expired:
+            return
+        walk(kid, pid, path + (i,), depth - 1, limit, out, ax, budget)
 
 
 def _bounded(params, key, default, top) -> int:
@@ -444,10 +460,16 @@ def resolve(ref, ax=None, stale_ok: bool = False):
         raise _stale(ref, "unknown ref: not from ui.find/ui.tree here, or the daemon restarted")
     pid, wi, *path = entry["runtime_id"]
     app = app_element(int(pid), ax)
-    wins = windows_of(app, ax)
-    if wi >= len(wins):
-        raise _stale(ref, "its window has closed")
-    el = wins[wi]
+    if wi == MENU_ROOT:                     # in an open menu of the program (app_menus)
+        menus = app_menus(app, ax)
+        if not path or path[0] >= len(menus):
+            raise _stale(ref, "its menu has closed")
+        el, path = menus[path[0]], path[1:]
+    else:
+        wins = windows_of(app, ax)
+        if wi >= len(wins):
+            raise _stale(ref, "its window has closed")
+        el = wins[wi]
     for i in path:
         kids = children(el, ax)
         if i >= len(kids):
@@ -493,7 +515,7 @@ def tree(params: dict) -> dict:
         entry = refs.TABLE.get(ref_number(params["ref"]))
         result = {}
         _walk_or_stop(el, entry["runtime_id"][0], tuple(entry["runtime_id"][1:]), depth, limit, out, ax, result)
-        return {"elements": out, "count": len(out), **result}
+        return {**result, "elements": out, "count": len(out)}
     win, pid, window = root(params, ax)
     result = {"window": {"title": window["title"], "exe": window["exe"], "hwnd": window["id"]}}
     _walk_or_stop(win, pid, (_window_index(pid, win, ax),), depth, limit, out, ax, result)
@@ -501,14 +523,19 @@ def tree(params: dict) -> dict:
 
 
 def _walk_or_stop(el, pid, path, depth, limit, out, ax, result: dict) -> None:
-    """walk; a program that stops answering ends it with what was read so far."""
+    """walk; a program that stops answering, or the time budget (uibudget), ends it
+    with what was read so far."""
+    budget = uibudget.Budget()
     try:
-        walk(el, pid, path, depth, limit, out, ax)
+        walk(el, pid, path, depth, limit, out, ax, budget)
     except Unresponsive as exc:
         if not out:
             raise
         result["truncated"] = True
         result["note"] = str(exc)
+    extra = budget.fields(len(out))
+    extra.pop("count", None)
+    uibudget.join_note(result, extra)
 
 
 def _role_matches(role: str, wanted: str) -> bool:
@@ -525,28 +552,95 @@ def _name_matches(p: dict, needle: str, exact: bool) -> bool:
     return any(low in t.casefold() for t in texts)
 
 
-def _search(params: dict, limit: int, ax, info: dict | None = None) -> list[dict]:
+MAX_SEARCH_NODES = 5000
+MENU_ROOT = -1                  # a ref path's window index for an open menu (app_menus)
+MENU_SCAN = 150                 # elements a look for open menus inside the window reads (2 calls each)
+MENU_ROLES = ("AXMenu",)
+
+
+def app_menus(app, ax) -> list:
+    """The program's open menus that sit outside its windows: a context or pop-up menu
+    is a child AXMenu of the program, and the focused element of an open menu is an
+    AXMenuItem whose AXMenu is found by going up. The menu bar's closed menus are not."""
+    out: list = []
+    for kid in attr(app, "AXChildren", ax) or []:
+        if str(attr(kid, "AXRole", ax) or "") in MENU_ROLES and not any(kid == m for m in out):
+            out.append(_bounded_el(kid, ax))
+    node = attr(app, "AXFocusedUIElement", ax)
+    menu = None
+    for _ in range(8):
+        if node is None:
+            break
+        role = str(attr(node, "AXRole", ax) or "")
+        if role in MENU_ROLES:
+            menu = node
+        elif role not in ("AXMenuItem",):
+            break
+        node = attr(node, "AXParent", ax)
+    if menu is not None and not any(menu == m for m in out) and \
+            str(attr(attr(menu, "AXParent", ax), "AXRole", ax) or "") != "AXMenuBarItem":
+        out.append(_bounded_el(menu, ax))
+    return out
+
+
+def _window_menus(win, base: tuple, ax, budget: uibudget.Budget) -> list:
+    """(menu element, path) of menus open inside the window (a pop-up button's AXMenu
+    child), breadth first over the first MENU_SCAN elements, reading only roles."""
+    queue, out, read = [(win, base)], [], 0
+    while queue and read < MENU_SCAN and not budget.over():
+        el, path = queue.pop(0)
+        read += 1
+        try:
+            if str(attr(el, "AXRole", ax) or "") in MENU_ROLES:
+                out.append((el, path))
+                continue
+            queue.extend((kid, path + (i,)) for i, kid in enumerate(children(el, ax)))
+        except Unresponsive:
+            break                           # the window walk meets it and says so
+    return out
+
+
+def _search(params: dict, limit: int, ax, info: dict | None = None,
+            budget: uibudget.Budget | None = None) -> list[dict]:
+    """Matches in the program's open menus first, then in the window, until ``limit``,
+    MAX_SEARCH_NODES elements or the time budget (uibudget): what was found by then."""
     name = params.get("name")
     role = params.get("role") or params.get("control_type")
     if not name and not role:
         raise MacError("give name and/or role")
+    budget = budget or uibudget.Budget()
     win, pid, _window = root(params, ax)
     found: list[dict] = []
-    seen = [0]
+    done: list = []                         # menus already searched
 
     def go(el, path, depth):
-        if len(found) >= limit or seen[0] > 5000 or depth > MAX_DEPTH:
+        if len(found) >= limit or budget.scanned >= MAX_SEARCH_NODES or depth > MAX_DEPTH:
             return
-        seen[0] += 1
-        p = props(el, ax)
+        if not budget.tick():
+            return
+        p = props(el, ax, actions=False)
         if (not name or _name_matches(p, str(name), bool(params.get("exact")))) and \
                 (not role or _role_matches(p.get("role", ""), str(role))):
+            add_actions(el, p, ax)
             p["ref"] = _remember(p, pid, path)
             found.append(p)
         for i, kid in enumerate(children(el, ax)):
+            if budget.expired or len(found) >= limit:
+                return
+            if done and any(kid == m for m in done):
+                continue                    # an open menu already searched first
             go(kid, path + (i,), depth + 1)
     try:
-        go(win, (_window_index(pid, win, ax),), 0)
+        app = app_element(pid, ax)
+        for i, menu in enumerate(app_menus(app, ax)):
+            done.append(menu)
+            go(menu, (MENU_ROOT, i), 0)
+        base = (_window_index(pid, win, ax),)
+        if not done:                        # no open menu of the program: one inside the window?
+            for menu, path in _window_menus(win, base, ax, budget):
+                done.append(menu)
+                go(menu, path, 0)
+        go(win, base, 0)
     except Unresponsive as exc:
         if info is None:
             raise
@@ -554,19 +648,28 @@ def _search(params: dict, limit: int, ax, info: dict | None = None) -> list[dict
     return found
 
 
+POPUP_HINT = ("a pop-up button (AXPopUpButton) opens its menu on click (AXPress) and closes it "
+              "on a second one: click it once, then ui.find role=AXMenuItem name=...")
+
+
 def find(params: dict) -> dict:
     ax = _ax()
     limit = _bounded(params, "limit", DEFAULT_FIND, MAX_FIND)
     info: dict = {}
-    found = _search(params, limit, ax, info)
+    budget = uibudget.Budget()
+    found = _search(params, limit, ax, info, budget)
     if not found:
         if info:
             raise Unresponsive(info["note"])
-        return {"elements": [], "count": 0, "reason": "not_found",
+        if budget.expired:
+            return {"elements": [], **budget.fields(0)}
+        return {"elements": [], "count": 0, "reason": "not_found", "scanned": budget.scanned,
                 "hint": ("ui.tree shows what this window exposes; some apps expose little: use "
                          "screen.capture / screen.ocr. Chrome/Edge/Brave/Electron were asked to expose "
-                         "their pages; if still empty, read the page with browser.* or screen.ocr")}
-    return {"elements": found, "count": len(found), **({"truncated": True, **info} if info else {})}
+                         "their pages; if still empty, read the page with browser.* or screen.ocr. "
+                         "A menu item shows only while its menu is open: " + POPUP_HINT)}
+    out = {"elements": found, "count": len(found), **({"truncated": True, **info} if info else {})}
+    return uibudget.join_note(out, budget.fields(len(found)))
 
 
 def act(params: dict) -> dict:
@@ -579,8 +682,12 @@ def act(params: dict) -> dict:
         ref = ref_number(params["ref"])
         el, p = resolve(ref, ax, bool(params.get("stale_ok")))
     else:
-        matches = _search(params, int(params.get("index") or 0) + 1, ax)
+        budget = uibudget.Budget()
+        matches = _search(params, int(params.get("index") or 0) + 1, ax, budget=budget)
         if len(matches) <= int(params.get("index") or 0):
+            if budget.expired:
+                raise MacError(f"no element matched before the {uibudget.BUDGET_S:g} s time budget "
+                               f"ran out ({budget.scanned} elements scanned); narrow it, or ui.find first")
             raise MacError("no element matches; ui.find first")
         p = matches[int(params.get("index") or 0)]
         ref = p["ref"]

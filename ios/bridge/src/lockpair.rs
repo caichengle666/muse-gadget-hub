@@ -74,7 +74,7 @@ pub(crate) fn has_lockdown_file(directory: &Path) -> bool {
 
 /// Tunnel through lockdown + CoreDeviceProxy with the imported pairing file.
 pub(crate) async fn open(directory: &Path) -> Result<Conn, String> {
-    let bytes = std::fs::read(directory.join(LOCKDOWN_FILE)).map_err(|_| "not paired yet: import a pairing file".to_string())?;
+    let bytes = std::fs::read(directory.join(LOCKDOWN_FILE)).map_err(|_| crate::not_paired())?;
     let pf = PairingFile::from_bytes(&bytes).map_err(|e| format!("pairing file: {e:?}"))?;
 
     let mut lockdown = LockdownClient::new(Idevice::new(Box::new(tcp(LOCKDOWN_PORT).await?), HOST_NAME));

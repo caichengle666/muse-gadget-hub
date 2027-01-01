@@ -136,7 +136,7 @@ def test_find_needs_a_criterion(bridge):
     with pytest.raises(DroidError, match="give text, desc, id or class_name"):
         droidcmds.find({"package": "com.x"})
     droidcmds.find({"text": "发送", "max": 99999})
-    assert bridge.calls[0][1] == {"text": "发送", "max": droidcmds.MAX_NODES}
+    assert bridge.calls[0][1] == {"text": "发送", "max": droidcmds.MAX_NODES, "budget_ms": 20000}
 
 
 def test_act_checks(bridge):

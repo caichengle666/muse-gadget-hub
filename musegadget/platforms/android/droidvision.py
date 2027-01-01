@@ -45,7 +45,8 @@ SPECS = {
         "description": (
             "Read the text on the phone screen (on the phone, Chinese and English; Android 11+, or "
             "screen recording granted in the app). Returns lines with text, score (0-1), rect and "
-            "center in screen pixels (tap a center with input.touch); find/text keeps only lines "
+            "center in screen pixels; score_source mlkit: ML Kit's own line confidence passed "
+            "through (null when it gives none), a rough signal only (tap a center with input.touch); find/text keeps only lines "
             "containing that text (found true/false; near misses when nothing matches exactly). "
             "Reading an area (x/y/width/height or region) is faster than the whole screen."
         ),
@@ -259,6 +260,7 @@ def screen_ocr(params: dict) -> dict:
     else:
         result["text"] = "\n".join(line["text"] for line in result["lines"])
     result["area"] = rect
+    result["score_source"] = ocr.SCORE_SOURCE_MLKIT
     if zoom is not None:
         result["zoom"] = zoom
     result.update(timing)

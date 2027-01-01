@@ -173,7 +173,7 @@ enum MediaCommands {
 
     static let specs: [String: Any] = [
         "camera.list": [
-            "description": "The device's cameras and microphones (index, name, facing) and whether the owner has turned the camera and the microphone on.",
+            "description": "The device's cameras and microphones (index, name, facing), camera_available / microphone_available (one was found), and whether the owner has turned the camera and the microphone on (camera_enabled / microphone_enabled: the owner's switches only). None found: note says why (none attached, or the system's permission).",
             "required": [String: Any](), "optional": [String: Any](),
         ],
         "camera.capture": [
@@ -307,6 +307,13 @@ enum MediaCommands {
 
     // MARK: files
 
+    /// A relative save_path refused in the words every platform uses (musegadget/screen.py
+    /// save_path_error), with an example path this app may write to (its Documents folder).
+    static var savePathError: String {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return "save_path must be an absolute path such as \(docs.appendingPathComponent("a.jpg").path): a relative path has no fixed base here (the app's working folder is not defined)"
+    }
+
     static func mediaFolder() -> URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("media", isDirectory: true)
@@ -316,7 +323,7 @@ enum MediaCommands {
 
     private static func outputURL(_ p: [String: Any], kind: String, ext: String) throws -> URL {
         if let path = p["save_path"] as? String, !path.isEmpty {
-            guard path.hasPrefix("/") else { throw Failure(text: "save_path must be an absolute path") }
+            guard path.hasPrefix("/") else { throw Failure(text: savePathError) }
             let url = URL(fileURLWithPath: path)
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: url)
@@ -391,12 +398,21 @@ enum MediaCommands {
     }
 
     static func list() -> [String: Any] {
-        [
+        let cams = cameras(), mics = microphones()
+        var out: [String: Any] = [
             "camera_enabled": MediaSettings.shared.camera,
             "microphone_enabled": MediaSettings.shared.microphone,
-            "cameras": cameras().map { ["index": $0.index, "name": $0.name, "facing": $0.facing ?? "unknown"] as [String: Any] },
-            "microphones": microphones().map { ["index": $0.index, "name": $0.name] as [String: Any] },
+            "cameras": cams.map { ["index": $0.index, "name": $0.name, "facing": $0.facing ?? "unknown"] as [String: Any] },
+            "microphones": mics.map { ["index": $0.index, "name": $0.name] as [String: Any] },
+            "camera_available": !cams.isEmpty,
+            "microphone_available": !mics.isEmpty,
         ]
+        // The same words as every platform (musegadget/media.py empty_note).
+        let missing = [cams.isEmpty ? "camera" : nil, mics.isEmpty ? "microphone" : nil].compactMap { $0 }
+        if !missing.isEmpty {
+            out["note"] = "no \(missing.joined(separator: " or ")) found: none attached, or the system has not allowed this program (Settings > Privacy & Security > Camera / Microphone > Muse Gadget); camera_enabled / microphone_enabled are only the owner's switches here, not whether a device exists"
+        }
+        return out
     }
 
     static func capture(_ p: [String: Any]) async throws -> [String: Any] {
@@ -429,7 +445,7 @@ enum MediaCommands {
         var out = meta
         out["camera"] = camera.name
         if let path = p["save_path"] as? String, !path.isEmpty {
-            guard path.hasPrefix("/") else { throw Failure(text: "save_path must be an absolute path") }
+            guard path.hasPrefix("/") else { throw Failure(text: savePathError) }
             let url = URL(fileURLWithPath: path)
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             do { try jpeg.write(to: url) } catch { throw Failure(text: "could not write \(path): \(error.localizedDescription)") }

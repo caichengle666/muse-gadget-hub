@@ -33,7 +33,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from musegadget import refs, ui_params
+from musegadget import refs, ui_params, uibudget
 from musegadget.platforms.windows import prune, surfaces
 
 log = logging.getLogger(__name__)
@@ -123,6 +123,7 @@ SPECS = {
             "more=true when it stopped at limit. The element with keyboard focus has focused=true. "
             "The window's open menus, dropdowns and dialogs are searched first (popup=true). "
             "No match: reason no_tree (the window draws its own UI: use screen.ocr) or not_found, with a hint. "
+            + uibudget.SPEC +
             "snapshot numbers this reading (see ui.tree)."
         ),
         "required": {},
@@ -600,14 +601,16 @@ def _search_roots(params: dict, notes: list | None = None) -> list:
 
 def _find_elements(params: dict, limit: int, visible_only: bool = False, action: str = "",
                    require_criteria: bool = True, notes: list | None = None,
-                   prune_noise: bool = False):
+                   prune_noise: bool = False, budget: uibudget.Budget | None = None):
     """(element, props) matches in tree order, at any depth.
 
     ``action`` keeps only elements ui.act can do it to. The search runs in
     UI Automation itself (FindAll over all descendants, every match's
     properties fetched in the same call), so it reaches deep trees such as
-    web pages, which are far deeper than ui.tree shows.
+    web pages, which are far deeper than ui.tree shows. It stops at the time
+    budget (uibudget) with the matches found by then.
     """
+    budget = budget or uibudget.Budget()
     name = params.get("name")
     automation_id = params.get("automation_id")
     control_type = params.get("control_type")
@@ -624,6 +627,8 @@ def _find_elements(params: dict, limit: int, visible_only: bool = False, action:
     found = []
     for element, popup, props in _scan(_search_roots(params, notes), name, automation_id,
                                        control_type, exact):
+        if not budget.tick():
+            break
         if visible_only and props.get("offscreen"):
             continue
         if prune_noise and _is_noise(props):
@@ -885,8 +890,12 @@ def top_level_count() -> int:
 def _find_one(params: dict):
     index = int(params.get("index") or 0)
     notes: list = []
-    found = _find_elements(params, index + 1, notes=notes)
+    budget = uibudget.Budget()
+    found = _find_elements(params, index + 1, notes=notes, budget=budget)
     if len(found) <= index:
+        if budget.expired:
+            notes.insert(0, f"the search stopped at its {uibudget.BUDGET_S:g} s time budget "
+                            f"after {budget.scanned} elements")
         raise UiaError("; ".join(["no matching element found", *notes]))
     return found[index]
 
@@ -1442,9 +1451,11 @@ def ui_tree(params: dict) -> dict:
     seen: set = set()
     ref = ref_of(params)
     snap = new_snapshot()
+    budget = uibudget.Budget()
 
     def build(element, props, level, window):
         count[0] += 1
+        budget.tick()
         if props["runtime_id"]:
             seen.add(props["runtime_id"])
         children = []
@@ -1454,7 +1465,7 @@ def ui_tree(params: dict) -> dict:
         if level < depth:
             kids = _children(element)
             for index, (child, cached) in enumerate(kids):
-                if count[0] >= limit:
+                if count[0] >= limit or budget.over():
                     truncated[0] = True
                     left = len(kids) - index
                     break
@@ -1531,7 +1542,9 @@ def ui_tree(params: dict) -> dict:
                                 "not read (raise depth, or ui.tree ref=... on one)")
     if skipped[0]:
         out["pruned"] = skipped[0]
-    return out
+    extra = budget.fields(count[0])
+    extra.pop("count", None)
+    return uibudget.join_note(out, extra)
 
 
 def _focused_element():
@@ -1554,15 +1567,18 @@ def ui_find(params: dict) -> dict:
     limit = min(int(params.get("limit") or 20), MAX_FIND_MATCHES)
     action = str(params.get("action") or "").strip().lower()
     notes: list = []
+    budget = uibudget.Budget()
     if params.get("focused"):
         element, props, window = _focused_element()
         found = [(element, props)]
+        budget.scanned = 1
     else:
         criteria = any(params.get(k) for k in ("name", "automation_id", "control_type",
                                                "class_name", "inside_class", "not_inside_class"))
         found = _find_elements(params, limit, not params.get("include_offscreen"), action,
                                require_criteria=False, notes=notes,
-                               prune_noise=not (criteria or action or params.get("raw")))
+                               prune_noise=not (criteria or action or params.get("raw")),
+                               budget=budget)
         window = _window_hwnd(params)
     entries = []
     snap = new_snapshot()
@@ -1575,12 +1591,12 @@ def ui_find(params: dict) -> dict:
     out = {"snapshot": snap, "matches": entries, "count": len(entries)}
     if len(entries) >= limit and not params.get("focused"):
         out["more"] = True
-    if not entries and not params.get("focused") and not params.get("ref"):
+    if not entries and not params.get("focused") and not params.get("ref") and not budget.expired:
         out.update(_why_nothing(params))
     note = "; ".join(filter(None, [_background_note(params), *notes]))
     if note:
         out["note"] = note
-    return out
+    return uibudget.join_note(out, budget.fields(len(entries)))
 
 
 THIN_TREE = 3           # a window with this few elements has no real accessibility tree

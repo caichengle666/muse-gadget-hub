@@ -129,13 +129,13 @@ enum Commands {
             "timeout_ms": 10000,
         ],
         "device.health": [
-            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this iPhone and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this iPhone can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text).",
+            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this iPhone and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this iPhone can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text), control_ready (touch and ui.* usable now: developer services connected and DDI mounted) with control_reason when false, version_info {current, prerelease, latest_release, channel, auto_update_enabled, auto_update_off_by}.",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 15000,
         ],
         "device.guide": [
-            "description": "How to operate this iPhone.",
+            "description": "How to operate this iPhone/iPad.",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 5000,
@@ -143,9 +143,9 @@ enum Commands {
     ]
 
     static let guide = """
-    # Muse Gadget iPhone
+    # Muse Gadget iPhone/iPad
 
-    The user's own iPhone, controlled through its developer services (no board, no computer).
+    The user's own iPhone or iPad, controlled through its developer services (no board, no computer).
 
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
     2. Act: `input.touch` x/y in those pixels: tap, double, long, swipe, drag, pinch, drag_collect
@@ -165,9 +165,8 @@ enum Commands {
        `message.send to_account=... text=...` chats to another account's Muse; `message.inbox`.
     10. Actions answer `outcome`: done (reason confirmed when checked, else sent), not_sent (nothing
        happened: guard, busy, ref_stale, human_interference), unknown (may have happened: capture
-       before retrying; never repeated by itself). input.sequence gives each step's and stops at the
-       first not done.
-    11. Someone using the iPhone (touching or opening Muse Gadget, unlocking; other touches are not
+       before retrying; never repeated by itself). input.sequence stops at the first step not done.
+    11. Someone using the device (touching or opening Muse Gadget, unlocking; other touches are not
        seen) refuses actions for 3 s with human_interference (`notices` on replies). Wait; `force=true` only if the user asks.
 
     Keep the app running, loopback VPN on. No unlock.
@@ -183,6 +182,15 @@ enum Commands {
     }
 
     static func ok(_ payload: [String: Any] = [:]) -> [String: Any] { ["ok": true, "payload": payload] }
+
+    /// device.health version_info, the keys every platform has (musegadget/autoupdate.py
+    /// version_info). The app has no auto-updater, so no latest release is known here.
+    static func versionInfo() -> [String: Any] {
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+        let pre = v.range(of: "[A-Za-z]", options: .regularExpression) != nil
+        return ["current": v, "prerelease": pre, "latest_release": NSNull(), "channel": pre ? "prerelease" : "release",
+                "auto_update_enabled": false, "auto_update_off_by": "the app updates itself (no daemon auto-update here)"]
+    }
 
     /// A refusal by the owner's rules (拦截规则).
     static func guardFail(_ why: String) -> [String: Any] {
@@ -355,6 +363,15 @@ enum Commands {
                                     "memory_mb": EventLog.memory().used, "memory_left_mb": EventLog.memory().left]
             if let e = r["error"] as? String { p["error"] = e }
             if !lastError.isEmpty { p["last_error"] = lastError }
+            // Same keys as every platform (musegadget/controlready.py): can touch and ui.* work now?
+            let servicesUp = (r["ok"] as? Bool) == true, ddiUp = (r["ddi_mounted"] as? Bool) == true
+            p["control_ready"] = servicesUp && ddiUp
+            if !servicesUp {
+                p["control_reason"] = "developer services not connected: " + ((r["error"] as? String) ?? "step 2 「连接」 in the app")
+            } else if !ddiUp {
+                p["control_reason"] = "the Developer Disk Image is not mounted: step 3 「挂载」 in the app"
+            }
+            p["version_info"] = versionInfo()
             p["wda"] = await wdaAlive() ? "running" : ((Bridge.wdaState()["state"] as? String) ?? "none")
             p["xctest"] = await XCTSession.shared.report()
             p["guard"] = MuseGuard.shared.report()

@@ -42,7 +42,39 @@ final class MuseLink: ObservableObject {
         let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         return v ?? "0.0.0"
     }()
-    nonisolated static let displayName = "Muse Gadget iPhone"
+    /// The hardware model identifier, e.g. "iPad14,3" or "iPhone16,2" (uname machine;
+    /// the simulator's is in SIMULATOR_MODEL_IDENTIFIER).
+    nonisolated static let modelIdentifier: String = {
+        if let sim = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"], !sim.isEmpty { return sim }
+        var info = utsname()
+        uname(&info)
+        let raw = withUnsafeBytes(of: &info.machine) { Data($0) }
+        return String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+    }()
+    /// An iPad by its model identifier: read off any thread (UIDevice's idiom is main-actor
+    /// only, and this name is used from background work too); same answer as the idiom
+    /// for this app, which runs natively on iPad.
+    nonisolated static let isPad: Bool = modelIdentifier.hasPrefix("iPad")
+    /// "Muse Gadget iPad" on an iPad, "Muse Gadget iPhone" on an iPhone (the name Muse shows).
+    nonisolated static let displayName: String = isPad ? "Muse Gadget iPad" : "Muse Gadget iPhone"
+    nonisolated static let systemVersion: String = {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(isPad ? "iPadOS" : "iOS") \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }()
+    /// The platform link.register reports: "ios". Muse's server may accept only the
+    /// desktop names; a registration it refuses as an invalid platform is retried once
+    /// with "linux", and that choice is kept (UserDefaults muse_register_platform)
+    /// so later connections go straight to it. Deleting the app's data resets it.
+    static let platformKey = "muse_register_platform"
+    static var registerPlatform: String {
+        UserDefaults.standard.string(forKey: platformKey) ?? "ios"
+    }
+
+    /// Whether a link.register error reads like Muse refusing the platform value.
+    nonisolated static func platformRejected(_ error: Any?) -> Bool {
+        let text = String(describing: error ?? "").lowercased()
+        return text.contains("platform")
+    }
 
     /// API requests, through the owner's proxy when one is set (a new session
     /// when the proxy setting changes).
@@ -310,6 +342,10 @@ final class MuseLink: ObservableObject {
                 runTask = nil
                 onUnpaired?(account)
                 return
+            case .platformRejected:
+                UserDefaults.standard.set("linux", forKey: MuseLink.platformKey)
+                EventLog.add("Muse 不接受 platform=ios，改用 linux 重新注册（已记住）")
+                status = "重新注册…"
             case .authRejected:
                 backoff = 2
                 status = "重新登录…"
@@ -483,6 +519,7 @@ final class LinkSession {
         case authRejected
         case forbidden
         case unpaired
+        case platformRejected    // link.register refused "ios": connect again as "linux"
     }
 
     private let noiseHost: String
@@ -496,6 +533,7 @@ final class LinkSession {
     private let invokeCache: InvokeCache
 
     private var ws: URLSessionWebSocketTask?
+    private var platform = "ios"       // what this session's link.register sent
     private var transport: MuseNoiseTransport?
     private var controlStreamId: Int64 = 0
     private var registerId = ""
@@ -578,6 +616,7 @@ final class LinkSession {
             controlStreamId = opened.streamId
             for frame in opened.frames { try await task.send(.data(frame)) }
             registerId = UUID().uuidString.lowercased()
+            platform = MuseLink.registerPlatform
             try await sendControl([
                 "type": "req",
                 "id": registerId,
@@ -585,11 +624,12 @@ final class LinkSession {
                 "params": [
                     "node_id": nodeId,
                     "display_name": MuseLink.displayName,
-                    "platform": "linux",
+                    "platform": platform,
                     "version": MuseLink.appVersion,
                     "device_family": "gadget",
                     "model_id": "musegadget-iphone",
-                    "metadata": ["model_name": "Muse Gadget iPhone"],
+                    "metadata": ["model_name": MuseLink.displayName, "model_identifier": MuseLink.modelIdentifier,
+                                 "system_version": MuseLink.systemVersion],
                     "is_wakeup_supported": false,
                     "commands_v2": commands,
                 ] as [String: Any],
@@ -727,7 +767,10 @@ final class LinkSession {
     private func processControl(_ data: Data) throws -> Outcome? {
         for msg in try controlDecoder.feed(data) {
             if let id = msg["id"] as? String, id == registerId, msg["method"] == nil {
-                if msg["error"] != nil || (msg["ok"] as? Bool) == false { return .forbidden }
+                if msg["error"] != nil || (msg["ok"] as? Bool) == false {
+                    if platform == "ios" && MuseLink.platformRejected(msg["error"]) { return .platformRejected }
+                    return .forbidden
+                }
                 registered = true
                 onRegistered()
                 continue

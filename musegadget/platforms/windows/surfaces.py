@@ -47,6 +47,10 @@ def is_tooltip(class_name: str, ex_style: int, title: str) -> bool:
                 and not (title or "").strip())
 
 
+MENU_CLASS = "#32768"     # an open Win32 menu (context or drop-down) of the program: always
+                          # searched, even where it hangs past the window's edge
+
+
 def is_popup_of(main: int, owners: list[int], style: int, area: int, main_area: int,
                 touches: bool) -> bool:
     """Belongs to the main window: owned by it, or a captionless popup smaller than it
@@ -180,8 +184,8 @@ def popups(main: int) -> list[int]:
         if is_tooltip(cls.value, ex_style, title.value):
             return True
         style = user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
-        if is_popup_of(main, _owners(hwnd), style, width * height, main_area,
-                       overlaps(rect, main_rect)):
+        if cls.value == MENU_CLASS or is_popup_of(main, _owners(hwnd), style, width * height,
+                                                   main_area, overlaps(rect, main_rect)):
             found.append(int(hwnd))
         return True
 

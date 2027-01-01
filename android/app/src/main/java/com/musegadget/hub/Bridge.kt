@@ -48,7 +48,7 @@ object Bridge {
             "exit_info" -> DeviceExtras.exitInfo(app)
             "windows" -> service().windowsInfo()
             "tree" -> service().nodes.tree(service(), if (a.has("window")) a.getInt("window") else null,
-                a.optInt("max_nodes", 300), a.optBoolean("all", false))
+                a.optInt("max_nodes", 300), a.optBoolean("all", false), a.optLong("budget_ms", 20_000L))
             "find" -> service().nodes.find(service(), a)
             "act" -> service().act(a.getInt("ref"), a.getString("action"), a.optString("text", ""),
                 a.optBoolean("stale_ok", false))

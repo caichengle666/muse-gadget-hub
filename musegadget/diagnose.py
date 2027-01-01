@@ -136,13 +136,34 @@ def _proxy(add) -> None:
             "fix the proxy address, start the proxy program, or remove the proxy setting")
 
 
+CA_ROOTS_STEPS = {
+    "macos": ("Keychain Access > System Roots > the certificate > Trust > When using this "
+              "certificate: Never Trust"),
+    "windows": ("certmgr.msc (or certlm.msc for the whole PC) > Trusted Root Certification "
+                "Authorities > Certificates > the certificate > Properties > Disable all purposes, "
+                "or delete it"),
+    "linux": ("remove it from the ca-certificates store (or add it to /etc/ca-certificates.conf "
+              "with a leading !) and run update-ca-certificates"),
+    "android": "Settings > Security > Encryption & credentials > Trusted credentials > System > the certificate > Turn off",
+}
+
+
+def ca_roots_hint(platform: str | None = None) -> str:
+    """Safe to ignore: Muse connections already leave the root out. Distrusting it
+    everywhere is an optional manual step, said per system."""
+    from musegadget import host
+    step = CA_ROOTS_STEPS.get(platform or host.name(), CA_ROOTS_STEPS["linux"])
+    return ("safe to ignore: connections to Muse already exclude it. Optional, to distrust it for "
+            f"every program too: {step}; or update the system so its CA list drops it")
+
+
 def _trust_store(add) -> None:
     from musegadget import tls
     found = tls.compromised_in_store()
     if found:
         add("ca_roots", "warn", "the CA list trusts " + ", ".join(found)
             + " (CVE-2026-144304); connections to Muse leave it out",
-            "update the system (or this app) so its CA list drops it")
+            ca_roots_hint())
     else:
         add("ca_roots", "ok", "no compromised root in the CA list")
 

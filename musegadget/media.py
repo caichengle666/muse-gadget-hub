@@ -76,8 +76,10 @@ _OFF_NOTE = ("Off until the owner turns it on on the device (摄像头 / 麦克�
 
 SPECS = {
     "camera.list": {
-        "description": ("The device's cameras and microphones (index, name, facing) and whether the "
-                        "owner has turned the camera and the microphone on."),
+        "description": ("The device's cameras and microphones (index, name, facing), camera_available / "
+                        "microphone_available (one was found), and whether the owner has turned the camera "
+                        "and the microphone on (camera_enabled / microphone_enabled: the owner's switches "
+                        "only). None found: note says why (none attached, or the system's permission)."),
         "required": {},
         "optional": {},
     },
@@ -200,7 +202,8 @@ def output_path(params: dict, kind: str, ext: str) -> str:
     if params.get("save_path"):
         path = params["save_path"]
         if not isinstance(path, str) or not os.path.isabs(path):
-            raise MediaError("save_path must be an absolute path")
+            from musegadget import screen
+            raise MediaError(screen.save_path_error())
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         return path
     folder = media_dir()
@@ -689,14 +692,41 @@ def _public(devices: list[dict]) -> list[dict]:
 
 # --- the commands -----------------------------------------------------------------------
 
+PERMISSION_PATHS = {
+    "macos": "System Settings > Privacy & Security > Camera / Microphone > Muse Gadget",
+    "windows": "Windows Settings > Privacy & security > Camera / Microphone > allow desktop apps",
+    "linux": "this user may open /dev/video* and the sound devices (groups video and audio)",
+    "android": "Settings > Apps > Muse Gadget > Permissions > Camera / Microphone",
+    "ios": "Settings > Privacy & Security > Camera / Microphone > Muse Gadget",
+}
+
+
+def empty_note(cameras: bool, microphones: bool, platform: str | None = None) -> str | None:
+    """camera.list with no camera or no microphone: why that can be, the same words on
+    every platform (the iOS app's Media.swift says the same)."""
+    missing = [w for w, have in (("camera", cameras), ("microphone", microphones)) if not have]
+    if not missing:
+        return None
+    what = " or ".join(missing)
+    return (f"no {what} found: none attached, or the system has not allowed this program ("
+            f"{PERMISSION_PATHS.get(platform or host.name(), PERMISSION_PATHS['linux'])}); "
+            "camera_enabled / microphone_enabled are only the owner's switches here, not whether "
+            "a device exists")
+
+
 def camera_list(_params: dict) -> dict:
     out = {"camera_enabled": enabled("camera"), "microphone_enabled": enabled("microphone")}
     try:
         cams, mics = backend().devices()
     except MediaError as exc:
-        out.update(cameras=[], microphones=[], note=str(exc))
+        out.update(cameras=[], microphones=[], camera_available=False, microphone_available=False,
+                   note=f"{exc}; {empty_note(False, False)}")
         return out
-    out.update(cameras=_public(cams), microphones=_public(mics))
+    out.update(cameras=_public(cams), microphones=_public(mics),
+               camera_available=bool(cams), microphone_available=bool(mics))
+    note = empty_note(bool(cams), bool(mics))
+    if note:
+        out["note"] = note
     return out
 
 

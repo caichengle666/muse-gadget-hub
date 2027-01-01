@@ -478,10 +478,31 @@ def capture(params: dict) -> dict:
     return deliver(result, jpeg, params)
 
 
+SAVE_EXAMPLES = {"windows": "C:\\shots\\a.jpg", "macos": "/Users/{user}/Desktop/a.jpg",
+                 "linux": "/home/{user}/a.jpg", "android": "/sdcard/Pictures/a.jpg"}
+
+
+def save_path_example(platform: str | None = None) -> str:
+    """An absolute path that fits this platform, with this user's name where it goes."""
+    from musegadget import host
+    platform = platform or host.name()
+    user = os.path.basename(os.path.expanduser("~")) or "name"
+    if platform == "linux" and user == "root":
+        return "/root/a.jpg"
+    return SAVE_EXAMPLES.get(platform, SAVE_EXAMPLES["linux"]).format(user=user)
+
+
+def save_path_error(platform: str | None = None) -> str:
+    """Why a relative save_path is refused, the same words on every platform (the iOS
+    app's Media.swift says the same with its own example)."""
+    return (f"save_path must be an absolute path such as {save_path_example(platform)}: a relative "
+            "path has no fixed base here (the daemon's working folder is not defined)")
+
+
 def save_jpeg(path, jpeg: bytes) -> str:
-    """Write the JPEG on this PC instead of returning it; the full path."""
+    """Write the JPEG on this device instead of returning it; the full path."""
     if not isinstance(path, str) or not os.path.isabs(path):
-        raise ScreenError("save_path must be an absolute path such as C:\\shots\\a.jpg")
+        raise ScreenError(save_path_error())
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "wb") as f:
         f.write(jpeg)
