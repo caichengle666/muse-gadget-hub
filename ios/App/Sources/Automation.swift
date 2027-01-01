@@ -76,8 +76,25 @@ enum DDI {
 
     /// Download (once per image, kept in the app's folder) and mount, the way the
     /// system version needs. Blocking. Result keys: image (tag), method, and on a
-    /// fallback cryptex_error (why the cryptex install failed).
+    /// fallback cryptex_error (why the cryptex install failed); services_ready after
+    /// a success (the developer services answered with the image's services).
+    /// DDIProgress shows each phase while it runs and is cleared when it returns.
     static func mount() -> [String: Any] {
+        DDIProgress.set("检查镜像文件…")
+        defer { DDIProgress.end() }
+        var r = mountImage()
+        guard (r["ok"] as? Bool) == true else { return r }
+        DDIProgress.set("等开发者服务启动…")
+        let s = Bridge.status()
+        r["services_ready"] = (s["ddi_mounted"] as? Bool) == true
+        if r["missing"] == nil, let m = s["missing"] as? [String], !m.isEmpty {
+            r["missing"] = m
+            if let names = s["names"] { r["names"] = names }
+        }
+        return r
+    }
+
+    private static func mountImage() -> [String: Any] {
         let plan = current
         removeOldFolders(keep: [folder(.cryptex, plan.tag), folder(.personalized, plan.tag)])
         if plan.method == .personalized { return personalized(plan.tag) }
@@ -87,6 +104,7 @@ enum DDI {
         if (r["download_failed"] as? Bool) == true { return r }
         // Once, the Personalized mount: nothing that worked before stops working.
         let cryptexError = r["error"] as? String ?? "?"
+        DDIProgress.set("cryptex 没装上，改用 Personalized 挂载…")
         var p = personalized(plan.tag)
         p["cryptex_error"] = cryptexError
         if (p["ok"] as? Bool) == true {
@@ -103,6 +121,7 @@ enum DDI {
         case .success(let d): dir = d
         case .failure(let e): return ["ok": false, "error": e.text, "image": tag, "method": Method.cryptex.rawValue, "download_failed": true]
         }
+        DDIProgress.set("Apple 签名并安装（cryptex）…")
         var r = Bridge.installDDICryptex(dir: dir)
         r["image"] = tag
         r["method"] = Method.cryptex.rawValue
@@ -115,6 +134,7 @@ enum DDI {
         case .success(let d): dir = d
         case .failure(let e): return ["ok": false, "error": e.text, "image": tag, "method": Method.personalized.rawValue]
         }
+        DDIProgress.set("挂载（Personalized）…")
         var r = Bridge.mountDDI(image: dir.appendingPathComponent("Image.dmg"),
                                 trustCache: dir.appendingPathComponent("Image.dmg.trustcache"),
                                 manifest: dir.appendingPathComponent("BuildManifest.plist"))
@@ -125,59 +145,86 @@ enum DDI {
 
     struct FetchError: Error { let text: String }
 
-    /// The image's files in their folder, downloading what is not there yet.
+    /// The image's files in their folder, downloading what is not there yet from the
+    /// sources the owner chose (工具 › 开发者镜像 › 下载地址), with progress; one
+    /// 运行记录 line says where each downloaded file came from.
     private static func fetch(_ method: Method, _ tag: String) -> Result<URL, FetchError> {
         let dir = Bridge.supportDir.appendingPathComponent(folder(method, tag), isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        for name in files[method] ?? [] {
+        let needed = (files[method] ?? []).filter { !FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        if needed.isEmpty { return .success(dir) }
+        let choice = DDISource.chosen
+        var candidates = sources(method, tag)
+        var fastest: String?
+        let help = "可以在「工具 › 开发者镜像」换下载地址，或在电脑上下载这些文件后点「导入镜像文件…」"
+        guard !candidates.isEmpty else {
+            return .failure(FetchError(text: "下载地址选了「自定义」但没填网址：\(help)"))
+        }
+        // 自动: the fastest mirror first (one speed test, only when something is downloaded).
+        if choice == .auto {
+            let ranked = rankBySpeed(candidates)
+            candidates = ranked.ordered
+            fastest = ranked.fastest
+        }
+        var from: [String] = []
+        defer { if !from.isEmpty { DDIProgress.note("DDI 下载来源（\(folderName(method))）：\(from.joined(separator: "、"))") } }
+        for (index, name) in needed.enumerated() {
             let target = dir.appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: target.path) { continue }
+            let count = "第 \(index + 1)/\(needed.count) 个文件"
             var errors: [String] = []
-            var got: Data?
-            for source in bases(method, tag) {
-                guard let url = URL(string: source.url + name) else { continue }
-                switch download(url) {
-                case .success(let data): got = data
+            var got: URL?
+            for source in candidates {
+                guard let url = URL(string: source.url + name) else { errors.append("\(source.host) 网址不对"); continue }
+                let label = source.host == fastest ? "\(source.host)，最快" : source.host
+                DDIProgress.set("下载 \(name)（\(label)）· \(count)")
+                switch download(url, report: { written, total in
+                    if total > 0 {
+                        DDIProgress.set("下载 \(name)（\(label)）\(megabytes(written)) / \(megabytes(total)) MB · \(count)",
+                                        Double(written) / Double(total))
+                    } else {
+                        DDIProgress.set("下载 \(name)（\(label)）\(megabytes(written)) MB · \(count)")
+                    }
+                }) {
+                case .success(let temp):
+                    got = temp
+                    from.append("\(name)←\(source.host)")
                 case .failure(let e): errors.append("\(source.host) \(e.text)")
                 }
                 if got != nil { break }
             }
-            guard let data = got else {
-                return .failure(FetchError(text: "下载 \(name) 失败（需要联网；GitHub 和 jsDelivr 镜像都试过）：\(errors.joined(separator: "；"))"))
+            guard let temp = got else {
+                let tried = choice == .auto ? "GitHub 和 jsDelivr 镜像都试过（按测速快慢）" : "下载地址：\(choice.label)"
+                return .failure(FetchError(text: "下载 \(name) 失败（需要联网；\(tried)）：\(errors.joined(separator: "；"))。\(help)"))
             }
-            do { try data.write(to: target, options: .atomic) } catch { return .failure(FetchError(text: "保存 \(name) 失败：\(error.localizedDescription)")) }
+            do {
+                try? FileManager.default.removeItem(at: target)
+                try FileManager.default.moveItem(at: temp, to: target)
+            } catch {
+                try? FileManager.default.removeItem(at: temp)
+                return .failure(FetchError(text: "保存 \(name) 失败：\(error.localizedDescription)"))
+            }
         }
         return .success(dir)
     }
 
-    private final class Box: @unchecked Sendable { var result: Result<Data, FetchError> = .failure(FetchError(text: "没有应答")) }
-
-    /// One file from one source: gives up after 20 s with no data or 5 minutes in all
-    /// (Image.dmg is ~20 MB); anything but HTTP 200 is a failure (never saved).
-    private static func download(_ url: URL) -> Result<Data, FetchError> {
+    /// One file from one source into a temp file, reporting bytes as they come: gives
+    /// up after 20 s with no data or 5 minutes in all (Image.dmg is ~20 MB); anything
+    /// but HTTP 200 is a failure (never saved).
+    private static func download(_ url: URL, report: @escaping (Int64, Int64) -> Void) -> Result<URL, FetchError> {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.httpMethod = "GET"
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 300
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-        let box = Box()
-        let done = DispatchSemaphore(value: 0)
-        session.dataTask(with: request) { data, response, error in
-            if let error = error {
-                box.result = .failure(FetchError(text: error.localizedDescription))
-            } else if let code = (response as? HTTPURLResponse)?.statusCode, code != 200 {
-                box.result = .failure(FetchError(text: "HTTP \(code)"))
-            } else if let data = data, !data.isEmpty {
-                box.result = .success(data)
-            } else {
-                box.result = .failure(FetchError(text: "内容为空"))
-            }
-            done.signal()
-        }.resume()
-        if done.wait(timeout: .now() + 310) == .timedOut { return .failure(FetchError(text: "超时")) }
-        return box.result
+        let delegate = Downloader(report: report)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        session.downloadTask(with: request).resume()
+        if delegate.done.wait(timeout: .now() + 310) == .timedOut {
+            session.invalidateAndCancel()
+            return .failure(FetchError(text: "超时"))
+        }
+        session.finishTasksAndInvalidate()
+        return delegate.result
     }
 
     /// Images this app no longer uses (an older pin) take ~20 MB each.

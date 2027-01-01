@@ -129,7 +129,7 @@ enum Commands {
             "timeout_ms": 10000,
         ],
         "device.health": [
-            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this \(thisDevice) and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this \(thisDevice) can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text), control_ready (touch and ui.* usable now: developer services connected and DDI mounted) with control_reason when false, service_names + service_count (the developer services offered, only when some are missing), version_info {current, prerelease, latest_release, channel, auto_update_enabled, auto_update_off_by}.",
+            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this \(thisDevice) and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this \(thisDevice) can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text), control_ready (touch and ui.* usable now: developer services connected and DDI mounted) with control_reason when false, ddi_source (where 挂载 downloads the image: auto/github/jsdelivr/fastly/gcore/custom), ddi_method (cryptex/personalized), ddi_files_missing, service_names + service_count (the developer services offered, only when some are missing), version_info {current, prerelease, latest_release, channel, auto_update_enabled, auto_update_off_by}.",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 15000,
@@ -362,6 +362,11 @@ enum Commands {
                                     "app_state": UIApplication.shared.applicationState == .active ? "foreground" : "background",
                                     "memory_mb": EventLog.memory().used, "memory_left_mb": EventLog.memory().left]
             if let e = r["error"] as? String { p["error"] = e }
+            // Where 挂载 downloads the image from and which of its files are already here.
+            let ddiFiles = DDI.fileState()
+            p["ddi_source"] = DDISource.chosen.rawValue
+            p["ddi_method"] = ddiFiles.method.rawValue
+            p["ddi_files_missing"] = ddiFiles.missing
             // Services missing: the full RSD list (names only) tells why (late, or never offered).
             if let m = r["missing"] as? [String], !m.isEmpty, let names = r["names"] as? [String] {
                 p["service_names"] = names

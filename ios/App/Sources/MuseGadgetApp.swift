@@ -51,6 +51,8 @@ final class Lab: ObservableObject {
     @Published var pairingKind: String?
     /// Service lists already written to 记录 (each distinct one once, at most a few).
     private var loggedServiceLists: Set<String> = []
+    /// The last DDI file import / delete, shown under step 3 and in 开发者镜像.
+    @Published var ddiNote = ""
 
 
     init() {
@@ -58,6 +60,9 @@ final class Lab: ObservableObject {
         let restored = PairingVault.restore(into: Bridge.supportDir)
         log = EventLog.recent(300)
         let r = Bridge.initialize()
+        DDIProgress.shared.log = { [weak self] line in
+            if let self { self.say(line) } else { EventLog.add(line) }
+        }
         paired = (r["paired"] as? Bool) ?? false
         pairingKind = r["kind"] as? String
         if paired { PairingVault.save(from: Bridge.supportDir) }
@@ -460,7 +465,31 @@ final class Lab: ObservableObject {
     /// fresh tunnel means the phone did not start the image's services.
     var needsMount: Bool { connected && !ddiMounted }
 
+    /// The owner's own DDI files (Files / AirDrop), copied into this device's image folder.
+    func importDDI(_ urls: [URL]) {
+        guard !busy else { ddiNote = "正在挂载，等它完成再导入"; return }
+        busy = true
+        ddiNote = "正在导入…"
+        Task.detached {
+            let r = DDI.importFiles(urls)
+            await MainActor.run {
+                self.busy = false
+                self.ddiNote = r.text
+                self.say(r.text)
+            }
+        }
+    }
+
+    /// Delete the downloaded / imported image (e.g. after a broken download); 挂载 fetches it again.
+    func deleteDDIFiles() {
+        guard !busy else { return }
+        let n = DDI.removeDownloaded()
+        ddiNote = n > 0 ? "已删除 \(n) 个镜像文件，下次「挂载」会重新下载" : "没有已下载的镜像文件"
+        say("删除已下载的镜像：\(ddiNote)")
+    }
+
     func mount() {
+        ddiNote = ""
         run("挂载 DDI", { DDI.mount() }) { r in
             guard (r["ok"] as? Bool) == true else { return }
             if r["missing"] != nil {
@@ -859,6 +888,11 @@ struct ContentView: View {
 
     @State private var tab = 0
     @State private var importingPairing = false
+    /// The file picker is for DDI files (several) rather than a pairing file.
+    @State private var ddiImport = false
+    @AppStorage(DDISource.key) private var ddiSource = DDISource.auto.rawValue
+    @AppStorage(DDISource.customKey) private var ddiCustomBase = ""
+    @ObservedObject private var ddiProgress = DDIProgress.shared
     @State private var choosingImport = false
     static let chatTab = 1
     static let museTab = 2
@@ -925,10 +959,16 @@ struct ContentView: View {
             }
             .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)
         }
-        .fileImporter(isPresented: $importingPairing, allowedContentTypes: [.propertyList, .xml, .data]) { result in
+        // One picker for both (two .fileImporter on one view do not both work).
+        .fileImporter(isPresented: $importingPairing,
+                      allowedContentTypes: ddiImport ? [.data, .item] : [.propertyList, .xml, .data],
+                      allowsMultipleSelection: ddiImport) { result in
             switch result {
-            case .success(let url): lab.importPairing(url)
-            case .failure(let e): lab.say("导入配对：没选到文件 \(e.localizedDescription)")
+            case .success(let urls):
+                if ddiImport { lab.importDDI(urls) }
+                else if let url = urls.first { lab.importPairing(url) }
+            case .failure(let e):
+                lab.say(ddiImport ? "导入镜像文件：没选到文件 \(e.localizedDescription)" : "导入配对：没选到文件 \(e.localizedDescription)")
             }
         }
     }
@@ -964,7 +1004,7 @@ struct ContentView: View {
             }
             Button(lab.paired ? "换一个配对文件（从剪贴板）" : "导入配对文件（从剪贴板）") { lab.importPairingFromClipboard() }
                 .disabled(lab.busy)
-            Button(lab.paired ? "换一个配对文件（选文件）" : "导入配对文件（选文件）") { importingPairing = true }
+            Button(lab.paired ? "换一个配对文件（选文件）" : "导入配对文件（选文件）") { ddiImport = false; importingPairing = true }
                 .disabled(lab.busy)
         } header: {
             Text("配对")
@@ -974,10 +1014,25 @@ struct ContentView: View {
                  : "\(Lab.systemVersion) 没有本机配对：在电脑上用 idevice_pair 为这台 \(thisDevice) 生成「Remote pairing」配对文件（推荐）；iloader、jitterbugpair 生成的 Lockdown 文件作备用（有些设备会在第 2 步拒绝）。Mac 上复制文件内容后点「从剪贴板」（同一 Apple ID 的通用剪贴板，导入后自动清空），或隔空投送后选文件。换一个文件会替换掉之前导入的。")
         }
         if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
-        Section("开发者镜像") {
+        Section {
             Button("挂载 DDI") { lab.mount() }.disabled(lab.busy || !lab.connected)
+            if ddiProgress.active { DDIProgressRow(progress: ddiProgress) }
             Button("卸载 DDI", role: .destructive) { lab.unmount() }.disabled(lab.busy || !lab.connected)
             Text("卸载后截图、点按、打字都会停，要用时再挂载。").font(.footnote).foregroundStyle(.secondary)
+            Picker("下载地址", selection: $ddiSource) {
+                ForEach(DDISource.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+            }
+            if ddiSource == DDISource.custom.rawValue {
+                TextField("https://…/\(DDI.folderName(DDI.current.method))/", text: $ddiCustomBase)
+                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+            }
+            Button("导入镜像文件…") { ddiImport = true; importingPairing = true }.disabled(lab.busy)
+            Button("删除已下载的镜像", role: .destructive) { lab.deleteDDIFiles() }.disabled(lab.busy)
+            if !lab.ddiNote.isEmpty { Text(lab.ddiNote).font(.footnote) }
+        } header: {
+            Text("开发者镜像")
+        } footer: {
+            Text(ddiFooter)
         }
         Section("手动测试") {
             Button("截图") { lab.screenshot() }.disabled(lab.busy)
@@ -1035,6 +1090,18 @@ struct ContentView: View {
         }
     }
 
+    /// Which folder and files this device needs, where the app downloads them, and how to bring them by hand.
+    private var ddiFooter: String {
+        let state = DDI.fileState()
+        let folder = DDI.folderName(state.method)
+        let names = (DDI.files[state.method] ?? []).joined(separator: "、")
+        let how = state.method == .cryptex ? "cryptex（26.4 及以上）" : "Personalized（26.3 及以下）"
+        let have = state.missing.isEmpty ? "镜像文件已齐" : "已有 \(state.present.count)/\(state.present.count + state.missing.count) 个文件"
+        return "这台 \(thisDevice)（\(Lab.systemVersion)）用 \(how)，需要 \(folder) 里的 \(names)（\(have)）。"
+            + "点「挂载」时 App 会自己下载（约 20 MB，上面有进度；「自动」先测速，挑最快的地址）；下不动就换个下载地址。自定义地址后面直接接文件名，例如 https://…/\(folder)/Image.dmg。"
+            + "也可以在电脑上从 github.com/doronz88/DeveloperDiskImage 的 tag \(state.tag) 下载 PersonalizedImages/\(folder) 里的这几个文件（文件名不要改），隔空投送到 \(thisDevice) 后点「导入镜像文件…」。"
+    }
+
     private var setupSection: some View {
         Section {
             if Lab.onDevicePairing {
@@ -1054,7 +1121,7 @@ struct ContentView: View {
                         disabled: lab.busy) { choosingImport = true }
                     .confirmationDialog("导入配对文件", isPresented: $choosingImport, titleVisibility: .visible) {
                         Button("从剪贴板粘贴") { lab.importPairingFromClipboard() }
-                        Button("选择文件") { importingPairing = true }
+                        Button("选择文件") { ddiImport = false; importingPairing = true }
                         Button("取消", role: .cancel) {}
                     } message: {
                         Text("Mac 上用文本编辑打开配对文件全选复制，或终端 pbcopy < 文件；导入后剪贴板自动清空")
@@ -1072,6 +1139,26 @@ struct ContentView: View {
                     done: lab.ddiMounted,
                     button: lab.needsMount ? "挂载" : (lab.connected && !lab.ddiMounted ? "重连" : nil),
                     disabled: lab.busy) { lab.needsMount ? lab.mount() : lab.connect() }
+            if ddiProgress.active { DDIProgressRow(progress: ddiProgress) }
+            if !lab.ddiMounted {
+                HStack {
+                    Menu {
+                        Picker("下载地址", selection: $ddiSource) {
+                            ForEach(DDISource.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                        }
+                        Button("导入镜像文件…") { ddiImport = true; importingPairing = true }
+                    } label: {
+                        Text("下载地址：\(DDISource(rawValue: ddiSource)?.label ?? "自动")")
+                    }
+                    .disabled(lab.busy)
+                    Spacer()
+                }
+                .font(.caption)
+                if ddiSource == DDISource.custom.rawValue && ddiCustomBase.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Text("自定义地址在「工具 › 开发者镜像」里填").font(.caption).foregroundStyle(.secondary)
+                }
+                if !lab.ddiNote.isEmpty { Text(lab.ddiNote).font(.caption) }
+            }
             MuseStepRow(accounts: accounts)
             TypingStepRow(status: AutomationStatus.shared, busy: lab.busy || !lab.connected,
                           start: { lab.startTyping() }, stop: { lab.stopTyping() })
