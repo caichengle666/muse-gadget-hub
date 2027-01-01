@@ -193,6 +193,8 @@ enum Bridge {
 
     static func apps(all: Bool) -> [String: Any] { tunnel(repeatable: true) { mg_apps(all ? 1 : 0) } }
     static func appNames() -> [String: Any] { tunnel(repeatable: true) { mg_app_names() } }
+    /// SpringBoard's interface orientation (SpringBoard services, no XCTest): {orientation 0-4}.
+    static func interfaceOrientation() -> [String: Any] { call { mg_interface_orientation() } }
     static func xctAuthorize(_ pid: UInt64) -> [String: Any] { tunnel(repeatable: false) { mg_xct_authorize(pid) } }
     static func xctState() -> [String: Any] { call { mg_xct_state() } }
     static func xctRelease() -> [String: Any] { call { mg_xct_release() } }

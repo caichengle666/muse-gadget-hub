@@ -55,6 +55,16 @@ extension Commands {
                 return r
             }
         }
+        // Automation on is not proof: a runner testmanagerd does not authorize gets every
+        // event "sent" and nothing lands (iPadOS 26.7.3). Refused -> said so, nothing sent
+        // (27+ in auto goes on to WebDriverAgent / HID instead).
+        if let e = await XCTSession.shared.checkUIAccess(), UIAccess.current.state == .denied, !UIAccess.sendAnyway {
+            if want != "xctest", XCTSession.iosMajor >= 27 {
+                xctNote("XCTest 不让操作界面（\(e)），改用 WebDriverAgent / HID")
+                return nil
+            }
+            return UIAccess.failure(name == "tap" ? "点按" : "手势（\(name)）", e)
+        }
         // Fractions of the upright screen -> UI points; MGXCT builds the record in the
         // current orientation (ScreenGeo).
         await ScreenGeo.refresh(open: false)
@@ -65,13 +75,29 @@ extension Commands {
         let box = ParamBox(["fingers": points, "name": name])
         let e = await offText { MGXCT.gesture(box.params["fingers"] as? [[[NSNumber]]] ?? [], name: box.params["name"] as? String ?? "gesture") }
         if e == nil || e?.hasPrefix("unknown") == true { ActionTrace.mark() }
-        guard let e else { return ok(["via": "xctest", "orientation": ScreenGeo.name(ScreenGeo.orientation)]) }
+        guard let e else {
+            var out: [String: Any] = ["via": "xctest", "route": "xctest_" + MGXCT.lastPath(),
+                                      "orientation": ScreenGeo.name(ScreenGeo.orientation),
+                                      "record_orientation": (MGXCT.eventSpace()["orientation"] as? NSNumber)?.intValue ?? ScreenGeo.orientation]
+            out.merge(UIAccess.report) { _, b in b }
+            if UIAccess.current.state != .ok {
+                out["warning"] = "XCTest accepted the event, but testmanagerd has not proven it lets this app drive the screen (ui_access \(UIAccess.current.state.rawValue)): check with screen.capture"
+            }
+            return ok(out)
+        }
         if e.hasPrefix("unknown") {
             var r = fail("the XCTest touch gave no answer in time; it may have gone through, so it was not repeated: check with screen.capture (\(e))")
             r["reason"] = "send_error"
             return r
         }
-        if want == "xctest" { return fail("XCTest touch: \(e)") }
+        UIAccess.note(e)
+        if want == "xctest" || XCTSession.iosMajor < 27 {
+            var r = fail("XCTest touch refused, nothing sent (\(MGXCT.lastPath())): \(e)")
+            r["reason"] = UIAccess.isDenial(e) ? "xctest_unavailable" : "send_error"
+            r["route"] = "none"
+            if UIAccess.isDenial(e) { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
+            return r
+        }
         xctNote("XCTest touch refused (\(e)); WebDriverAgent / HID instead")
         return nil
     }
@@ -84,7 +110,7 @@ extension Commands {
         let all = strokes
         let r = await off { Bridge.strokes(all) }
         if (r["ok"] as? Bool) != true { return hidFail(r) }
-        return ok(["via": "hid"])
+        return ok(["via": "hid", "route": "hid"])
     }
 
     /// A failed HID touch. Below iOS 27 the CoreDevice HID path does not exist, so
@@ -197,6 +223,7 @@ extension Commands {
             }
         }
         guard !r.isEmpty else { return nil }
+        UIAccess.ok("hit_test")
         func label(_ d: [String: Any]) -> String {
             for k in ["label", "value", "title", "identifier"] { if let s = d[k] as? String, !s.isEmpty { return s } }
             for c in d["children"] as? [[String: Any]] ?? [] { let l = label(c); if !l.isEmpty { return l } }
@@ -233,8 +260,28 @@ extension Commands {
         // Pixels of a capture taken the other way up would land somewhere else now.
         if !fraction, imageOrientation != 0, params["x"] != nil || params["fingers"] != nil {
             await ScreenGeo.refresh(open: false)
-            if ["interface", "device", "setting"].contains(ScreenGeo.source), ScreenGeo.orientation != imageOrientation {
-                var r = fail("the screen turned since the last screen.capture (\(ScreenGeo.name(imageOrientation)) -> \(ScreenGeo.name(ScreenGeo.orientation))): take screen.capture again, x/y are that picture's pixels; nothing was touched")
+            // Known orientation: compare it. Unknown (cached / assumed): compare the shape of
+            // the last capture with a fresh screenshot's (when shots come upright).
+            // Left / right is only compared when the interface itself (or the pin) said it;
+            // a side guessed from gravity can flip with the screen unchanged.
+            var turned: String?
+            let exact = ["interface", "setting"].contains(ScreenGeo.source)
+            if exact, ScreenGeo.orientation != imageOrientation {
+                turned = "\(ScreenGeo.name(imageOrientation)) -> \(ScreenGeo.name(ScreenGeo.orientation)) (\(ScreenGeo.source))"
+            } else if ScreenGeo.known, !exact, ScreenGeo.landscape != ScreenGeo.isLandscape(imageOrientation) {
+                turned = "\(ScreenGeo.name(imageOrientation)) -> \(ScreenGeo.name(ScreenGeo.orientation)) (\(ScreenGeo.source))"
+            } else if imageSize.width > 0, imageSize.height > 0 {
+                let wasWide = imageSize.width > imageSize.height
+                var wideNow: Bool? = ScreenGeo.known ? ScreenGeo.landscape : nil
+                if wideNow == nil, ScreenGeo.shotsComeUpright, let shot = (await takeShot()).image {
+                    wideNow = shot.width > shot.height
+                }
+                if let w = wideNow, w != wasWide {
+                    turned = "\(wasWide ? "landscape" : "portrait") picture -> \(w ? "landscape" : "portrait") screen"
+                }
+            }
+            if let turned {
+                var r = fail("the screen turned since the last screen.capture (\(turned)): take screen.capture again, x/y are that picture's pixels; nothing was touched")
                 r["reason"] = "orientation_changed"
                 return r
             }
@@ -245,25 +292,43 @@ extension Commands {
             hit = await hitInfo(ux, uy)
         }
         let checkMoved = action == "swipe" && params["x"] == nil && params["direction"] != nil && (jsonBool(params["check_moved"]) ?? true)
-        var before: String?
-        if checkMoved { before = (await takeShot()).r["digest"] as? String }
-        var r = await touch(params)
-        guard (r["ok"] as? Bool) == true else { return r }
+        let wantedHit = ["tap", "double", "long"].contains(action) && (jsonBool(params["feedback"]) ?? true)
+        var before: CGImage?
+        if checkMoved { before = (await takeShot()).image }
+        let allow = jsonBool(params["allow_unauthorized"]) == true
+        var r = await UIAccess.$sendAnyway.withValue(allow) { await touch(params) }
+        guard (r["ok"] as? Bool) == true else {
+            if r["route"] == nil { r["route"] = "none" }
+            r.merge(UIAccess.report) { a, _ in a }
+            return r
+        }
         var p = r["payload"] as? [String: Any] ?? [:]
+        // Which route delivered it, and whether XCTest is proven authorized, on every touch.
+        if p["route"] == nil { p["route"] = p["via"] ?? "unknown" }
+        p.merge(UIAccess.report) { a, _ in a }
         if let hit {
             p["hit"] = hit
             if let h = hit["hint"] { p["hint"] = h }
+        } else if wantedHit {
+            // Never silently missing: say why there is no hit test.
+            let why: String
+            if !MGXCT.sessionOpened() { why = "XCTest session not open" }
+            else if UIAccess.current.state == .denied { why = "testmanagerd refuses UI requests (\(UIAccess.current.why)): \(UIAccess.hint)" }
+            else { why = "no answer from the accessibility hit test within 0.6 s" }
+            p["hit"] = ["answered": false, "why": why]
         }
         if checkMoved {
             try? await Task.sleep(nanoseconds: 600_000_000)       // let the list settle
-            let after = (await takeShot()).r
-            if (after["ok"] as? Bool) == true {
-                // Against this call's own before-shot (another screenshot may have come between).
-                let moved: Bool
-                if let b = before, let a = after["digest"] as? String { moved = a != b }
-                else { moved = (after["same_as_last"] as? Bool) != true }
+            let after = await takeShot()
+            if let a = after.image, let b = before {
+                // Against this call's own before-shot, by how much of the picture changed
+                // (status bar and home indicator left out): a clock tick, a blinking cursor or
+                // a flashing scroll bar is not a move (a digest compare called those moved).
+                let changed = ScreenGeo.changedFraction(b, a)
+                let moved = changed >= ScreenGeo.movedThreshold
                 p["moved"] = moved
-                if !moved { p["hint"] = "the screen did not change: the end of the list, or nothing there scrolls" }
+                p["moved_fraction"] = (changed * 1000).rounded() / 1000
+                if !moved { p["hint"] = "the screen did not change: the end of the list, nothing there scrolls, or the swipe did not land" }
             }
         }
         r["payload"] = p
@@ -506,14 +571,32 @@ extension Commands {
         }
         await step("XCTest session") {
             let e = await ensureInProcess()
-            return (e == nil, e ?? "open")
+            let info = (await XCTSession.shared.report())["authorize"] as? [String: Any] ?? [:]
+            let extra = info.isEmpty ? "" : " (service \(info["service"] ?? "?"), authorize reply \(info["authorize_reply"] ?? "?"))"
+            return (e == nil, (e ?? "open") + extra)
+        }
+        await step("UI automation authorized (设置 › 开发者 › 启用 UI 自动化)") {
+            // Reads need automation mode on some systems: turn it on first (no typing).
+            if let e = await XCTSession.shared.ready(.write) { return (false, "「设置 › 开发者 › 启用 UI 自动化」/ 开启自动化失败：\(e)") }
+            if let e = await XCTSession.shared.checkUIAccess(force: true) {
+                let c = UIAccess.current
+                return (false, c.state == .denied
+                        ? "「设置 › 开发者 › 启用 UI 自动化」开着也被拒时，是 testmanagerd 没授权本 App 的 XCTest 会话：\(e)。\(UIAccess.hint)"
+                        : "testmanagerd 没回答（\(e)）；\(UIAccess.hint)")
+            }
+            return (true, "authorized (\(UIAccess.current.via))")
         }
         await step("app in front") {
             let b = await frontmostBundle()
-            return (!b.isEmpty, "\(b) (\(lastFrontHow["how"] ?? "?"))")
+            let conf = lastFrontHow["confidence"] as? String ?? "?"
+            if conf == "none" { return (false, "unknown: \(lastFrontHow["why"] ?? "XCTest named no active app") (not assuming SpringBoard)") }
+            return (!b.isEmpty, "\(b) (\(lastFrontHow["how"] ?? "?"), confidence \(conf))")
         }
         await step("accessibility tree") {
             let (nodes, error) = await readTree()
+            if let error, UIAccess.isDenial(error) || UIAccess.current.state == .denied {
+                return (false, "「设置 › 开发者 › 启用 UI 自动化」/ XCTest 授权：\(error)。\(UIAccess.hint)")
+            }
             return (error == nil && !nodes.isEmpty, error ?? "\(nodes.count) elements")
         }
         await step("OCR") {
@@ -521,18 +604,27 @@ extension Commands {
             return (error == nil, error ?? "\(lines.count) lines")
         }
         await step("orientation") {
+            _ = await takeShot()        // a fresh raw screenshot for the shape check
             await ScreenGeo.refresh(maxAge: 0, open: false)
             let g = ScreenGeo.report
-            return (["interface", "device", "setting"].contains(ScreenGeo.source),
-                    "\(g["orientation"] ?? "?") (\(g["orientation_source"] ?? "?")), \(g["screen_points"] ?? "?") pt, touch_rotation \(g["touch_rotation"] ?? "?")")
+            return (ScreenGeo.known,
+                    "\(g["orientation"] ?? "?") (source \(g["orientation_source"] ?? "?"), via \(g["orientation_via"] ?? "?")), raw screenshot \(g["raw_shot"] ?? "?") (\(g["shot_delivered"] ?? "?")), \(g["screen_points"] ?? "?") pt, touch_rotation \(g["touch_rotation"] ?? "?")")
         }
         await step("hit test (no tap)") {
-            guard let h = await hitInfo(0.5, 0.5) else { return (false, "no answer (XCTest session not open?)") }
+            guard let h = await hitInfo(0.5, 0.5) else {
+                if !MGXCT.sessionOpened() { return (false, "no answer: XCTest session not open") }
+                if UIAccess.current.state == .denied { return (false, "no answer: 「设置 › 开发者 › 启用 UI 自动化」/ XCTest 授权被拒（\(UIAccess.current.why)）。\(UIAccess.hint)") }
+                return (false, "no answer from the accessibility hit test within 0.6 s")
+            }
             return (true, "\(h["class"] ?? "?") \(h["text"] ?? "")")
         }
         let w = await XCTSession.shared.writing
-        steps.append(["step": "touch route", "ok": true, "ms": 0,
-                      "detail": w ? "xctest (automation on)" : (await wdaAlive() ? "wda" : "hid (turns to xctest once automation is on)")])
+        let access = UIAccess.current
+        let routeOK = !(w && access.state == .denied)
+        steps.append(["step": "touch route", "ok": routeOK, "ms": 0,
+                      "detail": w ? (access.state == .denied ? "xctest: automation on but testmanagerd refuses it, touches are refused (xctest_unavailable)"
+                                                              : "xctest (automation on, ui_access \(access.state.rawValue), event path \(MGXCT.eventPathSetting()))")
+                                  : (await wdaAlive() ? "wda" : (XCTSession.iosMajor < 27 ? "xctest (starts on the first touch; no HID touch below 27)" : "hid (turns to xctest once automation is on)"))])
         let passed = steps.filter { ($0["ok"] as? Bool) == true }.count
         return ok(["steps": steps, "passed": passed, "total": steps.count, "all_ok": passed == steps.count])
     }
@@ -784,8 +876,9 @@ extension Commands {
             "via": ["type": "string", "description": "auto (default: XCTest when automation is on, else WebDriverAgent, else HID), xctest, wda or hid."],
             "points": ["type": "array", "description": "drag / swipe: a path [[x, y], ...] (2-64 points, same unit) followed without lifting (XCTest)."],
             "feedback": ["type": "boolean", "description": "tap/double/long: report what the point hit (hit {class, text, ref, empty}). Default true."],
-            "check_moved": ["type": "boolean", "description": "swipe with direction: report moved (did the screen change). Default true."],
-        ], note: "Taps report hit (the control under the point; empty=true when nothing is there); direction swipes report moved.")
+            "check_moved": ["type": "boolean", "description": "swipe with direction: report moved (did most of the screen change; moved_fraction, status bar left out). Default true."],
+            "allow_unauthorized": ["type": "boolean", "description": "Testing only: send through XCTest even when testmanagerd refuses this app's UI requests (normally refused with reason xctest_unavailable)."],
+        ], note: "Every result has route (xctest_direct / xctest_daemon / xctest_daemon_proxy / wda / hid / none), xctest_authorized and ui_access. Taps report hit (the control under the point; empty=true when nothing is there; {answered:false, why} when the hit test gave no answer); direction swipes report moved. When XCTest is the only route (iOS 18-26) and testmanagerd refuses this app, touches are not sent: ok=false, reason xctest_unavailable, hint (Settings › Developer › Enable UI Automation first).")
         add("ui.tree", [
             "max_children": ["type": "integer", "description": "Most children kept per element (default 60, 0 = all): long lists read in well under a second."],
             "ocr_fallback": ["type": "boolean", "description": "When the tree has almost no text on screen, add ocr_items from OCR. Default true."],

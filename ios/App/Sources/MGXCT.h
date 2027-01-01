@@ -104,6 +104,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// How the last event went out: "direct" (the record synthesized itself in
 /// this process) or "daemon" (through testmanagerd).
 + (NSString *)lastPath;
+/// How events go out: "auto" (in-process synthesizeWithError:, then the daemon when
+/// that refuses), "direct" or "daemon" only; UserDefaults xct_event_path, set with
+/// input.xctest event_path=.
++ (NSString *)eventPathSetting;
+/// The runner side's own view of its XCTest daemon session (class, known
+/// properties it answers, automation/authorization/synthesize method names).
++ (NSDictionary *)sessionDiagnostics;
 /// The last XCTest failure raised on the main thread that was logged instead of
 /// ending the app ("" = none); each one is also posted as notification
 /// "MGXCTFailure" (object: the text) for the event log.

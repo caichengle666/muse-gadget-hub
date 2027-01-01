@@ -506,6 +506,34 @@ pub extern "C" fn mg_app_names() -> *mut c_char {
     })
 }
 
+/// Which way up SpringBoard draws the screen now (1 portrait, 2 upside down,
+/// 3 landscape right, 4 landscape left), from SpringBoard services'
+/// getInterfaceOrientation: no XCTest, so it answers where testmanagerd will not
+/// (UI automation off). At most 3 s.
+#[no_mangle]
+pub extern "C" fn mg_interface_orientation() -> *mut c_char {
+    guarded(async {
+        let work = async {
+            let mut sb = {
+                let mut guard = conn().await?;
+                let c = guard.as_mut().unwrap();
+                idevice::springboardservices::SpringBoardServicesClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                    .await
+                    .map_err(|e| format!("springboard services: {e:?}"))?
+            };
+            let o = sb
+                .get_interface_orientation()
+                .await
+                .map_err(|e| format!("interface orientation: {e:?}"))?;
+            Ok::<Value, String>(json!({"orientation": o as u8, "via": "springboardservices"}))
+        };
+        match tokio::time::timeout(Duration::from_secs(3), work).await {
+            Ok(r) => r,
+            Err(_) => Err("springboard services: no answer within 3 s".to_string()),
+        }
+    })
+}
+
 // ---- UI automation inside this app (no WebDriverAgent) ---------------------
 
 static XCT_HOLD: StdMutex<Option<tokio::task::JoinHandle<()>>> = StdMutex::new(None);
@@ -538,9 +566,11 @@ fn xct_authorize(pid: u64) -> *mut c_char {
             .ok()
             .and_then(|v| v.as_string().and_then(|s| s.split('.').next()).and_then(|s| s.parse().ok()))
             .unwrap_or(17);
-        Ok::<_, String>((major, c.adapter.clone(), c.handshake.clone(), crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst)))
+        let mut tm: Vec<String> = c.handshake.services.keys().filter(|k| k.contains("testmanagerd")).cloned().collect();
+        tm.sort();
+        Ok::<_, String>((major, c.adapter.clone(), c.handshake.clone(), crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst), tm))
     });
-    let (major, adapter, handshake, epoch) = match prep {
+    let (major, adapter, handshake, epoch, tm_services) = match prep {
         Ok(Ok(v)) => v,
         Ok(Err(e)) | Err(e) => return out(json!({"ok": false, "error": e})),
     };
@@ -551,7 +581,8 @@ fn xct_authorize(pid: u64) -> *mut c_char {
         Err(_) => Err(()),
     };
     match r {
-        Ok(Ok(held)) => {
+        Ok(Ok((ctrl, main, handle, info))) => {
+            let held = (ctrl, main, handle);
             let task = RT.spawn(async move {
                 let _held = held;
                 loop {
@@ -560,10 +591,12 @@ fn xct_authorize(pid: u64) -> *mut c_char {
             });
             *XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
             XCT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
-            out(json!({"ok": true, "pid": pid, "ios": major, "session": session.to_string().to_uppercase()}))
+            out(json!({"ok": true, "pid": pid, "ios": major, "session": session.to_string().to_uppercase(),
+                       "service": info.service, "proxied": info.proxied, "authorize_reply": info.authorize_reply,
+                       "testmanagerd_services": tm_services}))
         }
-        Ok(Err(e)) => out(json!({"ok": false, "error": format!("authorize: {e:?}")})),
-        Err(_) => out(json!({"ok": false, "error": "authorize timed out (30 s)"})),
+        Ok(Err(e)) => out(json!({"ok": false, "error": format!("authorize: {e:?}"), "testmanagerd_services": tm_services})),
+        Err(_) => out(json!({"ok": false, "error": "authorize timed out (30 s)", "testmanagerd_services": tm_services})),
     }
 }
 

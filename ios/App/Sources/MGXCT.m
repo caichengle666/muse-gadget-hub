@@ -881,21 +881,49 @@ static int inflight = 0;
 
 + (NSString *)lastPath { return lastPath; }
 
+/// An NSError as one line with its domain and code (an empty description still says something).
+static NSString *errorLine(NSError *e) {
+    if (!e) return nil;
+    NSString *d = e.localizedDescription.length ? e.localizedDescription : @"refused";
+    return [NSString stringWithFormat:@"%@ (%@ %ld)", d, e.domain ?: @"?", (long)e.code];
+}
+
+static NSString *eventPathSetting(void) {
+    NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:@"xct_event_path"];
+    return [v isEqualToString:@"direct"] || [v isEqualToString:@"daemon"] ? v : @"auto";
+}
+
++ (NSString *)eventPathSetting { return eventPathSetting(); }
+
 + (NSString *)synthesize:(id)record timeout:(NSTimeInterval)timeout {
+    // Every way out checks what XCTest answered: a refusal (NSError from
+    // synthesizeWithError: or the completion of synthesizeEvent:completion: /
+    // _XCT_synthesizeEvent:completion:) and an XCTest failure swallowed on the main
+    // thread during the call both come back as the error, never as "sent".
+    NSString *swallowedBefore;
+    @synchronized ([MGXCT class]) { swallowedBefore = lastSwallowed; }
+    NSString *(^swallowedSince)(void) = ^NSString *{
+        @synchronized ([MGXCT class]) {
+            return lastSwallowed != swallowedBefore && lastSwallowed.length ? [@"xctest_failure: " stringByAppendingString:lastSwallowed] : nil;
+        }
+    };
+    NSString *mode = eventPathSetting();
     // 1. The record synthesizes itself in this process: no daemon round trip and
     //    no idle waits. Run on its own thread so a stuck call cannot hold us.
     SEL direct = NSSelectorFromString(@"synthesizeWithError:");
-    if ([record respondsToSelector:direct]) {
+    if (![mode isEqualToString:@"daemon"] && [record respondsToSelector:direct]) {
         @synchronized ([MGXCT class]) { inflight++; }
         NSString *r = onOwnThread(timeout, @"MGXCT.synthesize", ^NSString *{
             NSError *err = nil;
             BOOL ok = NO;
             @try { ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(record, direct, &err); }
             @finally { @synchronized ([MGXCT class]) { inflight--; } }
-            return ok && !err ? nil : [@"direct: " stringByAppendingString:err.localizedDescription ?: @"refused"];
+            return ok && !err ? nil : [@"direct: " stringByAppendingString:errorLine(err) ?: @"refused"];
         });
+        if (!r) r = swallowedSince();
         if (!r) { lastPath = @"direct"; return nil; }
         if ([r hasPrefix:@"unknown:"]) { lastPath = @"direct"; return r; }   // may have typed: never resend
+        if ([mode isEqualToString:@"direct"]) { lastPath = @"direct"; return r; }
         // Refused before anything was sent: try XCTest's daemon below.
     }
     lastPath = @"daemon";
@@ -907,12 +935,61 @@ static int inflight = 0;
         target = call0([self daemonSession], @"daemonProxy");
         sel = NSSelectorFromString(@"_XCT_synthesizeEvent:completion:");
         if (![target respondsToSelector:sel]) return @"no XCTest event synthesizer (automation not started)";
+        lastPath = @"daemon_proxy";
     }
-    return waitFor(timeout, ^(void (^done)(NSString *)) {
+    NSString *r = waitFor(timeout, ^(void (^done)(NSString *)) {
         ((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(target, sel, record, ^(NSError *error) {
-            done(error.localizedDescription);
+            done(error ? [@"daemon: " stringByAppendingString:errorLine(error)] : nil);
         });
     });
+    return r ?: swallowedSince();
+}
+
+/// What the runner side of XCTest says about itself, for the log and device.health:
+/// the daemon session's class, the properties it answers among a few known names,
+/// and its method names about automation / authorization / events (names only).
++ (NSDictionary *)sessionDiagnostics {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    @try {
+        id session = [self daemonSession];
+        d[@"session_opened"] = @(sharedOpened);
+        if (!session) { d[@"session"] = @"none"; return d.copy; }
+        d[@"session_class"] = NSStringFromClass([session class]);
+        NSMutableDictionary *props = [NSMutableDictionary dictionary];
+        for (NSString *k in @[@"daemonProtocolVersion", @"daemonCapabilities", @"isAutomationModeEnabled", @"automationModeEnabled",
+                              @"supportsAutomationMode", @"useLegacyEventCoordinateTransformationPath",
+                              @"usePointTransformationsForOrientation", @"supportsHIDEventSynthesis", @"isInvalidated", @"invalidated"]) {
+            SEL s = NSSelectorFromString(k);
+            if (![session respondsToSelector:s]) continue;
+            @try {
+                id v = [session valueForKey:k];
+                if (v) props[k] = [v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]] ? v : [[v description] substringToIndex:MIN((NSUInteger)300, [[v description] length])];
+            } @catch (NSException *x) {}
+        }
+        d[@"session_properties"] = props;
+        NSMutableArray *names = [NSMutableArray array];
+        for (Class c = [session class]; c && c != [NSObject class]; c = class_getSuperclass(c)) {
+            unsigned int n = 0;
+            Method *ms = class_copyMethodList(c, &n);
+            for (unsigned int i = 0; i < n; i++) {
+                NSString *name = NSStringFromSelector(method_getName(ms[i]));
+                NSString *l = name.lowercaseString;
+                if (([l containsString:@"automation"] || [l containsString:@"authoriz"] || [l containsString:@"synthesize"]) && ![names containsObject:name]) [names addObject:name];
+            }
+            free(ms);
+        }
+        d[@"session_methods"] = [names sortedArrayUsingSelector:@selector(compare:)];
+        id proxy = call0(session, @"daemonProxy");
+        if (proxy) d[@"proxy_class"] = NSStringFromClass([proxy class]);
+        id ax = axClient();
+        d[@"ax_client"] = ax ? NSStringFromClass([ax class]) : @"none";
+        d[@"event_path_setting"] = eventPathSetting();
+        d[@"last_event_path"] = lastPath ?: @"";
+        d[@"enable_pending"] = @([self automationPending]);
+    } @catch (NSException *e) {
+        d[@"error"] = describeException(e);
+    }
+    return d.copy;
 }
 
 + (NSString *)typeText:(NSString *)text speed:(NSInteger)speed {

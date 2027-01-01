@@ -248,6 +248,78 @@ enum DDI {
     }
 }
 
+/// Whether testmanagerd lets this app read and drive the screen ("UI testing"):
+/// proven by an answer only (a tree read, a hit test, the orientation), never by a
+/// call returning. On iPadOS 26.7.3 (2027-01-02, Remote pairing file, 启用 UI 自动化
+/// on) automation mode turned on and every tap and type "sent" while nothing reached
+/// the screen and every read said "Not authorized for performing UI testing
+/// actions": without this check it all failed silently.
+final class UIAccess: @unchecked Sendable {
+    enum State: String { case unknown, ok, denied, silent }
+    private static let lock = NSLock()
+    private static var state = State.unknown
+    private static var why = ""
+    private static var via = ""
+    private static var at = Date.distantPast
+
+    static let settingPath = "设置 › 开发者 › 启用 UI 自动化"
+    /// What to do, setting first.
+    static let hint = "打开「设置 › 开发者 › 启用 UI 自动化」，再到首页第 5 步点「开启」；开关已经开着还被拒，就把 Muse Gadget 划掉重开后再点「开启」，并把「记录」页（XCTest 授权那几行）截图发给开发者"
+
+    /// Lets one input.touch / input.keyboard go out anyway (allow_unauthorized=true), for testing.
+    @TaskLocal static var sendAnyway = false
+
+    static func isDenial(_ e: String) -> Bool {
+        let l = e.lowercased()
+        return l.contains("not authorized") || l.contains("ui testing") || l.contains("uitesting")
+    }
+
+    static func ok(_ how: String) { set(.ok, "", how) }
+    static func denied(_ e: String) { set(.denied, e, "refused") }
+    static func silent(_ e: String) { set(.silent, e, "no_answer") }
+    /// A read's error: a refusal marks it, anything else says nothing.
+    static func note(_ error: String) { if isDenial(error) { denied(error) } }
+
+    private static func set(_ s: State, _ w: String, _ v: String) {
+        lock.lock(); state = s; why = w; via = v; at = Date(); lock.unlock()
+    }
+
+    static var current: (state: State, why: String, via: String, age: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        return (state, why, via, Date().timeIntervalSince(at))
+    }
+
+    /// true / false / NSNull (not checked yet or no answer).
+    static var authorized: Any {
+        switch current.state {
+        case .ok: return true
+        case .denied: return false
+        default: return NSNull()
+        }
+    }
+
+    static var report: [String: Any] {
+        let c = current
+        var r: [String: Any] = ["ui_access": c.state.rawValue, "xctest_authorized": authorized]
+        if !c.why.isEmpty { r["ui_access_detail"] = c.why }
+        if c.state != .unknown { r["ui_access_via"] = c.via; r["ui_access_age_s"] = Int(c.age) }
+        return r
+    }
+
+    /// The text of a refusal: what was not sent, why, the setting first.
+    static func text(_ what: String, _ e: String) -> String {
+        "xctest_unavailable: \(what)没有发出。testmanagerd 不让本 App 操作界面（\(e)），点按、滑动、打字、读界面都会落空。\(hint)"
+    }
+
+    /// input.touch's refusal.
+    static func failure(_ what: String, _ e: String) -> [String: Any] {
+        var r: [String: Any] = ["ok": false, "error": text(what, e), "reason": "xctest_unavailable", "hint": hint,
+                                "setting": settingPath, "route": "none"]
+        for (k, v) in report { r[k] = v }
+        return r
+    }
+}
+
 actor XCTSession {
     static let shared = XCTSession()
 
@@ -270,6 +342,8 @@ actor XCTSession {
     private var closing = false
     /// The last stop was the idle one (health: idle_stopped).
     private var idleStopped = false
+    /// What the bridge's authorize said (service, testmanagerd's reply, RSD names).
+    private var authorizeInfo: [String: Any] = [:]
 
     /// Close automation (and its banner) after this many idle seconds; 0 = never.
     /// The next command that needs it turns it on again by itself.
@@ -322,12 +396,15 @@ actor XCTSession {
         if !authorized {
             let r = await Commands.off { Bridge.xctAuthorize(UInt64(getpid())) }
             guard (r["ok"] as? Bool) == true, let session = r["session"] as? String else {
+                authorizeInfo = r.filter { $0.key == "testmanagerd_services" }
                 return await fail(level, "authorize: \(r["error"] as? String ?? "?")")
             }
             // Named before XCTest starts its daemon session, which reads it.
             MGXCT.useSession(session)
             authorized = true
-            note("已授权，会话 \(session.prefix(8))")
+            authorizeInfo = r.filter { ["service", "proxied", "authorize_reply", "testmanagerd_services", "ios", "pid"].contains($0.key) }
+            let services = (r["testmanagerd_services"] as? [String] ?? []).joined(separator: ", ")
+            note("已授权，会话 \(session.prefix(8))（testmanagerd 服务 \(r["service"] as? String ?? "?")，授权回复 \(r["authorize_reply"] as? String ?? "?")；RSD 里有：\(services.isEmpty ? "无" : services)）")
         }
         if !loaded {
             if let e = await Commands.offText({ MGXCT.loadFrameworks() }) { return await fail(level, "load: \(e)") }
@@ -362,7 +439,16 @@ actor XCTSession {
             }
             automation = true
             idleStopped = false
-            note("自动化已开启")
+            note("自动化已开启（enableAutomationMode 返回成功）")
+            // Automation "on" proves nothing by itself (iPadOS 26.7.3): ask for an answer
+            // only an authorized runner gets, and log what the runner side looks like.
+            let d = MGXCT.sessionDiagnostics()
+            note("会话自检：\(Self.oneLine(d))")
+            if let e = await probeUIAccess() {
+                note("自动化开着，但 testmanagerd 不让操作界面：\(e)")
+            } else {
+                note("UI 授权已确认（\(UIAccess.current.via)）")
+            }
         }
         failure = nil
         lastUse = Date()
@@ -370,8 +456,12 @@ actor XCTSession {
         if automation, typedOnce {
             await show(.ready, "已开启并实际打过字：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
         } else if automation {
-            await show(.ready, "已开启，还没实际打过字（第一次打中文时才能确认）",
-                       Self.iosMajor >= 18 ? "如果打中文报错，先打开「设置 › 开发者 › 启用 UI 自动化」" : "")
+            let denied = UIAccess.current.state == .denied
+            await show(denied ? .failed : .ready,
+                       denied ? "自动化开着，但 testmanagerd 不让本 App 操作界面：点按、读界面、打中文都会落空"
+                              : "已开启，还没实际打过字（第一次打中文时才能确认）",
+                       denied ? UIAccess.hint
+                              : (Self.iosMajor >= 18 ? "点按、读界面或打中文报错时，先确认「设置 › 开发者 › 启用 UI 自动化」开着" : ""))
         } else {
             await show(.reading, "能读控件；打中文时会自动开启自动化", "")
         }
@@ -454,6 +544,40 @@ actor XCTSession {
 
     private func idleFor() -> Double { Date().timeIntervalSince(lastUse) }
 
+    // MARK: UI testing authorization
+
+    /// nil = testmanagerd answers this app's UI requests (checked within 2 minutes),
+    /// else why not. A refusal is asked again after 5 s at most.
+    func checkUIAccess(force: Bool = false) async -> String? {
+        let c = UIAccess.current
+        if !force, c.state == .ok, c.age < 120 { return nil }
+        if !force, c.state == .denied || c.state == .silent, c.age < 5 { return c.why }
+        return await probeUIAccess()
+    }
+
+    /// One read only an authorized runner gets: SpringBoard's top element (depth 1),
+    /// then the interface orientation from testmanagerd.
+    private func probeUIAccess() async -> String? {
+        let r = await Commands.off {
+            var err: NSString?
+            if MGXCT.tree(ofPid: 0, timeout: 4, depth: 1, maxChildren: 2, error: &err) != nil { return ["ok": true] }
+            return ["error": (err as String?) ?? "no snapshot"]
+        }
+        if (r["ok"] as? Bool) == true { UIAccess.ok("springboard_read"); return nil }
+        let e = r["error"] as? String ?? "?"
+        if UIAccess.isDenial(e) { UIAccess.denied(e); return e }
+        let o = await Commands.off { (MGXCT.interfaceOrientation(1.0) as? [String: Any]) ?? [:] }
+        if o["orientation"] != nil { UIAccess.ok("testmanagerd_orientation"); return nil }
+        let why = "testmanagerd answered neither a SpringBoard read (\(e)) nor the orientation"
+        UIAccess.silent(why)
+        return why
+    }
+
+    static func oneLine(_ d: [AnyHashable: Any]) -> String {
+        d.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "; ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
     // MARK: typing
 
     /// Automation is on now (typing through XCTest costs nothing more).
@@ -520,6 +644,12 @@ actor XCTSession {
         defer { typing = false }
         lastTypeInfo = [:]
         if let e = await ready(.write) { return .failed(e) }
+        // Nothing typed "successfully" into nowhere: a refused runner is told so.
+        if let e = await checkUIAccess(), UIAccess.current.state == .denied, !UIAccess.sendAnyway {
+            lastTypeInfo = UIAccess.report
+            return .failed(UIAccess.text("打字", e))
+        }
+        lastTypeInfo.merge(UIAccess.report) { _, b in b }
         let before = await fieldState()
         lastTypeInfo["cps"] = opts.cps
         if before == nil {
@@ -634,8 +764,10 @@ actor XCTSession {
         }
         guard let root = read["root"] as? [String: Any] else {
             lastFieldError = "\(bundle): \(read["error"] as? String ?? "?")"
+            UIAccess.note(read["error"] as? String ?? "")
             return nil
         }
+        UIAccess.ok("tree_read")
         var st = FieldState()
         func walk(_ d: [String: Any], _ own: Bool) {
             let t = (d["type"] as? NSNumber)?.intValue ?? 0
@@ -707,6 +839,11 @@ actor XCTSession {
         if !s.1.isEmpty { r["detail"] = s.1 }
         if !s.2.isEmpty { r["hint"] = s.2 }
         if let f = failure { r["last_error"] = f.error }
+        r["authorized_by_bridge"] = authorized
+        if !authorizeInfo.isEmpty { r["authorize"] = authorizeInfo }
+        r.merge(UIAccess.report) { _, b in b }
+        r["event_path_setting"] = MGXCT.eventPathSetting()
+        r["runner"] = MGXCT.sessionDiagnostics()
         if lastUse != Date.distantPast { r["idle_s"] = Int(idleFor()) }
         if automation, Self.idleClose > 0 { r["stops_in_s"] = max(0, Self.idleClose - Int(idleFor())) }
         return r
@@ -756,7 +893,10 @@ actor XCTSession {
         if l.contains("unknown:") || l.contains("no answer within") {
             return ("手机没回应开启自动化", "解锁手机看一眼：重启后第一次开启时 iOS 会要你输入锁屏密码，输入后再点「开启」")
         }
-        if l.contains("automation") || l.contains("not authorized") || l.contains("ui testing") || l.contains("disabled") {
+        if l.hasPrefix("xctest_unavailable") || l.contains("not authorized") || l.contains("ui testing") {
+            return ("testmanagerd 不让本 App 操作界面", UIAccess.hint)
+        }
+        if l.contains("automation") || l.contains("disabled") {
             let setting = "打开「设置 › 开发者 › 启用 UI 自动化」（找不到「开发者」就先在「设置 › 隐私与安全性」里打开开发者模式）"
             return ("iOS 没允许自动化", iosMajor < 27 ? "\(setting)，再回来点「开启」"
                                                     : "\(setting)；没有这个开关就把 Muse Gadget 从后台划掉重新打开，再点「开启」")

@@ -108,12 +108,13 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), and geometry (orientation, orientation_source, screen_points, portrait_points, screen_scale, touch_rotation).",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation).",
             "required": [String: Any](),
             "optional": [
-                "action": ["type": "string", "description": "status / start / stop."],
+                "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent)."],
+                "event_path": ["type": "string", "description": "How XCTest events go out: auto (default: in-process synthesizeWithError:, the daemon when that refuses), direct or daemon. Kept."],
                 "idle_close_s": ["type": "integer", "description": "Stop after this many idle seconds (default 90); 0 = never."],
-                "orientation": ["type": "string", "description": "Which way up the screen is: auto (default, asked from XCTest each time) or pin portrait / landscape_right (home button or bottom edge on the right) / landscape_left / portrait_upside_down, only when auto reads it wrong. Kept until set back to auto."],
+                "orientation": ["type": "string", "description": "Which way up the screen is: auto (default: testmanagerd, SpringBoard services, the screenshot's shape, gravity, in that order) or pin portrait / landscape_right (home button or bottom edge on the right) / landscape_left / portrait_upside_down, only when auto reads it wrong. Kept until set back to auto."],
                 "touch_rotation": ["type": "string", "description": "How a landscape touch reaches XCTest: record (default: points as the picture shows them plus the orientation, as WebDriverAgent does) or portrait (turned into portrait points here). Try portrait only if landscape taps land in the wrong place. Kept."],
             ],
             "timeout_ms": 150000,
@@ -321,6 +322,10 @@ enum Commands {
                 guard ["record", "portrait"].contains(v.lowercased()) else { return fail("touch_rotation: record or portrait") }
                 UserDefaults.standard.set(v.lowercased(), forKey: ScreenGeo.rotationKey)
             }
+            if let v = params["event_path"] as? String {
+                guard ["auto", "direct", "daemon"].contains(v.lowercased()) else { return fail("event_path: auto, direct or daemon") }
+                UserDefaults.standard.set(v.lowercased(), forKey: "xct_event_path")
+            }
             if params["orientation"] != nil || params["touch_rotation"] != nil {
                 await ScreenGeo.refresh(maxAge: 0, open: false)
             }
@@ -329,6 +334,9 @@ enum Commands {
                 await XCTSession.shared.rewatch()
             }
             switch params["action"] as? String ?? "status" {
+            case "check":
+                // Ask testmanagerd now whether it lets this app drive the screen.
+                _ = await XCTSession.shared.checkUIAccess(force: true)
             case "start":
                 if let e = await XCTSession.shared.ready(.write, force: true) {
                     var r = fail(e)
@@ -395,8 +403,11 @@ enum Commands {
             if !lastError.isEmpty { p["last_error"] = lastError }
             // Same keys as every platform (musegadget/controlready.py): can touch and ui.* work now?
             let servicesUp = (r["ok"] as? Bool) == true, ddiUp = (r["ddi_mounted"] as? Bool) == true
-            p["control_ready"] = servicesUp && ddiUp
-            if !servicesUp {
+            let refused = UIAccess.current.state == .denied
+            p["control_ready"] = servicesUp && ddiUp && !refused
+            if refused && servicesUp && ddiUp {
+                p["control_reason"] = "XCTest is refused by testmanagerd (\(UIAccess.current.why)): \(UIAccess.hint)"
+            } else if !servicesUp {
                 p["control_reason"] = "developer services not connected: " + ((r["error"] as? String) ?? "step 2 「连接」 in the app")
             } else if !ddiUp {
                 let m = (r["missing"] as? [String]) ?? []
@@ -424,7 +435,8 @@ enum Commands {
             p["action_budget"] = budgetReport()
             p["keep_awake"] = awakeReport()
             p["auto_unlock"] = AutoUnlock.shared.health()
-            p["touch_route"] = await XCTSession.shared.writing ? "xctest"
+            p["ui_access"] = UIAccess.report
+            p["touch_route"] = await XCTSession.shared.writing ? (UIAccess.current.state == .denied ? "none (xctest refused by testmanagerd: \(UIAccess.hint))" : "xctest")
                 : (await wdaAlive() ? "wda" : (XCTSession.iosMajor < 27 ? "xctest (starts on the first touch; no HID touch below 27)" : "hid"))
             await ScreenGeo.refresh(open: false)
             p["geometry"] = ScreenGeo.report
@@ -468,14 +480,19 @@ enum Commands {
         let r = await off { Bridge.screenshot(to: url) }
         guard (r["ok"] as? Bool) == true, let data = try? Data(contentsOf: url),
               let image = UIImage(data: data), let cg = image.cgImage else { return (r, nil) }
-        // The developer services' screenshot is the panel's portrait framebuffer:
-        // turned upright for the app in front, so pixels, tree frames and touches
-        // share one space (ScreenGeo).
+        // The developer services' screenshot is the panel's portrait framebuffer or,
+        // on some systems, already upright (ScreenGeo.shotsComeUpright). Its raw shape
+        // also tells the orientation when nothing else does. Turned upright for the app
+        // in front, so pixels, tree frames and touches share one space.
+        ScreenGeo.noteShot(width: cg.width, height: cg.height)
         await ScreenGeo.refresh()
         let o = ScreenGeo.orientation
-        let (up, degrees) = await Task.detached(priority: .userInitiated) { ScreenGeo.upright(cg, o) }.value
+        let upright = ScreenGeo.shotsComeUpright
+        let (up, degrees) = await Task.detached(priority: .userInitiated) { ScreenGeo.upright(cg, o, comesUpright: upright) }.value
         var out = r
         out["rotated"] = degrees
+        out["raw_width"] = cg.width
+        out["raw_height"] = cg.height
         return (out, up)
     }
 
@@ -947,7 +964,8 @@ enum Commands {
                     let writingNow = await XCTSession.shared.writing
                     let limit = min(80, (writingNow ? 0 : 60) + XCTSession.typingBudget(text, opts))
                     let started = Date()
-                    let outcome = await withDeadline(limit) { await XCTSession.shared.type(text, opts) }
+                    let allow = jsonBool(params["allow_unauthorized"]) == true
+                    let outcome = await withDeadline(limit) { await UIAccess.$sendAnyway.withValue(allow) { await XCTSession.shared.type(text, opts) } }
                     guard let outcome else {
                         EventLog.add("XCTest：打字 \(Int(limit)) 秒内没有返回，已放弃等待（连接保持）")
                         var r = fail("typing_timeout: XCTest 在 \(Int(Date().timeIntervalSince(started))) 秒内没有返回，已停止等待；文字可能已部分打进去，为免重复没有重发。请截图确认；若一直这样，用 input.xctest action=stop 再 start，或把 Muse Gadget 划掉重开")
@@ -958,6 +976,7 @@ enum Commands {
                     case .typed(let verified):
                         done.append("typed_xctest")
                         handled = true
+                        extra["route"] = "xctest_" + MGXCT.lastPath()
                         if verified == false { note = "已发送，但读回输入框没看到这段文字：请截图确认输入框是否选中" }
                         if let verified { extra["verified"] = verified }
                         let info = await XCTSession.shared.typeInfo()
@@ -975,12 +994,15 @@ enum Commands {
                         // Nothing to type into, part typed already, the field dropped its
                         // focus mid-way, or an earlier type still busy: no other path
                         // should type it (HID keys would double or misplace it).
-                        let stops = ["no_focus", "partial:", "field_dropped_focus:", "busy:", "automation_needs_user:"]
+                        var stops = ["no_focus", "partial:", "field_dropped_focus:", "busy:", "automation_needs_user:"]
+                        // Below 27 nothing else can type: say it plainly (27+ ASCII goes on to HID keys).
+                        if XCTSession.iosMajor < 27 { stops.append("xctest_unavailable:") }
                         if let hit = stops.first(where: { e.hasPrefix($0) }) {
                             var r = fail(e)
                             r["reason"] = hit.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
                             let info = await XCTSession.shared.typeInfo()
                             for (k, v) in info { r[k] = v }
+                            if hit == "xctest_unavailable:" { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath; r["route"] = "none" }
                             return r
                         }
                         why = e

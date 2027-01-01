@@ -504,8 +504,16 @@ final class Lab: ObservableObject {
     /// passcode prompt and the banner come while the person is looking.
     func startTyping() {
         Task {
-            if await XCTSession.shared.ready(.write, force: true) == nil { say("中文打字已开启") }
-            else { say("中文打字没开成：\(AutomationStatus.shared.hint)") }
+            if await XCTSession.shared.ready(.write, force: true) == nil {
+                // On: now prove testmanagerd lets it drive the screen (iPadOS 26 turned it
+                // "on" while every tap and read was refused).
+                if let e = await XCTSession.shared.checkUIAccess(force: true), UIAccess.current.state == .denied {
+                    say("UI 自动化开着，但系统不让本 App 操作界面（\(e)）：\(UIAccess.hint)")
+                } else {
+                    say("UI 自动化已开启（点按、读界面、打中文）")
+                }
+            }
+            else { say("UI 自动化没开成：\(AutomationStatus.shared.hint)") }
             recheck()
         }
     }
@@ -513,7 +521,7 @@ final class Lab: ObservableObject {
     /// Stop it now (首页 step 5's 停止): the banner goes; Muse turns it on again when it needs it.
     func stopTyping() {
         Task {
-            if await XCTSession.shared.close("手动停止") { say("中文打字已停止，Muse 需要时会自动重新开启") }
+            if await XCTSession.shared.close("手动停止") { say("UI 自动化已停止，Muse 需要时会自动重新开启") }
             else { say("正在打字，没有停止；稍后再点") }
             recheck()
         }
@@ -841,7 +849,8 @@ struct MuseStepRow: View {
     }
 }
 
-/// Step 5: Chinese typing through this app's own XCTest, with what to switch on.
+/// Step 5: this app's own XCTest automation, with what to switch on. On iOS 18-26 it
+/// carries every tap, swipe, UI tree read and the orientation, not only Chinese typing.
 struct TypingStepRow: View {
     @ObservedObject var status: AutomationStatus
     let busy: Bool
@@ -860,17 +869,21 @@ struct TypingStepRow: View {
         case .starting: return status.detail + "。如果弹出密码框，输入锁屏密码"
         case .failed: return "\(status.detail)：\(status.hint)"
         case .off, .reading:
-            let setting = ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
-                ? "先打开「设置 › 开发者 › 启用 UI 自动化」，再点「开启」。" : "点「开启」。"
+            let below27 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
+            let setting = below27 ? "先打开「设置 › 开发者 › 启用 UI 自动化」，再点「开启」。" : "点「开启」。"
+            let uses = below27 ? "这台设备上 Muse 的点按、滑动、读界面（控件树）和打中文都靠它，没有它全部不起作用。"
+                               : "Muse 在微信等 App 里打中文、表情，以及读界面要用。"
             let lead = status.detail.hasPrefix("空闲") ? "\(status.detail)。" : ""
-            return "\(lead)Muse 在微信等 App 里打中文、表情要用。\(setting)第一次会要你输入锁屏密码；开启后屏幕会显示「自动化正在运行」，属正常，同时按住两个音量键或点「停止」可以停止。\(idleLine)"
+            return "\(lead)\(uses)\(setting)第一次会要你输入锁屏密码；开启后屏幕会显示「自动化正在运行」，属正常，同时按住两个音量键或点「停止」可以停止。\(idleLine)"
         }
     }
 
     private var on: Bool { status.phase == .ready }
 
     var body: some View {
-        StepRow(number: 5, title: "中文打字（可选）", detail: detail, done: on,
+        StepRow(number: 5, title: ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
+                    ? "开启 UI 自动化（点按、读界面、打中文都要）" : "开启 UI 自动化（打中文、读界面）",
+                detail: detail, done: on,
                 button: on ? "停止" : (status.phase == .starting ? "开启中" : "开启"),
                 disabled: on ? false : (busy || status.phase == .starting),
                 action: on ? stop : start)
@@ -1055,8 +1068,8 @@ struct ContentView: View {
             }
         }
         Section {
-            DisclosureGroup("控件树和中文打字（内置 XCTest）") {
-                Text("App 自己加载开发者镜像里的 XCTest：读控件树不用开自动化；打中文要开自动化（首页第 5 步）。都不需要 WebDriverAgent。")
+            DisclosureGroup("控件树、点按和中文打字（内置 XCTest）") {
+                Text("App 自己加载开发者镜像里的 XCTest，不需要 WebDriverAgent。iOS 18–26 上点按、滑动、读控件树和打中文都要「设置 › 开发者 › 启用 UI 自动化」并在首页第 5 步开启；系统不让操作时 Muse 会直接报 xctest_unavailable，不会假装成功。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button("试一次内置读取") { lab.tryInProcess() }.disabled(lab.busy)
             }

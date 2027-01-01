@@ -803,6 +803,39 @@ pub(super) async fn launch_runner<R: ReadWrite + 'static>(
 // ---------------------------------------------------------------------------
 
 /// Authorises the test session for the launched runner process.
+/// Muse Gadget addition: _IDE_authorizeTestSessionWithProcessID: (iOS 12+) with its
+/// reply described: `false` is an error, anything else is returned as text.
+pub(super) async fn authorize_test_reply<R: ReadWrite + 'static>(
+    ctrl_channel: &mut OwnedChannel<R>,
+    ios_major_version: u8,
+    pid: u64,
+) -> Result<String, IdeviceError> {
+    if ios_major_version < 12 {
+        authorize_test(ctrl_channel, ios_major_version, pid).await?;
+        return Ok("legacy".into());
+    }
+    let pid_bytes = AuxValue::archived_value(Value::Integer((pid as i64).into()));
+    let reply = ctrl_channel
+        .call_method_with_reply(Some(IDE_AUTHORIZE_TEST_SESSION), Some(vec![pid_bytes]))
+        .await?;
+    match reply.data {
+        Some(Value::Boolean(true)) => Ok("true".into()),
+        None => Ok("none".into()),
+        Some(Value::Boolean(false)) => Err(IdeviceError::UnexpectedResponse(
+            "testmanagerd refused to authorize the test session (false)".into(),
+        )),
+        Some(other) => {
+            let mut t = format!("{other:?}");
+            if t.len() > 300 {
+                let mut cut = 300;
+                while !t.is_char_boundary(cut) { cut -= 1; }
+                t.truncate(cut);
+            }
+            Ok(t)
+        }
+    }
+}
+
 pub(super) async fn authorize_test<R: ReadWrite + 'static>(
     ctrl_channel: &mut OwnedChannel<R>,
     ios_major_version: u8,
@@ -1970,6 +2003,18 @@ impl std::fmt::Debug for XCUITestService {
     }
 }
 
+/// Muse Gadget addition: what self_session_on_rsd did, for the app's log.
+#[derive(Debug, Clone)]
+pub struct SelfSessionInfo {
+    /// The testmanagerd RSD service both sessions were opened on.
+    pub service: String,
+    /// Whether the IDE interface went through the daemon connection proxy.
+    pub proxied: bool,
+    /// testmanagerd's reply to _IDE_authorizeTestSessionWithProcessID: ("true",
+    /// "none", or what else came back, shortened).
+    pub authorize_reply: String,
+}
+
 impl XCUITestService {
     /// Creates a new `XCUITestService` backed by the given provider.
     pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
@@ -2009,17 +2054,26 @@ impl XCUITestService {
             RemoteServerClient<Box<dyn ReadWrite>>,
             RemoteServerClient<Box<dyn ReadWrite>>,
             crate::tcp::handle::AdapterHandle,
+            SelfSessionInfo,
         ),
         IdeviceError,
     > {
-        let mut ctrl = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "testmanagerd-ctrl", false).await?;
-        let mut main = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "testmanagerd-main", false).await?;
+        let service = TESTMANAGERD_RSD_SERVICE;
+        let mut ctrl = rsd_connect(&mut handle, &handshake, service, "testmanagerd-ctrl", false).await?;
+        let mut main = rsd_connect(&mut handle, &handshake, service, "testmanagerd-main", false).await?;
         let mut ctrl_proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
         let mut main_proxy = TestManagerProxy::open(&mut main, ios_major_version).await?;
         ctrl_proxy.init_ctrl_session(ios_major_version).await?;
         init_session_with_id(&mut main_proxy.channel, ios_major_version, &session_id).await?;
-        ctrl_proxy.authorize_test(ios_major_version, pid).await?;
-        Ok((ctrl, main, handle))
+        // The reply is kept for the app's log: only `false` fails here, and anything
+        // else (no reply, an error object) used to count as authorized unseen.
+        let reply = authorize_test_reply(&mut ctrl_proxy.channel, ios_major_version, pid).await?;
+        let info = SelfSessionInfo {
+            service: service.to_string(),
+            proxied: testmanager_uses_proxy(ios_major_version),
+            authorize_reply: reply,
+        };
+        Ok((ctrl, main, handle, info))
     }
 
     /// Muse Gadget addition: run the XCTest bundle over an RSD tunnel the

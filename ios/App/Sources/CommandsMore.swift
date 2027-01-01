@@ -451,7 +451,9 @@ extension Commands {
         }
         if let b = r["bundle_id"] as? String, !b.isEmpty {
             lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
-            lastFrontHow = ["how": r["how"] ?? "", "active": r["active"] ?? []]
+            let how = r["how"] as? String ?? ""
+            lastFrontHow = ["how": how, "active": r["active"] ?? [], "source": "xctest",
+                            "confidence": how == "on_screen" || how == "only" ? "high" : "medium"]
             return b
         }
         let pids = (r["pids"] as? [NSNumber] ?? []).map { $0.intValue }
@@ -461,22 +463,29 @@ extension Commands {
             let named = pids.map { ($0, byPid[$0] ?? "pid \($0)") }
             if let hit = named.first(where: { byPid[$0.0] != nil && $0.1 != "com.apple.springboard" }) {
                 lastFrontPid = hit.0
-                lastFrontHow = ["how": "not_springboard", "active": named.map { $0.1 }]
+                lastFrontHow = ["how": "not_springboard", "active": named.map { $0.1 }, "source": "xctest_pids+process_list", "confidence": "medium"]
                 return hit.1
             }
             if named.contains(where: { $0.1 == "com.apple.springboard" }) {
                 lastFrontPid = 0
-                lastFrontHow = ["how": "only", "active": named.map { $0.1 }]
+                lastFrontHow = ["how": "only", "active": named.map { $0.1 }, "source": "xctest_pids+process_list", "confidence": "medium"]
                 return "com.apple.springboard"
             }
             xctNote("front app: active pids \(pids) not in the process list")
         } else {
             xctNote("front app: XCTest named no active app")
         }
-        // No answer: the home screen. (Asking each running app's XCUIApplication
-        // its state made XCTest wait per app and, on a timeout, end this app.)
+        // No answer: read SpringBoard's tree (pid 0) for lack of anything better, but
+        // never report it as known: ui.windows and the selftest say "unknown" and why.
+        // (Asking each running app's XCUIApplication its state made XCTest wait per
+        // app and, on a timeout, end this app. The process list names running apps,
+        // not the one in front.)
+        let access = UIAccess.current
+        let why = access.state == .denied
+            ? "testmanagerd refuses this app's UI requests (\(access.why)), so XCTest names no active app"
+            : "XCTest named no active app (ui_access \(access.state.rawValue))"
         lastFrontPid = 0
-        lastFrontHow = ["how": "no_active_app"]
+        lastFrontHow = ["how": "no_active_app", "source": "none", "confidence": "none", "why": why]
         return "com.apple.springboard"
     }
 
@@ -575,8 +584,12 @@ extension Commands {
             read = await readOnce(bundle)
         }
         guard let root = read["root"] as? [String: Any] else {
-            return ([], "tree of \(bundle): \(read["error"] as? String ?? "?")")
+            let e = read["error"] as? String ?? "?"
+            UIAccess.note(e)
+            let front = (lastFrontHow["confidence"] as? String) == "none" ? "the app in front (unknown; read SpringBoard)" : bundle
+            return ([], "tree of \(front): \(e)")
         }
+        UIAccess.ok("tree_read")
         var nodes: [Node] = []
         func walk(_ d: [String: Any]) {
             let t = Int(number(d["type"]) ?? 0)
@@ -690,8 +703,11 @@ extension Commands {
     }
 
     static func treeError(_ e: String) -> [String: Any] {
-        var r = fail(e)
+        let refused = UIAccess.isDenial(e) || UIAccess.current.state == .denied
+        var r = fail(refused ? "\(e) — testmanagerd 不让本 App 读界面。\(UIAccess.hint)" : e)
         r["reason"] = "no_tree"
+        if refused { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
+        r.merge(UIAccess.report) { a, _ in a }
         return r
     }
 
@@ -708,9 +724,26 @@ extension Commands {
     static func uiWindows() async -> [String: Any] {
         let (bundle, e) = await activeBundle()
         guard let bundle else { return treeError(e ?? "no tree") }
+        // Not known: say so (and why) instead of naming SpringBoard as if sure.
+        if (lastFrontHow["confidence"] as? String) == "none" {
+            var r = fail("the app in front is unknown: \(lastFrontHow["why"] ?? "XCTest named no active app")"
+                         + (UIAccess.current.state == .denied ? "。\(UIAccess.hint)" : ""))
+            r["reason"] = "front_unknown"
+            r["source"] = "none"
+            r["confidence"] = "none"
+            if UIAccess.current.state == .denied { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
+            r.merge(UIAccess.report) { a, _ in a }
+            return r
+        }
         let names = await localizedNames()
         var p: [String: Any] = ["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]]
-        for (k, v) in lastFrontHow { p[k == "how" ? "front_by" : "active_apps"] = v }
+        for (k, v) in lastFrontHow {
+            switch k {
+            case "how": p["front_by"] = v
+            case "active": p["active_apps"] = v
+            default: p[k] = v
+            }
+        }
         return ok(p)
     }
 
