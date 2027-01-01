@@ -231,7 +231,7 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
     ///
     /// # Returns
     /// * `Ok(u64)` - PID of the launched process
-    pub(crate) async fn launch_with_options(
+    pub async fn launch_with_options(
         &mut self,
         bundle_id: impl Into<String>,
         env: Dictionary,

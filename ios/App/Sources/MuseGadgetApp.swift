@@ -7,6 +7,9 @@ struct MuseGadgetApp: App {
     init() {
         EventLog.startHeartbeat()
         Task.detached(priority: .utility) { FileDownloads.cleanStale() }
+        // runner_mode test_host: how the last test host ended; a process DVT relaunched
+        // as a test host (stage 2) reconnects and sets XCTest up at once.
+        XCTSession.bootIfRelaunched()
     }
     var body: some Scene {
         WindowGroup { ThemedRoot() }

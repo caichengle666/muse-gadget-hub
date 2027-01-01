@@ -195,6 +195,8 @@ static void failureProof(void) {
 // XCAXClient_iOS+FBSnapshotReqParams and FBXCAXClientProxy, BSD-3-Clause)
 
 static int snapshotDepth = 30;
+/// runner_mode test_host: the AX timeout waits for XCTest's driver (see tuneSnapshots).
+static BOOL deferAX = NO;
 static int snapshotMaxChildren = 0;
 static IMP originalDefaultParameters = NULL;
 
@@ -230,6 +232,12 @@ static id axClient(void) {
         }));
     }
     // Each accessibility request gives up after 5 s instead of XCTest's longer default.
+    // (A test host sets it once XCTest's driver has opened the daemon session: asking
+    // the accessibility client before that could open it first.)
+    if (!deferAX) [self tuneAXTimeout];
+}
+
++ (void)tuneAXTimeout {
     @try {
         id ax = axClient();
         SEL s = NSSelectorFromString(@"_setAXTimeout:error:");
@@ -705,6 +713,7 @@ static void redirectShared(Class c) {
             }
             if (e) return [@"daemon session: " stringByAppendingString:e];
             sharedOpened = YES;
+            if (deferAX) { deferAX = NO; [self tuneAXTimeout]; }
         }
         return [self daemonSession] ? nil : @"daemon session: none";
     } @catch (NSException *e) {
@@ -1061,23 +1070,38 @@ static NSArray *snapshotAttributes(void);
     }
 }
 
+static NSString *lastHitError = @"";
+
++ (NSString *)lastHitError { @synchronized ([MGXCT class]) { return lastHitError; } }
+
+static void setHitError(NSString *e) { @synchronized ([MGXCT class]) { lastHitError = e ?: @""; } }
+
 + (NSDictionary *)elementAtPoint:(CGPoint)point timeout:(NSTimeInterval)timeout {
     id proxy = [MGXCT sessionOpened] ? call0([MGXCT daemonSession], @"daemonProxy") : nil;
     SEL s = NSSelectorFromString(@"_XCT_requestElementAtPoint:reply:");
-    if (!proxy || ![proxy respondsToSelector:s]) return nil;
+    if (!proxy || ![proxy respondsToSelector:s]) { setHitError(@"no daemon proxy (XCTest session not open)"); return nil; }
+    setHitError(@"no_reply");
     __block NSDictionary *found = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     NSThread *t = [[NSThread alloc] initWithBlock:^{
         guardAssertions();
         @try {
             __block id element = nil;
+            __block NSString *refusal = nil;
             dispatch_semaphore_t got = dispatch_semaphore_create(0);
             ((void (*)(id, SEL, CGPoint, void (^)(id, NSError *)))objc_msgSend)(proxy, s, point, ^(id el, NSError *e) {
-                if (!e) element = el;
+                // The error is kept (it used to be dropped, so a refusal read as "no answer").
+                if (e) refusal = [@"refused: " stringByAppendingString:errorLine(e)];
+                else element = el;
                 dispatch_semaphore_signal(got);
             });
-            dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
-            if (!element) { dispatch_semaphore_signal(sem); return; }
+            if (dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+                setHitError(@"no_reply");
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+            if (!element) { setHitError(refusal ?: @"empty"); dispatch_semaphore_signal(sem); return; }
+            setHitError(@"");
             id ax = axClient();
             SEL rs = NSSelectorFromString(@"requestSnapshotForElement:attributes:parameters:error:");
             NSMutableDictionary *params = [NSMutableDictionary dictionary];
@@ -1280,6 +1304,204 @@ static NSMutableSet<NSNumber *> *busyApps;
         if (error) *error = box[@"error"];
         return box[@"tree"];
     }
+}
+
+// MARK: runner_mode test_host
+//
+// A real UI test runner differs from the in-process XCTest above in two ways that
+// iPadOS 26 may check (2027-01-02: authorize "true", automation on, reads fine,
+// every action "Not authorized for performing UI testing actions"): XCTest's own
+// driver joins the IDE's test session (testRunnerReady -> configuration ->
+// startExecutingTestPlan), and a test is running. Here XCTest's driver runs in
+// this app as in a host app with an injected test bundle (what
+// libXCTestBundleInject / idb's FBXCTestMain do): _XCTestMain on the main run
+// loop, with the app's own PlugIns/MuseGadgetRunner.xctest, whose one test spins
+// the main run loop for as long as the app runs, so the app stays responsive.
+
+static BOOL hostScheduled = NO, hostRunning = NO, hostBundleLoaded = NO, hostMainFound = NO, hostLocal = NO;
+static NSDate *hostStartedAt = nil;
+static NSString *hostFailure = nil;
+static NSString *const hostExitKey = @"xct_test_host_exit";
+
+static void hostAtExit(void) {
+    if (!hostScheduled) return;
+    // XCTest ends its process when its test plan ends or its IDE goes away: say so next launch.
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:@{@"at": @([[NSDate date] timeIntervalSince1970]), @"running": @(hostRunning),
+                   @"age_s": @(hostStartedAt ? -[hostStartedAt timeIntervalSinceNow] : 0)} forKey:hostExitKey];
+    [d synchronize];
+}
+
++ (NSDictionary *)takeTestHostExit {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSDictionary *e = [d dictionaryForKey:hostExitKey];
+    if (e) [d removeObjectForKey:hostExitKey];
+    return e;
+}
+
++ (BOOL)testHostRunning { @synchronized ([MGXCT class]) { return hostRunning; } }
+
++ (NSDictionary *)testHostState {
+    @synchronized ([MGXCT class]) {
+        return @{@"scheduled": @(hostScheduled), @"running": @(hostRunning), @"bundle_loaded": @(hostBundleLoaded),
+                 @"xctest_main": @(hostMainFound), @"config": hostLocal ? @"local" : @"ide",
+                 @"started_s_ago": @(hostStartedAt ? (int)-[hostStartedAt timeIntervalSinceNow] : -1),
+                 @"failure": hostFailure ?: @""};
+    }
+}
+
++ (void)markSessionOpenedByXCTest {
+    sharedOpened = YES;
+    if (deferAX) { deferAX = NO; [self tuneAXTimeout]; }
+}
+
++ (void)deferSessionUse { deferAX = YES; }
+
++ (NSString *)startTestHost:(NSString *)bundlePath sessionId:(NSString *)sessionId localConfig:(BOOL)localConfig {
+    @synchronized ([MGXCT class]) {
+        if (hostScheduled) return nil;      // once per process: XCTest's driver cannot start twice
+    }
+    if (sharedOpened) return @"XCTest's daemon session is already open in this process (in-process runner): the test host needs a fresh process";
+    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:sessionId];
+    if (!uuid) return [NSString stringWithFormat:@"bad session id %@", sessionId];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:bundlePath]) {
+        return [NSString stringWithFormat:@"runner_bundle_missing: %@ is not in the app (the signing tool may have removed PlugIns)", bundlePath.lastPathComponent];
+    }
+    // What a test host is launched with (Xcode / idevice for iOS 17+): the
+    // configuration comes from the IDE over testmanagerd, hence the empty path.
+    setenv("XCTestSessionIdentifier", sessionId.uppercaseString.UTF8String, 1);
+    setenv("XCTestManagerVariant", "DDI", 1);
+    setenv("XCTestBundlePath", bundlePath.fileSystemRepresentation, 1);
+    setenv("XCTestConfigurationFilePath", "", 1);
+    NSBundle *bundle = [NSBundle bundleWithPath:bundlePath];
+    NSError *err = nil;
+    if (!bundle || ![bundle loadAndReturnError:&err]) {
+        @synchronized ([MGXCT class]) { hostFailure = [NSString stringWithFormat:@"load bundle: %@", err.localizedDescription ?: @"?"]; }
+        return [NSString stringWithFormat:@"runner bundle did not load: %@", errorLine(err) ?: @"?"];
+    }
+    hostBundleLoaded = YES;
+    void (*xctMain)(id) = (void (*)(id))dlsym(RTLD_DEFAULT, "_XCTestMain");
+    if (!xctMain) return @"_XCTestMain not found in the Developer Disk Image's XCTest";
+    hostMainFound = YES;
+    id config = nil;
+    @try {
+        Class cfgClass = NSClassFromString(@"XCTestConfiguration");
+        // A configuration left active by the in-process runner would be taken
+        // instead of the IDE's: clear it (the IDE's, or ours below, becomes active).
+        SEL setActive = NSSelectorFromString(@"setActiveTestConfiguration:");
+        if ([cfgClass respondsToSelector:setActive]) ((void (*)(id, SEL, id))objc_msgSend)(cfgClass, setActive, nil);
+        if (localConfig && cfgClass) {
+            config = [cfgClass new];
+            [config setValue:[NSURL fileURLWithPath:bundlePath] forKey:@"testBundleURL"];
+            [config setValue:uuid forKey:@"sessionIdentifier"];
+            [config setValue:@"MuseGadgetRunner" forKey:@"productModuleName"];
+            [config setValue:@"/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework" forKey:@"automationFrameworkPath"];
+            for (NSString *k in @[@"initializeForUITesting", @"reportResultsToIDE", @"testsMustRunOnMainThread", @"reportActivities"]) [config setValue:@YES forKey:k];
+            for (NSString *k in @[@"testsDrivenByIDE", @"disablePerformanceMetrics"]) [config setValue:@NO forKey:k];
+        }
+    } @catch (NSException *x) {
+        return [@"configuration: " stringByAppendingString:describeException(x)];
+    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        atexit(hostAtExit);
+        [[NSNotificationCenter defaultCenter] addObserverForName:@"MGTestHostRunning" object:nil queue:nil usingBlock:^(NSNotification *n) {
+            @synchronized ([MGXCT class]) { hostRunning = YES; }
+            sharedOpened = YES;         // XCTest's driver opened the shared daemon session
+        }];
+    });
+    @synchronized ([MGXCT class]) {
+        hostScheduled = YES;
+        hostLocal = localConfig;
+        hostStartedAt = [NSDate date];
+    }
+    // On the main run loop, as after a host app's launch. It does not return while
+    // the test runs (the test spins the run loop itself).
+    CFRunLoopRef main = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(main, kCFRunLoopCommonModes, ^{
+        guardAssertions();
+        @try {
+            xctMain(config);
+        } @catch (NSException *x) {
+            @synchronized ([MGXCT class]) { hostFailure = describeException(x); }
+            NSLog(@"MGXCT: _XCTestMain raised %@", describeException(x));
+        }
+        @synchronized ([MGXCT class]) { if (!hostFailure) hostFailure = @"_XCTestMain returned (the test plan ended)"; hostRunning = NO; }
+    });
+    CFRunLoopWakeUp(main);
+    return nil;
+}
+
+// MARK: stage 1 for the in-process runner
+
+/// Wait for a reply block on its own thread, at most `timeout` s.
+static NSString *replyWithin(NSTimeInterval timeout, void (^start)(void (^done)(NSString *))) {
+    NSString *r = onOwnThread(timeout + 0.5, @"MGXCT.stage1", ^NSString *{
+        return waitFor(timeout, start) ?: @"ok";
+    });
+    return r ?: @"ok";
+}
+
++ (NSDictionary *)finishUIAutomationInit:(NSString *)sessionId {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    id session = [self daemonSession];
+    if (!session) return @{@"error": @"daemon session: none"};
+    // 1. The configuration names the IDE's session (useSession: ran before
+    //    XCTest loaded, so the class was not there to take it).
+    @try {
+        id cfg = call0(NSClassFromString(@"XCTestConfiguration"), @"activeTestConfiguration");
+        NSUUID *u = [[NSUUID alloc] initWithUUIDString:sessionId];
+        if (cfg && u) {
+            [cfg setValue:u forKey:@"sessionIdentifier"];
+            [cfg setValue:@YES forKey:@"initializeForUITesting"];
+            [cfg setValue:@YES forKey:@"testsMustRunOnMainThread"];
+            out[@"config_session"] = @"ok";
+        } else {
+            out[@"config_session"] = cfg ? @"bad session id" : @"none (no active configuration)";
+        }
+    } @catch (NSException *x) { out[@"config_session"] = describeException(x); }
+    // 2. finishInitializationForUIAutomation (a runner calls it once UI testing is set up).
+    SEL fc = NSSelectorFromString(@"finishInitializationForUIAutomationWithCompletion:");
+    SEL f0 = NSSelectorFromString(@"finishInitializationForUIAutomation");
+    if ([session respondsToSelector:fc]) {
+        out[@"finish_init"] = replyWithin(4, ^(void (^done)(NSString *)) {
+            ((void (*)(id, SEL, void (^)(NSError *)))objc_msgSend)(session, fc, ^(NSError *e) { done(e ? errorLine(e) : nil); });
+        });
+    } else if ([session respondsToSelector:f0]) {
+        out[@"finish_init"] = onOwnThread(4, @"MGXCT.finishInit", ^NSString *{
+            ((void (*)(id, SEL))objc_msgSend)(session, f0);
+            return nil;
+        }) ?: @"ok (returned)";
+    } else {
+        out[@"finish_init"] = @"not available";
+    }
+    // 3. requestAutomationSessionForTestTargetWithPID: for this pid (the reply's
+    //    arguments are only looked at for being there: their types are not known).
+    SEL ra = NSSelectorFromString(@"requestAutomationSessionForTestTargetWithPID:preferredBackendPath:reply:");
+    if ([session respondsToSelector:ra]) {
+        out[@"automation_session"] = replyWithin(4, ^(void (^done)(NSString *)) {
+            ((void (*)(id, SEL, int, id, void (^)(void *, void *)))objc_msgSend)(session, ra, getpid(), nil, ^(void *a, void *b) {
+                done([NSString stringWithFormat:@"replied (first %@, second %@)", a ? @"set" : @"nil", b ? @"set" : @"nil"]);
+            });
+        });
+    } else {
+        out[@"automation_session"] = @"not available";
+    }
+    // 4. The daemon's socket to the IDE session (what XCTest's driver asks for):
+    //    testmanagerd ties this runner to the IDE's session when it answers.
+    id proxy = call0(session, @"daemonProxy");
+    SEL rs = NSSelectorFromString(@"_XCT_requestSocketForSessionIdentifier:reply:");
+    NSUUID *u = [[NSUUID alloc] initWithUUIDString:sessionId];
+    if (proxy && u && [proxy respondsToSelector:rs]) {
+        out[@"ide_socket"] = replyWithin(4, ^(void (^done)(NSString *)) {
+            ((void (*)(id, SEL, id, void (^)(NSFileHandle *)))objc_msgSend)(proxy, rs, u, ^(NSFileHandle *h) {
+                done(h ? [NSString stringWithFormat:@"got (fd %d)", h.fileDescriptor] : @"none");
+            });
+        });
+    } else {
+        out[@"ide_socket"] = @"not available";
+    }
+    return out.copy;
 }
 
 @end

@@ -123,6 +123,42 @@ NS_ASSUME_NONNULL_BEGIN
 /// Destroy the old daemon session and start a new one (after a release); nil = done.
 + (nullable NSString *)rebuildSession:(NSTimeInterval)timeout;
 + (int)rebuilds;
+
+// MARK: runner_mode test_host (this app as its own UI test host; iOS < 27 or refused)
+
+/// Start XCTest's own test driver in this process (_XCTestMain), as a host app's
+/// injected XCTest does: the bridge already holds the IDE side under `sessionId`
+/// (mg_xct_host_start) and answers the driver with a configuration naming
+/// `bundlePath` (PlugIns/MuseGadgetRunner.xctest), whose one test keeps running.
+/// `localConfig` = YES hands _XCTestMain a configuration built here instead of
+/// asking the IDE for it. Call after loadFrameworks and never after openSession
+/// (XCTest opens its daemon session once per process). nil = scheduled on the
+/// main run loop; watch testHostRunning.
++ (nullable NSString *)startTestHost:(NSString *)bundlePath sessionId:(NSString *)sessionId localConfig:(BOOL)localConfig NS_SWIFT_NAME(startTestHost(_:sessionId:localConfig:));
+/// The runner bundle's test is running (it posted MGTestHostRunning).
++ (BOOL)testHostRunning;
+/// What the test host did so far: {scheduled, running, bundle_loaded, xctest_main,
+/// config ("ide"/"local"), started_s_ago, failure}.
++ (NSDictionary *)testHostState;
+/// XCTest opened its daemon session itself (the test host's driver): use it.
++ (void)markSessionOpenedByXCTest;
+/// Call before loadFrameworks in a test host: nothing at load time may ask XCTest's
+/// accessibility client (it could open the daemon session before XCTest's driver).
++ (void)deferSessionUse;
+/// The test host exited last time (XCTest called exit): {"at", "code"}; cleared when read.
++ (nullable NSDictionary *)takeTestHostExit;
+
+/// Stage 1 for the in-process runner below iOS 27 (or when testmanagerd refused
+/// it): finish XCTest's UI-automation initialization the way a runner does and say
+/// what each step answered: the configuration's sessionIdentifier, the daemon
+/// session's finishInitializationForUIAutomation, requestAutomationSessionForTestTargetWithPID:
+/// (this pid), the daemon's IDE socket for `sessionId`. Each key: "ok ..." /
+/// "none" / the error. Blocks up to ~12 s; call off the main thread.
++ (NSDictionary *)finishUIAutomationInit:(NSString *)sessionId NS_SWIFT_NAME(finishUIAutomationInit(_:));
+
+/// Why the last elementAtPoint gave no element: "" (it answered), "refused: ...",
+/// "no_reply" (nothing within the timeout), "empty" (answered with nothing).
++ (NSString *)lastHitError;
 @end
 
 NS_ASSUME_NONNULL_END

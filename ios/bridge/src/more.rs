@@ -615,3 +615,256 @@ pub extern "C" fn mg_xct_release() -> *mut c_char {
     let had = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).take().map(|t| t.abort()).is_some();
     out(json!({"ok": true, "released": had}))
 }
+
+// ---- runner_mode test_host: this app as its own UI test host ------------------
+//
+// iPadOS 26.7.3 (2027-01-02): testmanagerd authorized our pid (reply "true") and
+// automation mode came on, yet every UI action was refused ("Not authorized for
+// performing UI testing actions") while tree reads worked. A real runner differs
+// from our in-process XCTest in two ways: XCTest's own driver joins the IDE's test
+// session (testRunnerReady -> configuration -> startExecutingTestPlan) and a test
+// is running. test_host does exactly that in this process: the bridge is the IDE
+// (below), the app starts XCTest's driver in itself (_XCTestMain, MGXCT
+// startTestHost) with the app's own PlugIns/MuseGadgetRunner.xctest, whose one
+// test keeps running. Each stage lands in HOST_LOG for the app's 运行记录.
+
+#[derive(Default)]
+struct HostLog {
+    events: Vec<String>,
+    stage: String,
+    error: Option<String>,
+    finished: bool,
+    started: Option<Instant>,
+}
+
+static HOST_LOG: StdMutex<Option<HostLog>> = StdMutex::new(None);
+
+fn host_note(f: impl FnOnce(&mut HostLog)) {
+    let mut g = HOST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let h = g.get_or_insert_with(HostLog::default);
+    f(h);
+}
+
+fn host_event(line: String) {
+    host_note(|h| {
+        let t = h.started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+        if h.events.len() >= 60 {
+            h.events.remove(0);
+        }
+        h.events.push(format!("{t:.1}s {line}"));
+    });
+}
+
+struct HostListener;
+
+impl XCUITestListener for HostListener {
+    async fn log_debug_message(&mut self, message: &str) -> Result<(), IdeviceError> {
+        if let Some(stage) = message.strip_prefix("mg:") {
+            let s = stage.to_string();
+            host_note(|h| h.stage = s.clone());
+            host_event(s);
+        }
+        Ok(())
+    }
+    async fn log_message(&mut self, message: &str) -> Result<(), IdeviceError> {
+        let mut m = message.to_string();
+        if m.len() > 200 {
+            let mut cut = 200;
+            while !m.is_char_boundary(cut) { cut -= 1; }
+            m.truncate(cut);
+        }
+        host_event(format!("log: {m}"));
+        Ok(())
+    }
+    async fn exchange_protocol_version(&mut self, current: u64, minimum: u64) -> Result<(), IdeviceError> {
+        host_event(format!("protocol {current} (min {minimum})"));
+        Ok(())
+    }
+    async fn did_begin_executing_test_plan(&mut self) -> Result<(), IdeviceError> {
+        host_note(|h| h.stage = "plan_running".into());
+        host_event("didBeginExecutingTestPlan".into());
+        Ok(())
+    }
+    async fn did_finish_executing_test_plan(&mut self) -> Result<(), IdeviceError> {
+        host_note(|h| { h.stage = "plan_finished".into(); h.finished = true; });
+        host_event("didFinishExecutingTestPlan".into());
+        Ok(())
+    }
+    async fn did_begin_initializing_for_ui_testing(&mut self) -> Result<(), IdeviceError> {
+        host_event("didBeginInitializingForUITesting".into());
+        Ok(())
+    }
+    async fn initialization_for_ui_testing_did_fail(&mut self, description: &str) -> Result<(), IdeviceError> {
+        let d = description.to_string();
+        host_note(|h| h.error = Some(format!("UI testing init failed: {d}")));
+        host_event(format!("initializationForUITestingDidFail: {description}"));
+        Ok(())
+    }
+    async fn did_fail_to_bootstrap(&mut self, description: &str) -> Result<(), IdeviceError> {
+        let d = description.to_string();
+        host_note(|h| h.error = Some(format!("bootstrap failed: {d}")));
+        host_event(format!("didFailToBootstrap: {description}"));
+        Ok(())
+    }
+    async fn test_case_did_start(&mut self, test_class: &str, method: &str) -> Result<(), IdeviceError> {
+        host_note(|h| h.stage = "test_running".into());
+        host_event(format!("testCaseDidStart {test_class}/{method}"));
+        Ok(())
+    }
+    async fn test_case_did_fail(&mut self, test_class: &str, method: &str, message: &str, _file: &str, _line: u64) -> Result<(), IdeviceError> {
+        host_event(format!("testCaseDidFail {test_class}/{method}: {message}"));
+        Ok(())
+    }
+    async fn test_case_did_finish(&mut self, result: idevice::dvt::xctest::listener::XCTestCaseResult) -> Result<(), IdeviceError> {
+        host_event(format!("testCaseDidFinish {}/{} {}", result.test_class, result.method, result.status));
+        Ok(())
+    }
+}
+
+/// Be the IDE for this app as its own UI test host: control + test session with
+/// the bootstrap handler (answers the runner's testRunnerReady with a
+/// configuration naming `bundle_url`, the app's own .xctest), authorize `pid`,
+/// then in the background wait for the runner's driver channel, start the test
+/// plan and answer the runner for as long as it runs. Returns once authorized
+/// (the app then starts XCTest in itself); poll mg_xct_host_state.
+/// `ctrl_caps` = 1 sends Xcode's IDE capabilities on the control session too;
+/// `session` = the test session id to use ("" = a new one).
+#[no_mangle]
+pub extern "C" fn mg_xct_host_start(pid: u64, bundle_url: *const c_char, module: *const c_char, ctrl_caps: u8, session: *const c_char) -> *mut c_char {
+    let bundle_url = super::arg(bundle_url);
+    let module = super::arg(module);
+    let session = super::arg(session);
+    ffi(move || xct_host_start(pid, bundle_url, module, ctrl_caps != 0, session))
+}
+
+fn xct_host_start(pid: u64, bundle_url: String, module: String, ctrl_caps: bool, session: String) -> *mut c_char {
+    if let Some(t) = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        t.abort();
+    }
+    *HOST_LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostLog { started: Some(Instant::now()), stage: "connecting".into(), ..Default::default() });
+    let prep = block_bounded(Duration::from_secs(60), async {
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let mut lockdown = idevice::lockdown::LockdownClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+            .await
+            .map_err(|e| format!("lockdown: {e:?}"))?;
+        let major: u8 = lockdown
+            .get_value(Some("ProductVersion"), None)
+            .await
+            .ok()
+            .and_then(|v| v.as_string().and_then(|s| s.split('.').next()).and_then(|s| s.parse().ok()))
+            .unwrap_or(17);
+        let mut tm: Vec<String> = c.handshake.services.keys().filter(|k| k.contains("testmanagerd")).cloned().collect();
+        tm.sort();
+        Ok::<_, String>((major, c.adapter.clone(), c.handshake.clone(), crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst), tm))
+    });
+    let (major, adapter, handshake, epoch, tm_services) = match prep {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) | Err(e) => {
+            host_note(|h| { h.stage = "failed".into(); h.error = Some(e.clone()); });
+            return out(json!({"ok": false, "error": e}));
+        }
+    };
+    // A relaunched test host names its session in its launch environment; else a new one.
+    let session = uuid::Uuid::parse_str(session.trim()).unwrap_or_else(|_| uuid::Uuid::new_v4());
+    let opts = idevice::dvt::xctest::HostOptions { test_bundle_url: bundle_url.clone(), product_module_name: module.clone(), ctrl_capabilities: ctrl_caps };
+    let ready_before = idevice::dvt::xctest::RUNNER_READY_REPLIES.load(std::sync::atomic::Ordering::SeqCst);
+    let r = block_bounded(Duration::from_secs(30), XCUITestService::host_session_on_rsd(adapter, handshake, major, pid, session, opts));
+    let hs = match r {
+        Ok(Ok(hs)) => hs,
+        Ok(Err(e)) => {
+            let e = format!("host session: {e:?}");
+            host_note(|h| { h.stage = "failed".into(); h.error = Some(e.clone()); });
+            return out(json!({"ok": false, "error": e, "testmanagerd_services": tm_services}));
+        }
+        Err(e) => {
+            let e = if e.contains("panic") { format!("host session: {e}") } else { "host session timed out (30 s)".to_string() };
+            host_note(|h| { h.stage = "failed".into(); h.error = Some(e.clone()); });
+            return out(json!({"ok": false, "error": e, "testmanagerd_services": tm_services}));
+        }
+    };
+    let info = hs.info.clone();
+    host_note(|h| h.stage = "authorized".into());
+    host_event(format!("authorized pid {pid}, reply {}", info.authorize_reply));
+    let task = RT.spawn(async move {
+        let mut hs = hs;
+        let mut listener = HostListener;
+        host_note(|h| h.stage = "waiting_for_runner".into());
+        let r = hs.drive(&mut listener, 90.0).await;
+        match r {
+            Ok(()) => host_event("runner finished its test plan".into()),
+            Err(e) => {
+                let e = format!("{e:?}");
+                host_note(|h| { if h.error.is_none() { h.error = Some(e.clone()); } h.finished = true; });
+                host_event(format!("driver ended: {e}"));
+            }
+        }
+        // Keep the sessions (and the authorization) until released.
+        let _held = hs;
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
+    *XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    XCT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
+    out(json!({"ok": true, "pid": pid, "ios": major, "session": session.to_string().to_uppercase(),
+               "service": info.service, "proxied": info.proxied, "authorize_reply": info.authorize_reply,
+               "testmanagerd_services": tm_services, "bundle_url": bundle_url, "ctrl_caps": ctrl_caps,
+               "runner_ready_replies_before": ready_before}))
+}
+
+/// What the test host's IDE side has seen: stage (connecting / authorized /
+/// waiting_for_runner / driver_channel / plan_started / plan_running /
+/// test_running / plan_finished / failed), events (timed lines), error,
+/// runner_ready_replies (configurations handed to a runner so far), held.
+#[no_mangle]
+pub extern "C" fn mg_xct_host_state() -> *mut c_char {
+    let held = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| !t.is_finished()).unwrap_or(false);
+    let g = HOST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let ready = idevice::dvt::xctest::RUNNER_READY_REPLIES.load(std::sync::atomic::Ordering::SeqCst);
+    match g.as_ref() {
+        Some(h) => out(json!({"ok": true, "stage": h.stage, "events": h.events, "error": h.error, "finished": h.finished,
+                              "runner_ready_replies": ready, "held": held,
+                              "age_s": h.started.map(|s| s.elapsed().as_secs()).unwrap_or(0)})),
+        None => out(json!({"ok": true, "stage": "none", "events": [], "runner_ready_replies": ready, "held": held})),
+    }
+}
+
+/// Launch `bundle_id` (this app) again through DVT process control the way Xcode
+/// launches a test host: KillExisting (this process ends here), ActivateSuspended,
+/// the environment given as JSON {"KEY": "value"}. The caller does not see the
+/// answer when it is itself the app being relaunched; the new process picks up.
+#[no_mangle]
+pub extern "C" fn mg_xct_relaunch(bundle_id: *const c_char, env_json: *const c_char) -> *mut c_char {
+    let bundle_id = super::arg(bundle_id);
+    let env_json = super::arg(env_json);
+    guarded(async move {
+        let env_map: serde_json::Map<String, Value> = serde_json::from_str(&env_json).map_err(|e| format!("env: {e}"))?;
+        let mut env = plist::Dictionary::new();
+        for (k, v) in env_map {
+            env.insert(k, plist::Value::String(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())));
+        }
+        let mut dvt = tokio::time::timeout(Duration::from_secs(15), location_server())
+            .await
+            .map_err(|_| "instruments: no answer within 15 s".to_string())??;
+        let mut pc = idevice::dvt::process_control::ProcessControlClient::new(&mut dvt)
+            .await
+            .map_err(|e| format!("process control: {e:?}"))?;
+        let mut opts = plist::Dictionary::new();
+        opts.insert("StartSuspendedKey".into(), plist::Value::Boolean(false));
+        opts.insert("KillExisting".into(), plist::Value::Boolean(true));
+        opts.insert("ActivateSuspended".into(), plist::Value::Boolean(true));
+        opts.insert("__ActivateSuspended".into(), plist::Value::Boolean(true));
+        let args = vec![
+            plist::Value::String("-NSTreatUnknownArgumentsAsOpen".into()),
+            plist::Value::String("NO".into()),
+            plist::Value::String("-ApplePersistenceIgnoreState".into()),
+            plist::Value::String("YES".into()),
+        ];
+        let pid = pc
+            .launch_with_options(bundle_id.clone(), env, args, opts)
+            .await
+            .map_err(|e| format!("launch {bundle_id}: {e:?}"))?;
+        Ok(json!({"pid": pid}))
+    })
+}

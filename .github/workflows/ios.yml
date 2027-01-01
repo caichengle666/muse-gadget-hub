@@ -105,6 +105,22 @@ jobs:
           test -x build/DD/Build/Products/Release-iphoneos/MuseGadget.app/MuseGadget || { echo "::error::MuseGadget.app has no executable"; exit 1; }
           mkdir -p build/Payload
           ditto build/DD/Build/Products/Release-iphoneos/MuseGadget.app build/Payload/MuseGadget.app
+          # runner_mode test_host: the app's own UI test bundle must be in PlugIns
+          # (embedded by the app target's dependency; copied here if Xcode left it out).
+          RUNNER=build/Payload/MuseGadget.app/PlugIns/MuseGadgetRunner.xctest
+          if [ ! -f "$RUNNER/MuseGadgetRunner" ]; then
+            SRC=$(find build/DD/Build/Products/Release-iphoneos -maxdepth 2 -name MuseGadgetRunner.xctest -type d | head -n 1)
+            test -n "$SRC" || { echo "::error::MuseGadgetRunner.xctest was not built"; exit 1; }
+            mkdir -p build/Payload/MuseGadget.app/PlugIns
+            ditto "$SRC" "$RUNNER"
+            echo "copied $SRC into PlugIns"
+          fi
+          # XCTest comes from the Developer Disk Image on the device: no copy in the bundle.
+          rm -rf "$RUNNER/Frameworks"
+          test -f "$RUNNER/MuseGadgetRunner" && test -f "$RUNNER/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$RUNNER/Info.plist"
+          otool -L "$RUNNER/MuseGadgetRunner" | head -n 12
+          otool -l "$RUNNER/MuseGadgetRunner" | grep -A2 LC_RPATH | grep path || true
           cp NOTICE LICENSE-MuseDive.txt build/Payload/MuseGadget.app/
           test -x build/Payload/MuseGadget.app/MuseGadget
           (cd build && zip -qry MuseGadget-unsigned.ipa Payload && shasum -a 256 MuseGadget-unsigned.ipa)

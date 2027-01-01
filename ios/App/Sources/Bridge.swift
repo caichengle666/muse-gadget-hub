@@ -198,6 +198,16 @@ enum Bridge {
     static func xctAuthorize(_ pid: UInt64) -> [String: Any] { tunnel(repeatable: false) { mg_xct_authorize(pid) } }
     static func xctState() -> [String: Any] { call { mg_xct_state() } }
     static func xctRelease() -> [String: Any] { call { mg_xct_release() } }
+    /// runner_mode test_host: the IDE side for this app as its own UI test host.
+    static func xctHostStart(_ pid: UInt64, bundleURL: String, module: String, ctrlCaps: Bool, session: String) -> [String: Any] {
+        tunnel(repeatable: false) { mg_xct_host_start(pid, bundleURL, module, ctrlCaps ? 1 : 0, session) }
+    }
+    static func xctHostState() -> [String: Any] { call { mg_xct_host_state() } }
+    /// Launch this app again through DVT as a test host (this process ends).
+    static func xctRelaunch(_ bundle: String, env: [String: String]) -> [String: Any] {
+        let json = (try? JSONSerialization.data(withJSONObject: env)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return tunnel(repeatable: false) { mg_xct_relaunch(bundle, json) }
+    }
     static func processes() -> [String: Any] { tunnel(repeatable: true) { mg_processes() } }
     static func appLaunch(_ bundle: String, restart: Bool) -> [String: Any] { action(appCall: true) { mg_app_launch(bundle, restart ? 1 : 0) } }
     static func appKill(_ bundle: String) -> [String: Any] { action(appCall: true) { mg_app_kill(bundle) } }

@@ -108,10 +108,14 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation).",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). Also runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error) and stage1 (what finishing XCTest's UI-automation init in-process answered).",
             "required": [String: Any](),
             "optional": [
-                "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent)."],
+                "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent) / relaunch (launch this app again through the developer services as its own UI test host; it is closed and comes back by itself in about 30 s)."],
+                "runner_mode": ["type": "string", "description": "How the app becomes a UI test runner: auto (default: test_host below iOS 27, inprocess from 27, relaunch as test host when testmanagerd refuses), inprocess (XCTest inside the app; proven on iOS 27) or test_host (XCTest's own driver runs the app's MuseGadgetRunner test bundle; for iOS 18-26 where testmanagerd refuses the in-process runner). Takes effect in a freshly opened app (or after action=relaunch). Kept."],
+                "auto_relaunch": ["type": "boolean", "description": "In auto mode, let the app relaunch itself as a test host when testmanagerd refuses (default true; at most once per 10 minutes). Kept."],
+                "host_config": ["type": "string", "description": "test_host only: ide (default: the test configuration comes from the developer-services side) or local (built in the app). Kept."],
+                "host_ctrl_caps": ["type": "boolean", "description": "test_host only: send Xcode's IDE capabilities on testmanagerd's control session too (default false). Kept."],
                 "event_path": ["type": "string", "description": "How XCTest events go out: auto (default: in-process synthesizeWithError:, the daemon when that refuses), direct or daemon. Kept."],
                 "idle_close_s": ["type": "integer", "description": "Stop after this many idle seconds (default 90); 0 = never."],
                 "orientation": ["type": "string", "description": "Which way up the screen is: auto (default: testmanagerd, SpringBoard services, the screenshot's shape, gravity, in that order) or pin portrait / landscape_right (home button or bottom edge on the right) / landscape_left / portrait_upside_down, only when auto reads it wrong. Kept until set back to auto."],
@@ -329,6 +333,16 @@ enum Commands {
             if params["orientation"] != nil || params["touch_rotation"] != nil {
                 await ScreenGeo.refresh(maxAge: 0, open: false)
             }
+            if let v = params["runner_mode"] as? String {
+                guard ["auto", "inprocess", "test_host"].contains(v.lowercased()) else { return fail("runner_mode: auto, inprocess or test_host") }
+                UserDefaults.standard.set(v.lowercased(), forKey: XCTSession.runnerModeKey)
+            }
+            if let v = jsonBool(params["auto_relaunch"]) { UserDefaults.standard.set(v, forKey: XCTSession.autoRelaunchKey) }
+            if let v = params["host_config"] as? String {
+                guard ["ide", "local"].contains(v.lowercased()) else { return fail("host_config: ide or local") }
+                UserDefaults.standard.set(v.lowercased(), forKey: XCTSession.hostConfigKey)
+            }
+            if let v = jsonBool(params["host_ctrl_caps"]) { UserDefaults.standard.set(v, forKey: XCTSession.hostCtrlCapsKey) }
             if let n = number(params["idle_close_s"]) {
                 UserDefaults.standard.set(clampInt(n, min: 0, max: 31_536_000, default: 0), forKey: XCTSession.idleKey)
                 await XCTSession.shared.rewatch()
@@ -344,6 +358,11 @@ enum Commands {
                     r["payload"] = await XCTSession.shared.report()
                     return r
                 }
+            case "relaunch":
+                let e = await XCTSession.shared.relaunchAsTestHost("Muse 要求（input.xctest action=relaunch）")
+                var r = e.hasPrefix("relaunching") ? ok(["relaunching": true, "note": e]) : fail(e)
+                if !e.hasPrefix("relaunching") { r["payload"] = await XCTSession.shared.report() }
+                return r
             case "stop":
                 let stopped = await XCTSession.shared.close("Muse 要求")
                 if !stopped {
@@ -582,7 +601,10 @@ enum Commands {
             var finger: Finger = [(x1, y1, 0), (x2, y2, Double(ms) / 1000)]
             if !flingX { finger.append((x2, y2, Double(ms) / 1000 + 0.12)) }
             if let r = await xctGesture([finger], name: "swipe", via: params["via"] as? String) {
-                return (r["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "xctest"]) : r
+                guard (r["ok"] as? Bool) == true else { return r }
+                var out = xctKeys(r)
+                out["swiped"] = dir
+                return ok(out)
             }
             if params["via"] as? String != "hid", params["via"] as? String != "xctest", let w = await wdaTouch("swipe", x1, y1, x2, y2, ms: Int(ms)) {
                 return (w["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "wda"]) : w
@@ -604,7 +626,9 @@ enum Commands {
             let via: String? = params["points"] != nil && params["via"] == nil ? "xctest" : params["via"] as? String
             if let r = await xctGesture(f, name: action, via: via) {
                 guard (r["ok"] as? Bool) == true else { return r }
-                var out: [String: Any] = ["action": action, "at": [x, y], "via": "xctest"]
+                var out = xctKeys(r)
+                out["action"] = action
+                out["at"] = [x, y]
                 if let ex = number(params["end_x"]), let ey = number(params["end_y"]) { out["end"] = [ex, ey] }
                 if let pts = params["points"] as? [Any] { out["points"] = pts.count }
                 return ok(out)
@@ -686,7 +710,11 @@ enum Commands {
         let strokes = [finger(-1), finger(1)]
         let r = await sendStrokes(strokes, name: "pinch", via: params["via"] as? String)
         guard (r["ok"] as? Bool) == true else { return r }
-        return ok(["pinched": scale, "duration_ms": Int(ms), "via": (r["payload"] as? [String: Any])?["via"] ?? "hid"])
+        var out = xctKeys(r)
+        out["pinched"] = scale
+        out["duration_ms"] = Int(ms)
+        if out["via"] == nil { out["via"] = "hid" }
+        return ok(out)
     }
 
     /// Several icons at once (iOS home screen): one finger picks up the icon at
@@ -727,7 +755,11 @@ enum Commands {
         let all = [holder] + tapStrokes
         let r = await sendStrokes(all, name: "drag_collect", via: params["via"] as? String)
         guard (r["ok"] as? Bool) == true else { return r }
-        return ok(["collected": taps.count + 1, "dropped_at": [ex, ey], "via": (r["payload"] as? [String: Any])?["via"] ?? "hid"])
+        var out = xctKeys(r)
+        out["collected"] = taps.count + 1
+        out["dropped_at"] = [ex, ey]
+        if out["via"] == nil { out["via"] = "hid" }
+        return ok(out)
     }
 
     /// Fingers as the caller draws them: fingers = [[{x, y, t_ms}, ...], ...]
@@ -756,7 +788,10 @@ enum Commands {
         if strokes.count > 20 { return fail("at most 20 fingers in one call") }
         let r = await sendStrokes(strokes, name: "multi", via: params["via"] as? String)
         guard (r["ok"] as? Bool) == true else { return r }
-        return ok(["fingers": strokes.count, "via": (r["payload"] as? [String: Any])?["via"] ?? "hid"])
+        var out = xctKeys(r)
+        out["fingers"] = strokes.count
+        if out["via"] == nil { out["via"] = "hid" }
+        return ok(out)
     }
 
     // MARK: keyboard

@@ -722,11 +722,14 @@ extension Commands {
     }
 
     static func uiWindows() async -> [String: Any] {
-        let (bundle, e) = await activeBundle()
-        guard let bundle else { return treeError(e ?? "no tree") }
-        // Not known: say so (and why) instead of naming SpringBoard as if sure.
-        if (lastFrontHow["confidence"] as? String) == "none" {
-            var r = fail("the app in front is unknown: \(lastFrontHow["why"] ?? "XCTest named no active app")"
+        let (found, e) = await activeBundle()
+        // Not known: say so (and why) instead of naming SpringBoard as if sure, always
+        // as ok=false with reason front_unknown (also when XCTest could not even start).
+        let unknownWhy: String? = found == nil || found?.isEmpty == true
+            ? (e ?? "no app named as in front")
+            : ((lastFrontHow["confidence"] as? String) == "none" ? "\(lastFrontHow["why"] ?? "XCTest named no active app")" : nil)
+        if let unknownWhy {
+            var r = fail("front_unknown: the app in front is unknown: \(unknownWhy)"
                          + (UIAccess.current.state == .denied ? "。\(UIAccess.hint)" : ""))
             r["reason"] = "front_unknown"
             r["source"] = "none"
@@ -735,6 +738,7 @@ extension Commands {
             r.merge(UIAccess.report) { a, _ in a }
             return r
         }
+        let bundle = found ?? ""
         let names = await localizedNames()
         var p: [String: Any] = ["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]]
         for (k, v) in lastFrontHow {

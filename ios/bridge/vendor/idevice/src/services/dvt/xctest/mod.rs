@@ -1242,6 +1242,7 @@ pub(super) async fn dispatch_xct_message<L: XCUITestListener>(
                 .await?;
         }
         m if m == XCT_RUNNER_READY_WITH_CAPABILITIES => {
+            RUNNER_READY_REPLIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(raw) = aux.first()
                 && let Ok(decoded) = decode_aux_archive(raw)
                 && let Some(caps) = XCTCapabilities::from_plist(&decoded)
@@ -2003,6 +2004,60 @@ impl std::fmt::Debug for XCUITestService {
     }
 }
 
+/// Muse Gadget addition: how many times a runner asked this process's IDE side for
+/// its XCTestConfiguration (`_XCT_testRunnerReadyWithCapabilities:`), answered with it.
+pub static RUNNER_READY_REPLIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Muse Gadget addition: how the IDE side of an in-process test host is set up.
+#[derive(Debug, Clone)]
+pub struct HostOptions {
+    /// `file://` URL of the `.xctest` bundle the runner loads (the app's own PlugIns).
+    pub test_bundle_url: String,
+    /// The bundle's module name (XCTest uses it for Swift test identifiers).
+    pub product_module_name: String,
+    /// Send Xcode's IDE capabilities on the control session too (default: empty, as before).
+    pub ctrl_capabilities: bool,
+}
+
+/// Muse Gadget addition: the IDE side of a process that is its own UI test host
+/// (runner_mode test_host): control + test session, the bootstrap handler that
+/// answers the runner's `_XCT_testRunnerReadyWithCapabilities:` with a
+/// configuration naming the app's own `.xctest`, and the pid authorized. Keep it
+/// alive for as long as the process runs tests: the runner loses its IDE otherwise.
+pub struct HostSession {
+    /// testmanagerd control session (holds the authorization).
+    pub ctrl: RemoteServerClient<Box<dyn ReadWrite>>,
+    /// testmanagerd test session (the runner's IDE channel comes in here).
+    pub main: RemoteServerClient<Box<dyn ReadWrite>>,
+    /// Keeps the tunnel's adapter alive.
+    pub handle: crate::tcp::handle::AdapterHandle,
+    /// What was set up, for the app's log.
+    pub info: SelfSessionInfo,
+    config: XCTestConfiguration,
+}
+
+impl std::fmt::Debug for HostSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSession").field("info", &self.info).finish()
+    }
+}
+
+impl HostSession {
+    /// Wait for the runner's driver channel (up to `driver_wait_secs`), start the
+    /// test plan, then answer the runner's messages until the plan finishes or the
+    /// runner goes away. Stage markers reach `listener.log_debug_message` as
+    /// "mg:driver_channel" and "mg:plan_started".
+    pub async fn drive<L: XCUITestListener>(&mut self, listener: &mut L, driver_wait_secs: f64) -> Result<(), IdeviceError> {
+        let mut channel = wait_for_driver_channel(&mut self.main, driver_wait_secs).await?;
+        listener.log_debug_message("mg:driver_channel").await?;
+        start_executing_test_plan(&mut channel).await?;
+        listener.log_debug_message("mg:plan_started").await?;
+        channel.clear_incoming_handler().await;
+        let config = self.config.clone();
+        run_dispatch_loop_until_done_or_disconnect(&mut self.main, channel, &config, listener, None).await
+    }
+}
+
 /// Muse Gadget addition: what self_session_on_rsd did, for the app's log.
 #[derive(Debug, Clone)]
 pub struct SelfSessionInfo {
@@ -2074,6 +2129,63 @@ impl XCUITestService {
             authorize_reply: reply,
         };
         Ok((ctrl, main, handle, info))
+    }
+
+    /// Muse Gadget addition: the IDE side for runner_mode test_host (see
+    /// [`HostSession`]): the same sessions as a run of a runner app (Xcode's
+    /// order: bootstrap handlers, control session, test session, authorize), but
+    /// the runner is the process `pid` itself, which starts XCTest in-process
+    /// once this returns.
+    pub async fn host_session_on_rsd(
+        mut handle: crate::tcp::handle::AdapterHandle,
+        handshake: RsdHandshake,
+        ios_major_version: u8,
+        pid: u64,
+        session_id: uuid::Uuid,
+        opts: HostOptions,
+    ) -> Result<HostSession, IdeviceError> {
+        let service = TESTMANAGERD_RSD_SERVICE;
+        let mut ctrl = rsd_connect(&mut handle, &handshake, service, "testmanagerd-ctrl", false).await?;
+        let mut main = rsd_connect(&mut handle, &handshake, service, "testmanagerd-main", false).await?;
+        let automation_framework_path = if ios_major_version >= 17 {
+            "/System/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework".to_owned()
+        } else {
+            "/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework".to_owned()
+        };
+        let config = XCTestConfiguration {
+            test_bundle_url: opts.test_bundle_url.clone(),
+            session_identifier: session_id,
+            product_module_name: opts.product_module_name.clone(),
+            automation_framework_path,
+            target_application_bundle_id: None,
+            target_application_path: None,
+            target_application_environment: None,
+            target_application_arguments: Vec::new(),
+            tests_to_run: None,
+            tests_to_skip: None,
+            ide_capabilities: XCTCapabilities::ide_defaults(),
+        };
+        let mut ctrl_proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
+        let mut main_proxy = TestManagerProxy::open(&mut main, ios_major_version).await?;
+        initialize_testmanager_sessions(&mut ctrl_proxy, &mut main_proxy, &config).await?;
+        register_early_driver_channel_handler(&mut main, &config).await;
+        if opts.ctrl_capabilities && ios_major_version >= 17 {
+            let caps = AuxValue::Array(archive_xct_capabilities_to_bytes(&XCTCapabilities::ide_defaults())?);
+            ctrl_proxy
+                .channel
+                .call_method_with_reply(Some(IDE_INITIATE_CTRL_SESSION_WITH_CAPABILITIES), Some(vec![caps]))
+                .await?;
+        } else {
+            ctrl_proxy.init_ctrl_session(ios_major_version).await?;
+        }
+        init_session_with_id(&mut main_proxy.channel, ios_major_version, &session_id).await?;
+        let reply = authorize_test_reply(&mut ctrl_proxy.channel, ios_major_version, pid).await?;
+        let info = SelfSessionInfo {
+            service: service.to_string(),
+            proxied: testmanager_uses_proxy(ios_major_version),
+            authorize_reply: reply,
+        };
+        Ok(HostSession { ctrl, main, handle, info, config })
     }
 
     /// Muse Gadget addition: run the XCTest bundle over an RSD tunnel the

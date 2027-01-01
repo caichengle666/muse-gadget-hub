@@ -49,4 +49,7 @@ char *mg_interface_orientation(void);
 char *mg_xct_authorize(uint64_t pid);
 char *mg_xct_state(void);
 char *mg_xct_release(void);
+char *mg_xct_host_start(uint64_t pid, const char *bundle_url, const char *module, uint8_t ctrl_caps, const char *session);
+char *mg_xct_host_state(void);
+char *mg_xct_relaunch(const char *bundle_id, const char *env_json);
 #import "MGXCT.h"
