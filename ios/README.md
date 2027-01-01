@@ -24,7 +24,7 @@ English summary at the end.
 
 1. **本机配对**（App 自动按系统版本显示）：
    - iOS / iPadOS 27 及以上：点「配对」，然后去「设置 › 隐私与安全性 › 开发者模式」，往下拉点「与 Muse Gadget 配对」，按 App 里显示的配对码完成配对。
-   - 26 及以下（设置里没有这一项）：第 1 步变成「导入配对文件」。在电脑上用 iloader 等工具为这台设备生成配对文件，用隔空投送或「文件」传到设备，点「导入」选中它。之后和 27 一样走回环 VPN 连接。「工具 › 配对」里也能随时导入或换一个配对文件。
+   - 26 及以下（设置里没有这一项）：第 1 步变成「导入配对文件」。在电脑上用 iloader 等工具为这台设备生成配对文件，在 Mac 上用文本编辑打开它全选复制（或终端 `pbcopy < 文件`），设备上点「导入 › 从剪贴板粘贴」（同一 Apple ID 的通用剪贴板，导入后剪贴板自动清空）；也可以隔空投送后点「导入 › 选择文件」。之后和 27 一样走回环 VPN 连接。「工具 › 配对」里也能随时导入或换一个配对文件。
 2. **连接开发者服务**：点「连接」。
 3. **挂载 DDI**：点挂载。卸载后截图、点按、打字都会停，要用时再挂载。
 4. **添加账号**：点「添加账号」，账号名已填好（可改，重名会直接提示），然后选来源：
@@ -133,7 +133,7 @@ English summary at the end.
 
 Turns the iPhone into a Muse gadget that controls itself, no computer needed.
 
-- **Needs:** iOS / iPadOS 17.4+ (iPhone or iPad, same ipa), Developer Mode, on 26 and older a pairing file made for the device on a computer (iloader, jitterbugpair or idevice_pair), Wi-Fi, a loopback VPN for 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32", Loon 3.5.3+ IP Rewrite; the only route), Sideloadly, and an SDK token or a `pairing.json` exported by the PC or Android hub.
+- **Needs:** iOS / iPadOS 17.4+ (iPhone or iPad, same ipa), Developer Mode, on 26 and older a pairing file made for the device on a computer (iloader, jitterbugpair or idevice_pair), imported from the clipboard (copy its text on the Mac; Universal Clipboard; cleared after import) or as a file, Wi-Fi, a loopback VPN for 10.7.0.1 (LocalDevVPN, Shadowrocket "Include Route 10.7.0.1/32", Loon 3.5.3+ IP Rewrite; the only route), Sideloadly, and an SDK token or a `pairing.json` exported by the PC or Android hub.
 - **Install:** download `MuseGadget-unsigned.ipa` from an `ios-v*` pre-release and sign it with Sideloadly.
 - **Setup (home screen steps):** pair (chosen by system version: on 27+ pair on device via Settings › Privacy & Security › Developer Mode › "Pair with Muse Gadget" with the code the app shows; on 26 and older import the computer-made pairing file), connect developer services, mount the DDI, add an account (import `pairing.json`, or save the token and pair over Bluetooth as MG-ios from the Muse app on another phone), go online. Optional: turn on Chinese typing (iOS 18–26: Settings › Developer › Enable UI Automation first; hold both volume buttons to stop). Set location permission to "Always" so it stays online when locked.
 - **Muse can:** take screenshots (with the same coordinate grid as the PC and Android hubs, labels in touch coordinates; `grid=off` turns it off), read text and find images, read and act on UI controls and system alerts, tap and gesture (incl. pinch, multi-finger, home-screen multi-select), type (Chinese with Chinese typing on; typing never hangs: no answer within seconds returns `typing_timeout` / `busy` and nothing is typed twice; `cps`, `slow`, `soft_keys`), run action sequences and triggers, list / open / stop / install / uninstall apps and open links, simulate location, read device info and logs, use the clipboard while in front, and message between accounts.

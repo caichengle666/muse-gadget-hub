@@ -253,21 +253,52 @@ final class Lab: ObservableObject {
     func importPairing(_ url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            say("导入配对：读不了这个文件"); return
+        }
+        _ = importPairing(data: data)
+    }
+
+    /// 从剪贴板导入: the pairing file's text copied on the Mac (Universal Clipboard),
+    /// as the plist itself or base64. The clipboard is emptied once it is imported.
+    func importPairingFromClipboard() {
+        let board = UIPasteboard.general
+        var data: Data?
+        if let text = board.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            if text.hasPrefix("<") {
+                data = Data(text.utf8)
+            } else {
+                let compact = text.components(separatedBy: .whitespacesAndNewlines).joined()
+                data = Data(base64Encoded: compact)
+            }
+        } else if let raw = board.data(forPasteboardType: UTType.propertyList.identifier)
+                    ?? board.data(forPasteboardType: UTType.xmlPropertyList.identifier) {
+            data = raw
+        }
+        guard let data else {
+            say("剪贴板里没有配对文件：在 Mac 上用文本编辑打开配对文件，全选复制（或终端 pbcopy < 文件），再点一次"); return
+        }
+        if importPairing(data: data) { board.items = [] }
+    }
+
+    @discardableResult
+    private func importPairing(data: Data) -> Bool {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("import-pairing.plist")
         try? FileManager.default.removeItem(at: tmp)
-        guard (try? FileManager.default.copyItem(at: url, to: tmp)) != nil else {
-            say("导入配对：读不了这个文件"); return
+        guard (try? data.write(to: tmp, options: .completeFileProtection)) != nil else {
+            say("导入配对：存不了临时文件"); return false
         }
         defer { try? FileManager.default.removeItem(at: tmp) }
         let r = Bridge.importPairing(tmp.path)
         guard (r["ok"] as? Bool) == true else {
-            say("导入配对失败：\(r["error"] ?? "")"); return
+            say("导入配对失败：\(r["error"] ?? "")"); return false
         }
         paired = true
         PairingVault.save(from: Bridge.supportDir)
         let udid = (r["udid"] as? String).map { "（设备 \($0)）" } ?? ""
         say("配对文件已导入\(udid)，已存进钥匙串。开好回环 VPN 后点「连接」")
         if connected { connect() }
+        return true
     }
 
     /// Find this phone's RemotePairing port over Bonjour, then pair on it.
@@ -769,6 +800,7 @@ struct ContentView: View {
 
     @State private var tab = 0
     @State private var importingPairing = false
+    @State private var choosingImport = false
     static let chatTab = 1
     static let museTab = 2
 
@@ -871,14 +903,16 @@ struct ContentView: View {
                 Button(lab.hostPairing ? "等待配对中…" : "重新配对（本机）") { lab.pairOnDevice() }
                     .disabled(lab.busy)
             }
-            Button(lab.paired ? "换一个配对文件（电脑生成）" : "导入配对文件（电脑生成）") { importingPairing = true }
+            Button(lab.paired ? "换一个配对文件（从剪贴板）" : "导入配对文件（从剪贴板）") { lab.importPairingFromClipboard() }
+                .disabled(lab.busy)
+            Button(lab.paired ? "换一个配对文件（选文件）" : "导入配对文件（选文件）") { importingPairing = true }
                 .disabled(lab.busy)
         } header: {
             Text("配对")
         } footer: {
             Text(Lab.onDevicePairing
                  ? "配对丢了再用：点了 App 会重新广播，去「设置 › 隐私与安全性 › 开发者模式」点「与 Muse Gadget 配对」，配对码会显示在这里。也可以导入电脑生成的配对文件。"
-                 : "\(Lab.systemVersion) 没有本机配对：在电脑上用 iloader、jitterbugpair 或 idevice_pair 为这台设备生成配对文件，再导入。")
+                 : "\(Lab.systemVersion) 没有本机配对：在电脑上用 iloader、jitterbugpair 或 idevice_pair 为这台设备生成配对文件，Mac 上复制文件内容后点「从剪贴板」（同一 Apple ID 的通用剪贴板，导入后自动清空），或隔空投送后选文件。")
         }
         if lab.hostPairing || !lab.showPin.isEmpty || lab.needPin { pairingSection }
         Section("开发者镜像") {
@@ -954,10 +988,17 @@ struct ContentView: View {
                 // iOS / iPadOS 26 and older: Settings has no on-device pairing.
                 StepRow(number: 1, title: "导入配对文件",
                         detail: lab.paired ? "已配对，只需一次"
-                            : "\(Lab.systemVersion) 没有本机配对（要 27 以上）。在电脑上用 iloader 等工具为这台设备生成配对文件（.mobiledevicepairing / .plist），传过来后点「导入」",
+                            : "\(Lab.systemVersion) 没有本机配对（要 27 以上）。在电脑上用 iloader 等工具为这台设备生成配对文件（.mobiledevicepairing / .plist），在 Mac 上复制文件内容（通用剪贴板）或隔空投送过来，点「导入」",
                         done: lab.paired,
                         button: lab.paired ? nil : "导入",
-                        disabled: lab.busy) { importingPairing = true }
+                        disabled: lab.busy) { choosingImport = true }
+                    .confirmationDialog("导入配对文件", isPresented: $choosingImport, titleVisibility: .visible) {
+                        Button("从剪贴板粘贴") { lab.importPairingFromClipboard() }
+                        Button("选择文件") { importingPairing = true }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("Mac 上用文本编辑打开配对文件全选复制，或终端 pbcopy < 文件；导入后剪贴板自动清空")
+                    }
             }
             StepRow(number: 2, title: "连接开发者服务",
                     detail: lab.connected ? "已连接" : "需要回环 VPN 和 Wi-Fi",
