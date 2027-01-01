@@ -786,6 +786,89 @@ static NSString *enableLateResult = nil;
     }
 }
 
+// MARK: orientation (after WebDriverAgent's FBW3CActionsSynthesizer: the record is
+// built with the app's interfaceOrientation and points in that orientation)
+
+static long eventUIOrientation = 1;
+static CGSize eventPortrait = {0, 0};
+static BOOL eventConvert = NO;
+
++ (void)setOrientation:(NSInteger)orientation portraitSize:(CGSize)size convertToPortrait:(BOOL)convert {
+    @synchronized ([MGXCT class]) {
+        eventUIOrientation = orientation >= 1 && orientation <= 4 ? (long)orientation : 1;
+        eventPortrait = size;
+        eventConvert = convert;
+    }
+}
+
++ (NSDictionary *)eventSpace {
+    @synchronized ([MGXCT class]) {
+        return @{@"orientation": @(eventConvert ? 1 : eventUIOrientation), @"ui": @(eventUIOrientation), @"convert": @(eventConvert)};
+    }
+}
+
+/// The orientation the next record is built with.
+static long recordOrientation(void) {
+    @synchronized ([MGXCT class]) { return eventConvert ? 1 : eventUIOrientation; }
+}
+
+/// A point in UI points as the record takes it: unchanged, or in portrait points
+/// when converting (the same mapping as WebDriverAgent's FBRectFromPortraitCoordinates,
+/// inverted).
+static CGPoint eventPoint(CGPoint p) {
+    long o; CGSize s; BOOL c;
+    @synchronized ([MGXCT class]) { o = eventUIOrientation; s = eventPortrait; c = eventConvert; }
+    if (!c || o == 1 || s.width <= 0 || s.height <= 0) return p;
+    CGFloat w = MIN(s.width, s.height), h = MAX(s.width, s.height);
+    switch (o) {
+        case 2: return CGPointMake(w - p.x, h - p.y);
+        case 3: return CGPointMake(w - p.y, p.x);     // landscape right: home button right
+        case 4: return CGPointMake(p.y, h - p.x);     // landscape left: home button left
+        default: return p;
+    }
+}
+
++ (NSDictionary *)interfaceOrientation:(NSTimeInterval)timeout {
+    id proxy = [MGXCT sessionOpened] ? call0([MGXCT daemonSession], @"daemonProxy") : nil;
+    if (!proxy) return nil;
+    NSMutableDictionary *box = [NSMutableDictionary dictionary];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSThread *t = [[NSThread alloc] initWithBlock:^{
+        guardAssertions();
+        // The interface orientation first (what XCUIApplication.interfaceOrientation
+        // reports); the device's only when that is not there (it can differ: rotation
+        // lock, an app that stays portrait). UIDeviceOrientation 1-4 have the same
+        // numbers as UIInterfaceOrientation (LandscapeLeft = device LandscapeRight = 4).
+        NSArray *asks = @[@[@"_XCT_getInterfaceOrientationWithCompletion:", @"interface"],
+                          @[@"_XCT_getDeviceOrientationWithCompletion:", @"device"]];
+        NSTimeInterval each = MAX(0.2, timeout / 2);
+        for (NSArray *ask in asks) {
+            @try {
+                SEL s = NSSelectorFromString(ask[0]);
+                if (![proxy respondsToSelector:s]) continue;
+                NSMutableDictionary *got = [NSMutableDictionary dictionary];
+                dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+                ((void (*)(id, SEL, void (^)(long long, NSError *)))objc_msgSend)(proxy, s, ^(long long o, NSError *e) {
+                    @synchronized (got) { if (!e) got[@"o"] = @(o); }
+                    dispatch_semaphore_signal(answered);
+                });
+                if (dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(each * NSEC_PER_SEC))) != 0) continue;
+                long long o = 0;
+                @synchronized (got) { o = [got[@"o"] longLongValue]; }
+                if (o >= 1 && o <= 4) {
+                    @synchronized (box) { box[@"orientation"] = @(o); box[@"source"] = ask[1]; }
+                    break;
+                }
+            } @catch (NSException *x) {}
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    t.name = @"MGXCT.orientation";
+    [t start];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeout + 0.3) * NSEC_PER_SEC)));
+    @synchronized (box) { return box[@"orientation"] ? box.copy : nil; }
+}
+
 /// Send a synthesized event record through XCTest; nil = delivered.
 static NSString *lastPath = @"";
 /// Event records still being synthesized on their own threads (one that timed
@@ -843,11 +926,11 @@ static int inflight = 0;
         Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
         Class pathClass = NSClassFromString(@"XCPointerEventPath");
         if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
-        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"tap", 1);
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"tap", recordOrientation());
         SEL initTouch = NSSelectorFromString(@"initForTouchAtPoint:offset:");
         id path = [pathClass alloc];
         if (!record || ![path respondsToSelector:initTouch]) return @"no XCPointerEventPath initForTouchAtPoint:offset:";
-        path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, point, 0.0);
+        path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, eventPoint(point), 0.0);
         SEL lift = NSSelectorFromString(@"liftUpAtOffset:");
         if (![path respondsToSelector:lift]) return @"no XCPointerEventPath liftUpAtOffset:";
         ((void (*)(id, SEL, double))objc_msgSend)(path, lift, 0.05);
@@ -868,7 +951,7 @@ static NSArray *snapshotAttributes(void);
         Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
         Class pathClass = NSClassFromString(@"XCPointerEventPath");
         if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
-        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), name, 1);
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), name, recordOrientation());
         SEL initTouch = NSSelectorFromString(@"initForTouchAtPoint:offset:");
         SEL move = NSSelectorFromString(@"moveToPoint:atOffset:");
         SEL lift = NSSelectorFromString(@"liftUpAtOffset:");
@@ -879,7 +962,7 @@ static NSArray *snapshotAttributes(void);
             if (first.count < 3) return @"each point is [x, y, t]";
             id path = [pathClass alloc];
             if (![path respondsToSelector:initTouch] || ![path respondsToSelector:lift]) return @"no XCPointerEventPath touch selectors";
-            CGPoint p0 = CGPointMake(first[0].doubleValue, first[1].doubleValue);
+            CGPoint p0 = eventPoint(CGPointMake(first[0].doubleValue, first[1].doubleValue));
             path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, p0, first[2].doubleValue);
             double t = first[2].doubleValue;
             for (NSUInteger i = 1; i < finger.count; i++) {
@@ -887,7 +970,7 @@ static NSArray *snapshotAttributes(void);
                 if (pt.count < 3) return @"each point is [x, y, t]";
                 t = MAX(t, pt[2].doubleValue);
                 if (![path respondsToSelector:move]) return @"no XCPointerEventPath moveToPoint:atOffset:";
-                ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, move, CGPointMake(pt[0].doubleValue, pt[1].doubleValue), t);
+                ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, move, eventPoint(CGPointMake(pt[0].doubleValue, pt[1].doubleValue)), t);
             }
             // A finger with one point is a tap: it lifts 50 ms later.
             double up = finger.count == 1 ? t + 0.05 : t;
@@ -958,7 +1041,7 @@ static NSArray *snapshotAttributes(void);
         Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
         Class pathClass = NSClassFromString(@"XCPointerEventPath");
         if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
-        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"type", 1);
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"type", recordOrientation());
         id path = ((id (*)(id, SEL))objc_msgSend)([pathClass alloc], NSSelectorFromString(@"initForTextInput"));
         if (!record || !path) return @"could not build the typing event";
         // typingSpeed in characters per second, as XCUIElement.typeText uses.
@@ -1061,7 +1144,11 @@ static id withLimits(id params, int depth, int maxChildren) {
         if (![dict isKindOfClass:[NSDictionary class]]) { if (error) *error = @"snapshot has no dictionaryRepresentation"; return nil; }
         NSInteger left = 3000;
         NSDictionary *rf = frameOf(((NSDictionary *)dict)[@"frame"]);
-        CGRect screen = CGRectMake([rf[@"x"] doubleValue], [rf[@"y"] doubleValue], [rf[@"width"] doubleValue], [rf[@"height"] doubleValue]);
+        // Square, the longer side both ways: XCTest can report a landscape app's own
+        // frame with portrait sizes (WebDriverAgent's FBAdjustDimensionsForApplication),
+        // and pruning by it would drop what sits right of the portrait width.
+        CGFloat side = MAX([rf[@"width"] doubleValue], [rf[@"height"] doubleValue]);
+        CGRect screen = CGRectMake([rf[@"x"] doubleValue], [rf[@"y"] doubleValue], side, side);
         NSMutableDictionary *tree = [convert(dict, 0, &left, screen) mutableCopy];
         // The field being typed into, read from the snapshot objects themselves
         // (WebDriverAgent's fb_hasKeyboardFocus): dictionaryRepresentation may

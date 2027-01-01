@@ -86,6 +86,21 @@ NS_ASSUME_NONNULL_BEGIN
 /// setSnapshotDepth / setSnapshotMaxChildren, 0 = no limit), so a ui.tree with
 /// depth= never changes what a read running at the same time gets.
 + (nullable NSDictionary *)treeOfPid:(int)pid timeout:(NSTimeInterval)timeout depth:(int)depth maxChildren:(int)maxChildren error:(NSString *_Nullable *_Nullable)error NS_SWIFT_NAME(tree(ofPid:timeout:depth:maxChildren:error:));
+/// The interface orientation event records are built with and the portrait screen
+/// size in points (UIScreen nativeBounds / nativeScale). Every tap, gesture and
+/// typing record takes its points in the current interface orientation ("UI
+/// points": what an upright screenshot of the app shows). convert = NO (the
+/// default, as WebDriverAgent does) passes those points with `orientation` to
+/// XCSynthesizedEventRecord; convert = YES turns them into portrait points here and
+/// builds the record as portrait (1), for a system where the first way is off.
++ (void)setOrientation:(NSInteger)orientation portraitSize:(CGSize)size convertToPortrait:(BOOL)convert NS_SWIFT_NAME(setOrientation(_:portraitSize:convertToPortrait:));
+/// What the next record is built with: {"orientation": n (the record's), "ui": n, "convert": bool}.
++ (NSDictionary *)eventSpace;
+/// The interface orientation of the screen now (the app in front), asked from
+/// testmanagerd: {"orientation": 1 portrait / 2 upside down / 3 landscape right
+/// (home button right) / 4 landscape left, "source": "interface" | "device"};
+/// nil when the daemon session is not open or nothing answered within `timeout` s.
++ (nullable NSDictionary *)interfaceOrientation:(NSTimeInterval)timeout NS_SWIFT_NAME(interfaceOrientation(_:));
 /// How the last event went out: "direct" (the record synthesized itself in
 /// this process) or "daemon" (through testmanagerd).
 + (NSString *)lastPath;

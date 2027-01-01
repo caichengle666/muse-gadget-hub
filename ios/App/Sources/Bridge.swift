@@ -124,21 +124,48 @@ enum Bridge {
         tunnel(repeatable: false) { mg_install_ddi_cryptex(dir.path) }
     }
     static func screenshot(to url: URL) -> [String: Any] { tunnel(repeatable: true) { mg_screenshot(url.path) } }
-    /// x, y as fractions of the screen (0...1).
-    static func tap(_ x: Double, _ y: Double) -> [String: Any] { action() { mg_tap(unit(x), unit(y)) } }
+    // The HID touchscreen takes the panel's own portrait coordinates; callers give
+    // fractions of the upright screen (UI orientation, see ScreenGeo), turned here.
+    private static let orientationLock = NSLock()
+    private static var _hidOrientation = 1
+    /// The interface orientation now (1-4), set by ScreenGeo.
+    static var hidOrientation: Int {
+        get { orientationLock.lock(); defer { orientationLock.unlock() }; return _hidOrientation }
+        set { orientationLock.lock(); _hidOrientation = (1...4).contains(newValue) ? newValue : 1; orientationLock.unlock() }
+    }
+    /// A fraction of the upright screen -> the panel's portrait fraction.
+    static func panel(_ x: Double, _ y: Double) -> (UInt16, UInt16) {
+        let (px, py): (Double, Double)
+        switch hidOrientation {
+        case 2: (px, py) = (1 - x, 1 - y)
+        case 3: (px, py) = (1 - y, x)       // landscape right: the UI's top is the panel's right edge
+        case 4: (px, py) = (y, 1 - x)
+        default: (px, py) = (x, y)
+        }
+        return (unit(px), unit(py))
+    }
+
+    /// x, y as fractions of the upright screen (0...1).
+    static func tap(_ x: Double, _ y: Double) -> [String: Any] {
+        let p = panel(x, y)
+        return action() { mg_tap(p.0, p.1) }
+    }
     static func drag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, ms: UInt32 = 400) -> [String: Any] {
-        action() { mg_drag(unit(x1), unit(y1), unit(x2), unit(y2), ms) }
+        let a = panel(x1, y1), b = panel(x2, y2)
+        return action() { mg_drag(a.0, a.1, b.0, b.1, ms) }
     }
     static func holdDrag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double, moveMs: UInt32, holdMs: UInt32, endMs: UInt32) -> [String: Any] {
-        action() { mg_hold_drag(unit(x1), unit(y1), unit(x2), unit(y2), moveMs, holdMs, endMs) }
+        let a = panel(x1, y1), b = panel(x2, y2)
+        return action() { mg_hold_drag(a.0, a.1, b.0, b.1, moveMs, holdMs, endMs) }
     }
     static func doubleTap(_ x: Double, _ y: Double, gapMs: UInt32 = 80) -> [String: Any] {
-        action() { mg_double_tap(unit(x), unit(y), gapMs) }
+        let p = panel(x, y)
+        return action() { mg_double_tap(p.0, p.1, gapMs) }
     }
     /// Several fingers: each stroke is [(t_ms, x 0-1, y 0-1)], one finger each.
     static func strokes(_ strokes: [[(Double, Double, Double)]]) -> [String: Any] {
         // t clamped before Int(): a huge or non-finite time would trap (the bridge caps 30 s).
-        let list = strokes.map { $0.map { [strokeMs($0.0), Int(unit($0.1)), Int(unit($0.2))] } }
+        let list = strokes.map { $0.map { p -> [Int] in let q = panel(p.1, p.2); return [strokeMs(p.0), Int(q.0), Int(q.1)] } }
         let data = (try? JSONSerialization.data(withJSONObject: ["strokes": list])) ?? Data()
         let json = String(decoding: data, as: UTF8.self)
         return action() { mg_touch_strokes(json) }

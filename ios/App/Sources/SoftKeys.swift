@@ -79,12 +79,13 @@ enum SoftKeys {
         return keys.first { !$0.isCandidate && $0.label == s }
     }
 
-    /// Tap a point (screen points): XCTest first (works in the background), else HID.
+    /// Tap a point (UI points, ScreenGeo): XCTest first (works in the background), else HID.
     static func tap(_ p: CGPoint) async -> String? {
+        await ScreenGeo.refresh(open: false)
         let xct = await Bridge.run { () -> String? in MGXCT.tap(at: p) }
         if xct == nil { return nil }
         if let x = xct, x.hasPrefix("unknown:") { return x }      // may have tapped: not again
-        let size = await MainActor.run { UIScreen.main.bounds.size }
+        let size = await MainActor.run { ScreenGeo.ui }
         guard size.width > 0, size.height > 0 else { return xct }
         let fx = Double(p.x / size.width), fy = Double(p.y / size.height)
         let r = await Bridge.run { Bridge.tap(fx, fy) }
@@ -123,7 +124,15 @@ enum SoftKeys {
             walk(root)
             if !found.isEmpty { break }
         }
-        return markCandidates(found)
+        // Key frames in UI points, the space taps take (turned when this tree came in
+        // portrait points in landscape).
+        let read = found
+        let turned = await MainActor.run { () -> [Key] in
+            let space = ScreenGeo.space(of: read.map(\.frame), windows: [])
+            guard space == "portrait" else { return read }
+            return read.map { Key(label: $0.label, identifier: $0.identifier, frame: ScreenGeo.fromPortrait($0.frame)) }
+        }
+        return markCandidates(turned)
     }
 
     /// Focus the field again (tap its middle), wait for the keyboard, and type
@@ -132,7 +141,9 @@ enum SoftKeys {
     /// 200 characters at most, and nothing more is pressed after `until`.
     static func type(_ text: String, field: CGRect, until: Date) async -> String? {
         guard text.count <= 200 else { return "too long for the on-screen keys (200 max)" }
-        if let e = await tap(CGPoint(x: field.midX, y: field.midY)) { return "refocus: \(e)" }
+        let raw = field
+        let box = await MainActor.run { ScreenGeo.uiRect(raw) }     // the tree's frame in UI points
+        if let e = await tap(CGPoint(x: box.midX, y: box.midY)) { return "refocus: \(e)" }
         var current: [Key] = []
         let deadline = Date().addingTimeInterval(2)
         while Date() < deadline {

@@ -46,16 +46,26 @@ extension Commands {
                 return r
             }
         } else if !(await XCTSession.shared.writing) {
-            return nil
+            // Below iOS 27 there is no CoreDevice HID touch to fall back to: start XCTest
+            // automation instead (unless WebDriverAgent is running to take it).
+            guard XCTSession.iosMajor < 27, !(await wdaAlive()) else { return nil }
+            if let e = await XCTSession.shared.ready(.write) {
+                var r = fail("XCTest touch: \(e) (\(Lab.systemVersion) has no HID touch path, so XCTest is the only route)")
+                if e.hasPrefix("automation_needs_user") { r["reason"] = "automation_needs_user" }
+                return r
+            }
         }
-        let size = UIScreen.main.bounds.size
+        // Fractions of the upright screen -> UI points; MGXCT builds the record in the
+        // current orientation (ScreenGeo).
+        await ScreenGeo.refresh(open: false)
+        let size = ScreenGeo.ui
         let points: [[[NSNumber]]] = fingers.map { f in
             f.map { [NSNumber(value: $0.0 * Double(size.width)), NSNumber(value: $0.1 * Double(size.height)), NSNumber(value: $0.2)] }
         }
         let box = ParamBox(["fingers": points, "name": name])
         let e = await offText { MGXCT.gesture(box.params["fingers"] as? [[[NSNumber]]] ?? [], name: box.params["name"] as? String ?? "gesture") }
         if e == nil || e?.hasPrefix("unknown") == true { ActionTrace.mark() }
-        guard let e else { return ok(["via": "xctest"]) }
+        guard let e else { return ok(["via": "xctest", "orientation": ScreenGeo.name(ScreenGeo.orientation)]) }
         if e.hasPrefix("unknown") {
             var r = fail("the XCTest touch gave no answer in time; it may have gone through, so it was not repeated: check with screen.capture (\(e))")
             r["reason"] = "send_error"
@@ -64,6 +74,27 @@ extension Commands {
         if want == "xctest" { return fail("XCTest touch: \(e)") }
         xctNote("XCTest touch refused (\(e)); WebDriverAgent / HID instead")
         return nil
+    }
+
+    /// Strokes [(t_ms, x, y)] (fractions of the upright screen, one list per finger):
+    /// through XCTest when it is the route, else the HID path.
+    static func sendStrokes(_ strokes: [[(Double, Double, Double)]], name: String, via: String?) async -> [String: Any] {
+        let fingers: [Finger] = strokes.map { $0.map { ($0.1, $0.2, $0.0 / 1000) } }
+        if let r = await xctGesture(fingers, name: name, via: via) { return r }
+        let all = strokes
+        let r = await off { Bridge.strokes(all) }
+        if (r["ok"] as? Bool) != true { return hidFail(r) }
+        return ok(["via": "hid"])
+    }
+
+    /// A failed HID touch. Below iOS 27 the CoreDevice HID path does not exist, so
+    /// say that and name the route that works instead of a bare service error.
+    static func hidFail(_ r: [String: Any]) -> [String: Any] {
+        let e = (r["error"] as? String) ?? "failed"
+        guard XCTSession.iosMajor < 27 else { return fail(e) }
+        var f = fail("the HID touch path is not on \(Lab.systemVersion) (CoreDevice HID touch needs 27+), so this touch was not sent; touches go through XCTest: leave via unset (or via=xctest) and it starts automation by itself (input.xctest action=start turns it on now). HID said: \(e)")
+        f["reason"] = "hid_unavailable"
+        return f
     }
 
     /// input.touch's gesture as XCTest fingers (tap, double, long, swipe, drag; drag and
@@ -134,9 +165,37 @@ extension Commands {
     /// session is not open, or no answer within 0.6 s): the tap goes ahead anyway.
     static func hitInfo(_ fx: Double, _ fy: Double) async -> [String: Any]? {
         guard MGXCT.sessionOpened() else { return nil }
-        let size = UIScreen.main.bounds.size
-        let pt = CGPoint(x: fx * Double(size.width), y: fy * Double(size.height))
-        let r = await off { (MGXCT.element(at: pt, timeout: 0.6) as? [String: Any]) ?? [:] }
+        await ScreenGeo.refresh(open: false)
+        let size = ScreenGeo.ui
+        let pt = ScreenGeo.point(fx, fy)
+        // The point the tap goes to, in UI points. Which space the accessibility hit
+        // test takes is checked, not assumed: an answer whose frame does not hold the
+        // point it was asked about is asked again with the portrait point (landscape
+        // and upside down), and the answer that holds its point wins.
+        func ask(_ p: CGPoint) async -> [String: Any] {
+            await off { (MGXCT.element(at: p, timeout: 0.6) as? [String: Any]) ?? [:] }
+        }
+        func holds(_ d: [String: Any], _ p: CGPoint) -> Bool {
+            let f = rect(d["frame"])
+            return f.width > 0 && f.height > 0 && f.insetBy(dx: -2, dy: -2).contains(p)
+        }
+        var r = await ask(pt)
+        var frame = rect(r["frame"])
+        var space = "ui"
+        if ScreenGeo.orientation != 1, !r.isEmpty, !holds(r, pt) {
+            let pp = ScreenGeo.toPortrait(pt)
+            let again = await ask(pp)
+            if !again.isEmpty, holds(again, pp) {
+                r = again
+                frame = ScreenGeo.fromPortrait(rect(again["frame"]))
+                space = "portrait"
+            } else if ScreenGeo.fromPortrait(frame).insetBy(dx: -2, dy: -2).contains(pt) {
+                frame = ScreenGeo.fromPortrait(frame)      // asked right, frame came in portrait points
+                space = "ui_point_portrait_frame"
+            } else {
+                space = "unverified"
+            }
+        }
         guard !r.isEmpty else { return nil }
         func label(_ d: [String: Any]) -> String {
             for k in ["label", "value", "title", "identifier"] { if let s = d[k] as? String, !s.isEmpty { return s } }
@@ -146,11 +205,15 @@ extension Commands {
         let t = Int(number(r["type"]) ?? 0)
         let cls = t >= 0 && t < xcTypes.count ? xcTypes[t] : "Other"
         let text = label(r)
-        let frame = rect(r["frame"])
         let sx = imageSize.width > 0 ? imageSize.width / size.width : 1
         let sy = imageSize.height > 0 ? imageSize.height / size.height : 1
         var hit: [String: Any] = ["class": cls,
-                                  "bounds": [Int(frame.minX * sx), Int(frame.minY * sy), Int(frame.maxX * sx), Int(frame.maxY * sy)]]
+                                  "bounds": [Int(frame.minX * sx), Int(frame.minY * sy), Int(frame.maxX * sx), Int(frame.maxY * sy)],
+                                  "point": [Int((pt.x * sx).rounded()), Int((pt.y * sy).rounded())],
+                                  "hit_space": space]
+        if space == "unverified" {
+            hit["hint"] = "the element reported for this point does not contain it (hit test unverified in \(ScreenGeo.name(ScreenGeo.orientation))): check the result with screen.capture"
+        }
         if !text.isEmpty { hit["text"] = String(text.prefix(120)) }
         if let id = r["identifier"] as? String, !id.isEmpty, id != text { hit["id"] = id }
         if let n = lastNodes.values.first(where: { $0.cls == cls && $0.text == text && dist($0.rect, frame) < 8 }) { hit["ref"] = n.ref }
@@ -167,6 +230,15 @@ extension Commands {
     static func agentTouch(_ params: [String: Any]) async -> [String: Any] {
         let action = (params["action"] as? String ?? "tap").lowercased()
         let fraction = (params["unit"] as? String)?.lowercased() == "fraction"
+        // Pixels of a capture taken the other way up would land somewhere else now.
+        if !fraction, imageOrientation != 0, params["x"] != nil || params["fingers"] != nil {
+            await ScreenGeo.refresh(open: false)
+            if ["interface", "device", "setting"].contains(ScreenGeo.source), ScreenGeo.orientation != imageOrientation {
+                var r = fail("the screen turned since the last screen.capture (\(ScreenGeo.name(imageOrientation)) -> \(ScreenGeo.name(ScreenGeo.orientation))): take screen.capture again, x/y are that picture's pixels; nothing was touched")
+                r["reason"] = "orientation_changed"
+                return r
+            }
+        }
         var hit: [String: Any]?
         if ["tap", "double", "long"].contains(action), jsonBool(params["feedback"]) ?? true,
            let x = number(params["x"]), let y = number(params["y"]), let (ux, uy) = unit(x, y, fraction: fraction) {
@@ -286,7 +358,7 @@ extension Commands {
         guard xctFamily(command) else { return nil }
         let held = stuckCalls.values.filter { xctFamily($0.command) }.sorted { $0.started < $1.started }
         guard let first = held.first else { return nil }
-        var r = fail("busy: \(first.command) from \(Int(Date().timeIntervalSince(first.started))) s ago is still stuck in XCTest on the phone, so \(command) was not queued behind it; screen.capture and input.touch still work, or input.xctest action=stop to reset")
+        var r = fail("busy: \(first.command) from \(Int(Date().timeIntervalSince(first.started))) s ago is still stuck in XCTest on the \(thisDevice), so \(command) was not queued behind it; screen.capture and input.touch still work, or input.xctest action=stop to reset")
         r["reason"] = "busy"
         r["stuck_calls"] = stuckReport()
         return r
@@ -447,6 +519,12 @@ extension Commands {
         await step("OCR") {
             let (lines, error) = await ocr(area: nil, fast: true)
             return (error == nil, error ?? "\(lines.count) lines")
+        }
+        await step("orientation") {
+            await ScreenGeo.refresh(maxAge: 0, open: false)
+            let g = ScreenGeo.report
+            return (["interface", "device", "setting"].contains(ScreenGeo.source),
+                    "\(g["orientation"] ?? "?") (\(g["orientation_source"] ?? "?")), \(g["screen_points"] ?? "?") pt, touch_rotation \(g["touch_rotation"] ?? "?")")
         }
         await step("hit test (no tap)") {
             guard let h = await hitInfo(0.5, 0.5) else { return (false, "no answer (XCTest session not open?)") }
@@ -672,7 +750,7 @@ extension Commands {
             "timeout_ms": 120000,
         ] as [String: Any]
         d["device.selftest"] = [
-            "description": "Check every layer step by step without touching anything: developer services, disk image, screenshot, XCTest session, app in front, tree, OCR, hit test, touch route. Each step ok/failed with ms and detail.",
+            "description": "Check every layer step by step without touching anything: developer services, disk image, screenshot, XCTest session, app in front, tree, OCR, orientation, hit test, touch route. Each step ok/failed with ms and detail.",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 90000,
         ] as [String: Any]
         d["device.feedback"] = Notices.spec

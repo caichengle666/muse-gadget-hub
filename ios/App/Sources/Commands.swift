@@ -44,7 +44,7 @@ enum Commands {
 
     static let baseSpecs: [String: Any] = [
         "screen.capture": [
-            "description": "Screenshot of the whole \(thisDevice) screen as a JPEG, with a coordinate grid drawn on it by default (grid=off for a clean picture). Returns width/height in image pixels; input.touch takes the same pixels, and the grid labels are those pixels. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
+            "description": "Screenshot of the whole \(thisDevice) screen as a JPEG, upright the way the app in front is turned (landscape comes out wider than tall), with a coordinate grid drawn on it by default (grid=off for a clean picture). Returns width/height in image pixels; input.touch takes the same pixels, and the grid labels are those pixels; ui.* bounds and centers are in them too. Also orientation (portrait / landscape_right / landscape_left / portrait_upside_down), orientation_source, rotated (degrees the raw framebuffer was turned), screen_points (the screen in points that way up) and touch_rotation. Uploaded to gadget-data/iphone-screen.jpg; image_base64 is included when small enough.",
             "required": [String: Any](),
             "optional": ([
                 "max_width": ["type": "integer", "description": "Max image width in pixels. Default 720."],
@@ -55,7 +55,7 @@ enum Commands {
             "timeout_ms": 30000,
         ],
         "input.touch": [
-            "description": "Touch the screen: tap (default), double, long, swipe, drag, pinch, drag_collect, multi. drag presses and holds still at x/y (hold_ms), moves to end_x/end_y, holds there (end_hold_ms) and lifts: use it to move a home screen icon (in edit mode; hold over another icon about 1 s to make a folder), a slider or a list row. swipe up/down moves and rests 120 ms before lifting, so a list scrolls by the distance moved; a sideways swipe (direction left/right, or mostly horizontal) is a quick 180 ms flick that turns a page. fling=true/false overrides. pinch: two fingers around x/y, scale >1 zooms in, <1 zooms out. drag_collect: hold the icon at x/y, a second finger taps each of taps [[x, y], ...] to stack them, then all go to end_x/end_y (home screen multi-select). multi: fingers = [[{x, y, t_ms}, ...], ...], one list per finger, up to 5 down at once. x/y (and end_x/end_y, taps, fingers) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction.",
+            "description": "Touch the screen: tap (default), double, long, swipe, drag, pinch, drag_collect, multi. drag presses and holds still at x/y (hold_ms), moves to end_x/end_y, holds there (end_hold_ms) and lifts: use it to move a home screen icon (in edit mode; hold over another icon about 1 s to make a folder), a slider or a list row. swipe up/down moves and rests 120 ms before lifting, so a list scrolls by the distance moved; a sideways swipe (direction left/right, or mostly horizontal) is a quick 180 ms flick that turns a page. fling=true/false overrides. pinch: two fingers around x/y, scale >1 zooms in, <1 zooms out. drag_collect: hold the icon at x/y, a second finger taps each of taps [[x, y], ...] to stack them, then all go to end_x/end_y (home screen multi-select). multi: fingers = [[{x, y, t_ms}, ...], ...], one list per finger, up to 5 down at once. x/y (and end_x/end_y, taps, fingers) are pixels of the last screen.capture image, or fractions 0-1 with unit=fraction (of the upright screen, in portrait and landscape alike). If the screen turned since that capture, pixel touches are refused with reason orientation_changed: capture again.",
             "required": [String: Any](),
             "optional": [
                 "action": ["type": "string", "description": "tap / double / long / swipe / drag / pinch / drag_collect / multi."],
@@ -75,7 +75,7 @@ enum Commands {
                 "direction": ["type": "string", "description": "swipe without coordinates: up / down / left / right (scrolls the content that way)."],
                 "duration_ms": ["type": "integer", "description": "swipe or long length, or the move part of a drag. Defaults: swipe 400 (sideways 180), long 800, drag 800."],
                 "unit": ["type": "string", "description": "pixels (default) or fraction."],
-                "via": ["type": "string", "description": "auto (default: WebDriverAgent when it is running, else the CoreDevice HID path) or hid."],
+                "via": ["type": "string", "description": "auto (default: this app's XCTest when automation is on, or always below iOS 27, where it starts by itself; else WebDriverAgent when it is running, else the CoreDevice HID path), xctest, wda or hid."],
             ],
             "timeout_ms": 30000,
         ],
@@ -94,7 +94,7 @@ enum Commands {
             "timeout_ms": 15000,
         ],
         "input.keyboard": [
-            "description": "Type text into the focused field (any language) or press keys. Text is pasted when this app is in front; otherwise typed through this app's own XCTest automation, so the input method never changes it (the first time takes up to a minute and the phone shows Automation Running). Typing never waits long: when XCTest does not answer within seconds the call returns an error (reason typing_timeout / busy / partial / field_dropped_focus) instead of hanging, and nothing is typed a second time. Keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
+            "description": "Type text into the focused field (any language) or press keys. Text is pasted when this app is in front; otherwise typed through this app's own XCTest automation, so the input method never changes it (the first time takes up to a minute and the \(thisDevice) shows Automation Running). Typing never waits long: when XCTest does not answer within seconds the call returns an error (reason typing_timeout / busy / partial / field_dropped_focus) instead of hanging, and nothing is typed a second time. Keys: home, enter, backspace, delete, tab, space, esc, up, down, left, right, paste, select_all, lock, volume-up, volume-down.",
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Text to type."],
@@ -108,11 +108,13 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do).",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), and geometry (orientation, orientation_source, screen_points, portrait_points, screen_scale, touch_rotation).",
             "required": [String: Any](),
             "optional": [
                 "action": ["type": "string", "description": "status / start / stop."],
                 "idle_close_s": ["type": "integer", "description": "Stop after this many idle seconds (default 90); 0 = never."],
+                "orientation": ["type": "string", "description": "Which way up the screen is: auto (default, asked from XCTest each time) or pin portrait / landscape_right (home button or bottom edge on the right) / landscape_left / portrait_upside_down, only when auto reads it wrong. Kept until set back to auto."],
+                "touch_rotation": ["type": "string", "description": "How a landscape touch reaches XCTest: record (default: points as the picture shows them plus the orientation, as WebDriverAgent does) or portrait (turned into portrait points here). Try portrait only if landscape taps land in the wrong place. Kept."],
             ],
             "timeout_ms": 150000,
         ],
@@ -154,7 +156,9 @@ enum Commands {
        direction swipes return `moved`.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji go through
        XCTest automation (starts by itself, stops after 90 s idle; automation_needs_user = owner must unlock).
-    4. Check: `screen.capture` again after each step.
+    4. Check: `screen.capture` again after each step. Landscape works the same: the picture comes
+       out upright (`orientation` in the reply), touches and ui.* bounds use its pixels; after the
+       screen turns, capture again (pixel touches answer orientation_changed until you do).
     5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
@@ -174,6 +178,8 @@ enum Commands {
 
     /// The last screenshot's size in image pixels (what x/y refer to).
     static var imageSize = CGSize(width: 0, height: 0)
+    /// The interface orientation that picture was taken in (0 = not from a capture).
+    static var imageOrientation = 0
     static var lastError = ""
 
     static func fail(_ text: String) -> [String: Any] {
@@ -294,7 +300,7 @@ enum Commands {
             EventLog.add("\(command) 迟了 \(Int(Date().timeIntervalSince(started))) 秒才做完")
         }
         EventLog.add("\(command) \(Int(limit)) 秒没做完，先回复 Muse（连接保持，命令可能仍在手机上完成）")
-        var f = fail("\(command) did not finish within \(Int(Date().timeIntervalSince(started))) s on the phone; answered early so the connection stays up (it may still complete: check with screen.capture)")
+        var f = fail("\(command) did not finish within \(Int(Date().timeIntervalSince(started))) s on the \(thisDevice); answered early so the connection stays up (it may still complete: check with screen.capture)")
         f["reason"] = "phone_timeout"
         return f
     }
@@ -306,6 +312,18 @@ enum Commands {
         case "input.touch": return await agentTouch(params)
         case "input.keyboard": return await keyboard(params)
         case "input.xctest":
+            if let v = params["orientation"] {
+                guard let o = ScreenGeo.parse(v) else { return fail("orientation: auto, portrait, portrait_upside_down, landscape_right, landscape_left (or 0-4)") }
+                if let o { UserDefaults.standard.set(String(o), forKey: ScreenGeo.orientationKey) }
+                else { UserDefaults.standard.removeObject(forKey: ScreenGeo.orientationKey) }
+            }
+            if let v = params["touch_rotation"] as? String {
+                guard ["record", "portrait"].contains(v.lowercased()) else { return fail("touch_rotation: record or portrait") }
+                UserDefaults.standard.set(v.lowercased(), forKey: ScreenGeo.rotationKey)
+            }
+            if params["orientation"] != nil || params["touch_rotation"] != nil {
+                await ScreenGeo.refresh(maxAge: 0, open: false)
+            }
             if let n = number(params["idle_close_s"]) {
                 UserDefaults.standard.set(clampInt(n, min: 0, max: 31_536_000, default: 0), forKey: XCTSession.idleKey)
                 await XCTSession.shared.rewatch()
@@ -329,7 +347,9 @@ enum Commands {
             default:
                 break
             }
-            return ok(await XCTSession.shared.report())
+            var rep = await XCTSession.shared.report()
+            rep["geometry"] = ScreenGeo.report
+            return ok(rep)
         case "clipboard.set":
             guard let text = params["text"] as? String else { return fail("text is required") }
             if !(await inFront()) { return fail(backgroundPasteboard) }
@@ -404,7 +424,10 @@ enum Commands {
             p["action_budget"] = budgetReport()
             p["keep_awake"] = awakeReport()
             p["auto_unlock"] = AutoUnlock.shared.health()
-            p["touch_route"] = await XCTSession.shared.writing ? "xctest" : (await wdaAlive() ? "wda" : "hid")
+            p["touch_route"] = await XCTSession.shared.writing ? "xctest"
+                : (await wdaAlive() ? "wda" : (XCTSession.iosMajor < 27 ? "xctest (starts on the first touch; no HID touch below 27)" : "hid"))
+            await ScreenGeo.refresh(open: false)
+            p["geometry"] = ScreenGeo.report
             return ok(p)
         case "message.send": return await Messages.send(params)
         case "message.inbox": return Messages.inboxCommand(params)
@@ -445,7 +468,15 @@ enum Commands {
         let r = await off { Bridge.screenshot(to: url) }
         guard (r["ok"] as? Bool) == true, let data = try? Data(contentsOf: url),
               let image = UIImage(data: data), let cg = image.cgImage else { return (r, nil) }
-        return (r, cg)
+        // The developer services' screenshot is the panel's portrait framebuffer:
+        // turned upright for the app in front, so pixels, tree frames and touches
+        // share one space (ScreenGeo).
+        await ScreenGeo.refresh()
+        let o = ScreenGeo.orientation
+        let (up, degrees) = await Task.detached(priority: .userInitiated) { ScreenGeo.upright(cg, o) }.value
+        var out = r
+        out["rotated"] = degrees
+        return (out, up)
     }
 
     /// The digest of the last screenshot screen.capture gave Muse: skip_same compares
@@ -458,7 +489,8 @@ enum Commands {
         if let e = bridgeError(r) { return e }
         let digest = r["digest"] as? String
         if jsonBool(params["skip_same"]) == true, let digest, digest == lastCaptureDigest, imageSize.width > 0 {
-            return ok(["unchanged": true, "width": Int(imageSize.width), "height": Int(imageSize.height)])
+            return ok(["unchanged": true, "width": Int(imageSize.width), "height": Int(imageSize.height),
+                       "orientation": ScreenGeo.name(ScreenGeo.orientation)])
         }
         guard let cg = shot else {
             return fail("screenshot could not be read")
@@ -485,8 +517,11 @@ enum Commands {
             if let plan { ShotGrid.draw(plan, gridOpts, in: rc.cgContext) }
         }
         imageSize = size
+        imageOrientation = ScreenGeo.orientation
         var payload: [String: Any] = ["width": Int(size.width), "height": Int(size.height), "format": "jpeg",
-                                      "screen_width": Int(srcW), "screen_height": Int(srcH), "bytes": jpeg.count]
+                                      "screen_width": Int(srcW), "screen_height": Int(srcH), "bytes": jpeg.count,
+                                      "rotated": r["rotated"] ?? 0]
+        payload.merge(ScreenGeo.report) { a, _ in a }
         if let plan { payload["grid"] = ShotGrid.describe(plan) }
         let path = "gadget-data/iphone-screen.jpg"
         if await link.uploadFile(path: path, data: jpeg, filename: "iphone-screen.jpg", mimeType: "image/jpeg") {
@@ -537,7 +572,7 @@ enum Commands {
             }
             let fling = jsonBool(params["fling"]) ?? sideways
             let r = await off { swipeHID(x1, y1, x2, y2, ms: ms, fling: fling) }
-            return bridgeError(r) ?? ok(["swiped": dir])
+            return (r["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "hid"]) : hidFail(r)
         }
         if action == "multi" { return await multiTouch(params, fraction: fraction) }
         guard let x = number(params["x"]), let y = number(params["y"]) else { return fail("x and y are required") }
@@ -572,17 +607,17 @@ enum Commands {
         switch action {
         case "tap":
             let r = await off { Bridge.tap(ux, uy) }
-            return bridgeError(r) ?? ok(["tapped": [x, y], "surface": r["surface"] ?? NSNull()])
+            return (r["ok"] as? Bool) == true ? ok(["tapped": [x, y], "surface": r["surface"] ?? NSNull(), "via": "hid"]) : hidFail(r)
         case "double":
             // Both taps in one screen session, 80 ms apart: two separate taps were
             // about a second apart and read as two single taps.
             let gap = clampU32(number(params["gap_ms"]), min: 30, max: 400, default: 80)
             let r = await off { Bridge.doubleTap(ux, uy, gapMs: gap) }
-            return bridgeError(r) ?? ok(["double_tapped": [x, y]])
+            return (r["ok"] as? Bool) == true ? ok(["double_tapped": [x, y], "via": "hid"]) : hidFail(r)
         case "long":
             let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: 800)
             let r = await off { Bridge.drag(ux, uy, ux, uy, ms: ms) }
-            return bridgeError(r) ?? ok(["long_pressed": [x, y]])
+            return (r["ok"] as? Bool) == true ? ok(["long_pressed": [x, y], "via": "hid"]) : hidFail(r)
         case "drag":
             guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
@@ -590,7 +625,7 @@ enum Commands {
             let holdMs = clampU32(number(params["hold_ms"]), max: 30_000, default: 600)
             let endMs = clampU32(number(params["end_hold_ms"]), max: 30_000, default: 1000)
             let r = await off { Bridge.holdDrag(ux, uy, uex, uey, moveMs: moveMs, holdMs: holdMs, endMs: endMs) }
-            return bridgeError(r) ?? ok(["dragged": [x, y, ex, ey], "hold_ms": Int(holdMs), "end_hold_ms": Int(endMs)])
+            return (r["ok"] as? Bool) == true ? ok(["dragged": [x, y, ex, ey], "hold_ms": Int(holdMs), "end_hold_ms": Int(endMs), "via": "hid"]) : hidFail(r)
         case "swipe":
             guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
@@ -599,7 +634,7 @@ enum Commands {
             let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: sideways ? 180 : 400)
             let fling = jsonBool(params["fling"]) ?? sideways
             let r = await off { swipeHID(ux, uy, uex, uey, ms: ms, fling: fling) }
-            return bridgeError(r) ?? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull()])
+            return (r["ok"] as? Bool) == true ? ok(["swiped": [x, y, ex, ey], "surface": r["surface"] ?? NSNull(), "via": "hid"]) : hidFail(r)
         default:
             return fail("action must be tap, double, long, swipe, drag, pinch, drag_collect or multi")
         }
@@ -620,7 +655,7 @@ enum Commands {
         let ms = max(150, min(number(params["duration_ms"]) ?? 500, 5000))
         // Half the finger distance as a fraction of the screen width; the y offset
         // is scaled so the fingers sit on a 45° line in real pixels.
-        let size = UIScreen.main.bounds.size
+        let size = ScreenGeo.ui
         let aspect = size.height > 0 ? Double(size.width / size.height) : 0.5
         var start = scale >= 1 ? 0.08 : 0.25
         if let d = number(params["distance"]), imageSize.width > 0 { start = d / Double(imageSize.width) / 2 }
@@ -632,8 +667,9 @@ enum Commands {
             return [(0, a.0, a.1), (60, a.0, a.1), (60 + ms, b.0, b.1), (60 + ms + 120, b.0, b.1)]
         }
         let strokes = [finger(-1), finger(1)]
-        let r = await off { Bridge.strokes(strokes) }
-        return bridgeError(r) ?? ok(["pinched": scale, "duration_ms": Int(ms)])
+        let r = await sendStrokes(strokes, name: "pinch", via: params["via"] as? String)
+        guard (r["ok"] as? Bool) == true else { return r }
+        return ok(["pinched": scale, "duration_ms": Int(ms), "via": (r["payload"] as? [String: Any])?["via"] ?? "hid"])
     }
 
     /// Several icons at once (iOS home screen): one finger picks up the icon at
@@ -672,8 +708,9 @@ enum Commands {
             (t2 + move, uex, uey), (t2 + move + endHold, uex, uey),
         ]
         let all = [holder] + tapStrokes
-        let r = await off { Bridge.strokes(all) }
-        return bridgeError(r) ?? ok(["collected": taps.count + 1, "dropped_at": [ex, ey]])
+        let r = await sendStrokes(all, name: "drag_collect", via: params["via"] as? String)
+        guard (r["ok"] as? Bool) == true else { return r }
+        return ok(["collected": taps.count + 1, "dropped_at": [ex, ey], "via": (r["payload"] as? [String: Any])?["via"] ?? "hid"])
     }
 
     /// Fingers as the caller draws them: fingers = [[{x, y, t_ms}, ...], ...]
@@ -700,9 +737,9 @@ enum Commands {
             strokes.append(pts)
         }
         if strokes.count > 20 { return fail("at most 20 fingers in one call") }
-        let all = strokes
-        let r = await off { Bridge.strokes(all) }
-        return bridgeError(r) ?? ok(["fingers": strokes.count])
+        let r = await sendStrokes(strokes, name: "multi", via: params["via"] as? String)
+        guard (r["ok"] as? Bool) == true else { return r }
+        return ok(["fingers": strokes.count, "via": (r["payload"] as? [String: Any])?["via"] ?? "hid"])
     }
 
     // MARK: keyboard
@@ -771,7 +808,7 @@ enum Commands {
                 if st == 1 { return ok(["locked": true, "lock_via": name, "outcome": ActionOutcome.done, "outcome_reason": "confirmed"]) }
                 if st < 0 { return ok(["locked": NSNull(), "lock_via": name, "note": "按了锁屏键，但读不到锁屏状态：请截图确认",
                                      "outcome": ActionOutcome.unknown, "outcome_reason": "lock_state_unreadable"]) }
-                notes.append("\(name) sent, phone did not lock")
+                notes.append("\(name) sent, the \(thisDevice) did not lock")
             }
             xct = notes.joined(separator: "; ")
         }
@@ -792,7 +829,7 @@ enum Commands {
         if st == 1 { return ok(["locked": true, "lock_via": "hid", "xctest": xct, "outcome": ActionOutcome.done, "outcome_reason": "confirmed"]) }
         if st < 0 { return ok(["locked": NSNull(), "lock_via": "hid", "xctest": xct, "note": "按了锁屏键，但读不到锁屏状态：请截图确认",
                                      "outcome": ActionOutcome.unknown, "outcome_reason": "lock_state_unreadable"]) }
-        var f = fail("pressed the lock button (\(tried.joined(separator: " then "))) but the phone did not lock; XCTest: \(xct)")
+        var f = fail("pressed the lock button (\(tried.joined(separator: " then "))) but the \(thisDevice) did not lock; XCTest: \(xct)")
         f["reason"] = "not_locked"
         f["locked"] = st == 0 ? false : NSNull()
         f["lock_via"] = tried
@@ -933,7 +970,7 @@ enum Commands {
                         return ok(["done": done + ["typed_xctest_unconfirmed"], "verified": NSNull(),
                                    "note": "已发出但手机没及时回应，可能已经打进去了；为免重复没有再发，请截图确认（\(e)）",
                                    "outcome": ActionOutcome.unknown, "outcome_reason": "confirm_timeout",
-                                   "outcome_detail": "typed through XCTest but the phone did not answer in time; not typed again"])
+                                   "outcome_detail": "typed through XCTest but the \(thisDevice) did not answer in time; not typed again"])
                     case .failed(let e):
                         // Nothing to type into, part typed already, the field dropped its
                         // focus mid-way, or an earlier type still busy: no other path

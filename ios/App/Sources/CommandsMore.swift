@@ -23,12 +23,12 @@ extension Commands {
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.tree"] = [
-            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback.",
+            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check); orientation and frame_space (ui, or portrait when XCTest gave landscape frames in portrait points and they were turned). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback.",
             "required": [String: Any](),
             "optional": [
                 "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],
                 "all": ["type": "boolean", "description": "Also invisible and empty layout elements. Default false."],
-                "depth": ["type": "integer", "description": "How many levels the phone walks (built-in reader). Default 30; raise it when a deep element is missing, lower it for speed. The result gives depth and read_ms."],
+                "depth": ["type": "integer", "description": "How many levels the \(thisDevice) walks (built-in reader). Default 30; raise it when a deep element is missing, lower it for speed. The result gives depth and read_ms."],
                 "timeout_ms": ["type": "integer", "description": "How long the read may take (default 10000, SpringBoard/home screen 15000)."],
             ],
             "timeout_ms": 60000,
@@ -76,7 +76,7 @@ extension Commands {
             "timeout_ms": 130000,
         ] as [String: Any]
         d["screen.ocr"] = [
-            "description": "Read the text on screen (Apple Vision on the phone, Chinese and English): lines with text, rect {x, y, width, height}, center in the pixels input.touch uses, and confidence; score_source vision: Apple Vision's own confidence passed through (accurate mode gives coarse steps such as 0.3/0.5/1.0), a rough signal only. With text: only the lines containing it (found true/false).",
+            "description": "Read the text on screen (Apple Vision on the \(thisDevice), Chinese and English): lines with text, rect {x, y, width, height}, center in the pixels input.touch uses, and confidence; score_source vision: Apple Vision's own confidence passed through (accurate mode gives coarse steps such as 0.3/0.5/1.0), a rough signal only. With text: only the lines containing it (found true/false).",
             "required": [String: Any](),
             "optional": [
                 "text": ["type": "string", "description": "Find this text (space- and case-insensitive)."],
@@ -109,7 +109,7 @@ extension Commands {
             "timeout_ms": 300000,
         ] as [String: Any]
         d["trigger.start"] = [
-            "description": "Watch the phone in the background and react when a condition holds: when = text (OCR finds text), element (an element by text/desc/id/class_name appears), image (a saved template shows), foreground (app package comes to front); gone=true reacts when it disappears. steps run as for input.sequence (pointer steps without x/y act on the matched point); no steps = just record. Checks every interval_ms until max_fires, duration_ms or trigger.stop; wait=true returns when done.",
+            "description": "Watch the \(thisDevice) in the background and react when a condition holds: when = text (OCR finds text), element (an element by text/desc/id/class_name appears), image (a saved template shows), foreground (app package comes to front); gone=true reacts when it disappears. steps run as for input.sequence (pointer steps without x/y act on the matched point); no steps = just record. Checks every interval_ms until max_fires, duration_ms or trigger.stop; wait=true returns when done.",
             "required": ["when": ["type": "string", "description": "text / element / image / foreground."]],
             "optional": [
                 "text": ["type": "string", "description": "text: what to find; element: text substring."],
@@ -207,7 +207,7 @@ extension Commands {
             "timeout_ms": 45000,
         ] as [String: Any]
         d["device.info"] = [
-            "description": "Model, iOS version, name, battery, storage, screen size, low power mode, locked.",
+            "description": "Model, iOS version, name, battery, storage, screen size, low power mode, locked. screen_points is the screen in points the way up it is now (orientation, orientation_source; portrait_points, screen_scale), the space ui.* frames and touches use.",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 15000,
         ] as [String: Any]
         d["device.lock"] = [
@@ -308,7 +308,10 @@ extension Commands {
     /// Touch through WDA: (fx, fy) fractions of the screen. nil when WDA is not running.
     static func wdaTouch(_ action: String, _ fx: Double, _ fy: Double, _ ex: Double?, _ ey: Double?, ms: Int) async -> [String: Any]? {
         guard await wdaAlive(), let sid = await wdaSessionId() else { return nil }
-        let size = await MainActor.run { UIScreen.main.bounds.size }
+        // WebDriverAgent's viewport coordinates are UI points (it builds the record
+        // with the app's orientation itself).
+        await ScreenGeo.refresh(open: false)
+        let size = ScreenGeo.ui
         func pt(_ a: Double, _ b: Double) -> [String: Any] { ["x": Int(a * Double(size.width)), "y": Int(b * Double(size.height))] }
         var steps: [[String: Any]] = []
         func move(_ p: [String: Any], _ d: Int) { var m = p; m["type"] = "pointerMove"; m["duration"] = d; m["origin"] = "viewport"; steps.append(m) }
@@ -594,10 +597,9 @@ extension Commands {
         }
         walk(root)
         if let first = nodes.first, first.rect.width > 0 {
-            rootSize = first.rect.size
             activeApp = ["name": first.label, "bundle_id": bundle]
         }
-        if imageSize.width <= 0, rootSize.width > 0 { imageSize = rootSize }
+        nodes = await toUI(nodes)
         return (nodes, nil)
     }
 
@@ -634,11 +636,28 @@ extension Commands {
         }
         walk(root)
         if let first = nodes.first, first.rect.width > 0 {
-            rootSize = first.rect.size
             activeApp = ["name": first.label, "class": first.cls]
         }
-        if imageSize.width <= 0, rootSize.width > 0 { imageSize = rootSize }
+        nodes = await toUI(nodes)
         return (nodes, nil)
+    }
+
+    /// A tree's frames in UI points (ScreenGeo): the screen's size in the orientation now
+    /// is what frames are measured against (rootSize), not the app's own frame, which
+    /// XCTest can give with portrait sizes in landscape, and which is smaller than the
+    /// screen for an iPad app in a window (Stage Manager, Split View, Slide Over).
+    static func toUI(_ nodes: [Node]) async -> [Node] {
+        await ScreenGeo.refresh(open: false)
+        ScreenGeo.frameSpace = ScreenGeo.space(of: nodes.dropFirst().map(\.rect),
+                                               windows: nodes.filter { $0.cls == "Window" }.map(\.rect))
+        rootSize = ScreenGeo.ui
+        if imageSize.width <= 0 { imageSize = rootSize }
+        guard ScreenGeo.frameSpace == "portrait" else { return nodes }
+        return nodes.map { n in
+            var m = n
+            m.rect = ScreenGeo.fromPortrait(n.rect)
+            return m
+        }
     }
 
     /// Points -> the pixels input.touch uses (the last screen.capture image).
@@ -742,10 +761,28 @@ extension Commands {
                 if let root = MGXCT.tree(ofPid: pid, timeout: wait, error: &err) { return ["root": root] }
                 return [:]
             }
-            if let root = read["root"] as? [String: Any], let a = findAlert(root) {
+            if let root = read["root"] as? [String: Any], var a = findAlert(root) {
+                // Button frames in UI points, measured against the screen now.
+                await ScreenGeo.refresh(open: false)
+                var all: [CGRect] = []
+                var windows: [CGRect] = []
+                func collect(_ d: [String: Any]) {
+                    let r = rect(d["frame"])
+                    all.append(r)
+                    if (d["type"] as? NSNumber)?.intValue == 4 { windows.append(r) }
+                    for c in d["children"] as? [[String: Any]] ?? [] { collect(c) }
+                }
+                collect(root)
+                let space = ScreenGeo.space(of: Array(all.dropFirst()), windows: windows)
+                a["buttons"] = (a["buttons"] as? [[String: Any]] ?? []).map { b -> [String: Any] in
+                    var m = b
+                    if space == "portrait", let r = b["frame"] as? CGRect { m["frame"] = ScreenGeo.fromPortrait(r) }
+                    return m
+                }
+                rootSize = ScreenGeo.ui
+                if imageSize.width <= 0 { imageSize = rootSize }
                 alert = a
                 owner = bundle
-                if imageSize.width <= 0 || rootSize.width <= 0, let first = root["frame"] { rootSize = rect(first).size }
             }
             if bundle == "com.apple.springboard" { break }
         }
@@ -773,10 +810,9 @@ extension Commands {
             if pick != nil { return fail("the alert's button has no position") }
             return ok(["alert": a])
         }
-        let size = rootSize.width > 0 ? rootSize : UIScreen.main.bounds.size
+        let size = ScreenGeo.ui
         let (fx, fy) = (Double(r.midX / size.width), Double(r.midY / size.height))
-        let t = await off { Bridge.tap(fx, fy) }
-        if let e = bridgeError(t) { return e }
+        if let e = await tapFraction(fx, fy, via: params["via"] as? String) { return e }
         return ok(["alert": a, "tapped": p["text"] ?? ""])
     }
 
@@ -813,6 +849,7 @@ extension Commands {
         }
         var payload: [String: Any] = ["nodes": out, "count": out.count, "skipped": skipped,
                    "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
+                   "orientation": ScreenGeo.name(ScreenGeo.orientation), "frame_space": ScreenGeo.frameSpace,
                    "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs, "scanned": nodes.count,
                    "max_children": Int(limits.maxChildren)]
         // A web view or a canvas: the tree has almost no text. Add what OCR reads, with
@@ -935,6 +972,27 @@ extension Commands {
         return (Double(p.x / rootSize.width), Double(p.y / rootSize.height))
     }
 
+    /// One tap at a fraction of the upright screen: XCTest when it is the route, else
+    /// HID. nil = sent.
+    static func tapFraction(_ fx: Double, _ fy: Double, via: String?) async -> [String: Any]? {
+        if let r = await xctGesture([[(fx, fy, 0)]], name: "tap", via: via) {
+            return (r["ok"] as? Bool) == true ? nil : r
+        }
+        return hidError(await off { Bridge.tap(fx, fy) })
+    }
+
+    /// A drag from a to b (fractions of the upright screen) over `ms`, as a scroll.
+    static func dragFraction(_ a: (Double, Double), _ b: (Double, Double), ms: Double, via: String?) async -> [String: Any]? {
+        if let r = await xctGesture([[(a.0, a.1, 0), (b.0, b.1, ms / 1000), (b.0, b.1, ms / 1000 + 0.12)]], name: "scroll", via: via) {
+            return (r["ok"] as? Bool) == true ? nil : r
+        }
+        return hidError(await off { Bridge.drag(a.0, a.1, b.0, b.1, ms: UInt32(ms)) })
+    }
+
+    static func hidError(_ r: [String: Any]) -> [String: Any]? {
+        (r["ok"] as? Bool) == true ? nil : hidFail(r)
+    }
+
     static func uiAct(_ params: [String: Any]) async -> [String: Any] {
         if let why = await MuseGuard.refuseFront("act") { return guardFail(why) }
         let action = (params["action"] as? String ?? "click").lowercased()
@@ -945,19 +1003,14 @@ extension Commands {
         }
         let center = CGPoint(x: n.rect.midX, y: n.rect.midY)
         let (cx, cy) = frac(center)
-        func tap() async -> [String: Any]? {
-            if let r = await xctGesture([[(cx, cy, 0)]], name: "tap", via: params["via"] as? String) {
-                return (r["ok"] as? Bool) == true ? nil : r
-            }
-            return bridgeError(await off { Bridge.tap(cx, cy) })
-        }
+        func tap() async -> [String: Any]? { await tapFraction(cx, cy, via: params["via"] as? String) }
         switch action {
         case "click", "check", "select", "focus":
             if let e = await tap() { return e }
         case "long_click":
             if let r = await xctGesture([[(cx, cy, 0), (cx, cy, 0.9)]], name: "long", via: params["via"] as? String) {
                 if (r["ok"] as? Bool) != true { return r }
-            } else if let e = bridgeError(await off { Bridge.drag(cx, cy, cx, cy, ms: 900) }) { return e }
+            } else if let e = hidError(await off { Bridge.drag(cx, cy, cx, cy, ms: 900) }) { return e }
         case "set_text", "clear":
             if let e = await tap() { return e }
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -972,13 +1025,13 @@ extension Commands {
             let r = n.rect.insetBy(dx: n.rect.width * 0.1, dy: n.rect.height * 0.2)
             let top = frac(CGPoint(x: r.midX, y: r.minY)), bottom = frac(CGPoint(x: r.midX, y: r.maxY))
             let (a, b) = action == "scroll_forward" ? (bottom, top) : (top, bottom)
-            if let e = bridgeError(await off { Bridge.drag(a.0, a.1, b.0, b.1, ms: 400) }) { return e }
+            if let e = await dragFraction(a, b, ms: 400, via: params["via"] as? String) { return e }
         case "show_on_screen":
             if onScreen(n.rect) { return ok(["ref": n.ref, "already": true]) }
             let down = n.rect.midY > rootSize.height
             for _ in 0..<8 {
                 let (a, b) = down ? ((0.5, 0.75), (0.5, 0.3)) : ((0.5, 0.3), (0.5, 0.75))
-                _ = await off { Bridge.drag(a.0, a.1, b.0, b.1, ms: 400) }
+                if let e = await dragFraction(a, b, ms: 400, via: params["via"] as? String) { return e }
                 let (nodes, _) = await readTree()
                 if let m = nodes.first(where: { $0.cls == n.cls && $0.label == n.label && $0.name == n.name }), onScreen(m.rect) {
                     lastNodes[n.ref] = Node(ref: n.ref, cls: m.cls, label: m.label, name: m.name, value: m.value, rect: m.rect, enabled: m.enabled, visible: m.visible, actions: m.actions)
@@ -1041,14 +1094,17 @@ extension Commands {
 
     // MARK: - Screen: fresh full-size screenshot, OCR, find image
 
-    /// The screen now at full resolution; sets imageSize like screen.capture when unset.
+    /// The screen now at full resolution, upright; sets imageSize like screen.capture when
+    /// unset or when the screen turned since.
     static func freshScreen() async -> (CGImage?, String?) {
         let (r, shot) = await takeShot()
         if let e = r["error"] as? String, (r["ok"] as? Bool) != true { return (nil, e) }
         guard let cg = shot else { return (nil, "screenshot could not be read") }
-        if imageSize.width <= 0 {
+        // Unset, or the screen turned since the capture: this picture's shape is the one now.
+        if imageSize.width <= 0 || (imageOrientation != 0 && imageOrientation != ScreenGeo.orientation) {
             let scale = min(1, 720 / CGFloat(cg.width))
             imageSize = CGSize(width: (CGFloat(cg.width) * scale).rounded(), height: (CGFloat(cg.height) * scale).rounded())
+            imageOrientation = ScreenGeo.orientation
         }
         return (cg, nil)
     }
@@ -1690,10 +1746,11 @@ extension Commands {
             "battery": dev.batteryLevel < 0 ? -1 : Int((dev.batteryLevel * 100).rounded()),
             "battery_state": states[dev.batteryState] ?? "unknown",
             "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled,
-            "screen_points": [Int(UIScreen.main.bounds.width), Int(UIScreen.main.bounds.height)],
-            "screen_scale": UIScreen.main.scale,
             "protected_data": UIApplication.shared.isProtectedDataAvailable,
         ]
+        // screen_points in the orientation now (the space taps and frames use), with it.
+        await ScreenGeo.refresh(open: false)
+        p.merge(ScreenGeo.report) { _, b in b }
         if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()) {
             if let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value { p["storage_free_gb"] = Double(free / 10_000_000) / 100 }
             if let total = (attrs[.systemSize] as? NSNumber)?.int64Value { p["storage_total_gb"] = Double(total / 10_000_000) / 100 }
