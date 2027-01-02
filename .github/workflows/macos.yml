@@ -16,24 +16,37 @@ on:
         type: boolean
         required: false
         default: false
+  # release.yml calls this once per dmg (mode intel, arm64, then cross_arm64 only when the
+  # native arm64 job got no runner: GitHub cancels it after ~15 min), so a release carries
+  # both dmgs without waiting on a runner that never comes.
+  workflow_call:
+    inputs:
+      mode:
+        description: "intel | arm64 (native macos-15) | cross_arm64 (Apple silicon dmg on an Intel runner)"
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 # A newer push cancels the build still running for the same branch (a dispatch for another ref has its own group).
+# Called from Release, github.workflow is "Release" and the mode is part of the key, so the three
+# calls of one release never cancel each other or a push build of the same branch.
 concurrency:
-  group: macos-${{ github.ref }}-${{ inputs.ref || 'head' }}-${{ inputs.arm64_cross && 'cross' || 'native' }}
+  group: ${{ github.workflow }}-macos-${{ github.ref }}-${{ inputs.ref || 'head' }}-${{ inputs.mode || (inputs.arm64_cross && 'cross' || 'native') }}
   cancel-in-progress: true
 
 jobs:
   dmg:
+    if: ${{ inputs.mode != 'cross_arm64' }}
     strategy:
       fail-fast: false        # each architecture's dmg is uploaded as soon as it is built
       matrix:
         # Intel (x86_64) on macos-15-intel; Apple silicon (arm64) on macos-15 (macos-14 is no
         # longer offered), the preferred way. With arm64_cross the arm64 dmg comes from
         # dmg-arm64-cross below instead (same artifact name).
-        include: ${{ fromJSON(inputs.arm64_cross && '[{"runner":"macos-15-intel","arch":"x86_64"}]' || '[{"runner":"macos-15-intel","arch":"x86_64"},{"runner":"macos-15","arch":"arm64"}]') }}
+        # Called from Release (mode): one architecture per call.
+        include: ${{ fromJSON((inputs.mode == 'arm64' && '[{"runner":"macos-15","arch":"arm64"}]') || ((inputs.mode == 'intel' || inputs.mode == 'cross_arm64' || inputs.arm64_cross) && '[{"runner":"macos-15-intel","arch":"x86_64"}]') || '[{"runner":"macos-15-intel","arch":"x86_64"},{"runner":"macos-15","arch":"arm64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -213,7 +226,7 @@ jobs:
   # cannot start here, so it is checked, not run: every Mach-O file arm64 and macOS 13 at most.
   # The macOS tests run in the x86_64 slice of the same fused wheels.
   dmg-arm64-cross:
-    if: ${{ inputs.arm64_cross }}
+    if: ${{ inputs.arm64_cross || inputs.mode == 'cross_arm64' }}
     runs-on: macos-15-intel
     timeout-minutes: 60
     env:

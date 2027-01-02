@@ -68,11 +68,23 @@ final class KeepAlive: ObservableObject {
                 Task { @MainActor in KeepAlive.shared.event(text) }
             }
         }
+        // Low Power Mode (Apple: NSProcessInfoPowerStateDidChange, isLowPowerModeEnabled):
+        // iOS throttles background work, background location included, so this app can be
+        // suspended in the background while it is on (iPad 26.7.3, 2027-01-02 21:54-22:30:
+        // no JetsamEvent, location keep-alive suspended). Logged here so a gap shows why.
+        nc.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in
+            let on = ProcessInfo.processInfo.isLowPowerModeEnabled
+            Task { @MainActor in KeepAlive.shared.event(on ? "低电量模式开启（iOS 会限制后台定位，Gadget 在后台可能被挂起）" : "低电量模式关闭") }
+        }
     }
+
+    /// Low Power Mode now (health, keep_awake).
+    static var lowPowerMode: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    static let lowPowerNote = "Low Power Mode is on: iOS throttles background location, so Muse Gadget may be suspended while in the background (commands then wait until it runs again). Turn Low Power Mode off in Settings › Battery, or keep Muse Gadget in front."
 
     /// Call once at launch: starts it when resident is on.
     func boot() {
-        event("启动")
+        event(Self.lowPowerMode ? "启动（低电量模式开着）" : "启动")
         if resident { start() }
     }
 

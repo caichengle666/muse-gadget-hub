@@ -495,6 +495,10 @@ enum Commands {
             p["location_keepalive"] = KeepAlive.shared.running
             p["location_permission"] = KeepAlive.shared.locationStatus
             p["background_events"] = Array(KeepAlive.shared.events.suffix(12))
+            // Same key on every platform (Android: PowerManager.isPowerSaveMode; Windows:
+            // battery saver; Linux/macOS desktop: null).
+            p["low_power_mode"] = KeepAlive.lowPowerMode
+            if KeepAlive.lowPowerMode { p["low_power_note"] = KeepAlive.lowPowerNote }
             if let account = AccountContext.current { p["account"] = account }
             if let accounts = Accounts.shared.health() { p["accounts"] = accounts }
             p["recent_messages"] = ChatLog.shared.recent(ChatLog.healthCount, text: false)
@@ -543,6 +547,9 @@ enum Commands {
     /// A screenshot in its own temporary file, read into memory and the file removed,
     /// so calls at the same time (screen.capture, a trigger's or wait_auth's OCR) never
     /// read another's frame or a half-written file. The bridge's reply and the image.
+    /// How the last takeShot spent its time (selftest's OCR step reports it).
+    static var lastShotTiming: [String: Any] = [:]
+
     static func takeShot() async -> (r: [String: Any], image: CGImage?) {
         func shoot() async -> (r: [String: Any], image: CGImage?) {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("muse-shot-\(UUID().uuidString).png")
@@ -556,55 +563,92 @@ enum Commands {
             ScreenGeo.noteShot(width: cg.width, height: cg.height)
             return (r, cg)
         }
+        // Below 27 the gravity reading (~0.1 s, the accelerometer) is taken while the shot
+        // is on its way, so it adds nothing in steady state. 27+: no reading at all.
+        let legacy = XCTSession.path == .legacy
+        let t0 = Date()
+        async let gravityRead: Int? = ScreenGeo.gravityIf(legacy)
         let firstShot = await shoot()
+        let gravityNow = await gravityRead
+        let shotMs = Int(Date().timeIntervalSince(t0) * 1000)
         var r = firstShot.r
         guard var cg = firstShot.image else { return (r, nil) }
         // 27+: exactly v0.2.21rc2's capture: the DVT screenshot and nothing else (no
         // orientation lookup at all; the picture is turned by the orientation the touch
         // and ui.* paths last read from SpringBoard services, portrait by default).
-        // Below 27: SpringBoard services and the picture's shape (no testmanagerd, no XCTest),
-        // read fresh (not the 1 s cache), and settled like input is: a turn under 0.6 s ago,
-        // SpringBoard services vs this shot's shape disagreeing, or gravity newly pointing
-        // the other shape -> wait, shoot again, read again (LegacyRules.captureSettle; at
-        // most 2 more shots / 1.6 s). iPadOS 26.7.3 (6a1a55a): the first capture after a
-        // turn to landscape_right said portrait, the next one 3 s later landscape_right.
+        // Below 27: SpringBoard services and the picture's shape (no testmanagerd, no XCTest).
+        // Steady state (2027-01-03, rc3 selftest 9/11 with OCR over its 6 s): the last full
+        // read is reused when nothing changed (same raw shape, same gravity reading, no input
+        // since, under 5 s old, no open disagreement; LegacyRules.captureReuse) - no
+        // SpringBoard read, no wait. Otherwise read fresh and settle as input does: a turn
+        // under 0.6 s ago, SpringBoard services vs this shot's shape disagreeing for the
+        // first time, or gravity newly pointing the other shape (LegacyRules.gravityWait:
+        // only on a change of reading) -> wait, shoot again, read again (at most 2 more
+        // shots / 1.6 s). iPadOS 26.7.3 (6a1a55a): the first capture after a turn to
+        // landscape_right said portrait, the next one 3 s later landscape_right.
         var settleMs = 0
         var settleReason: String?
         var unsettled = false
         var shots = 1
-        if XCTSession.path == .legacy {
-            let t0 = Date()
-            await ScreenGeo.refresh(maxAge: 0, open: false)
-            var previous = ScreenGeo.orientation
-            while true {
-                let since = ScreenGeo.changedAt == .distantPast ? nil : Date().timeIntervalSince(ScreenGeo.changedAt)
-                var why = LegacyRules.captureSettle(disagreed: ScreenGeo.disagreed, sinceTurn: since, gravityDisagrees: false)
-                if why == nil, shots == 1 {
-                    let gravity = await ScreenGeo.gravityDisagrees()
-                    why = LegacyRules.captureSettle(disagreed: false, sinceTurn: nil, gravityDisagrees: gravity)
-                }
-                guard let w = why else { break }
-                // A disagreement that outlives a second shot with the orientation unchanged is
-                // not a turn: the shot's answer stands (as ScreenGeo.settle does for input).
-                if w.reason == "shape_vs_springboard", shots > 1, ScreenGeo.orientation == previous { break }
-                settleReason = w.reason
-                if shots > LegacyRules.captureExtraShots || Date().timeIntervalSince(t0) + w.wait > LegacyRules.captureSettleBudget {
-                    unsettled = true
-                    break
-                }
-                previous = ScreenGeo.orientation
-                try? await Task.sleep(nanoseconds: UInt64(w.wait * 1_000_000_000))
-                settleMs += Int(w.wait * 1000)
-                let again = await shoot()
-                shots += 1
-                guard let img = again.image else { break }     // keep the first picture
-                (r, cg) = (again.r, img)
+        var readHow = "fresh"
+        var readMs = 0
+        if legacy {
+            let since = ScreenGeo.changedAt == .distantPast ? nil : Date().timeIntervalSince(ScreenGeo.changedAt)
+            let reuse = LegacyRules.captureReuse(
+                readAge: ScreenGeo.captureReadAt == .distantPast ? nil : Date().timeIntervalSince(ScreenGeo.captureReadAt),
+                sameShape: ScreenGeo.lastRawShot == ScreenGeo.captureReadShape,
+                gravityNow: gravityNow, gravityAtRead: ScreenGeo.captureReadGravity,
+                inputSinceRead: AwakeGate.shared.lastRealInput >= ScreenGeo.captureReadAt,
+                sinceTurn: since, openDisagreement: ScreenGeo.openDisagreement)
+            let gravityChanged = LegacyRules.gravityWait(previous: ScreenGeo.lastCaptureGravity, now: gravityNow,
+                                                         interfaceLandscape: ScreenGeo.landscape)
+            ScreenGeo.lastCaptureGravity = gravityNow
+            if reuse && !gravityChanged {
+                readHow = "cached"
+            } else {
+                let tr = Date()
                 await ScreenGeo.refresh(maxAge: 0, open: false)
+                readMs = Int(Date().timeIntervalSince(tr) * 1000)
+                var previous = ScreenGeo.orientation
+                // Gravity changed since the last capture: does it still point the other shape
+                // than the orientation read just now?
+                var gravityPending = gravityChanged && gravityNow.map { ScreenGeo.isLandscape($0) != ScreenGeo.landscape } == true
+                while true {
+                    let sinceTurn = ScreenGeo.changedAt == .distantPast ? nil : Date().timeIntervalSince(ScreenGeo.changedAt)
+                    let why = LegacyRules.captureSettle(disagreed: ScreenGeo.openDisagreement, sinceTurn: sinceTurn,
+                                                        gravityDisagrees: gravityPending)
+                    gravityPending = false        // gravity costs at most one wait per change
+                    guard let w = why else { break }
+                    // A disagreement that outlives a second shot with the orientation unchanged is
+                    // not a turn: the shot's answer stands, and it is not waited for again.
+                    if w.reason == "shape_vs_springboard", shots > 1, ScreenGeo.orientation == previous {
+                        ScreenGeo.markDisagreementStanding()
+                        break
+                    }
+                    settleReason = w.reason
+                    if shots > LegacyRules.captureExtraShots || Date().timeIntervalSince(t0) + w.wait > LegacyRules.captureSettleBudget + Double(shotMs) / 1000 {
+                        unsettled = true
+                        break
+                    }
+                    previous = ScreenGeo.orientation
+                    try? await Task.sleep(nanoseconds: UInt64(w.wait * 1_000_000_000))
+                    settleMs += Int(w.wait * 1000)
+                    let again = await shoot()
+                    shots += 1
+                    guard let img = again.image else { break }     // keep the first picture
+                    (r, cg) = (again.r, img)
+                    await ScreenGeo.refresh(maxAge: 0, open: false)
+                }
+                ScreenGeo.captureReadAt = Date()
+                ScreenGeo.captureReadShape = ScreenGeo.lastRawShot
+                ScreenGeo.captureReadGravity = gravityNow
             }
             if settleMs > 0 || unsettled {
                 EventLog.add("截图：屏幕方向在变（\(settleReason ?? "?")），等了 \(settleMs) ms，拍了 \(shots) 张，现在 \(ScreenGeo.name(ScreenGeo.orientation))\(unsettled ? "，仍未稳定" : "")")
             }
         }
+        lastShotTiming = ["shot_ms": shotMs, "orientation_read": legacy ? readHow : "none", "orientation_read_ms": readMs,
+                          "orientation_settle_ms": settleMs, "total_ms": Int(Date().timeIntervalSince(t0) * 1000)]
         let o = ScreenGeo.orientation
         let upright = ScreenGeo.shotsComeUpright
         let picture = cg
@@ -613,9 +657,12 @@ enum Commands {
         out["rotated"] = degrees
         out["raw_width"] = cg.width
         out["raw_height"] = cg.height
-        if XCTSession.path == .legacy {
+        if legacy {
             out["orientation_settle_ms"] = settleMs
             out["orientation_unsettled"] = unsettled
+            out["orientation_read"] = readHow
+            out["orientation_read_ms"] = readMs
+            out["shot_ms"] = shotMs
             if let settleReason { out["orientation_settle_reason"] = settleReason }
             if shots > 1 { out["orientation_shots"] = shots }
         }
@@ -684,7 +731,8 @@ enum Commands {
         payload.merge(ScreenGeo.report) { a, _ in a }
         // Below 27: how long this capture waited for a turn to settle (0 = none), and
         // whether it still had not (the picture may be mid-turn: capture again).
-        for k in ["orientation_settle_ms", "orientation_unsettled", "orientation_settle_reason", "orientation_shots"] {
+        for k in ["orientation_settle_ms", "orientation_unsettled", "orientation_settle_reason", "orientation_shots",
+                  "orientation_read", "orientation_read_ms", "shot_ms"] {
             if let v = r[k] { payload[k] = v }
         }
         if (r["orientation_unsettled"] as? Bool) == true {

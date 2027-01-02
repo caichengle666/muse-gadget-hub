@@ -75,6 +75,9 @@ object Phone {
             .put("screen", JSONObject().put("width", metrics.widthPixels).put("height", metrics.heightPixels)
                 .put("density_dpi", metrics.densityDpi))
             .put("battery", battery(c))
+            // Battery saver (PowerManager.isPowerSaveMode): device.health low_power_mode, the
+            // same key as iOS Low Power Mode and Windows battery saver.
+            .put("low_power_mode", (c.getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode)
             .put("permissions", permissions(c))
             .put("storage", Environment.getExternalStorageDirectory().absolutePath)
     }

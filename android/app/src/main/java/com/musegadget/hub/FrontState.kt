@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
+import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -47,19 +48,50 @@ object FrontState {
 
     @Volatile private var eventPackage = ""
     @Volatile private var eventClass = ""
+    /** The window the kept event came from, and when (SystemClock.uptimeMillis). */
+    @Volatile private var eventWindow = -1
+    @Volatile private var eventAt = 0L
+    /** A Recents activity event is trusted this long at most, and only for its own window. */
+    const val RECENTS_EVENT_MAX_MS = 10 * 60_000L
 
     /** Every TYPE_WINDOW_STATE_CHANGED: the activity the system put in front per package. */
-    fun onWindowEvent(pkg: String, cls: String) {
+    fun onWindowEvent(pkg: String, cls: String, windowId: Int = -1) {
         if (pkg.isEmpty()) return
-        // A dialog or popup in the same app keeps the activity it came from.
-        if (pkg != eventPackage || cls.endsWith("Activity")) {
+        // A dialog or popup in the same app keeps the activity it came from. Anything else in
+        // the same package replaces a kept Recents activity (Quickstep: Recents -> home is the
+        // launcher's own class, which does not end with "Activity"; the old rule kept
+        // "RecentsActivity" and read home as the switcher; audit of b5adc89, item 9).
+        val popup = cls.startsWith("android.widget.") || cls.startsWith("android.app.Dialog") ||
+            cls.contains("Dialog") || cls.contains("Popup") || cls.contains("Menu")
+        if (pkg != eventPackage || cls.endsWith("Activity") ||
+            (eventClass.lowercase().contains("recents") && !popup)) {
             eventPackage = pkg
             eventClass = cls
+            eventWindow = windowId
+            eventAt = SystemClock.uptimeMillis()
         }
     }
 
     private class Card(val pkg: String, val label: String, val node: AccessibilityNodeInfo, val bounds: Rect)
-    private class Scan(val switcher: Boolean, val byTree: Boolean, val cards: List<Card>)
+    /** [obtained]: every node this scan got from the framework (children, parents), handed
+     *  back with [release] once the answer is built. */
+    private class Scan(val switcher: Boolean, val byTree: Boolean, val cards: List<Card>,
+                       val obtained: List<AccessibilityNodeInfo> = emptyList())
+
+    /** Give nodes back to the pool below API 33 (recycle() is a no-op from 33 on). */
+    @Suppress("DEPRECATION")
+    private fun recycle(nodes: Iterable<AccessibilityNodeInfo?>) {
+        if (Build.VERSION.SDK_INT >= 33) return
+        val done = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<AccessibilityNodeInfo, Boolean>())
+        for (n in nodes) {
+            if (n == null || !done.add(n)) continue
+            try { n.recycle() } catch (e: Exception) {}
+        }
+    }
+
+    private fun release(scan: Scan, vararg more: AccessibilityNodeInfo?) {
+        recycle(scan.obtained + more.toList())
+    }
 
     private fun tail(n: AccessibilityNodeInfo): String =
         n.viewIdResourceName?.substringAfterLast('/')?.lowercase() ?: ""
@@ -71,8 +103,15 @@ object FrontState {
         return win?.root ?: s.rootInActiveWindow
     }
 
-    private fun recentsEvent(pkg: String): Boolean =
-        pkg.isNotEmpty() && pkg == eventPackage && eventClass.lowercase().contains("recents")
+    /** The last activity reported for [pkg] is a Recents one, and it is still the window in
+     *  front: the same window id as the root read now (when the event had one), under
+     *  RECENTS_EVENT_MAX_MS old. A stale event is never trusted on its own. */
+    private fun recentsEvent(pkg: String, root: AccessibilityNodeInfo): Boolean {
+        if (pkg.isEmpty() || pkg != eventPackage || !eventClass.lowercase().contains("recents")) return false
+        if (SystemClock.uptimeMillis() - eventAt > RECENTS_EVENT_MAX_MS) return false
+        val now = try { root.windowId } catch (e: Exception) { -1 }
+        return eventWindow < 0 || now < 0 || now == eventWindow
+    }
 
     private fun scan(s: MuseAccessibility, root: AccessibilityNodeInfo): Scan {
         val screen = screenRect(s)
@@ -80,6 +119,7 @@ object FrontState {
         val candidates = ArrayList<Pair<String, AccessibilityNodeInfo>>()
         var budget = MAX_SCAN
         val began = SystemClock.uptimeMillis()
+        val obtained = ArrayList<AccessibilityNodeInfo>()
         fun walk(n: AccessibilityNodeInfo, depth: Int) {
             if (budget-- <= 0 || depth > 40 || SystemClock.uptimeMillis() - began > SCAN_MS) return
             if (!n.isVisibleToUser) return
@@ -88,26 +128,26 @@ object FrontState {
             if (id in SWITCHER_IDS || cls.contains("RecentsView") || cls.contains("RecentsPanel")) switcher = true
             val label = (n.contentDescription ?: n.text)?.toString()?.trim() ?: ""
             if (label.isNotEmpty() && (id in CARD_IDS || n.isClickable)) candidates.add(label to n)
-            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, depth + 1) }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { obtained.add(it); walk(it, depth + 1) }
         }
         walk(root, 0)
         val pkg = root.packageName?.toString() ?: ""
-        if (!switcher && !recentsEvent(pkg)) return Scan(false, false, emptyList())
+        if (!switcher && !recentsEvent(pkg, root)) return Scan(false, false, emptyList(), obtained)
         val cards = ArrayList<Card>()
         for ((label, node) in candidates) {
             val app = resolve(s, label) ?: continue
             if (cards.any { it.pkg == app }) continue
-            val target = cardTarget(node, screen)
+            val target = cardTarget(node, screen, obtained)
             val r = Rect()
             target.getBoundsInScreen(r)
             cards.add(Card(app, label, target, r))
         }
-        return Scan(true, switcher, cards)
+        return Scan(true, switcher, cards, obtained)
     }
 
     /** The card itself: the largest clickable node at most three levels up (the task view
      *  around its icon or title), never the Recents list around all cards. */
-    private fun cardTarget(n: AccessibilityNodeInfo, screen: Rect): AccessibilityNodeInfo {
+    private fun cardTarget(n: AccessibilityNodeInfo, screen: Rect, obtained: MutableList<AccessibilityNodeInfo>): AccessibilityNodeInfo {
         var best: AccessibilityNodeInfo? = null
         var bestArea = -1L
         var c: AccessibilityNodeInfo? = n
@@ -120,7 +160,7 @@ object FrontState {
                 val area = r.width().toLong() * r.height()
                 if (area in (bestArea + 1) until (screenArea * 8 / 10)) { best = c; bestArea = area }
             }
-            c = c.parent
+            c = c.parent?.also { obtained.add(it) }
             level++
         }
         return best ?: n
@@ -193,7 +233,10 @@ object FrontState {
         val root = appRoot(s)
         val pkg = root?.packageName?.toString() ?: ""
         out.put("package", pkg)
-        if (km.isKeyguardLocked) return out.put("front_state", "lock_screen").put("front_state_by", "lock_state")
+        if (km.isKeyguardLocked) {
+            recycle(listOf(root))
+            return out.put("front_state", "lock_screen").put("front_state_by", "lock_state")
+        }
         root ?: return out
         // System UI over the app: the expanded notification shade or quick settings.
         val screen = screenRect(s)
@@ -202,14 +245,26 @@ object FrontState {
             if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM || !(w.isActive || w.isFocused)) return@firstOrNull false
             val r = Rect()
             w.getBoundsInScreen(r)
-            r.height() * 2 >= screen.height() && r.width() * 2 >= screen.width() &&
-                w.root?.packageName?.toString() != s.packageName
+            if (r.height() * 2 < screen.height() || r.width() * 2 < screen.width()) return@firstOrNull false
+            val wr = w.root
+            val mine = wr?.packageName?.toString() == s.packageName
+            recycle(listOf(wr))
+            !mine
         }
         if (system != null) {
+            recycle(listOf(root))
             return out.put("front_state", "springboard").put("front_state_by", "active_window")
                 .put("note", "系统界面在前台（没有多任务卡片：通知栏、快捷设置或其他系统界面），${pkg} 仍在下面")
         }
         val found = scan(s, root)
+        try {
+            return answer(s, out, found, pkg, screen, withCards)
+        } finally {
+            release(found, root)
+        }
+    }
+
+    private fun answer(s: MuseAccessibility, out: JSONObject, found: Scan, pkg: String, screen: Rect, withCards: Boolean): JSONObject {
         if (found.switcher) {
             out.put("front_state", "app_switcher")
                 .put("front_state_by", if (found.byTree) "tree" else "active_window")
@@ -235,6 +290,14 @@ object FrontState {
     fun open(s: MuseAccessibility, pkg: String): JSONObject {
         val root = appRoot(s) ?: throw BridgeError("no window to read; nothing was tapped")
         val found = scan(s, root)
+        try {
+            return openIn(s, found, pkg)
+        } finally {
+            release(found, root)
+        }
+    }
+
+    private fun openIn(s: MuseAccessibility, found: Scan, pkg: String): JSONObject {
         if (!found.switcher) throw BridgeError("the App Switcher is not on screen; nothing was tapped")
         val card = found.cards.firstOrNull { it.pkg == pkg }
             ?: throw BridgeError("no card for $pkg in the App Switcher; nothing was tapped")

@@ -314,7 +314,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     let tmp = path.with_extension("partial");
-    {
+    // Any failure after the temporary file exists (a short write, sync, or the final
+    // rename) removes it, so no <out>.partial is left behind (audit of b5adc89, item 8).
+    let written = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -325,8 +327,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    written
 }
 
 async fn pair(args: PairArgs) -> Result<Value, Fail> {

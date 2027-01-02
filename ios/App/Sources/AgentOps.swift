@@ -323,8 +323,12 @@ extension Commands {
     /// those, and empty=true when nothing tappable is there. nil = not known (XCTest's
     /// session is not open, refused, or no answer within the budget): the tap goes
     /// ahead anyway, and hitWhy says why.
+    /// Below 27: each ask of the last hit test (space, point, ms, answer) for the selftest.
+    static var lastHitAsks: [String] = []
+
     static func hitInfo(_ fx: Double, _ fy: Double) async -> [String: Any]? {
         hitWhy = ""
+        lastHitAsks = []
         guard MGXCT.sessionOpened() else { hitWhy = "XCTest session not open"; return nil }
         // 27+: after the idle stop XCTest still holds the released session: never ask the
         // dead one, and never reopen automation just for a hit test (the tap goes HID).
@@ -365,13 +369,15 @@ extension Commands {
             // default, ScreenGeo.eventPoint), then in UI points; an answer counts when its
             // frame, read as UI points or turned from portrait points, holds the UI point.
             let o = ScreenGeo.orientation, portrait = ScreenGeo.portrait
-            let first = ScreenGeo.eventPoint(pt)
-            let asks: [(CGPoint, String)] = first == pt ? [(pt, "ui")]
-                : [(first, ScreenGeo.rotationMode == "record" ? "ui" : "portrait"), (pt, "ui")]
+            let asks = Orient.hitAsks(CGPoint(x: fx, y: fy), o, portrait, mode: ScreenGeo.rotationMode)
             r = [:]; frame = .zero; space = "unverified"
             var firstAnswer: [String: Any] = [:]
+            lastHitAsks = []
             for (p, name) in asks {
+                let t = Date()
                 let d = await ask(p)
+                lastHitAsks.append("\(name) (\(Int(p.x.rounded())),\(Int(p.y.rounded()))) \(Int(Date().timeIntervalSince(t) * 1000)) ms: "
+                                   + (d.isEmpty ? (MGXCT.lastHitError().isEmpty ? "no answer" : MGXCT.lastHitError()) : "\(d["class"] ?? "?")"))
                 if d.isEmpty { continue }
                 if firstAnswer.isEmpty { firstAnswer = d }
                 if let got = Orient.hitFrameInUI(rect(d["frame"]), holding: pt, o, portrait) {
@@ -875,6 +881,7 @@ extension Commands {
         let modern = XCTSession.path == .modern
         let runBudget = modern ? 55.0 : 45.0
         var timedOut: [String] = []
+        var mainHeld = 0.0
         func step(_ name: String, budget: Double, _ work: @escaping @MainActor @Sendable () async -> (Bool, String)) async {
             let left = runBudget - Date().timeIntervalSince(runStart) - 0.5
             if left < 0.5 {
@@ -885,6 +892,7 @@ extension Commands {
             let t = Date()
             let r = await withDeadline(b) { await work() }
             let ms = Int(Date().timeIntervalSince(t) * 1000)
+            mainHeld = max(mainHeld, MGXCT.mainThreadEventSeconds())
             if let r {
                 steps.append(["step": name, "ok": r.0, "ms": ms, "detail": r.1])
             } else {
@@ -946,8 +954,14 @@ extension Commands {
             return (error == nil && !nodes.isEmpty, error ?? "\(nodes.count) elements")
         }
         await step("OCR", budget: 6) {
+            let t = Date()
             let (lines, error) = await ocr(area: nil, fast: true)
-            return (error == nil, error ?? "\(lines.count) lines")
+            // Where the time went (below 27: shot, orientation read cached/fresh, settle).
+            let lt = lastShotTiming
+            let total = Int(Date().timeIntervalSince(t) * 1000)
+            let shotTotal = lt["total_ms"] as? Int ?? 0
+            let timing = "shot \(lt["shot_ms"] ?? "?") ms, orientation \(lt["orientation_read"] ?? "?") \(lt["orientation_read_ms"] ?? 0) ms, settle \(lt["orientation_settle_ms"] ?? 0) ms, text recognition \(max(0, total - shotTotal)) ms"
+            return (error == nil, (error ?? "\(lines.count) lines") + " (\(timing))")
         }
         await step("orientation", budget: 5) {
             // A fresh raw screenshot for the shape check (below 27; 27+ takes no second shot).
@@ -958,13 +972,23 @@ extension Commands {
                     "\(g["orientation"] ?? "?") (source \(g["orientation_source"] ?? "?"), via \(g["orientation_via"] ?? "?")), raw screenshot \(g["raw_shot"] ?? "?") (\(g["shot_delivered"] ?? "?")), \(g["screen_points"] ?? "?") pt, touch_rotation \(g["touch_rotation"] ?? "?")")
         }
         await step("hit test (no tap)", budget: 4) {
+            // The centre of the upright screen (fraction 0.5, 0.5), asked through the same
+            // points a tap there uses (Orient.hitAsks: the tap's portrait point first, then
+            // the UI point; one ask in portrait). "No AXElement found" is testmanagerd's
+            // answer that nothing is at that point (or the app in front did not answer its
+            // accessibility in time): the hit test itself works, so it passes, saying so.
+            let where_ = "\(ScreenGeo.name(ScreenGeo.orientation)), \(Int(ScreenGeo.ui.width))x\(Int(ScreenGeo.ui.height)) pt"
             guard let h = await hitInfo(0.5, 0.5) else {
+                let asked = lastHitAsks.isEmpty ? "" : "; asked: " + lastHitAsks.joined(separator: "; ")
+                if !modern, LegacyRules.hitAnsweredEmpty(MGXCT.lastHitError()) {
+                    return (true, "answered: no accessibility element at the screen's centre (\(where_)); the hit test works\(asked)")
+                }
                 if !MGXCT.sessionOpened() { return (false, "no answer: XCTest session not open") }
                 if !hitWhy.isEmpty { return (false, "no answer: \(hitWhy)") }
                 if UIAccess.current.state == .denied { return (false, "no answer: 「设置 › 开发者 › 启用 UI 自动化」/ XCTest 授权被拒（\(UIAccess.current.why)）。\(UIAccess.hint)") }
                 return (false, "no answer from the accessibility hit test")
             }
-            return (true, "\(h["class"] ?? "?") \(h["text"] ?? "")")
+            return (true, "\(h["class"] ?? "?") \(h["text"] ?? "") (\(where_), hit_space \(h["hit_space"] ?? "?"))")
         }
         let w = await XCTSession.shared.writing
         let access = UIAccess.current
@@ -981,6 +1005,12 @@ extension Commands {
             out["slowest"] = ["step": slow["step"] ?? "?", "ms": slow["ms"] ?? 0]
         }
         if !timedOut.isEmpty { out["timed_out"] = timedOut }
+        // Each step's ms at a glance (the steps carry them too), and whether an XCUIDevice
+        // event (keep_awake pulse, unlock wake) held the main thread during the run.
+        var timing: [String: Int] = [:]
+        for s in steps { if let n = s["step"] as? String { timing[n] = s["ms"] as? Int ?? 0 } }
+        out["timing_ms"] = timing
+        if mainHeld > 0 { out["main_thread_event_s"] = (mainHeld * 10).rounded() / 10 }
         let skipped = steps.filter { ($0["skipped"] as? Bool) == true }.compactMap { $0["step"] as? String }
         if !skipped.isEmpty { out["skipped"] = skipped }
         return ok(out)
@@ -1049,6 +1079,9 @@ extension Commands {
         var r = awakeInfo
         r["mode"] = mode
         if let u = awakeUntil { r["minutes_left"] = Int(u.timeIntervalSinceNow / 60) }
+        r["low_power_mode"] = KeepAlive.lowPowerMode
+        let held = MGXCT.mainThreadEventSeconds()
+        if held > 0 { r["main_thread_event_s"] = (held * 10).rounded() / 10 }
         return r
     }
 
@@ -1131,6 +1164,14 @@ extension Commands {
                     } else if await XCTSession.shared.inUse {
                         skipped += 1 // XCTest typing or an event under way
                         if awakeGeneration == generation { awakeInfo["skip_reason"] = "xctest_busy" }
+                    } else if XCTSession.path == .legacy,
+                              let hold = LegacyRules.pulseSkip(selfActive: UIApplication.shared.applicationState == .active,
+                                                               commandRunningFor: newestCommandRunningFor) {
+                        // Below 27 a pulse is an XCUIDevice press on the main thread: not with
+                        // this app in front (idle_timer_disabled already keeps the screen on)
+                        // and not into a Muse command that just started (LegacyRules.pulseSkip).
+                        skipped += 1
+                        if awakeGeneration == generation { awakeInfo["skip_reason"] = hold }
                     } else {
                         // Away from the end the level is at first: in the lower half up then
                         // down, in the upper half down then up. Down then up at the lowest
@@ -1233,6 +1274,13 @@ extension Commands {
         awakeInfo.removeValue(forKey: "skip_reason")
     }
 
+    /// Muse commands running now (Accounts.run), by when each started.
+    static var runningCommands: [UUID: Date] = [:]
+    /// How long the newest running command has run (nil = none running).
+    static var newestCommandRunningFor: TimeInterval? {
+        runningCommands.values.max().map { Date().timeIntervalSince($0) }
+    }
+
     /// When keep-awake last sent a pulse (the loop reports last_sent_s_ago).
     static var lastPulseAt: Date?
 
@@ -1284,12 +1332,19 @@ extension Commands {
     static func xctPulseEvents(_ keys: [(String, UInt32, Double)]) async -> AwakeGate.Pulse {
         await Bridge.run {
             AwakeGate.shared.pulse {
+                // One deadline for the whole pulse (audit item 6): the gate (which holds HID
+                // buttons / keys back) is released after at most LegacyRules.pulseDeadline s,
+                // not 2 x (hold + 5) s; a key whose wait ran out is not followed by the next.
+                let start = Date()
                 for (name, usage, hold) in keys {
+                    guard let timeout = LegacyRules.pulseKeyTimeout(hold: hold, elapsed: Date().timeIntervalSince(start)) else {
+                        return ["ok": false, "error": "XCTest device event \(name): the pulse's \(LegacyRules.pulseDeadline) s were used up, not sent"]
+                    }
                     // XCUIDevice.performDeviceEvent:error: on the main thread (WebDriverAgent's
                     // route). The raw daemon proxy (MGXCT.deviceEventPage's first way) never
                     // answered on iPadOS 26.7.3, and its "unknown" kept this second way from
                     // ever being tried (6a1a55a: sent 0, failed 13).
-                    if let e = MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: hold + 5) {
+                    if let e = MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: timeout) {
                         return ["ok": false, "error": "XCTest device event \(name) (XCUIDevice): \(e)",
                                 "no_answer": e.hasPrefix("unknown:")]
                     }

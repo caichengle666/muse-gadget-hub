@@ -235,7 +235,7 @@ final class AutoUnlock: ObservableObject {
     // MARK: device.unlock
 
     static let unlockSpec: [String: Any] = [
-        "description": "Unlock the \(thisDevice)'s lock screen with the passcode the owner saved in the app (never pass a passcode). Needs auto-unlock on (owner, or device.unlock_enable). Wakes the screen, opens the passcode pad, types it, checks the lock state; at most 2 tries; 2 wrong passcodes in a row with the pad seen (or 4 failures of any kind) turn auto-unlock off. Not locked: already_unlocked.",
+        "description": "Unlock the \(thisDevice)'s lock screen with the passcode the owner saved in the app (never pass a passcode). Needs auto-unlock on (owner, or device.unlock_enable). Wakes the screen, opens the passcode pad, types it, checks the lock state (iOS 27+: CoreDevice HID; below 27: XCTest - XCUIDevice home press, pad keys tapped or XCTest typing; result wake_via, type_via, steps); at most 2 tries; 2 wrong passcodes in a row with the pad seen (or 4 failures of any kind) turn auto-unlock off. Not locked: already_unlocked.",
         "required": [String: Any](),
         "optional": [String: Any](),
         "timeout_ms": 60000,
@@ -272,6 +272,8 @@ final class AutoUnlock: ObservableObject {
         }
         running = true
         defer { running = false }
+        wakeVia = ""
+        typeVia = ""
         // 4 or 6 digits submit themselves; anything else needs return.
         let needsReturn = !(code.allSatisfy { $0.isASCII && $0.isNumber } && (code.count == 4 || code.count == 6))
         let started = Date()
@@ -293,6 +295,7 @@ final class AutoUnlock: ObservableObject {
                 // Let SpringBoard settle (and HumanInput see the unlock as ours).
                 await Commands.steadySleep(1_000_000_000)
                 return Commands.ok(["unlocked": true, "locked": false, "attempts": attempt, "steps": steps,
+                                    "wake_via": wakeVia.isEmpty ? "none" : wakeVia, "type_via": typeVia.isEmpty ? "none" : typeVia,
                                     "outcome": ActionOutcome.done, "outcome_reason": "confirmed"])
             case .error(let e):
                 // Nothing typed (a wake or pad step failed): not a wrong passcode.
@@ -300,6 +303,8 @@ final class AutoUnlock: ObservableObject {
                 EventLog.add("自动解锁：失败（出错，未计入失败次数）：\(e)")
                 var f = Commands.fail("unlock failed before the passcode was typed: \(e)")
                 f["steps"] = steps
+                f["wake_via"] = wakeVia.isEmpty ? "none" : wakeVia
+                f["type_via"] = "none"
                 return f
             case .stillLocked(let why, let padSeen):
                 if padSeen { setFailures(failures + 1) } else { setUnconfirmed(unconfirmed + 1) }
@@ -315,6 +320,8 @@ final class AutoUnlock: ObservableObject {
                     var f = Commands.fail("the phone stayed locked after \(attempt) attempt(s) (\(failures) wrong with the pad seen, \(unconfirmed) typed without seeing the pad, in a row), so auto-unlock was turned off: the owner must check the saved passcode and turn it on again in the app")
                     f["reason"] = "locked_out"
                     f["steps"] = steps
+                    f["wake_via"] = wakeVia.isEmpty ? "none" : wakeVia
+                    f["type_via"] = typeVia.isEmpty ? "none" : typeVia
                     f["outcome"] = ActionOutcome.done
                     f["outcome_reason"] = "unlock_failed"
                     return f
@@ -326,6 +333,8 @@ final class AutoUnlock: ObservableObject {
         var f = Commands.fail("the phone is still locked after \(attempt) attempt(s)\(outOfTime ? " (stopped to answer in time)" : "") (in a row: \(failures) wrong with the pad seen, \(unconfirmed) typed without seeing the pad; auto-unlock turns off at \(Self.maxFailures) wrong or \(Self.maxTotalFailures) in all). Check with screen.capture")
         f["reason"] = "still_locked"
         f["steps"] = steps
+        f["wake_via"] = wakeVia.isEmpty ? "none" : wakeVia
+        f["type_via"] = typeVia.isEmpty ? "none" : typeVia
         f["outcome"] = ActionOutcome.done
         f["outcome_reason"] = "unlock_failed"
         return f
@@ -364,45 +373,122 @@ final class AutoUnlock: ObservableObject {
         return seen
     }
 
+    /// How this unlock woke the screen and typed: hid (27+, CoreDevice HID buttons and
+    /// keyboard) or, below 27 where CoreDevice HID needs iOS 27 (error 9021), XCTest:
+    /// xcuidevice_home (XCUIDevice pressButton:Home on the main thread, WebDriverAgent's
+    /// fb_unlockScreen) and keypad_taps (the pad's digit keys from SpringBoard's
+    /// accessibility tree, tapped through XCTest) or xctest_type (XCTest text input).
+    private(set) var wakeVia = ""
+    private(set) var typeVia = ""
+    private var legacy: Bool { XCTSession.path == .legacy }
+
+    /// One home press: the wake, or from the lit lock screen to the pad. nil = sent.
+    private func homePress() async -> String? {
+        if legacy {
+            wakeVia = "xcuidevice_home"
+            // XCUIDevice needs this app's XCTest session with automation on. Whether
+            // testmanagerd lets it act while the screen is locked is what this step finds
+            // out: a refusal comes back as the step's error, nothing else is tried.
+            if let e = await XCTSession.shared.ready(.write) {
+                return "XCTest automation could not be turned on while locked (\(e)); below iOS 27 the home press goes through XCTest"
+            }
+            return await Commands.offText { MGXCT.pressHomeViaXCUIDevice(4) }
+        }
+        wakeVia = "hid"
+        let r = await Commands.off { Bridge.button("home") }
+        return Commands.bridgeError(r).map { ($0["error"] as? String) ?? "failed" }
+    }
+
+    /// Type the passcode. nil = typed; else why not (part may have gone in).
+    private func typeCode(_ code: String, steps: inout [String]) async -> (error: String?, skipped: Int) {
+        guard legacy else {
+            typeVia = "hid"
+            let t = await Commands.off { Bridge.type(code) }
+            if (t["ok"] as? Bool) != true { return ((t["error"] as? String) ?? "failed", 0) }
+            return (nil, t["skipped"] as? Int ?? 0)
+        }
+        // Below 27: digits are tapped on the pad's own keys (SpringBoard's accessibility
+        // tree names them "1", "2 ABC"...; the way Appium scripts enter a lock-screen
+        // passcode through WebDriverAgent); anything else, or a pad whose keys the tree
+        // does not show, goes as XCTest text input (hardware-keyboard events the pad takes).
+        let pad = await Commands.lockPadKeys()
+        if code.allSatisfy({ $0.isASCII && $0.isNumber }), code.allSatisfy({ pad.keys[$0] != nil }) {
+            typeVia = "keypad_taps"
+            for ch in code {
+                guard let f = pad.keys[ch] else { break }
+                if let e = await Commands.tapFraction(f.0, f.1, via: "xctest") {
+                    return ("keypad tap failed: \((e["error"] as? String) ?? "failed")", 0)
+                }
+                await Commands.steadySleep(120_000_000)
+            }
+            return (nil, 0)
+        }
+        typeVia = "xctest_type"
+        if let why = pad.error { steps.append("pad keys not read (\(why)): XCTest typing") }
+        if let e = await XCTSession.shared.ready(.write) { return ("XCTest automation: \(e)", 0) }
+        let e = await Commands.offText { MGXCT.typeText(code, speed: 8, timeout: 4 + Double(code.count)) }
+        return (e, 0)
+    }
+
+    /// return (alphanumeric passcodes).
+    private func pressReturn() async {
+        if legacy {
+            _ = await Commands.offText { MGXCT.typeText("\n", speed: 8, timeout: 4) }
+        } else {
+            _ = await Commands.off { Bridge.key("return") }
+        }
+    }
+
+    /// One backspace. false = it failed.
+    private func backspace(_ deleteKey: (Double, Double)?) async -> Bool {
+        if legacy {
+            if let d = deleteKey { return await Commands.tapFraction(d.0, d.1, via: "xctest") == nil }
+            return await Commands.offText { MGXCT.typeText("\u{8}", speed: 8, timeout: 4) } == nil
+        }
+        return Commands.bridgeError(await Commands.off { Bridge.key("backspace") }) == nil
+    }
+
     private func oneAttempt(_ code: String, needsReturn: Bool, steps: inout [String]) async -> Attempt {
         var pad = await padShown()
         if pad != true {
             // Wake (the same press as input.keyboard keys=wake); on a lit lock screen it
-            // already opens the pad.
-            let r = await Commands.off { Bridge.button("home") }
-            if let e = Commands.bridgeError(r) { return .error("wake: \((e["error"] as? String) ?? "failed")") }
-            steps.append("wake")
-            await Commands.steadySleep(800_000_000)
+            // already opens the pad. WebDriverAgent's fb_unlockScreen: home, 1 s, home.
+            if let e = await homePress() { return .error("wake (\(wakeVia)): \(e)") }
+            steps.append("wake (\(wakeVia))")
+            await Commands.steadySleep(legacy ? 1_000_000_000 : 800_000_000)
             pad = await waitPad(2)
             if pad != true {
                 if MGXCT.lockState() == 0 { return .unlocked }   // Face ID / Touch ID did it
                 // Home again: from the lit lock screen to the passcode pad.
-                let r2 = await Commands.off { Bridge.button("home") }
-                if let e = Commands.bridgeError(r2) { return .error("open passcode pad: \((e["error"] as? String) ?? "failed")") }
-                steps.append("open_pad")
-                await Commands.steadySleep(800_000_000)
+                if let e = await homePress() { return .error("open passcode pad (\(wakeVia)): \(e)") }
+                steps.append("open_pad (\(wakeVia))")
+                await Commands.steadySleep(legacy ? 1_000_000_000 : 800_000_000)
                 pad = await waitPad(3)
+            }
+            if pad != true, legacy, MGXCT.lockState() == 1 {
+                // A Face ID iPad's lit lock screen can want the swipe up instead.
+                if await Commands.dragFraction((0.5, 0.985), (0.5, 0.45), ms: 350, via: "xctest") == nil {
+                    steps.append("open_pad (xctest_swipe_up)")
+                    await Commands.steadySleep(800_000_000)
+                    pad = await waitPad(2)
+                }
             }
         }
         if MGXCT.lockState() == 0 { return .unlocked }
         steps.append(pad == true ? "pad_seen" : (pad == nil ? "pad_unchecked (no OCR)" : "pad_not_seen"))
         // Clear anything left in the pad first (a half-typed code from before).
         if pad == true { await clearTyped(code.count, steps: &steps, label: "cleared_before") }
-        let t = await Commands.off { Bridge.type(code) }
-        if (t["ok"] as? Bool) != true {
+        let t = await typeCode(code, steps: &steps)
+        if let e = t.error {
             // Part may have gone in: counts as a failed attempt, never retyped blindly.
-            steps.append("type failed")
+            steps.append("type failed (\(typeVia))")
             if await waitUnlocked() { return .unlocked }
             await clearTyped(code.count + 1, steps: &steps, label: "cleared")
-            return .stillLocked("typing failed: \((t["error"] as? String) ?? "failed")", padSeen: pad == true)
+            return .stillLocked("typing failed: \(e)", padSeen: pad == true)
         }
-        if let skipped = t["skipped"] as? Int, skipped > 0 {
-            steps.append("typed (some keys skipped)")
-        } else {
-            steps.append("typed")
-        }
+        steps.append(t.skipped > 0 ? "typed (\(typeVia), some keys skipped)" : "typed (\(typeVia))")
         if needsReturn {
-            _ = await Commands.off { Bridge.key("return") }
+            await pressReturn()
             steps.append("return")
         }
         if await waitUnlocked() { return .unlocked }
@@ -418,8 +504,9 @@ final class AutoUnlock: ObservableObject {
     /// Backspace `n` times (the 退回 key), unless the phone unlocked meanwhile.
     private func clearTyped(_ n: Int, steps: inout [String], label: String) async {
         if MGXCT.lockState() == 0 { return }
+        let deleteKey = legacy ? await Commands.lockPadKeys().delete : nil
         for _ in 0..<max(1, n) {
-            if Commands.bridgeError(await Commands.off { Bridge.key("backspace") }) != nil {
+            if !(await backspace(deleteKey)) {
                 steps.append("\(label) (backspace failed)")
                 return
             }
@@ -504,5 +591,49 @@ struct AutoUnlockSection: View {
             Text("打开后 Muse 可以用这里保存的锁屏密码解开这台 \(thisDevice)（device.unlock）。密码只存在本机钥匙串（不同步 iCloud），不会发给 Muse，也不写进记录。看到密码盘连续 2 次打错（或加上盲打共 4 次没解开）会自动关闭，需要你在这里重新打开。手机重启后要先手动解锁一次才能用。")
         }
         .onAppear { unlock.refresh() }
+    }
+}
+
+// MARK: below 27: the passcode pad's keys
+
+extension Commands {
+    /// The lock screen's passcode pad from SpringBoard's accessibility tree (the system
+    /// application): each digit key's centre and the delete key, as fractions of the
+    /// upright screen (LegacyRules.isPadKey / isPadDelete). Frames that come in portrait
+    /// points while the screen is landscape are turned first.
+    static func lockPadKeys() async -> (keys: [Character: (Double, Double)], delete: (Double, Double)?, error: String?) {
+        await ScreenGeo.refresh(maxAge: 0.3, open: false)
+        let r = await off {
+            var err: NSString?
+            if let root = MGXCT.tree(ofPid: 0, timeout: 3, depth: -1, maxChildren: 80, error: &err) { return ["root": root] }
+            return ["error": (err as String?) ?? "no answer"]
+        }
+        guard let root = r["root"] as? [String: Any] else { return ([:], nil, r["error"] as? String ?? "no answer") }
+        var found: [(String, CGRect)] = []
+        func walk(_ d: [String: Any]) {
+            let label = (d["label"] as? String) ?? (d["title"] as? String) ?? ""
+            if !label.isEmpty { found.append((label, rect(d["frame"]))) }
+            for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
+        }
+        walk(root)
+        let ui = ScreenGeo.ui
+        let rootFrame = rect(root["frame"])
+        let turn = ScreenGeo.landscape && rootFrame.width > 0 && rootFrame.width < rootFrame.height
+        func fraction(_ f: CGRect) -> (Double, Double)? {
+            let u = turn ? ScreenGeo.fromPortrait(f) : f
+            guard u.width > 0, u.height > 0, ui.width > 0, ui.height > 0 else { return nil }
+            let c = Orient.uiToFraction(CGPoint(x: u.midX, y: u.midY), ui: ui)
+            guard (0...1).contains(c.x), (0...1).contains(c.y) else { return nil }
+            return (Double(c.x), Double(c.y))
+        }
+        var keys: [Character: (Double, Double)] = [:]
+        var delete: (Double, Double)?
+        for (label, f) in found {
+            for d in "0123456789" where keys[d] == nil && LegacyRules.isPadKey(label, digit: d) {
+                if let c = fraction(f) { keys[d] = c }
+            }
+            if delete == nil, LegacyRules.isPadDelete(label) { delete = fraction(f) }
+        }
+        return (keys, delete, keys.count >= 10 ? nil : "the tree shows \(keys.count) of the pad's 10 digit keys")
     }
 }

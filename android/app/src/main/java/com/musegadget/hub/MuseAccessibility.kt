@@ -47,7 +47,7 @@ class MuseAccessibility : AccessibilityService() {
         if (event.className?.toString() == Indicator.ROOT_CLASS) return
         HumanInput.onEvent(event, packageName)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
-            FrontState.onWindowEvent(event.packageName?.toString() ?: "", event.className?.toString() ?: "")
+            FrontState.onWindowEvent(event.packageName?.toString() ?: "", event.className?.toString() ?: "", event.windowId)
         val kind = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window"
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> "notification"

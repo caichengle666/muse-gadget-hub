@@ -5,7 +5,8 @@ name: Release
 # GitHub release is published with muse-gadget-android.apk (64-bit),
 # muse-gadget-android-armv7.apk (32-bit ARM, Python 3.11),
 # muse-gadget-windows.zip, muse-gadget-linux.zip, MuseGadget-unsigned.ipa (iOS 26 and
-# older), MuseGadget-ios27.ipa (iOS 27+, no PlugIns) and WebDriverAgent-unsigned.ipa (built by ios.yml), plus SHA256SUMS for all of them.
+# older), MuseGadget-ios27.ipa (iOS 27+, no PlugIns) and WebDriverAgent-unsigned.ipa (built by ios.yml),
+# Muse-Gadget-macos-x86_64.dmg and Muse-Gadget-macos-arm64.dmg (macos.yml), plus SHA256SUMS for all of them.
 # Run it by hand (workflow_dispatch) for a dry run: same build, artifacts only.
 #
 # Repository secrets for the APK release key (the same key as every earlier APK,
@@ -41,6 +42,29 @@ jobs:
       runner: macos-26-intel
     permissions:
       contents: write
+
+  # The macOS dmgs (macos.yml), never holding the release back (like the IPAs): Intel on
+  # macos-15-intel; Apple silicon natively on macos-15 first, and when that job got no runner
+  # (GitHub cancels it after ~15 min, 2027-01-02) or failed, cross-built on an Intel runner.
+  mac_intel:
+    uses: ./.github/workflows/macos.yml
+    with:
+      mode: intel
+    secrets: inherit
+
+  mac_arm64:
+    uses: ./.github/workflows/macos.yml
+    with:
+      mode: arm64
+    secrets: inherit
+
+  mac_arm64_cross:
+    needs: mac_arm64
+    if: ${{ always() && needs.mac_arm64.result != 'success' }}
+    uses: ./.github/workflows/macos.yml
+    with:
+      mode: cross_arm64
+    secrets: inherit
 
   version:
     runs-on: ubuntu-24.04
@@ -143,7 +167,7 @@ jobs:
     if: >-
       always() && github.ref_type == 'tag' && needs.version.result == 'success'
       && needs.apk.result == 'success' && needs.zips.result == 'success'
-    needs: [version, apk, zips, ipa]
+    needs: [version, apk, zips, ipa, mac_intel, mac_arm64, mac_arm64_cross]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -158,6 +182,17 @@ jobs:
           files="muse-gadget-android.apk muse-gadget-android-armv7.apk muse-gadget-windows.zip muse-gadget-linux.zip"
           for f in MuseGadget-unsigned.ipa MuseGadget-ios27.ipa WebDriverAgent-unsigned.ipa; do
             if [ -f "$f" ]; then files="$files $f"; else echo "::warning::$f missing (ipa build: ${{ needs.ipa.result }}): released without it"; fi
+          done
+          # macOS dmgs (build-dmg.sh names them Muse-Gadget-<version>-macos-<arch>.dmg): released
+          # under fixed names; a missing one is a warning, never a failed release.
+          for arch in x86_64 arm64; do
+            src=$(ls Muse-Gadget-*-macos-$arch.dmg 2>/dev/null | head -n1 || true)
+            if [ -n "$src" ]; then
+              mv "$src" "Muse-Gadget-macos-$arch.dmg"
+              files="$files Muse-Gadget-macos-$arch.dmg"
+            else
+              echo "::warning::Muse-Gadget-macos-$arch.dmg missing (mac_intel: ${{ needs.mac_intel.result }}, mac_arm64: ${{ needs.mac_arm64.result }}, mac_arm64_cross: ${{ needs.mac_arm64_cross.result }}): released without it"
+            fi
           done
           sha256sum $files > SHA256SUMS
           cat SHA256SUMS

@@ -152,6 +152,30 @@ enum ScreenGeo {
     private(set) static var changedAt = Date.distantPast
     /// SpringBoard services and a fresh screenshot disagreed on the last read (the shot won).
     private(set) static var disagreed = false
+    /// That disagreement as (SpringBoard's answer, shot is landscape); nil = none.
+    private(set) static var disagreePair: (Int, Bool)?
+    /// A disagreement already waited out once with nothing moving (LegacyRules.disagreementOpen).
+    private static var standingPair: (Int, Bool)?
+    /// The last read disagreed and that disagreement was not waited out before: capture
+    /// and input wait for it once; a standing one costs nothing (rc3 paid 0.5-1 s on every
+    /// capture, tap and hit test while SpringBoard and the shot kept disagreeing).
+    static var openDisagreement: Bool {
+        guard disagreed, let p = disagreePair else { return false }
+        return LegacyRules.disagreementOpen(springboard: p.0, shotLandscape: p.1, standing: standingPair)
+    }
+    /// The disagreement outlived a wait and a second read with the orientation unchanged.
+    static func markDisagreementStanding() {
+        if disagreed, let p = disagreePair { standingPair = p }
+    }
+
+    /// The last full read a capture made (below 27), for LegacyRules.captureReuse.
+    static var captureReadAt = Date.distantPast
+    static var captureReadShape = CGSize.zero
+    static var captureReadGravity: Int?
+    /// The gravity reading of the previous capture (LegacyRules.gravityWait).
+    static var lastCaptureGravity: Int?
+    /// The raw size of the last screenshot (takeShot compares it with captureReadShape).
+    static var lastRawShot: CGSize { rawShot }
     private static var lastKnown = 0
 
     /// high: the interface (SpringBoard services) or the pin; medium: the screenshot's
@@ -203,6 +227,12 @@ enum ScreenGeo {
         return g.y < 0 ? 1 : 2
     }
 
+    /// gravityOrientation on a work thread when `on` (below 27), else nil (27+ reads none).
+    nonisolated static func gravityIf(_ on: Bool) async -> Int? {
+        guard on else { return nil }
+        return await Bridge.run { () -> Int? in gravityOrientation() }
+    }
+
     /// UIDevice's orientation as 1-4 (same numbers as the interface's), nil when
     /// unknown / flat. Only updates while this app runs.
     private static func uiDeviceOrientation() -> Int? {
@@ -240,9 +270,11 @@ enum ScreenGeo {
         checkedAt = Date()
         /// An answer, unless a fresh raw screenshot's shape says otherwise.
         disagreed = false
+        disagreePair = nil
         func accept(_ o: Int, _ how: String, _ who: String) async -> Bool {
             if let wide = shotSaysLandscape(maxAge: 3), wide != isLandscape(o) {
                 disagreed = true
+                disagreePair = (o, wide)
                 if wide {
                     let (side, from) = await landscapeSide()
                     use(side, "screenshot", via: "screenshot+\(from) (\(who) said \(name(o)))")
@@ -254,6 +286,7 @@ enum ScreenGeo {
                 return true
             }
             answeredAt = Date()
+            standingPair = nil          // SpringBoard and the shot agree again
             use(o, how, via: who)
             return true
         }
@@ -332,38 +365,26 @@ enum ScreenGeo {
     /// on every legacy touch as orientation_settle_ms.
     static func settle() async -> (waitedMs: Int, unsettled: Bool) {
         let start = Date()
-        await refresh(maxAge: 0, open: false)
+        // A read under 0.3 s old is this same command's (hitInfo settles, then the tap).
+        await refresh(maxAge: 0.3, open: false)
         var reads = 0
         var slept = 0.0
         while Date().timeIntervalSince(start) < 1.5 {
             let wait = Orient.settleWait(sinceTurn: changedAt == .distantPast ? nil : Date().timeIntervalSince(changedAt))
-            if wait <= 0 && !disagreed { break }
+            let open = openDisagreement
+            if wait <= 0 && !open { break }
             let before = orientation
-            let nap = max(wait, disagreed ? 0.5 : 0.1)
+            let nap = max(wait, open ? 0.5 : 0.1)
             slept += nap
             try? await Task.sleep(nanoseconds: UInt64(nap * 1_000_000_000))
             await refresh(maxAge: 0, open: false)
             reads += 1
-            // Disagreement that does not go away is not movement: the shot's answer stands.
-            if disagreed, orientation == before, reads >= 2 { break }
+            // Disagreement that does not go away is not movement: the shot's answer stands,
+            // and the same disagreement costs no wait again (markDisagreementStanding).
+            if disagreed, orientation == before, reads >= 1 { markDisagreementStanding(); break }
         }
         let moving = Orient.settleWait(sinceTurn: changedAt == .distantPast ? nil : Date().timeIntervalSince(changedAt)) > 0
         return (Int(slept * 1000), moving)
-    }
-
-    /// The gravity reading a capture already waited out once (LegacyRules.captureSettle).
-    private static var excusedGravity: Int?
-
-    /// Below 27, screen.capture: the accelerometer points the other shape than the
-    /// orientation just read (the device was turned and the interface may not have caught
-    /// up), and this gravity reading was not waited out before. A lasting difference (the
-    /// rotation lock, an app that does not turn) costs one wait, not one per capture.
-    static func gravityDisagrees() async -> Bool {
-        guard let g = await Bridge.run({ () -> Int? in gravityOrientation() }) else { return false }
-        if isLandscape(g) == landscape { excusedGravity = nil; return false }
-        if excusedGravity == g { return false }
-        excusedGravity = g
-        return true
     }
 
     // MARK: settings kept from older builds

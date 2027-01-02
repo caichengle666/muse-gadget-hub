@@ -228,5 +228,72 @@ expect(LegacyRules.hitNote(hitClass: "Other", hitText: "General", treeClass: "Bu
 expect(LegacyRules.hitNote(hitClass: "Other", hitText: "", treeClass: nil, treeText: "", treeStale: true, clickable: clickable) == nil, "tree had nothing there: no note")
 expect(LegacyRules.hitNote(hitClass: "Other", hitText: "", treeClass: "Other", treeText: "", treeStale: true, clickable: clickable) == nil, "tree had only a container: no note")
 
+// MARK: 7. the hit test's points in every orientation (2027-01-03, rc3 selftest:
+// "No AXElement found at {597 417}" in landscape). The selftest asks at the centre of the
+// upright screen; a tap at fraction f asks the same points.
+for o in all {
+    let ui = Orient.uiSize(portrait, o)
+    // The centre: the same physical point in every space.
+    let c = Orient.hitAsks(CGPoint(x: 0.5, y: 0.5), o, portrait, mode: "portrait")
+    if o == 1 {
+        expect(c.count == 1 && c[0].space == "ui" && near(c[0].point, CGPoint(x: 417, y: 597)), "portrait centre: one ui ask at 417,597, got \(c)")
+    } else {
+        expect(c.count == 2 && c[0].space == "portrait" && c[1].space == "ui", "o=\(o): portrait ask then ui ask")
+        expect(near(c[0].point, CGPoint(x: 417, y: 597)), "o=\(o): centre in portrait points is 417,597, got \(c[0].point)")
+        expect(near(c[1].point, CGPoint(x: ui.width / 2, y: ui.height / 2)), "o=\(o): centre in UI points, got \(c[1].point)")
+        expect(!Orient.isLandscape(o) || near(c[1].point, CGPoint(x: 597, y: 417)), "o=\(o): landscape centre is 597,417 (the rc3 report's point)")
+    }
+    // Any fraction: the portrait ask turned back is the UI ask, both on screen.
+    for f in [CGPoint(x: 0.1, y: 0.2), CGPoint(x: 0.9, y: 0.75), CGPoint(x: 0.03, y: 0.97)] {
+        let a = Orient.hitAsks(f, o, portrait, mode: "portrait")
+        let uiPt = Orient.fractionToUI(f, ui: ui)
+        expect(near(a.last!.point, uiPt), "o=\(o) f=\(f): last ask is the UI point")
+        if a.count == 2 {
+            expect(near(Orient.portraitToUI(a[0].point, o, portrait), uiPt, 1e-6), "o=\(o) f=\(f): portrait ask = UI point turned")
+            expect(a[0].point.x >= 0 && a[0].point.x <= portrait.width && a[0].point.y >= 0 && a[0].point.y <= portrait.height, "o=\(o) f=\(f): portrait ask on the panel")
+            expect(near(a[0].point, Orient.eventPoint(uiPt, o, portrait, mode: "portrait")), "o=\(o) f=\(f): first ask = the tap's own event point")
+        }
+        // A frame the hit test returns around its point is read back as holding the UI point.
+        let r = CGRect(x: a[0].point.x - 10, y: a[0].point.y - 10, width: 20, height: 20)
+        expect(Orient.hitFrameInUI(r, holding: uiPt, o, portrait) != nil, "o=\(o) f=\(f): answer frame holds the point")
+    }
+    // record mode: UI points, one ask.
+    let rec = Orient.hitAsks(CGPoint(x: 0.25, y: 0.5), o, portrait, mode: "record")
+    expect(rec.count == 1 && rec[0].space == "ui", "o=\(o): record mode asks once in UI points")
+}
+expect(LegacyRules.hitAnsweredEmpty("refused: No AXElement found at {597 417}"), "No AXElement found = answered, empty")
+expect(LegacyRules.hitAnsweredEmpty("empty"), "empty = answered")
+expect(!LegacyRules.hitAnsweredEmpty("refused: Not authorized for performing UI testing actions"), "a refusal is not an empty answer")
+expect(!LegacyRules.hitAnsweredEmpty("no_reply"), "no reply is not an answer")
+
+// MARK: 8. capture in steady state / keep_awake pulse bounds / the pad's keys
+expect(LegacyRules.captureReuse(readAge: 1, sameShape: true, gravityNow: 4, gravityAtRead: 4, inputSinceRead: false, sinceTurn: 30, openDisagreement: false), "nothing changed: reuse")
+expect(LegacyRules.captureReuse(readAge: 1, sameShape: true, gravityNow: nil, gravityAtRead: nil, inputSinceRead: false, sinceTurn: nil, openDisagreement: false), "flat, nothing changed: reuse")
+expect(!LegacyRules.captureReuse(readAge: nil, sameShape: true, gravityNow: 4, gravityAtRead: 4, inputSinceRead: false, sinceTurn: nil, openDisagreement: false), "no read yet")
+expect(!LegacyRules.captureReuse(readAge: 6, sameShape: true, gravityNow: 4, gravityAtRead: 4, inputSinceRead: false, sinceTurn: nil, openDisagreement: false), "read too old")
+expect(!LegacyRules.captureReuse(readAge: 1, sameShape: false, gravityNow: 4, gravityAtRead: 4, inputSinceRead: false, sinceTurn: nil, openDisagreement: false), "shape changed")
+expect(!LegacyRules.captureReuse(readAge: 1, sameShape: true, gravityNow: 3, gravityAtRead: 4, inputSinceRead: false, sinceTurn: nil, openDisagreement: false), "left <-> right: gravity moved")
+expect(!LegacyRules.captureReuse(readAge: 1, sameShape: true, gravityNow: 4, gravityAtRead: 4, inputSinceRead: true, sinceTurn: nil, openDisagreement: false), "input since the read")
+expect(!LegacyRules.captureReuse(readAge: 1, sameShape: true, gravityNow: 4, gravityAtRead: 4, inputSinceRead: false, sinceTurn: 0.3, openDisagreement: false), "still turning")
+expect(!LegacyRules.captureReuse(readAge: 1, sameShape: true, gravityNow: 4, gravityAtRead: 4, inputSinceRead: false, sinceTurn: nil, openDisagreement: true), "open disagreement")
+expect(!LegacyRules.gravityWait(previous: nil, now: 4, interfaceLandscape: false), "first reading: no wait")
+expect(!LegacyRules.gravityWait(previous: 4, now: 4, interfaceLandscape: false), "same reading (rotation lock): no wait")
+expect(LegacyRules.gravityWait(previous: 1, now: 4, interfaceLandscape: false), "changed to landscape, interface portrait: wait")
+expect(!LegacyRules.gravityWait(previous: 1, now: 4, interfaceLandscape: true), "changed and interface followed: no wait")
+expect(!LegacyRules.gravityWait(previous: 4, now: nil, interfaceLandscape: false), "laid flat: no wait")
+expect(LegacyRules.disagreementOpen(springboard: 1, shotLandscape: true, standing: nil), "new disagreement is open")
+expect(!LegacyRules.disagreementOpen(springboard: 1, shotLandscape: true, standing: (1, true)), "same pair stands: no wait")
+expect(LegacyRules.disagreementOpen(springboard: 3, shotLandscape: false, standing: (1, true)), "another pair: open")
+expect(LegacyRules.pulseKeyTimeout(hold: 0.03, elapsed: 0).map { abs($0 - 1.53) < 1e-9 } == true, "key wait = hold + 1.5")
+expect(LegacyRules.pulseKeyTimeout(hold: 0.03, elapsed: 2.0).map { abs($0 - 1.0) < 1e-9 } == true, "key wait cut to the pulse's deadline")
+expect(LegacyRules.pulseKeyTimeout(hold: 0.03, elapsed: 2.7) == nil, "deadline used up: not sent")
+expect(LegacyRules.pulseSkip(selfActive: true, commandRunningFor: nil) == "self_in_front", "self in front: no pulse")
+expect(LegacyRules.pulseSkip(selfActive: false, commandRunningFor: 2) == "command_running", "command just started: no pulse")
+expect(LegacyRules.pulseSkip(selfActive: false, commandRunningFor: 20) == nil, "long command: pulse")
+expect(LegacyRules.pulseSkip(selfActive: false, commandRunningFor: nil) == nil, "idle: pulse")
+expect(LegacyRules.isPadKey("2", digit: "2") && LegacyRules.isPadKey("2 ABC", digit: "2") && LegacyRules.isPadKey("0 +", digit: "0") && LegacyRules.isPadKey("7\nPQRS", digit: "7"), "pad key labels")
+expect(!LegacyRules.isPadKey("20", digit: "2") && !LegacyRules.isPadKey("2:41", digit: "2") && !LegacyRules.isPadKey("1月3日", digit: "1"), "not pad keys (clock, date)")
+expect(LegacyRules.isPadDelete("删除") && LegacyRules.isPadDelete("Delete") && !LegacyRules.isPadDelete("取消"), "delete key")
+
 print("orientation tests: \(checks) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

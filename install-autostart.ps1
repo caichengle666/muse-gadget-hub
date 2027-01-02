@@ -45,7 +45,9 @@ $Pythonw = Join-Path (Split-Path -Parent $Python) "pythonw.exe"
 if (-not (Test-Path $Pythonw)) { $Pythonw = $Python }
 
 # The task has no console: never prompt for a token, log to windaemon.log.
-$DaemonArgs = "`"$Daemon`" --no-token-prompt"
+# --autostart: with nothing paired the daemon exits 0 (RestartCount below only retries a
+# task that fails to start, never one that ran and exited non-zero; MS-TSCH 2.5.4.2).
+$DaemonArgs = "`"$Daemon`" --no-token-prompt --autostart"
 if ($Proxy) { $DaemonArgs += " --proxy `"$Proxy`"" }
 $Action = New-ScheduledTaskAction -Execute $Pythonw `
     -Argument $DaemonArgs -WorkingDirectory $Here

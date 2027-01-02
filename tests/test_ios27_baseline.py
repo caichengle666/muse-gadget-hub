@@ -174,9 +174,14 @@ def test_27_capture_is_rc2s_dvt_screenshot_only_and_no_session_diagnostics():
     shot = cmds[cmds.index("static func takeShot"):cmds.index("static var lastCaptureDigest")]
     # 27+: no orientation read at all in the capture; every refresh / settle sits in the
     # legacy block (2027-01-02: settle after a turn, below 27 only).
-    legacy_at = shot.index("if XCTSession.path == .legacy {\n            let t0 = Date()")
+    legacy_at = shot.index("if legacy {\n            let since")
     before, legacy = shot[:legacy_at], shot[legacy_at:]
-    assert "ScreenGeo.refresh" not in before and "gravityDisagrees" not in before
+    assert "ScreenGeo.refresh" not in before and "AwakeGate" not in before
+    # 2027-01-03: the gravity read rides along with the shot below 27 only; 27+ reads nothing.
+    assert "let legacy = XCTSession.path == .legacy" in before
+    assert "async let gravityRead: Int? = ScreenGeo.gravityIf(legacy)" in before
+    geo = read(SRC / "ScreenGeo.swift")
+    assert "guard on else { return nil }" in geo[geo.index("static func gravityIf"):]
     end = legacy.index("\n        let o = ScreenGeo.orientation")
     assert "ScreenGeo.refresh" not in legacy[end:]
     modern = read(SRC / "XCTPathModern.swift")

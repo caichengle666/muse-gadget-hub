@@ -80,6 +80,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// route), never the raw daemon proxy. nil = sent; "unknown: ..." = no answer in `timeout` s.
 + (nullable NSString *)deviceEventViaXCUIDevicePage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration timeout:(double)timeout
     NS_SWIFT_NAME(deviceEventViaXCUIDevicePage(_:usage:duration:timeout:));
+/// Below 27, device.unlock's wake: [XCUIDevice.sharedDevice pressButton:Home] on the main
+/// thread (WebDriverAgent fb_unlockScreen). nil = sent; "expired: ..." = not sent (the main
+/// thread did not take it in time); "unknown: ..." = no answer in `timeout` s.
++ (nullable NSString *)pressHomeViaXCUIDevice:(double)timeout NS_SWIFT_NAME(pressHomeViaXCUIDevice(_:));
+/// Seconds an XCUIDevice event (keep_awake pulse, unlock wake) has held the main thread; 0 = none.
++ (double)mainThreadEventSeconds;
 /// XCUIDevice's private pressLockButton (WebDriverAgent's lock). nil = sent.
 + (nullable NSString *)pressLockButton;
 /// SpringBoard's lock state: 1 locked, 0 unlocked, -1 unknown. Works with no

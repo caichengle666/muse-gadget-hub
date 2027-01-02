@@ -117,6 +117,7 @@ static NSString *waitFor(NSTimeInterval timeout, void (^start)(void (^done)(NSSt
 
 static NSString *onOwnThread(NSTimeInterval timeout, NSString *name, NSString *(^work)(void));
 static NSString *onMainThread(NSTimeInterval timeout, NSString *(^work)(void));
+static NSString *onMainThreadExpiring(NSTimeInterval timeout, NSString *(^work)(void));
 
 // MARK: failures with no test running (after WebDriverAgent's FBFailureProofTestCase)
 //
@@ -450,7 +451,9 @@ static pid_t pidOnScreen(id proxy) {
     // IOHID event as [XCUIDevice.sharedDevice performDeviceEvent:error:]
     // (XCUIDevice+FBHelpers.m fb_performIOHIDEventWithPage), which lets XCTest pick its
     // own event interface for the session; XCTest allows it on the main thread only.
-    return onMainThread(timeout, ^NSString *{
+    // Expiring (audit item 5): a press that reaches the main thread after the caller
+    // gave up is dropped, never sent late.
+    return onMainThreadExpiring(timeout, ^NSString *{
         id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
         SEL p = NSSelectorFromString(@"performDeviceEvent:error:");
         if (![device respondsToSelector:p]) return @"XCUIDevice cannot send device events";
@@ -602,6 +605,66 @@ static NSString *onMainThread(NSTimeInterval timeout, NSString *(^work)(void)) {
         }
     }
     @synchronized ([MGXCT class]) { return result; }
+}
+
+/// Like onMainThread, for XCUIDevice presses below 27: the block is queued on the main
+/// thread, and once the caller stopped waiting (`timeout`) the block is expired: a block
+/// that only reaches the main thread after that sends nothing ("expired") instead of a
+/// late key press nobody counts any more (audit of b5adc89, item 5). While a block runs,
+/// mainEventSince says since when (selftest / keep_awake report a held main thread).
+static NSDate *mainEventSince = nil;
+static NSString *onMainThreadExpiring(NSTimeInterval timeout, NSString *(^work)(void)) {
+    if ([NSThread isMainThread]) return onMainThread(timeout, work);
+    __block NSString *result = nil;
+    __block BOOL expired = NO;
+    __block BOOL started = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized ([MGXCT class]) {
+            if (expired) return;              // the caller gave up: send nothing
+            started = YES;
+            mainEventSince = [NSDate date];
+        }
+        guardAssertions();
+        NSString *before;
+        @synchronized ([MGXCT class]) { before = lastSwallowed; }
+        NSString *r = nil;
+        @try { r = work(); } @catch (NSException *e) { r = describeException(e); }
+        if (!r) {
+            @synchronized ([MGXCT class]) {
+                if (lastSwallowed != before && lastSwallowed.length) r = lastSwallowed;
+            }
+        }
+        @synchronized ([MGXCT class]) { result = r; mainEventSince = nil; }
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        @synchronized ([MGXCT class]) {
+            if (!started) {
+                expired = YES;
+                return [NSString stringWithFormat:@"expired: the main thread did not take the event within %.1f s, so it was not sent", timeout];
+            }
+        }
+        return [NSString stringWithFormat:@"unknown: no answer within %.1f s (main thread, XCUIDevice still waiting)", timeout];
+    }
+    @synchronized ([MGXCT class]) { return result; }
+}
+
++ (double)mainThreadEventSeconds {
+    @synchronized ([MGXCT class]) { return mainEventSince ? -[mainEventSince timeIntervalSinceNow] : 0; }
+}
+
++ (NSString *)pressHomeViaXCUIDevice:(double)timeout {
+    // WebDriverAgent's fb_unlockScreen (XCUIDevice+FBHelpers.m): [XCUIDevice.sharedDevice
+    // pressButton:XCUIDeviceButtonHome] (1), 1 s, the same again, then wait for the lock
+    // state. XCUIDevice presses register a test observer: main thread only.
+    return onMainThreadExpiring(timeout, ^NSString *{
+        id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+        SEL p = NSSelectorFromString(@"pressButton:");
+        if (![device respondsToSelector:p]) return @"XCUIDevice has no pressButton:";
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(device, p, 1);
+        return nil;
+    });
 }
 
 + (NSString *)prepare {

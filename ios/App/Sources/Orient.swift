@@ -115,6 +115,18 @@ enum Orient {
 
     // MARK: pre-tap check
 
+    /// Below 27, the points the accessibility hit test is asked at for a fraction of the
+    /// upright screen, in order, with the space each is in: the tap's own event point first
+    /// (portrait points by default; UI points with mode "record"), then the UI point; one
+    /// ask when the two are the same (portrait). AgentOps.hitInfo and device.selftest's hit
+    /// test both go through this (CI checks every orientation).
+    static func hitAsks(_ f: CGPoint, _ o: Int, _ portrait: CGSize, mode: String) -> [(point: CGPoint, space: String)] {
+        let ui = fractionToUI(f, ui: uiSize(portrait, o))
+        let first = eventPoint(ui, o, portrait, mode: mode)
+        if first == ui { return [(ui, "ui")] }
+        return [(first, mode == "record" ? "ui" : "portrait"), (ui, "ui")]
+    }
+
     /// Whether `r` holds `p` (2 pt slack).
     static func holds(_ r: CGRect, _ p: CGPoint, slack: CGFloat = 2) -> Bool {
         r.width > 0 && r.height > 0 && r.insetBy(dx: -slack, dy: -slack).contains(p)

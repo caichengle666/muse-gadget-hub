@@ -1000,6 +1000,9 @@ def device_health(windows: bool | None = None, android: bool = False) -> dict:
         health["mac_desktop"] = macsession.facts()
     else:
         health.update(xsession.facts())
+    from musegadget import powerstate
+    # low_power_mode: same key on iOS / Android / Windows; None + note on a Linux / macOS desktop
+    health.update(powerstate.facts(windows, android, health.get("phone")))
     daemon = daemon_process()
     if daemon:
         health["daemon"] = daemon

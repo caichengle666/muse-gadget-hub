@@ -324,6 +324,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="account whose commands take the mouse and keyboard at once "
                          "(default: the one in primary.txt in the state dir, else main, "
                          "else the first)")
+    ap.add_argument("--autostart", action="store_true",
+                    help="started by the Windows logon task (install-autostart.ps1): nothing "
+                         "paired exits 0, like under the macOS login item")
     ap.add_argument("--report", action="store_true",
                     help="print a redacted device report (no token, device id, IP or account) "
                          "and a link to file it on GitHub, then exit")
@@ -380,7 +383,7 @@ def _main(args, argv, state: Path) -> int:
     found = config.accounts(state)
     if not found:
         log.error("not paired: no pairing.json in %s; run winpair.py first", state)
-        return _not_paired_exit()
+        return _not_paired_exit(autostart=args.autostart)
     paired = []
     for name, directory in found:
         problem = config.pairing_problem(config.load_json(config.PAIRING_FILE, directory))
@@ -391,7 +394,7 @@ def _main(args, argv, state: Path) -> int:
             log.error("account %s: %s Run winpair.py%s --force to pair again.",
                       name, problem, again)
     if not paired:
-        return _not_paired_exit()
+        return _not_paired_exit(autostart=args.autostart)
     names = [name for name, _ in paired]
     if args.primary and args.primary not in names:
         log.error("--primary %s: no such paired account (%s)", args.primary, ", ".join(names))
@@ -494,12 +497,21 @@ def _main(args, argv, state: Path) -> int:
 LAUNCHD_LABELS = ("com.musegadget.hub.daemon", "com.musegadget.daemon")
 
 
-def _not_paired_exit(environ=None) -> int:
+def _not_paired_exit(environ=None, autostart: bool = False) -> int:
     """Exit code when no account is paired: 2, except 0 under the macOS login item, whose
     KeepAlive (SuccessfulExit false) would start it again every minute, each time only to
     fail with "not paired" (all accounts deleted with the login item on). systemd units
-    have RestartPreventExitStatus=2 for the same reason."""
+    have RestartPreventExitStatus=2 for the same reason.
+
+    Windows logon task (install-autostart.ps1, RestartCount 999 / 1 min): Task Scheduler's
+    RestartOnFailure retries only a task that fails to *run* (a start condition not met or
+    an action that cannot start, MS-TSCH 2.5.4.2), not an action that ran and exited
+    non-zero, so exit 2 never looped there (checked 2027-01-03). The task passes
+    --autostart anyway and gets 0, so its Last Run Result does not read as a failure and
+    nothing could restart it if Windows ever changed that rule."""
     environ = os.environ if environ is None else environ
+    if autostart:
+        return 0
     return 0 if environ.get("XPC_SERVICE_NAME", "") in LAUNCHD_LABELS else 2
 
 

@@ -292,6 +292,10 @@ final class Accounts: ObservableObject {
     /// outcome / outcome_reason / outcome_detail.
     func run(account: String, command: String, params: [String: Any], link: MuseLink) async -> [String: Any] {
         Commands.lastCommandAt = Date()
+        // Below 27 keep_awake does not pulse into a command that just started (LegacyRules.pulseSkip).
+        let running = UUID()
+        Commands.runningCommands[running] = Date()
+        defer { Commands.runningCommands.removeValue(forKey: running) }
         var params = params
         var session: String?
         for key in ChatContext.readOrder {

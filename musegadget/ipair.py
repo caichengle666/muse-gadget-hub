@@ -278,6 +278,14 @@ def run_helper(helper: Path | None, args: list[str], on_progress=None, timeout: 
     killer.daemon = True
     killer.start()
     started = time.monotonic()
+    # stderr is drained on its own thread while stdout streams (audit of b5adc89, item 7):
+    # a helper that writes more than the pipe holds (~64 KB) to stderr would otherwise
+    # block on it while this loop waits on stdout, a deadlock until the timeout.
+    err_chunks: list = []
+    drain = None
+    if getattr(proc, "stderr", None) is not None:
+        drain = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        drain.start()
     try:
         for raw in proc.stdout:
             line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else str(raw).strip()
@@ -298,15 +306,32 @@ def run_helper(helper: Path | None, args: list[str], on_progress=None, timeout: 
     if result is None:
         if time.monotonic() - started >= timeout - 0.5:
             return {"ok": False, "error_code": "timeout"}
-        err = b""
-        try:
-            err = proc.stderr.read() or b""
-        except Exception:
-            pass
-        text = err.decode("utf-8", "replace") if isinstance(err, bytes) else str(err)
+        if drain is not None:
+            drain.join(timeout=2)
+        err = b"".join(c if isinstance(c, bytes) else str(c).encode() for c in err_chunks)
+        text = err.decode("utf-8", "replace")
         return {"ok": False, "error_code": "helper_crashed",
                 "error": _clean(text.strip().splitlines()[-1] if text.strip() else f"exit {proc.returncode}")}
     return result
+
+
+_STDERR_KEEP = 64 * 1024
+
+
+def _drain(stream, chunks: list) -> None:
+    """Read a pipe to its end, keeping only its last _STDERR_KEEP bytes."""
+    kept = 0
+    try:
+        while True:
+            chunk = stream.read(4096) if hasattr(stream, "read") else b""
+            if not chunk:
+                break
+            chunks.append(chunk)
+            kept += len(chunk)
+            while kept > _STDERR_KEEP and len(chunks) > 1:
+                kept -= len(chunks.pop(0))
+    except Exception:
+        pass
 
 
 def _kill(proc) -> None:

@@ -221,7 +221,8 @@ def test_pre_tap_hit_check_is_legacy_only_and_refuses_with_reason():
 def test_keep_awake_below_27_pulses_through_xctest_device_events():
     ag = read("AgentOps.swift")
     assert '"pulse_via"' in ag and '"xctest_device_event"' in ag
-    assert "MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: hold + 5)" in ag
+    assert "MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: timeout)" in ag
+    assert "LegacyRules.pulseKeyTimeout(hold: hold, elapsed:" in ag
     assert '"brightness-up": (0x6F, 0.03)' in ag and '"volume-down": (0xEA, 0.08)' in ag
     assert "let box = legacyPulse ? await xctPulse(order) : await offPulse(order)" in ag
     assert "UIApplication.shared.isIdleTimerDisabled = true" in ag and "UIApplication.shared.isIdleTimerDisabled = false" in ag
@@ -236,8 +237,8 @@ def test_keep_awake_below_27_pulses_through_xctest_device_events():
 def test_legacy_pulse_uses_xcuidevice_and_stops_honestly():
     m = (SRC / "MGXCT.m").read_text(encoding="utf-8")
     fn = m[m.index("+ (NSString *)deviceEventViaXCUIDevicePage:"):m.index("+ (NSString *)pressLockButton {")]
-    assert "performDeviceEvent:error:" in fn and "onMainThread(timeout" in fn
-    assert "_XCT_performDeviceEvent" not in fn.split("return onMainThread")[1]
+    assert "performDeviceEvent:error:" in fn and "onMainThreadExpiring(timeout" in fn
+    assert "_XCT_performDeviceEvent" not in fn.split("return onMainThreadExpiring")[1]
     ag = read("AgentOps.swift")
     assert "LegacyRules.stopPulses(consecutiveRefused: legacyPulseRefused" in ag
     assert 'awakeInfo["pulse_via"] = "none"' in ag and '"pulses_off_reason"' in ag and '"awake_only_in_front"' in ag
@@ -248,9 +249,10 @@ def test_legacy_pulse_uses_xcuidevice_and_stops_honestly():
 def test_legacy_capture_settles_and_always_reports_settle_ms():
     cm = read("Commands.swift")
     fn = cm[cm.index("static func takeShot()"):cm.index("static var lastCaptureDigest")]
-    assert "LegacyRules.captureSettle(" in fn and "ScreenGeo.gravityDisagrees()" in fn
+    assert "LegacyRules.captureSettle(" in fn and "LegacyRules.captureReuse(" in fn and "LegacyRules.gravityWait(" in fn
     assert 'out["orientation_settle_ms"] = settleMs' in fn and 'out["orientation_unsettled"] = unsettled' in fn
-    assert "if XCTSession.path == .legacy {" in fn
+    assert 'out["orientation_read"] = readHow' in fn and "ScreenGeo.markDisagreementStanding()" in fn
+    assert "if legacy {" in fn
     assert '"orientation_settle_ms", "orientation_unsettled"' in cm
     ag = read("AgentOps.swift")
     assert 'out["orientation_settle_ms"] = settled.waitedMs      // always' in ag
@@ -278,3 +280,47 @@ def test_hit_note_warns_without_refusing():
 def test_ci_compiles_legacy_rules_into_the_math_tests():
     yml = (ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
     assert "ios/App/Sources/LegacyRules.swift ios/Tests/main.swift" in yml
+
+
+def test_rc3_selftest_regression_fixes_2027_01_03():
+    ag = read("AgentOps.swift")
+    st = ag[ag.index("static func selftest("):ag.index("// MARK: 9. keep awake")]
+    # hit test: same points as a tap (Orient.hitAsks), answered-empty passes below 27 only
+    assert "if !modern, LegacyRules.hitAnsweredEmpty(MGXCT.lastHitError())" in st
+    assert 'out["timing_ms"] = timing' in st and "main_thread_event_s" in st
+    assert "lastShotTiming" in st
+    hit = ag[ag.index("static func hitInfo("):ag.index("static func hitInfo(") + 4000]
+    assert "Orient.hitAsks(CGPoint(x: fx, y: fy), o, portrait, mode: ScreenGeo.rotationMode)" in hit
+    # pulses: no XCUIDevice press with this app in front or into a fresh command (legacy only)
+    assert "} else if XCTSession.path == .legacy,\n                              let hold = LegacyRules.pulseSkip(" in ag
+    acc = read("Accounts.swift")
+    assert "Commands.runningCommands[running] = Date()" in acc
+    geo = read("ScreenGeo.swift")
+    settle = geo[geo.index("static func settle()"):geo.index("// MARK: settings kept from older builds")]
+    assert "let open = openDisagreement" in settle and "markDisagreementStanding()" in settle
+    orient = read("Orient.swift")
+    assert "static func hitAsks(" in orient
+
+
+def test_legacy_unlock_wakes_through_xcuidevice_and_reports_via():
+    au = read("AutoUnlock.swift")
+    assert "MGXCT.pressHomeViaXCUIDevice(4)" in au and 'wakeVia = "xcuidevice_home"' in au
+    assert 'typeVia = "keypad_taps"' in au and 'typeVia = "xctest_type"' in au
+    assert '"wake_via"' in au and '"type_via"' in au
+    # 27+ keeps the CoreDevice HID wake and typing
+    assert 'wakeVia = "hid"\n        let r = await Commands.off { Bridge.button("home") }' in au
+    assert "let t = await Commands.off { Bridge.type(code) }" in au
+    m = (SRC / "MGXCT.m").read_text(encoding="utf-8")
+    fn = m[m.index("+ (NSString *)pressHomeViaXCUIDevice:"):m.index("+ (NSString *)prepare {")]
+    assert "onMainThreadExpiring(timeout" in fn and '"pressButton:"' in fn
+    ex = m[m.index("static NSString *onMainThreadExpiring(NSTimeInterval timeout, NSString *(^work)(void)) {"):]
+    assert "if (expired) return;" in ex
+
+
+def test_low_power_mode_reported_and_logged_ios():
+    ka = read("KeepAlive.swift")
+    assert "NSProcessInfoPowerStateDidChange" in ka and "isLowPowerModeEnabled" in ka
+    cm = read("Commands.swift")
+    assert 'p["low_power_mode"] = KeepAlive.lowPowerMode' in cm
+    ag = read("AgentOps.swift")
+    assert 'r["low_power_mode"] = KeepAlive.lowPowerMode' in ag
