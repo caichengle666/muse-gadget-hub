@@ -192,9 +192,12 @@ enum Bridge {
     }
     static func type(_ text: String) -> [String: Any] { AwakeGate.shared.input { action() { mg_type(text) } } }
     static func key(_ name: String) -> [String: Any] { AwakeGate.shared.input { action() { mg_key(name) } } }
-    /// Keep-awake: these buttons in a row, never between a button/key command's presses;
-    /// nil = skipped. Not an action (no trace, never repeated).
-    static func pulse(_ names: [String]) -> [String: Any]? {
+    /// Keep-awake: these buttons in a row, never between a button/key command's presses.
+    /// .skipped(reason) = nothing sent; .sent(result) = the bridge's answer. (A sent
+    /// button's answer carries the keyboard path's "skipped": 0 count, so a dictionary
+    /// key can never mean "not sent": device report 2027-01-02, every pulse counted
+    /// as skipped.) Not an action (no trace, never repeated).
+    static func pulse(_ names: [String]) -> AwakeGate.Pulse {
         AwakeGate.shared.pulse {
             var r: [String: Any] = ["ok": false, "error": "no buttons"]
             for name in names {

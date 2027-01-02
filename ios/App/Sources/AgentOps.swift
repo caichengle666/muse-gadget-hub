@@ -917,6 +917,7 @@ extension Commands {
         awakeGeneration += 1
         awakeUntil = nil
         awakeMode = nil
+        volumeObservation = nil
     }
 
     /// The keep_awake entry of device.health.
@@ -976,6 +977,7 @@ extension Commands {
         awakeMode = mode
         awakeUntil = until
         awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold, "sent": 0, "skipped": 0]
+        lastPulseAt = nil
         // Detached: the loop must not carry the starting action's trace or account.
         awakeTask = Task.detached { @MainActor in
             var sent = 0, skipped = 0, idle = 0
@@ -996,6 +998,7 @@ extension Commands {
                         idle += 1
                     } else if await XCTSession.shared.inUse {
                         skipped += 1 // XCTest typing or an event under way
+                        if awakeGeneration == generation { awakeInfo["skip_reason"] = "xctest_busy" }
                     } else {
                         // Away from the end the level is at first: in the lower half up then
                         // down, in the upper half down then up. Down then up at the lowest
@@ -1005,28 +1008,35 @@ extension Commands {
                         // unknown = down then up.
                         var level: Double? = Double(UIScreen.main.brightness)
                         if event == "volume" {
-                            let v = awakeVolume()
+                            let v = await awakeVolume()
                             level = v.level
                             if awakeGeneration == generation {
                                 awakeInfo["volume_source"] = v.source
+                                awakeInfo["volume_target"] = v.target
                                 if let l = v.level { awakeInfo["volume"] = (l * 100).rounded() / 100 } else { awakeInfo["volume"] = NSNull() }
                             }
                         }
                         let (up, down) = event == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
                         let order = (level.map { $0 <= 0.5 } ?? false) ? [up, down] : [down, up]
                         if event == "volume", awakeGeneration == generation { awakeInfo["volume_order"] = order.first == up ? "up_then_down" : "down_then_up" }
-                        let r = await off { Bridge.pulse(order) ?? ["skipped": true] }
-                        if r["skipped"] != nil {
+                        let box = await offPulse(order)
+                        switch box {
+                        case .skipped(let why):
                             skipped += 1
-                        } else {
+                            if awakeGeneration == generation { awakeInfo["skip_reason"] = why }
+                        case .sent(let r):
                             sent += 1
-                            if awakeGeneration == generation, (r["ok"] as? Bool) != true {
-                                awakeInfo["last_error"] = r["error"] ?? "failed"
+                            if awakeGeneration == generation {
+                                awakeInfo["last_sent_s_ago"] = 0
+                                lastPulseAt = Date()
+                                if (r["ok"] as? Bool) != true { awakeInfo["last_error"] = r["error"] ?? "failed" }
+                                else { awakeInfo.removeValue(forKey: "last_error") }
                             }
                         }
                     }
                 }
                 guard awakeGeneration == generation else { return }
+                if let at = lastPulseAt { awakeInfo["last_sent_s_ago"] = Int(Date().timeIntervalSince(at)) }
                 awakeInfo["sent"] = sent
                 awakeInfo["skipped"] = skipped
                 if mode == "manual" { awakeInfo["skipped_idle"] = idle }
@@ -1044,38 +1054,79 @@ extension Commands {
 
     /// The last volume read with an active audio session, and when.
     static var awakeVolumeKnown: (value: Double, at: Date)?
+    /// When keep-awake last sent a pulse (the loop reports last_sent_s_ago).
+    static var lastPulseAt: Date?
 
-    /// The output volume for keep_awake's pulse order and where it came from.
-    /// outputVolume is only current while this app's audio session is active: while
-    /// the camera/microphone records it is, read it; otherwise activate an .ambient,
-    /// .mixWithOthers session for the read (other apps' audio keeps playing, nothing
-    /// is ducked or interrupted) and deactivate it again. Done on the main actor with
-    /// no await in between, so it never overlaps a recording starting. iOS refuses the
-    /// activation while this app is in the background (no audio background mode): then
-    /// the last such read within 10 min (last_known), else nil (unknown: down then up).
-    static func awakeVolume() -> (level: Double?, source: String) {
+    /// A keep-awake pulse on the bridge's work queue (Bridge.pulse blocks).
+    static func offPulse(_ order: [String]) async -> AwakeGate.Pulse {
+        await Bridge.run { Bridge.pulse(order) }
+    }
+
+    /// KVO on AVAudioSession.outputVolume (Apple: "You can observe changes to the value
+    /// of this property by using key-value observing"). Kept while the volume loop runs.
+    static var volumeObservation: NSKeyValueObservation?
+
+    /// The output volume for keep_awake's pulse order, where it came from, and which
+    /// volume the buttons change right now (volume_target).
+    ///
+    /// Apple docs (developer.apple.com/documentation/avfaudio/avaudiosession/outputvolume):
+    /// outputVolume is "the systemwide output volume set by the user", 0-1, observable by
+    /// KVO; the page names no active-session requirement, but in practice the value only
+    /// refreshes while this app's session is active (undocumented). So: while the camera /
+    /// microphone records its session is active, read it; otherwise activate .ambient (Apple:
+    /// "If you set the audio session category to ambient, the session automatically sets"
+    /// mixWithOthers, which may only be set explicitly for playAndRecord / playback /
+    /// multiRoute), wait up to 300 ms for a KVO update (the first read right after
+    /// setActive can still be the old cached value), read, deactivate with
+    /// notifyOthersOnDeactivation. Other audio keeps playing. A recording started during
+    /// the wait keeps its session active (no deactivation under it).
+    ///
+    /// volume_target (Apple Support, "Adjust the volume on iPhone", iOS 27: "The volume
+    /// buttons control media volume while audio is playing; when no audio is playing, the
+    /// volume buttons control ringer and alert volume"): "media" while other audio plays
+    /// (isOtherAudioPlaying) or this app records, else "ringer_or_media" (ringer when
+    /// Settings › Sounds & Haptics › Change with Buttons is on). The ringer volume has no
+    /// public API, so the half rule reads outputVolume either way.
+    /// iOS refuses the activation while this app is in the background (no audio background
+    /// mode): then the last read within 10 min (last_known), else nil (unknown).
+    static func awakeVolume() async -> (level: Double?, source: String, target: String) {
         let s = AVAudioSession.sharedInstance()
         func valid(_ v: Float) -> Double? { v.isFinite && v >= 0 && v <= 1 ? Double(v) : nil }
+        let target = MediaCommands.recording || s.isOtherAudioPlaying ? "media" : "ringer_or_media"
+        if volumeObservation == nil {
+            volumeObservation = s.observe(\.outputVolume, options: [.new]) { _, change in
+                guard let n = change.newValue, n.isFinite, n >= 0, n <= 1 else { return }
+                Task { @MainActor in Commands.awakeVolumeKnown = (value: Double(n), at: Date()) }
+            }
+        }
         if MediaCommands.recording, let v = valid(s.outputVolume) {
             awakeVolumeKnown = (value: v, at: Date())
-            return (v, "recording_session")
+            return (v, "recording_session", target)
         }
         if !MediaCommands.recording {
             do {
-                try s.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+                try s.setCategory(.ambient, mode: .default, options: [])
                 try s.setActive(true)
-                let v = valid(s.outputVolume)
-                try? s.setActive(false, options: .notifyOthersOnDeactivation)
+                let before = awakeVolumeKnown?.at ?? .distantPast
+                let first = valid(s.outputVolume)
+                // Give the KVO update a moment to arrive (6 x 50 ms).
+                var kvo: Double?
+                for _ in 0..<6 {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    if let k = awakeVolumeKnown, k.at > before { kvo = k.value; break }
+                }
+                let v = kvo ?? valid(s.outputVolume) ?? first
+                if !MediaCommands.recording { try? s.setActive(false, options: .notifyOthersOnDeactivation) }
                 if let v {
                     awakeVolumeKnown = (value: v, at: Date())
-                    return (v, "audio_session")
+                    return (v, kvo != nil ? "audio_session_kvo" : "audio_session", target)
                 }
             } catch {
-                try? s.setActive(false, options: .notifyOthersOnDeactivation)
+                if !MediaCommands.recording { try? s.setActive(false, options: .notifyOthersOnDeactivation) }
             }
         }
-        if let k = awakeVolumeKnown, Date().timeIntervalSince(k.at) < 600 { return (k.value, "last_known") }
-        return (nil, "unknown")
+        if let k = awakeVolumeKnown, Date().timeIntervalSince(k.at) < 600 { return (k.value, "last_known", target) }
+        return (nil, "unknown", target)
     }
 
     // MARK: 10. action budget
@@ -1137,7 +1188,7 @@ extension Commands {
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
                 "interval_s": ["type": "number", "description": "Event after this many s with no input, 10-290. Default 50; keep it ~10 s under Auto-Lock."],
-                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed. Order by level: at or below half up then down, above half down then up. Volume is read through a brief ambient mix-with-others audio session (other audio keeps playing); in the background, or when unreadable, the last read within 10 min, else down then up (keep_awake report: volume, volume_source audio_session / recording_session / last_known / unknown, volume_order)."],
+                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed. Order by level: at or below half up then down, above half down then up. Volume (AVAudioSession.outputVolume = media volume) is read through a brief ambient audio session that mixes with others (other audio keeps playing), taking the KVO update; in the background, or when unreadable, the last read within 10 min, else down then up (keep_awake report: volume, volume_source audio_session_kvo / audio_session / recording_session / last_known / unknown, volume_order, volume_target media while audio plays, else ringer_or_media: with nothing playing the buttons change the ringer when Change with Buttons is on, which no API reads). The report also has sent, skipped, skip_reason (xctest_busy / button_in_flight / quiet_after_ai_key / pulse_in_flight), last_sent_s_ago, last_error."],
                 "hold": ["type": "boolean", "description": "Keep going when you send no command for 2 min (a long wait). Default false."],
             ],
         ] as [String: Any]
@@ -1236,12 +1287,21 @@ final class AwakeGate: @unchecked Sendable {
         return r
     }
 
-    /// A keep-awake pulse; nil = skipped (a button/key in flight, or quiet after the AI's own key).
-    func pulse(_ body: () -> [String: Any]) -> [String: Any]? {
+    /// A keep-awake pulse's outcome: sent (the bridge's answer) or skipped and why.
+    enum Pulse: @unchecked Sendable {
+        case sent([String: Any])
+        case skipped(String)
+    }
+
+    /// A keep-awake pulse; .skipped: pulse_in_flight, button_in_flight (a button/key
+    /// command under way) or quiet_after_ai_key (10 s after the AI's own brightness/volume key).
+    func pulse(_ body: () -> [String: Any]) -> Pulse {
         cond.lock()
-        if pulsing || inFlight > 0 || Date() < quietUntil {
+        let why: String? = pulsing ? "pulse_in_flight" : inFlight > 0 ? "button_in_flight"
+            : Date() < quietUntil ? "quiet_after_ai_key" : nil
+        if let why {
             cond.unlock()
-            return nil
+            return .skipped(why)
         }
         pulsing = true
         cond.unlock()
@@ -1251,6 +1311,6 @@ final class AwakeGate: @unchecked Sendable {
         if (r["ok"] as? Bool) == true { last = Date() }
         cond.broadcast()
         cond.unlock()
-        return r
+        return .sent(r)
     }
 }

@@ -157,19 +157,20 @@ enum Commands {
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
     2. Act: `input.touch` x/y in those pixels: tap, double, long, swipe, drag, pinch, drag_collect
        (multi-select), multi (5 fingers); `direction` scrolls.
-       Home: `input.keyboard keys=home`. Taps return `hit` (`empty` = nothing touched);
-       direction swipes return `moved`.
+       Home: `input.keyboard keys=home`. Taps return `hit` (`empty` = nothing);
+       direction swipes `moved`.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji use
-       XCTest automation (self-starting; automation_needs_user = owner must unlock).
+       XCTest automation (self-starting; automation_needs_user: owner unlocks).
     4. Check: `screen.capture` again after each step. Landscape: the picture is upright, touches use
-       its pixels; after a turn capture again (else orientation_changed).
+       its pixels; after a turn capture again.
     5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
-       `ui.windows` front_state=app_switcher = App Switcher: tap a card.
+       App Switcher: slow drag up from the bottom edge (~2 s to mid), hold; `ui.windows`
+       says app_switcher: tap a card.
     7. Steps in one go: `input.sequence`; react later: `trigger.start`.
     8. Also: `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth).
-    9. Several Muse accounts may be paired. One controls touch/keys at a time, until 60 s after its last
+    9. Several Muse accounts may pair. One controls touch/keys at a time, until 60 s after its last
        action (primary takes it now); others are refused with the holder (`device.health`).
        `message.send to_account=... text=...` chats to another account's Muse; `message.inbox`.
     10. Actions answer `outcome`: done (confirmed/sent), not_sent (nothing happened: guard, busy,

@@ -347,7 +347,7 @@ Muse 可以直接在设备上执行命令和操作文件，也可以读界面、
 
 ## 窗口与中文窗口名
 
-- `ui.windows` 列出窗口（iPhone 是前台 App，带 `front_state`：app / home_screen / lock_screen / app_switcher（多任务界面在前台，带 `switcher_cards`，点卡片或上滑回到 App）/ springboard）。
+- `ui.windows` 列出窗口（iPhone 是前台 App，带 `front_state`：app / home_screen / lock_screen / app_switcher（多任务界面在前台，带 `switcher_cards`，点卡片或上滑回到 App；SpringBoard 在前台时现读控件树，和 `ui.tree` 一致）/ springboard）。
 - `ui.window {action, title | exe | hwnd}`：focus、minimize、maximize、restore、close、move（`x/y/width/height`）、topmost、untopmost。
 - **中文窗口名**：Windows 和 Linux 上所有 `window=` / `title=` 参数都认常用中文名，比如 `window=记事本` 能找到英文版 "Notepad" 和中文版「记事本」，也可以用程序名（`window=msedge`）。不会选错相近的程序（`微信` 不会选到企业微信，`记事本` 不会选到 Notepad++）。内置：记事本、计算器、画图、文件资源管理器、任务管理器、命令提示符、终端、设置、控制面板、浏览器、微信、QQ、企业微信、钉钉、记事本++、写字板、截图工具；Linux：文本编辑器、终端、文件。自定义别名写在状态目录的 `window-aliases.json`：`{"我的编辑器": ["Visual Studio Code", "Code.exe"]}`。
 

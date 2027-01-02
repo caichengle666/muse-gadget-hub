@@ -3,7 +3,7 @@ import Foundation
 /// What is in front, for ui.windows and ui.tree: app, home_screen, lock_screen or
 /// app_switcher (多任务界面). Built only from reads already done: frontmostBundle's
 /// active apps (lastFrontHow), the tree just read (or a SpringBoard tree read a few
-/// seconds ago) and SpringBoard's lock-state notification. No testmanagerd call, no
+/// moment ago) and SpringBoard's lock-state notification. No testmanagerd call, no
 /// XCTest open, nothing on the capture path; same on 27+ and below.
 extension Commands {
     static let switcherNote = "多任务界面（App 切换器）在前台，不是某个 App；点卡片或上滑回到 App"
@@ -50,12 +50,13 @@ extension Commands {
             ["front_state": "app_switcher", "switcher_cards": cards.isEmpty ? otherActiveApps() : cards,
              "front_state_by": by, "note": switcherNote]
         }
-        // 1. The SpringBoard tree itself (just read, or read in the last 5 s).
+        // 1. The SpringBoard tree itself (just read, or read in the last 1.5 s: ui.windows reads
+        //    it fresh, FrontCheck.swift; this cache is only its fallback when that read fails).
         var treeSeen = nodes != nil
         if let nodes {
             let m = switcherMarkers(nodes)
             if m.switcher { return switcher(m.cards, by: "tree") }
-        } else if let t = lastSpringboardTree, Date().timeIntervalSince(t.at) < 5 {
+        } else if let t = lastSpringboardTree, Date().timeIntervalSince(t.at) < 1.5 {
             if t.switcher { return switcher(t.cards, by: "recent_tree") }
             treeSeen = true
         }

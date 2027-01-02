@@ -761,7 +761,8 @@ extension Commands {
             r.merge(UIAccess.report) { a, _ in a }
             return r
         }
-        let bundle = found ?? ""
+        // SpringBoard read now and settled while a switch is under way (FrontCheck.swift).
+        let (bundle, front) = await settledFront(found ?? "")
         let names = await localizedNames()
         var p: [String: Any] = ["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]]
         for (k, v) in lastFrontHow {
@@ -771,15 +772,16 @@ extension Commands {
             default: p[k] = v
             }
         }
-        p.merge(frontState(bundle: bundle)) { _, b in b }
+        p.merge(front) { _, b in b }
         return ok(p)
     }
 
-    /// ui.windows on iOS 27+: 433cf68's, unchanged (an XCTest that could not start
-    /// gives the tree error; front_unknown only when XCTest named no app).
+    /// ui.windows on iOS 27+: 433cf68's (an XCTest that could not start gives the tree
+    /// error; front_unknown only when XCTest named no app), plus front_state from a fresh
+    /// SpringBoard read (settledFront).
     static func uiWindowsModern() async -> [String: Any] {
-        let (bundle, e) = await activeBundle()
-        guard let bundle else { return treeError(e ?? "no tree", source: "ui.windows") }
+        let (named, e) = await activeBundle()
+        guard let named else { return treeError(e ?? "no tree", source: "ui.windows") }
         // Not known: say so (and why) instead of naming SpringBoard as if sure.
         if (lastFrontHow["confidence"] as? String) == "none" {
             var r = fail("the app in front is unknown: \(lastFrontHow["why"] ?? "XCTest named no active app")"
@@ -791,6 +793,8 @@ extension Commands {
             r.merge(UIAccess.report) { a, _ in a }
             return r
         }
+        // SpringBoard read now and settled while a switch is under way (FrontCheck.swift).
+        let (bundle, front) = await settledFront(named)
         let names = await localizedNames()
         var p: [String: Any] = ["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]]
         for (k, v) in lastFrontHow {
@@ -800,7 +804,7 @@ extension Commands {
             default: p[k] = v
             }
         }
-        p.merge(frontState(bundle: bundle)) { _, b in b }
+        p.merge(front) { _, b in b }
         return ok(p)
     }
 

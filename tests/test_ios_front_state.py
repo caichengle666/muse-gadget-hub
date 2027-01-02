@@ -16,7 +16,8 @@ def test_front_state_uses_no_testmanagerd():
 def test_ui_windows_and_tree_carry_front_state():
     text = (SRC / "CommandsMore.swift").read_text(encoding="utf-8")
     # legacy (<27) and modern (27+) ui.windows both add it; ui.tree adds it from its own nodes.
-    assert text.count("p.merge(frontState(bundle: bundle))") == 2
+    assert text.count("p.merge(front) { _, b in b }") == 2
+    assert text.count("await settledFront(") == 2
     assert "frontState(bundle: b, nodes: nodes)" in text
 
 
@@ -28,6 +29,34 @@ def test_capture_path_untouched():
 def test_keep_awake_volume_half_rule():
     text = (SRC / "AgentOps.swift").read_text(encoding="utf-8")
     assert "let order = (level.map { $0 <= 0.5 } ?? false) ? [up, down] : [down, up]" in text
-    assert "try s.setCategory(.ambient, mode: .default, options: [.mixWithOthers])" in text
-    assert 'return (nil, "unknown")' in text
+    # Apple: ambient sets mixWithOthers by itself; explicit only for playAndRecord/playback/multiRoute.
+    assert "try s.setCategory(.ambient, mode: .default, options: [])" in text
+    assert "outputVolume, options: [.new]" in text
+    assert 'return (nil, "unknown", target)' in text
     assert "Volume keeps down then up" not in text
+
+
+def test_ui_windows_reads_springboard_now_and_settles():
+    text = (SRC / "FrontCheck.swift").read_text(encoding="utf-8")
+    assert "MGXCT.tree(ofPid: pid, timeout: 4, depth: -1, maxChildren: 60" in text
+    assert "lastSpringboardTree = (at: Date()" in text
+    assert "AwakeGate.shared.lastRealInput" in text
+    assert "Date().timeIntervalSince(start) < 2" in text
+    for banned in ("_XCT_", "daemonProxy", "ScreenGeo", "takeShot", "mg_screenshot"):
+        assert banned not in text, banned
+    fs = (SRC / "FrontState.swift").read_text(encoding="utf-8")
+    assert "Date().timeIntervalSince(t.at) < 1.5" in fs
+
+
+def test_keep_awake_sent_pulse_not_counted_as_skipped():
+    """A sent button's bridge answer carries {"skipped": 0} (keyboard path count):
+    the outcome must be a typed enum, never a dictionary key."""
+    ops = (SRC / "AgentOps.swift").read_text(encoding="utf-8")
+    bridge = (SRC / "Bridge.swift").read_text(encoding="utf-8")
+    assert 'r["skipped"] != nil' not in ops
+    assert '?? ["skipped": true]' not in ops
+    assert "static func pulse(_ names: [String]) -> AwakeGate.Pulse" in bridge
+    for why in ("pulse_in_flight", "button_in_flight", "quiet_after_ai_key", "xctest_busy"):
+        assert f'"{why}"' in ops, why
+    assert 'awakeInfo["skip_reason"]' in ops
+    assert 'awakeInfo["volume_target"]' in ops
