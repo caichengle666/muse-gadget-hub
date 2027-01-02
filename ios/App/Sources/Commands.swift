@@ -152,26 +152,27 @@ enum Commands {
     static let guide = """
     # Muse Gadget iPhone/iPad
 
-    The user's own iPhone or iPad, driven through its developer services (no computer).
+    The user's own iPhone or iPad, via its developer services (no computer).
 
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
     2. Act: `input.touch` x/y in those pixels: tap, double, long, swipe, drag, pinch, drag_collect
-       (multi-select icons), multi (5 fingers); `direction` scrolls.
-       Home: `input.keyboard keys=home`. Taps return `hit` (what was touched; `empty` = nothing there);
+       (multi-select), multi (5 fingers); `direction` scrolls.
+       Home: `input.keyboard keys=home`. Taps return `hit` (`empty` = nothing touched);
        direction swipes return `moved`.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji use
-       XCTest automation (starts by itself; automation_needs_user = owner must unlock).
-    4. Check: `screen.capture` again after each step. Landscape: the picture comes out upright and
-       touches use its pixels; after the screen turns, capture again (else orientation_changed).
+       XCTest automation (self-starting; automation_needs_user = owner must unlock).
+    4. Check: `screen.capture` again after each step. Landscape: the picture is upright, touches use
+       its pixels; after a turn capture again (else orientation_changed).
     5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
+       `ui.windows` front_state=app_switcher = App Switcher: tap a card.
     7. Steps in one go: `input.sequence`; react later: `trigger.start`.
     8. Also: `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth).
     9. Several Muse accounts may be paired. One controls touch/keys at a time, until 60 s after its last
-       action (the primary takes it at once); others are refused with the holder (`device.health`).
+       action (primary takes it now); others are refused with the holder (`device.health`).
        `message.send to_account=... text=...` chats to another account's Muse; `message.inbox`.
-    10. Actions answer `outcome`: done (confirmed or sent), not_sent (nothing happened: guard, busy,
+    10. Actions answer `outcome`: done (confirmed/sent), not_sent (nothing happened: guard, busy,
        ref_stale, human_interference), unknown (may have happened: capture before retrying; never
        repeated by itself). input.sequence stops at the first step not done.
     11. Someone using the device (touching or opening Muse Gadget, unlocking) refuses actions for 3 s

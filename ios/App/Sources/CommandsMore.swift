@@ -19,11 +19,11 @@ extension Commands {
     static var moreSpecs: [String: Any] {
         var d: [String: Any] = [:]
         d["ui.windows"] = [
-            "description": "The app in front (iOS shows one app at a time): bundle id, name, pid.",
+            "description": "The app in front (iOS shows one app at a time): bundle id, name, pid. front_state: app, home_screen, lock_screen, app_switcher (多任务界面 on screen, not an app: switcher_cards lists the card bundle ids; tap a card or swipe up to get back to an app) or springboard (Control Center etc. over an active app); front_state_by says from what (tree, recent_tree, active_apps, lock_state).",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.tree"] = [
-            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check); orientation and frame_space (ui, or portrait when XCTest gave landscape frames in portrait points and they were turned). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback.",
+            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check); orientation and frame_space (ui, or portrait when XCTest gave landscape frames in portrait points and they were turned). front_state as in ui.windows (app_switcher + switcher_cards when the App Switcher is on screen). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback.",
             "required": [String: Any](),
             "optional": [
                 "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],
@@ -592,6 +592,7 @@ extension Commands {
             return ([], "tree of \(front): \(e)")
         }
         UIAccess.okAbout(pid: lastFrontPid, "tree_read")
+        lastTreeBundle = bundle
         var nodes: [Node] = []
         func walk(_ d: [String: Any]) {
             let t = Int(number(d["type"]) ?? 0)
@@ -611,6 +612,10 @@ extension Commands {
             for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
         }
         walk(root)
+        if bundle == "com.apple.springboard" {
+            let m = switcherMarkers(nodes)
+            lastSpringboardTree = (at: Date(), switcher: m.switcher, cards: m.cards)
+        }
         if let first = nodes.first, first.rect.width > 0 {
             activeApp = ["name": first.label, "bundle_id": bundle]
         }
@@ -620,6 +625,7 @@ extension Commands {
 
     /// Read the tree of the app in front. nil + error when WDA is not there.
     static func readTree(_ limits: TreeLimits = TreeLimits()) async -> (nodes: [Node], error: String?) {
+        lastTreeBundle = nil
         // Experiment first: inside this app, no WebDriverAgent needed.
         if UserDefaults.standard.object(forKey: "xct_inprocess") as? Bool ?? true {
             let r = await readTreeInProcess(limits)
@@ -765,6 +771,7 @@ extension Commands {
             default: p[k] = v
             }
         }
+        p.merge(frontState(bundle: bundle)) { _, b in b }
         return ok(p)
     }
 
@@ -793,6 +800,7 @@ extension Commands {
             default: p[k] = v
             }
         }
+        p.merge(frontState(bundle: bundle)) { _, b in b }
         return ok(p)
     }
 
@@ -934,6 +942,8 @@ extension Commands {
                    "orientation": ScreenGeo.name(ScreenGeo.orientation), "frame_space": ScreenGeo.frameSpace,
                    "app": activeApp["name"] ?? "", "depth": usedDepth, "read_ms": readMs, "scanned": nodes.count,
                    "max_children": Int(limits.maxChildren)]
+        // What is in front (app / home_screen / lock_screen / app_switcher) from this read.
+        if let b = lastTreeBundle { payload.merge(frontState(bundle: b, nodes: nodes)) { _, n in n } }
         // A web view or a canvas: the tree has almost no text. Add what OCR reads, with
         // centers input.touch takes, so one call is enough.
         let forceOcr = jsonBool(params["ocr"]) == true

@@ -164,6 +164,8 @@ enum MediaCommands {
     static let maxVideo = 120
     static let maxAudio = 300
     private static var busy = false
+    /// The camera or microphone is recording (its audio session is active).
+    static var recording: Bool { busy }
 
     private static let cameraSpec: [String: Any] = ["type": "string", "description": "Which camera: its index from camera.list (0, 1...) or part of its name. Default: the first."]
     private static let micSpec: [String: Any] = ["type": "string", "description": "Which microphone: its index from camera.list or part of its name. Default: the first."]

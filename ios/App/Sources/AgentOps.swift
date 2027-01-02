@@ -1001,11 +1001,20 @@ extension Commands {
                         // down, in the upper half down then up. Down then up at the lowest
                         // step (volume 0, darkest) would leave it one step up for good, and
                         // up then down at the top one step down.
-                        let level = event == "volume" ? Double(AVAudioSession.sharedInstance().outputVolume)
-                                                      : Double(UIScreen.main.brightness)
+                        // Volume: read with an active audio session (awakeVolume); still
+                        // unknown = down then up.
+                        var level: Double? = Double(UIScreen.main.brightness)
+                        if event == "volume" {
+                            let v = awakeVolume()
+                            level = v.level
+                            if awakeGeneration == generation {
+                                awakeInfo["volume_source"] = v.source
+                                if let l = v.level { awakeInfo["volume"] = (l * 100).rounded() / 100 } else { awakeInfo["volume"] = NSNull() }
+                            }
+                        }
                         let (up, down) = event == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
-                        // Volume keeps down then up: outputVolume can be stale without an active audio session.
-                        let order = event == "volume" ? [down, up] : (level <= 0.5 ? [up, down] : [down, up])
+                        let order = (level.map { $0 <= 0.5 } ?? false) ? [up, down] : [down, up]
+                        if event == "volume", awakeGeneration == generation { awakeInfo["volume_order"] = order.first == up ? "up_then_down" : "down_then_up" }
                         let r = await off { Bridge.pulse(order) ?? ["skipped": true] }
                         if r["skipped"] != nil {
                             skipped += 1
@@ -1031,6 +1040,42 @@ extension Commands {
                 if !why.isEmpty { EventLog.add(why) }
             }
         }
+    }
+
+    /// The last volume read with an active audio session, and when.
+    static var awakeVolumeKnown: (value: Double, at: Date)?
+
+    /// The output volume for keep_awake's pulse order and where it came from.
+    /// outputVolume is only current while this app's audio session is active: while
+    /// the camera/microphone records it is, read it; otherwise activate an .ambient,
+    /// .mixWithOthers session for the read (other apps' audio keeps playing, nothing
+    /// is ducked or interrupted) and deactivate it again. Done on the main actor with
+    /// no await in between, so it never overlaps a recording starting. iOS refuses the
+    /// activation while this app is in the background (no audio background mode): then
+    /// the last such read within 10 min (last_known), else nil (unknown: down then up).
+    static func awakeVolume() -> (level: Double?, source: String) {
+        let s = AVAudioSession.sharedInstance()
+        func valid(_ v: Float) -> Double? { v.isFinite && v >= 0 && v <= 1 ? Double(v) : nil }
+        if MediaCommands.recording, let v = valid(s.outputVolume) {
+            awakeVolumeKnown = (value: v, at: Date())
+            return (v, "recording_session")
+        }
+        if !MediaCommands.recording {
+            do {
+                try s.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+                try s.setActive(true)
+                let v = valid(s.outputVolume)
+                try? s.setActive(false, options: .notifyOthersOnDeactivation)
+                if let v {
+                    awakeVolumeKnown = (value: v, at: Date())
+                    return (v, "audio_session")
+                }
+            } catch {
+                try? s.setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
+        if let k = awakeVolumeKnown, Date().timeIntervalSince(k.at) < 600 { return (k.value, "last_known") }
+        return (nil, "unknown")
     }
 
     // MARK: 10. action budget
@@ -1092,7 +1137,7 @@ extension Commands {
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
                 "interval_s": ["type": "number", "description": "Event after this many s with no input, 10-290. Default 50; keep it ~10 s under Auto-Lock."],
-                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed."],
+                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed. Order by level: at or below half up then down, above half down then up. Volume is read through a brief ambient mix-with-others audio session (other audio keeps playing); in the background, or when unreadable, the last read within 10 min, else down then up (keep_awake report: volume, volume_source audio_session / recording_session / last_known / unknown, volume_order)."],
                 "hold": ["type": "boolean", "description": "Keep going when you send no command for 2 min (a long wait). Default false."],
             ],
         ] as [String: Any]
