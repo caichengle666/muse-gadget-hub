@@ -1162,6 +1162,102 @@ pub extern "C" fn mg_unmount_ddi() -> *mut c_char {
     })
 }
 
+/// What is mounted at /System/Developer now, as seen on the phone (not what the
+/// app planned): "cryptex" (cryptexd lists the DeveloperDiskImage cryptex),
+/// "personalized" (the image mounter has a Personalized signature), "none", or
+/// "unknown" when neither could be asked. device.health ddi_mounted_method.
+#[no_mangle]
+pub extern "C" fn mg_ddi_mounted() -> *mut c_char {
+    guarded(async {
+        let mut guard = conn().await?;
+        let c = guard.as_mut().unwrap();
+        let mut v = json!({});
+        // Below 26.4 there is no cryptexd: that is "no cryptex", not an error.
+        let cx = tokio::time::timeout(Duration::from_secs(4), cryptexd::installed_ddi(&mut c.adapter, &mut c.handshake)).await;
+        let cryptex = match cx {
+            Ok(Ok(Some(cx))) => {
+                v["cryptex_version"] = json!(cx.version);
+                Some(true)
+            }
+            Ok(Ok(None)) | Ok(Err(idevice::IdeviceError::ServiceNotFound)) => Some(false),
+            Ok(Err(e)) => {
+                v["cryptex_error"] = json!(format!("{e:?}"));
+                None
+            }
+            Err(_) => {
+                v["cryptex_error"] = json!("cryptexd: no answer within 4 s");
+                None
+            }
+        };
+        let personalized = match tokio::time::timeout(Duration::from_secs(3), async {
+            let mut m = ImageMounter::connect_rsd(&mut c.adapter, &mut c.handshake).await?;
+            m.lookup_image("Personalized").await
+        })
+        .await
+        {
+            Ok(Ok(sig)) => Some(!sig.is_empty()),
+            // The image mounter answers "not mounted" as an error on some versions.
+            Ok(Err(idevice::IdeviceError::ImageNotMounted)) | Ok(Err(idevice::IdeviceError::NotFound)) => Some(false),
+            Ok(Err(e)) => {
+                v["personalized_error"] = json!(format!("{e:?}"));
+                None
+            }
+            Err(_) => {
+                v["personalized_error"] = json!("image mounter: no answer within 3 s");
+                None
+            }
+        };
+        let method = match (cryptex, personalized) {
+            (Some(true), _) => "cryptex",
+            (_, Some(true)) => "personalized",
+            (Some(false), Some(false)) => "none",
+            _ => "unknown",
+        };
+        v["method"] = json!(method);
+        Ok(v)
+    })
+}
+
+/// iOS/iPadOS 27 and later go back to the Personalized image (device-tested on
+/// iOS 27, 2026-12-25): a DDI cryptex an earlier build installed is uninstalled
+/// first, since it sits at the same /System/Developer. The tunnel is reopened
+/// afterwards (its service list changed). Nothing installed: uninstalled false.
+#[no_mangle]
+pub extern "C" fn mg_uninstall_ddi_cryptex() -> *mut c_char {
+    guarded(async {
+        let version = {
+            let mut guard = conn().await?;
+            let c = guard.as_mut().unwrap();
+            let installed = tokio::time::timeout(
+                Duration::from_secs(10),
+                cryptexd::installed_ddi(&mut c.adapter, &mut c.handshake),
+            )
+            .await
+            .map_err(|_| "cryptexd 没有应答（10 秒）".to_string())?;
+            let installed = match installed {
+                Ok(x) => x,
+                Err(idevice::IdeviceError::ServiceNotFound) => None,
+                Err(e) => return Err(cryptex_error("读取已装的 cryptex", e)),
+            };
+            let Some(cx) = installed else {
+                return Ok(json!({"uninstalled": false}));
+            };
+            tokio::time::timeout(Duration::from_secs(20), async {
+                CryptexdClient::connect_rsd(&mut c.adapter, &mut c.handshake)
+                    .await?
+                    .uninstall(&cx.identifier, Some(&cx.version))
+                    .await
+            })
+            .await
+            .map_err(|_| "卸载 DDI cryptex 超时（20 秒）".to_string())?
+            .map_err(|e| cryptex_error("卸载 DDI cryptex（改回 Personalized）", e))?;
+            cx.version
+        };
+        drop_conn().await;
+        Ok(json!({"uninstalled": true, "cryptex_version": version}))
+    })
+}
+
 // ---- screenshot -------------------------------------------------------------
 
 /// A PNG of the screen, written to `path`; its size in bytes.
@@ -1169,7 +1265,7 @@ pub extern "C" fn mg_unmount_ddi() -> *mut c_char {
 pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
     let path = arg(path);
     guarded(async move {
-        let (png, reused) = {
+        let (png, reused, tries) = {
             let mut guard = conn().await?;
             let c = guard.as_mut().unwrap();
             let epoch = TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
@@ -1196,7 +1292,10 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
                     *cached = Some((epoch, server));
                 }
                 let server = &mut cached.as_mut().unwrap().1;
-                let shot: Result<Vec<u8>, String> = match tokio::time::timeout(SHOT_STEP_TIMEOUT, async {
+                // A kept connection may have gone stale without the tunnel changing (a
+                // service restarted): its first try waits 3 s, then a fresh connection.
+                let limit = if reused && tries == 1 { SHOT_CACHED_FIRST_TIMEOUT } else { SHOT_STEP_TIMEOUT };
+                let shot: Result<Vec<u8>, String> = match tokio::time::timeout(limit, async {
                     let mut shot = idevice::dvt::screenshot::ScreenshotClient::new(server)
                         .await
                         .map_err(|e| format!("screenshot channel: {e:?}"))?;
@@ -1208,7 +1307,7 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
                     Err(_) => Err("screenshot: timed out".to_string()),
                 };
                 match shot {
-                    Ok(png) => break (png, reused),
+                    Ok(png) => break (png, reused, tries),
                     // A kept DVT connection that went stale: one fresh try.
                     Err(e) => {
                         *cached = None;
@@ -1230,7 +1329,7 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
         tokio::fs::write(&path, &png).await.map_err(|e| format!("write: {e}"))?;
         // digest: callers that need "unchanged since *my* last look" (screen.capture
         // skip_same) keep their own, since any screenshot moves LAST_SHOT.
-        Ok(json!({"bytes": png.len(), "same_as_last": same, "digest": format!("{digest:016x}"), "reused_connection": reused}))
+        Ok(json!({"bytes": png.len(), "same_as_last": same, "digest": format!("{digest:016x}"), "reused_connection": reused, "tries": tries}))
     })
 }
 
@@ -1240,6 +1339,8 @@ static SHOT: Lazy<Mutex<Option<(u64, idevice::dvt::remote_server::RemoteServerCl
     Lazy::new(|| Mutex::new(None));
 /// Longest one DVT step of a screenshot (connect, first message, the shot) may take.
 const SHOT_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The first try on a kept (reused) DVT connection: past this it is taken as stale.
+const SHOT_CACHED_FIRST_TIMEOUT: Duration = Duration::from_secs(3);
 /// Hash of the last screenshot, to tell an unchanged screen.
 static LAST_SHOT: StdMutex<Option<u64>> = StdMutex::new(None);
 

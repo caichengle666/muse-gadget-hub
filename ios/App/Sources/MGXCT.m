@@ -721,6 +721,15 @@ static void redirectShared(Class c) {
     }
 }
 
+/// iOS/iPadOS 27+ (XCTSession.path modern): startAutomation and synthesize behave
+/// exactly as device-tested on iOS 27 (7d12a01 / 7bf36ac): every start really calls
+/// enable on its own thread (no "late answer" shortcut), events go direct first and
+/// through the daemon only when direct refuses (no swallowed-failure rerouting, no
+/// event_path setting).
+static BOOL modernPath = NO;
++ (void)setModernPath:(BOOL)on { modernPath = on; }
++ (BOOL)modernPath { return modernPath; }
+
 /// An automation enable still waiting for iOS (a passcode prompt): not asked again.
 static BOOL enablePending = NO;
 /// We stopped waiting for it; its answer, when it comes, is kept for the next start.
@@ -748,7 +757,7 @@ static NSString *enableLateResult = nil;
         // and one that answered after we stopped waiting is used by the next start.
         @synchronized ([MGXCT class]) {
             if (enablePending) return @"needs_user: turning automation mode on is still waiting for the phone (passcode prompt?)";
-            if (enableLate) {
+            if (enableLate && !modernPath) {
                 enableLate = NO;
                 NSString *late = enableLateResult;
                 enableLateResult = nil;
@@ -771,7 +780,8 @@ static NSString *enableLateResult = nil;
             } @catch (NSException *x) { e = describeException(x); }
             @synchronized ([MGXCT class]) {
                 enablePending = NO;
-                if (enableGaveUp) { enableLate = YES; enableLateResult = e; }
+                // 27+: a late answer is only noted; the next start calls enable again.
+                if (enableGaveUp && !modernPath) { enableLate = YES; enableLateResult = e; }
                 r = e;
             }
             dispatch_semaphore_signal(sem);
@@ -898,13 +908,51 @@ static NSString *errorLine(NSError *e) {
 }
 
 static NSString *eventPathSetting(void) {
+    if (modernPath) return @"auto";   // 27+: the device-tested order only
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:@"xct_event_path"];
     return [v isEqualToString:@"direct"] || [v isEqualToString:@"daemon"] ? v : @"auto";
 }
 
 + (NSString *)eventPathSetting { return eventPathSetting(); }
 
+/// 27+: 7bf36ac's synthesize (device-tested on iOS 27): the record synthesizes
+/// itself first; only a refusal goes to XCTest's daemon. Errors now carry their
+/// domain and code (reporting only; the order is unchanged).
++ (NSString *)synthesizeModern:(id)record timeout:(NSTimeInterval)timeout {
+    SEL direct = NSSelectorFromString(@"synthesizeWithError:");
+    if ([record respondsToSelector:direct]) {
+        @synchronized ([MGXCT class]) { inflight++; }
+        NSString *r = onOwnThread(timeout, @"MGXCT.synthesize", ^NSString *{
+            NSError *err = nil;
+            BOOL ok = NO;
+            @try { ok = ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(record, direct, &err); }
+            @finally { @synchronized ([MGXCT class]) { inflight--; } }
+            return ok && !err ? nil : [@"direct: " stringByAppendingString:errorLine(err) ?: @"refused"];
+        });
+        if (!r) { lastPath = @"direct"; return nil; }
+        if ([r hasPrefix:@"unknown:"]) { lastPath = @"direct"; return r; }   // may have typed: never resend
+        // Refused before anything was sent: try XCTest's daemon below.
+    }
+    lastPath = @"daemon";
+    id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+    id synth = device ? call0(device, @"eventSynthesizer") : nil;
+    SEL sel = NSSelectorFromString(@"synthesizeEvent:completion:");
+    id target = synth;
+    if (![target respondsToSelector:sel]) {
+        target = call0([self daemonSession], @"daemonProxy");
+        sel = NSSelectorFromString(@"_XCT_synthesizeEvent:completion:");
+        if (![target respondsToSelector:sel]) return @"no XCTest event synthesizer (automation not started)";
+        lastPath = @"daemon_proxy";
+    }
+    return waitFor(timeout, ^(void (^done)(NSString *)) {
+        ((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(target, sel, record, ^(NSError *error) {
+            done(error ? [@"daemon: " stringByAppendingString:errorLine(error)] : nil);
+        });
+    });
+}
+
 + (NSString *)synthesize:(id)record timeout:(NSTimeInterval)timeout {
+    if (modernPath) return [self synthesizeModern:record timeout:timeout];
     // Every way out checks what XCTest answered: a refusal (NSError from
     // synthesizeWithError: or the completion of synthesizeEvent:completion: /
     // _XCT_synthesizeEvent:completion:) and an XCTest failure swallowed on the main

@@ -123,7 +123,27 @@ jobs:
           otool -l "$RUNNER/MuseGadgetRunner" | grep -A2 LC_RPATH | grep path || true
           cp NOTICE LICENSE-MuseDive.txt build/Payload/MuseGadget.app/
           test -x build/Payload/MuseGadget.app/MuseGadget
+          # device.health "build": the commit this ipa was built from (Build.swift reads these).
+          PL=build/Payload/MuseGadget.app/Info.plist
+          SHORT=$(git -C "$GITHUB_WORKSPACE" rev-parse --short=12 HEAD)
+          DATE=$(git -C "$GITHUB_WORKSPACE" show -s --format=%cI HEAD)
+          for kv in "MGBuildCommit:$SHORT" "MGBuildDate:$DATE" "MGBuildRun:${GITHUB_RUN_ID}" "MGBuildVariant:standard"; do
+            k=${kv%%:*}; v=${kv#*:}
+            /usr/libexec/PlistBuddy -c "Delete :$k" "$PL" >/dev/null 2>&1 || true
+            /usr/libexec/PlistBuddy -c "Add :$k string $v" "$PL"
+          done
+          /usr/libexec/PlistBuddy -c 'Print :MGBuildCommit' "$PL"
+          # iOS/iPadOS 27+: the same app without PlugIns (MuseGadgetRunner.xctest is only
+          # for the test host below 27), so a signer sees what it signed on 2026-12-25.
+          rm -rf build/P27 && mkdir -p build/P27
+          ditto build/Payload build/P27/Payload
+          rm -rf build/P27/Payload/MuseGadget.app/PlugIns
+          /usr/libexec/PlistBuddy -c "Set :MGBuildVariant ios27" build/P27/Payload/MuseGadget.app/Info.plist
+          test ! -e build/P27/Payload/MuseGadget.app/PlugIns
           (cd build && zip -qry MuseGadget-unsigned.ipa Payload && shasum -a 256 MuseGadget-unsigned.ipa)
+          (cd build/P27 && zip -qry ../MuseGadget-ios27.ipa Payload && cd .. && shasum -a 256 MuseGadget-ios27.ipa)
+          if unzip -l build/MuseGadget-ios27.ipa | grep -q 'PlugIns/'; then echo "::error::MuseGadget-ios27.ipa still has PlugIns"; exit 1; fi
+          unzip -l build/MuseGadget-unsigned.ipa | grep -q 'PlugIns/MuseGadgetRunner.xctest/MuseGadgetRunner'
       - name: WebDriverAgent runner (unsigned, Appium's real-device build)
         working-directory: ios
         env:
@@ -145,6 +165,12 @@ jobs:
             ios/build/MuseGadget-unsigned.ipa
             ios/build/WebDriverAgent-unsigned.ipa
           retention-days: 14
+      # iOS/iPadOS 27+: install this one (no PlugIns/MuseGadgetRunner.xctest).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: MuseGadget-ios27
+          path: ios/build/MuseGadget-ios27.ipa
+          retention-days: 14
 
   publish:
     # Tag builds only: the one job with write access, and it runs no build code.
@@ -159,15 +185,19 @@ jobs:
         with:
           name: MuseGadget-unsigned
           path: ios/build
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: MuseGadget-ios27
+          path: ios/build
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" ios/build/MuseGadget-unsigned.ipa ios/build/WebDriverAgent-unsigned.ipa --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" ios/build/MuseGadget-unsigned.ipa ios/build/MuseGadget-ios27.ipa ios/build/WebDriverAgent-unsigned.ipa --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" ios/build/MuseGadget-unsigned.ipa ios/build/WebDriverAgent-unsigned.ipa --prerelease --title "iOS $TAG" \
-              --notes "未签名 IPA：用 Sideloadly 等工具签名后安装。需要 iOS 17.4+（建议 27），开发者模式，回环 VPN（LocalDevVPN / 小火箭包含路由 10.7.0.1/32 / Loon 插件）。可选：WebDriverAgent-unsigned.ipa（Appium WebDriverAgent，BSD），用同一个 Apple ID 签名安装后 ui.tree / ui.find / ui.act 可用。" \
+            gh release create "$TAG" ios/build/MuseGadget-unsigned.ipa ios/build/MuseGadget-ios27.ipa ios/build/WebDriverAgent-unsigned.ipa --prerelease --title "iOS $TAG" \
+              --notes "未签名 IPA：用 Sideloadly 等工具签名后安装（开发证书 / 个人 Apple ID，要有 get-task-allow）。iOS/iPadOS 27 及以上装 MuseGadget-ios27.ipa，26 及以下装 MuseGadget-unsigned.ipa。需要 iOS 17.4+（建议 27），开发者模式，回环 VPN（LocalDevVPN / 小火箭包含路由 10.7.0.1/32 / Loon 插件）。可选：WebDriverAgent-unsigned.ipa（Appium WebDriverAgent，BSD），用同一个 Apple ID 签名安装后 ui.tree / ui.find / ui.act 可用。" \
               --repo "$GITHUB_REPOSITORY"
           fi

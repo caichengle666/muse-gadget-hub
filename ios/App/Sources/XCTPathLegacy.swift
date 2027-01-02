@@ -206,6 +206,7 @@ extension XCTSession {
             authorizeInfo = r.filter { ["service", "proxied", "authorize_reply", "testmanagerd_services", "ios", "pid"].contains($0.key) }
             let services = (r["testmanagerd_services"] as? [String] ?? []).joined(separator: ", ")
             note("已授权，会话 \(session.prefix(8))（testmanagerd 服务 \(r["service"] as? String ?? "?")，授权回复 \(r["authorize_reply"] as? String ?? "?")；RSD 里有：\(services.isEmpty ? "无" : services)）")
+            note("签名：\(Signing.report["summary"] ?? "?")")
         }
         if !loaded {
             if let e = await Commands.offText({ MGXCT.loadFrameworks() }) { return await fail(level, "load: \(e)") }

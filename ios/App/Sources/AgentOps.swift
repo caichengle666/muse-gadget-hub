@@ -62,6 +62,7 @@ extension Commands {
     static func xctGesture(_ fingers: [Finger], name: String, via: String?) async -> [String: Any]? {
         let want = (via ?? touchVia).lowercased()
         if want == "hid" || want == "wda" { return nil }
+        if XCTSession.path == .modern { return await xctGestureModern(fingers, name: name, want: want) }
         // 27+: automation the idle stop ended is reopened before this touch, not skipped
         // for HID (a touch that went nowhere while the AI thinks automation is on).
         if let e = await XCTSession.shared.reopenAfterIdle() {
@@ -121,6 +122,59 @@ extension Commands {
             return r
         }
         xctNote("XCTest touch refused (\(e)); WebDriverAgent / HID instead")
+        return nil
+    }
+
+    /// Why the last touch left XCTest for HID / WebDriverAgent ("" = it did not):
+    /// input.touch answers it as xctest_fallback.
+    static var xctFallback = ""
+
+    /// iOS/iPadOS 27+: the routing the iOS 27 iPhone used (auto): XCTest only while
+    /// automation is already on, else WebDriverAgent / HID; XCTest refusing the event
+    /// falls back to HID (xctest_fallback). After the idle stop touches go HID: no
+    /// automation is reopened just for a touch (Chinese typing and ui.tree / find /
+    /// act / windows reopen it). The UI access probe is diagnostics only and never
+    /// decides the route. via=xctest still forces XCTest (starting it).
+    static func xctGestureModern(_ fingers: [Finger], name: String, want: String) async -> [String: Any]? {
+        if want == "xctest" {
+            if let e = await XCTSession.shared.ready(.write) { return readyFail("XCTest touch: \(e)", e) }
+        } else if !(await XCTSession.shared.writing) {
+            return nil
+        }
+        await ScreenGeo.refresh(open: false)
+        let size = ScreenGeo.ui
+        let points: [[[NSNumber]]] = fingers.map { f in
+            f.map { [NSNumber(value: $0.0 * Double(size.width)), NSNumber(value: $0.1 * Double(size.height)), NSNumber(value: $0.2)] }
+        }
+        let box = ParamBox(["fingers": points, "name": name])
+        let e = await offText { MGXCT.gesture(box.params["fingers"] as? [[[NSNumber]]] ?? [], name: box.params["name"] as? String ?? "gesture") }
+        if e == nil || e?.hasPrefix("unknown") == true { ActionTrace.mark() }
+        guard let e else {
+            var out: [String: Any] = ["via": "xctest", "route": "xctest_" + MGXCT.lastPath(),
+                                      "orientation": ScreenGeo.name(ScreenGeo.orientation),
+                                      "record_orientation": (MGXCT.eventSpace()["orientation"] as? NSNumber)?.intValue ?? 1]
+            out.merge(UIAccess.report) { _, b in b }
+            if UIAccess.current.state == .denied {
+                out["warning"] = "XCTest accepted the event, but testmanagerd refused an earlier UI read (\(UIAccess.current.why)): check with screen.capture"
+            }
+            return ok(out)
+        }
+        if e.hasPrefix("unknown") {
+            // It may have gone out: never sent again by another route (a second tap).
+            var r = fail("the XCTest touch gave no answer in time; it may have gone through, so it was not repeated: check with screen.capture (\(e))")
+            r["reason"] = "send_error"
+            return r
+        }
+        UIAccess.note(e)
+        if want == "xctest" {
+            var r = fail("XCTest touch refused, nothing sent (\(MGXCT.lastPath())): \(e)")
+            r["reason"] = UIAccess.isDenial(e) ? "xctest_unavailable" : "send_error"
+            r["route"] = "none"
+            if UIAccess.isDenial(e) { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
+            return r
+        }
+        xctFallback = e
+        xctNote("XCTest touch refused (\(e)); HID instead")
         return nil
     }
 
@@ -233,11 +287,13 @@ extension Commands {
     /// ahead anyway, and hitWhy says why.
     static func hitInfo(_ fx: Double, _ fy: Double) async -> [String: Any]? {
         hitWhy = ""
-        // 27+: after the idle stop XCTest still holds the released session; reopen
-        // automation first (the tap that follows needs it too), never ask the dead one.
-        if let e = await XCTSession.shared.reopenAfterIdle() { hitWhy = "automation reopen failed: \(e)"; return nil }
         guard MGXCT.sessionOpened() else { hitWhy = "XCTest session not open"; return nil }
-        if XCTSession.path == .modern, !(await XCTSession.shared.isOpen) { hitWhy = "XCTest session not open"; return nil }
+        // 27+: after the idle stop XCTest still holds the released session: never ask the
+        // dead one, and never reopen automation just for a hit test (the tap goes HID).
+        if XCTSession.path == .modern, !(await XCTSession.shared.isOpen) {
+            hitWhy = await XCTSession.shared.idleStopped ? "XCTest session not open (automation idle-stopped; touches go HID until something needs XCTest)" : "XCTest session not open"
+            return nil
+        }
         await ScreenGeo.refresh(open: false)
         let size = ScreenGeo.ui
         let pt = ScreenGeo.point(fx, fy)
@@ -361,13 +417,18 @@ extension Commands {
         var before: CGImage?
         if checkMoved { before = (await takeShot()).image }
         let allow = jsonBool(params["allow_unauthorized"]) == true
+        xctFallback = ""
         var r = await UIAccess.$sendAnyway.withValue(allow) { await touch(params) }
+        let fellBack = xctFallback
+        xctFallback = ""
         guard (r["ok"] as? Bool) == true else {
             if r["route"] == nil { r["route"] = "none" }
+            if !fellBack.isEmpty { r["xctest_fallback"] = fellBack }
             r.merge(UIAccess.report) { a, _ in a }
             return r
         }
         var p = r["payload"] as? [String: Any] ?? [:]
+        if !fellBack.isEmpty { p["xctest_fallback"] = fellBack }
         // Which route delivered it, and whether XCTest is proven authorized, on every touch.
         if p["route"] == nil {
             // The XCTest path actually used (direct / daemon / daemon_proxy), never a bare "xctest".
@@ -621,7 +682,9 @@ extension Commands {
         // reported as timed out (its work goes on in the background, nothing waits for
         // it), and steps after the run's budget are skipped, each saying so.
         let runStart = Date()
-        let runBudget = 45.0
+        // 27+: 55 s (the screenshot step gets 15 s there; the command's timeout is 60 s).
+        let modern = XCTSession.path == .modern
+        let runBudget = modern ? 55.0 : 45.0
         var timedOut: [String] = []
         func step(_ name: String, budget: Double, _ work: @escaping @MainActor @Sendable () async -> (Bool, String)) async {
             let left = runBudget - Date().timeIntervalSince(runStart) - 0.5
@@ -655,14 +718,18 @@ extension Commands {
             }
             return (false, "not mounted: open the app's 首页 and mount it")
         }
-        await step("screenshot", budget: 6) {
+        // 27+: 15 s (an iPhone's full-size PNG over a DVT connection that may need a
+        // reconnect; 6 s was set on an iPad with a ~720 px picture).
+        await step("screenshot", budget: modern ? 15 : 6) {
             let r = await off { Bridge.screenshot(to: Bridge.supportDir.appendingPathComponent("muse-selftest.png")) }
             return ((r["ok"] as? Bool) == true, (r["ok"] as? Bool) == true ? "\(r["bytes"] ?? 0) bytes" : (r["error"] as? String ?? "failed"))
         }
         await step("XCTest session", budget: 20) {
             let e = await ensureInProcess()
             let info = (await XCTSession.shared.report())["authorize"] as? [String: Any] ?? [:]
-            let extra = info.isEmpty ? "" : " (service \(info["service"] ?? "?"), authorize reply \(info["authorize_reply"] ?? "?"))"
+            var extra = info.isEmpty ? "" : " (service \(info["service"] ?? "?"), authorize reply \(info["authorize_reply"] ?? "?"))"
+            let sg = Signing.report
+            extra += "; build \(Build.info["commit"] ?? "?"), signing \(sg["profile_type"] ?? "?") get-task-allow \(sg["get_task_allow"] ?? "?")"
             return (e == nil, (e ?? "open") + extra)
         }
         await step("UI automation authorized (设置 › 开发者 › 启用 UI 自动化)", budget: 8) {
@@ -694,7 +761,8 @@ extension Commands {
             return (error == nil, error ?? "\(lines.count) lines")
         }
         await step("orientation", budget: 5) {
-            _ = await takeShot()        // a fresh raw screenshot for the shape check
+            // A fresh raw screenshot for the shape check (below 27; 27+ takes no second shot).
+            if !modern { _ = await takeShot() }
             await ScreenGeo.refresh(maxAge: 0, open: false)
             let g = ScreenGeo.report
             return (ScreenGeo.known,
@@ -711,11 +779,12 @@ extension Commands {
         }
         let w = await XCTSession.shared.writing
         let access = UIAccess.current
-        let routeOK = !(w && access.state == .denied)
+        let routeOK = modern || !(w && access.state == .denied)
         steps.append(["step": "touch route", "ok": routeOK, "ms": 0,
-                      "detail": w ? (access.state == .denied ? "xctest: automation on but testmanagerd refuses it, touches are refused (xctest_unavailable)"
+                      "detail": w && modern ? "xctest while automation is on, hid when xctest refuses (ui_access \(access.state.rawValue): diagnostics only)"
+                              : w ? (access.state == .denied ? "xctest: automation on but testmanagerd refuses it, touches are refused (xctest_unavailable)"
                                                               : "xctest (automation on, ui_access \(access.state.rawValue), event path \(MGXCT.eventPathSetting()))")
-                                  : (await wdaAlive() ? "wda" : (XCTSession.iosMajor < 27 ? "xctest (starts on the first touch; no HID touch below 27)" : "hid (turns to xctest once automation is on)"))])
+                                  : (await wdaAlive() ? "wda" : (XCTSession.iosMajor < 27 ? "xctest (starts on the first touch; no HID touch below 27)" : "hid (xctest only while automation is on; touches never reopen it)"))])
         let passed = steps.filter { ($0["ok"] as? Bool) == true }.count
         var out: [String: Any] = ["steps": steps, "passed": passed, "total": steps.count, "all_ok": passed == steps.count,
                                   "elapsed_ms": Int(Date().timeIntervalSince(runStart) * 1000), "budget_s": Int(runBudget)]
@@ -941,7 +1010,7 @@ extension Commands {
             "timeout_ms": 120000,
         ] as [String: Any]
         d["device.selftest"] = [
-            "description": "Check every layer step by step without touching anything: developer services, disk image, screenshot, XCTest session, app in front, tree, OCR, orientation, hit test, touch route. Each step ok/failed with ms and detail. Each step has its own budget and the whole run takes at most 45 s: a step over budget says timed_out (listed in timed_out), steps past the budget say skipped; slowest names the slowest step, elapsed_ms the total.",
+            "description": "Check every layer step by step without touching anything: developer services, disk image, screenshot, XCTest session, app in front, tree, OCR, orientation, hit test, touch route. Each step ok/failed with ms and detail. Each step has its own budget and the whole run takes at most 45 s (55 s on iOS 27+, screenshot step 15 s there): a step over budget says timed_out (listed in timed_out), steps past the budget say skipped; slowest names the slowest step, elapsed_ms the total.",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 60000,
         ] as [String: Any]
         d["device.feedback"] = Notices.spec

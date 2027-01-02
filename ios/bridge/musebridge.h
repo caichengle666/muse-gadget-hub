@@ -19,6 +19,10 @@ char *mg_mount_ddi(const char *image, const char *trust_cache, const char *manif
 char *mg_unmount_ddi(void);
 /* iOS/iPadOS 26.4+: the DDI as a cryptex through cryptexd (restore_dir = doronz88 Xcode_iOS_DDI_Cryptex files). */
 char *mg_install_ddi_cryptex(const char *restore_dir);
+/* What is mounted at /System/Developer now: method cryptex / personalized / none. */
+char *mg_ddi_mounted(void);
+/* Uninstall the DDI cryptex if one is installed (iOS 27+ goes back to Personalized). */
+char *mg_uninstall_ddi_cryptex(void);
 char *mg_screenshot(const char *path);
 char *mg_tap(uint16_t x, uint16_t y);
 char *mg_hid_surfaces(void);
@@ -44,7 +48,10 @@ char *mg_wda_start(const char *bundle_id, uint16_t port);
 char *mg_wda_state(void);
 char *mg_wda_stop(void);
 char *mg_app_names(void);
+char *mg_interface_orientation(void);
 char *mg_xct_authorize(uint64_t pid);
+/* iOS/iPadOS 27+: authorize exactly as device-tested on iOS 27 (7bf36ac authorize_test). */
+char *mg_xct_authorize_modern(uint64_t pid);
 char *mg_xct_state(void);
 char *mg_xct_release(void);
 char *mg_xct_host_start(uint64_t pid, const char *bundle_url, const char *module, uint8_t ctrl_caps, const char *session);

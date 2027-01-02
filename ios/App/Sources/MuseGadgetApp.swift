@@ -199,7 +199,7 @@ final class Lab: ObservableObject {
     func clearLog() { log.removeAll(); EventLog.clear() }
 
     func unmount() {
-        run("卸载 DDI", { Bridge.unmountDDI() }) { r in
+        run("卸载 DDI", { let r = Bridge.unmountDDI(); DDI.forgetMounted(); return r }) { r in
             if (r["ok"] as? Bool) == true { self.ddiMounted = false; self.recheck() }
         }
     }

@@ -123,6 +123,9 @@ enum Bridge {
     static func installDDICryptex(dir: URL) -> [String: Any] {
         tunnel(repeatable: false) { mg_install_ddi_cryptex(dir.path) }
     }
+    /// What is mounted now (method cryptex / personalized / none / unknown), not the plan.
+    static func ddiMounted() -> [String: Any] { tunnel(repeatable: true) { mg_ddi_mounted() } }
+    static func uninstallDDICryptex() -> [String: Any] { tunnel(repeatable: false) { mg_uninstall_ddi_cryptex() } }
     static func screenshot(to url: URL) -> [String: Any] { tunnel(repeatable: true) { mg_screenshot(url.path) } }
     // The HID touchscreen takes the panel's own portrait coordinates; callers give
     // fractions of the upright screen (UI orientation, see ScreenGeo), turned here.
@@ -196,6 +199,8 @@ enum Bridge {
     /// SpringBoard's interface orientation (SpringBoard services, no XCTest): {orientation 0-4}.
     static func interfaceOrientation() -> [String: Any] { call { mg_interface_orientation() } }
     static func xctAuthorize(_ pid: UInt64) -> [String: Any] { tunnel(repeatable: false) { mg_xct_authorize(pid) } }
+    /// 27+: authorize_test exactly as 7bf36ac (device-tested on iOS 27).
+    static func xctAuthorizeModern(_ pid: UInt64) -> [String: Any] { tunnel(repeatable: false) { mg_xct_authorize_modern(pid) } }
     static func xctState() -> [String: Any] { call { mg_xct_state() } }
     static func xctRelease() -> [String: Any] { call { mg_xct_release() } }
     /// runner_mode test_host: the IDE side for this app as its own UI test host.

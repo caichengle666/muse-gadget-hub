@@ -103,8 +103,11 @@ enum ScreenGeo {
         return landscape ? CGSize(width: p.height, height: p.width) : p
     }
 
+    /// 27+: portrait by default (records built with orientation 1, as the iOS 27
+    /// iPhone was device-tested, 7bf36ac); below 27 record. input.xctest touch_rotation= pins it.
     static var rotationMode: String {
-        (UserDefaults.standard.string(forKey: rotationKey) ?? "record") == "portrait" ? "portrait" : "record"
+        let fallback = XCTSession.path == .modern ? "portrait" : "record"
+        return (UserDefaults.standard.string(forKey: rotationKey) ?? fallback) == "portrait" ? "portrait" : "record"
     }
 
     static var pinned: Int? {
@@ -231,7 +234,9 @@ enum ScreenGeo {
         func askTestmanagerd() async -> (Int, String)? {
             let d = await Bridge.run { () -> [String: Any]? in MGXCT.interfaceOrientation(0.8) as? [String: Any] }
             if let o = (d?["orientation"] as? NSNumber)?.intValue, (1...4).contains(o) {
-                UIAccess.ok("testmanagerd_orientation")
+                // Below 27 only an answer counts toward UI access; on 27+ testmanagerd's
+                // orientation is no evidence (it answers without UI-testing authorization).
+                if XCTSession.path == .legacy { UIAccess.ok("testmanagerd_orientation") }
                 return (o, d?["source"] as? String ?? "interface")
             }
             return nil

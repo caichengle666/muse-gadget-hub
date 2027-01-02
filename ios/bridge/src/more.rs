@@ -547,10 +547,19 @@ static XCT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Developer Disk Image and turns on automation mode in itself.
 #[no_mangle]
 pub extern "C" fn mg_xct_authorize(pid: u64) -> *mut c_char {
-    ffi(move || xct_authorize(pid))
+    ffi(move || xct_authorize(pid, false))
 }
 
-fn xct_authorize(pid: u64) -> *mut c_char {
+/// iOS/iPadOS 27 and later: the same sessions, authorized exactly as the iOS 27
+/// iPhone device-tested it (7bf36ac, 2026-12-25): vendored
+/// `self_session_on_rsd_v1` with `authorize_test` (reply not read). The RSD
+/// testmanagerd names are still read, for the log only (no protocol change).
+#[no_mangle]
+pub extern "C" fn mg_xct_authorize_modern(pid: u64) -> *mut c_char {
+    ffi(move || xct_authorize(pid, true))
+}
+
+fn xct_authorize(pid: u64, modern: bool) -> *mut c_char {
     if let Some(t) = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).take() {
         t.abort();
     }
@@ -575,6 +584,30 @@ fn xct_authorize(pid: u64) -> *mut c_char {
         Ok(Err(e)) | Err(e) => return out(json!({"ok": false, "error": e})),
     };
     let session = uuid::Uuid::new_v4();
+    if modern {
+        let r = match block_bounded(Duration::from_secs(30), XCUITestService::self_session_on_rsd_v1(adapter, handshake, major, pid, session)) {
+            Ok(v) => Ok(v),
+            Err(e) if e.contains("panic") => return out(json!({"ok": false, "error": format!("authorize: {e}")})),
+            Err(_) => Err(()),
+        };
+        return match r {
+            Ok(Ok(held)) => {
+                let task = RT.spawn(async move {
+                    let _held = held;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                });
+                *XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+                XCT_EPOCH.store(epoch, std::sync::atomic::Ordering::SeqCst);
+                out(json!({"ok": true, "pid": pid, "ios": major, "session": session.to_string().to_uppercase(),
+                           "service": "com.apple.dt.testmanagerd.remote", "authorize": "authorize_test (7bf36ac)",
+                           "authorize_reply": "not_read", "testmanagerd_services": tm_services}))
+            }
+            Ok(Err(e)) => out(json!({"ok": false, "error": format!("authorize: {e:?}"), "testmanagerd_services": tm_services})),
+            Err(_) => out(json!({"ok": false, "error": "authorize timed out (30 s)", "testmanagerd_services": tm_services})),
+        };
+    }
     let r = match block_bounded(Duration::from_secs(30), XCUITestService::self_session_on_rsd(adapter, handshake, major, pid, session)) {
         Ok(v) => Ok(v),
         Err(e) if e.contains("panic") => return out(json!({"ok": false, "error": format!("authorize: {e}")})),

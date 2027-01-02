@@ -29,8 +29,15 @@ enum DDI {
     /// changes what a device gets. First row whose `from` the version reaches wins:
     ///
     ///   version            method                              tag
-    ///   26.4 and later     cryptex through cryptexd            ddi-27C47 (Xcode_iOS_DDI_Cryptex)
+    ///   27.0 and later     Personalized through image mounter  ddi-27C47 (Xcode_iOS_DDI_Personalized)
+    ///   26.4 – 26.x        cryptex through cryptexd            ddi-27C47 (Xcode_iOS_DDI_Cryptex)
     ///   17.0 – 26.3.x      Personalized through image mounter  ddi-27C47 (Xcode_iOS_DDI_Personalized)
+    ///
+    /// 27 and later: the Personalized 27C47 image, the same files the iOS 27 iPhone
+    /// was device-tested with (2026-12-25, taps/tree/typing; 12-26 typing). Every
+    /// XCTDaemonErrorDomain 41 so far came after the cryptex route (4589b9c), so 27+
+    /// is back on its last device-verified image (蔡总, 2027-01-02). A DDI cryptex an
+    /// earlier build left on a 27+ device is uninstalled first (logged).
     ///
     /// From 26.4 iOS installs the DDI as a cryptex (pymobiledevice3 #1991 and
     /// services/cryptexd.py, StikDebug: major > 26 || 26.4+). There a Personalized
@@ -42,6 +49,7 @@ enum DDI {
     /// A failed cryptex install falls back once to the Personalized mount (iOS 27
     /// iPhones were device-tested with it, December 2026), so nothing regresses.
     static let table: [(from: (Int, Int), plan: Plan)] = [
+        ((27, 0), Plan(method: .personalized, tag: "ddi-27C47")),
         ((26, 4), Plan(method: .cryptex, tag: "ddi-27C47")),
         ((17, 0), Plan(method: .personalized, tag: "ddi-27C47")),
     ]
@@ -81,7 +89,7 @@ enum DDI {
     /// DDIProgress shows each phase while it runs and is cleared when it returns.
     static func mount() -> [String: Any] {
         DDIProgress.set("检查镜像文件…")
-        defer { DDIProgress.end() }
+        defer { DDIProgress.end(); forgetMounted() }
         var r = mountImage()
         guard (r["ok"] as? Bool) == true else { return r }
         DDIProgress.set("等开发者服务启动…")
@@ -94,9 +102,47 @@ enum DDI {
         return r
     }
 
+    /// What is mounted now (the phone's answer, mg_ddi_mounted), kept 20 s so
+    /// device.health stays quick; mount/unmount forget it.
+    private static let mountedLock = NSLock()
+    private static var mountedCache: (at: Date, r: [String: Any])?
+    static func mountedNow() -> [String: Any] {
+        mountedLock.lock()
+        if let c = mountedCache, Date().timeIntervalSince(c.at) < 20 { mountedLock.unlock(); return c.r }
+        mountedLock.unlock()
+        let r = Bridge.ddiMounted()
+        mountedLock.lock(); mountedCache = (Date(), r); mountedLock.unlock()
+        return r
+    }
+    static func forgetMounted() { mountedLock.lock(); mountedCache = nil; mountedLock.unlock() }
+
+    /// 27 and later: the Personalized image only (the device-verified one).
+    static var modernSystem: Bool { ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 }
+
     private static func mountImage() -> [String: Any] {
         let plan = current
         removeOldFolders(keep: [folder(.cryptex, plan.tag), folder(.personalized, plan.tag)])
+        if plan.method == .personalized, modernSystem {
+            // A DDI cryptex from an earlier build sits at the same /System/Developer:
+            // uninstall it first, then the Personalized mount (as on 2026-12-25).
+            var removed: [String: Any] = [:]
+            let m = Bridge.ddiMounted()
+            if (m["method"] as? String) == Method.cryptex.rawValue {
+                DDIProgress.set("卸载旧版留下的 DDI cryptex，改回 Personalized…")
+                let u = Bridge.uninstallDDICryptex()
+                guard (u["ok"] as? Bool) == true else {
+                    DDIProgress.note("iOS 27+：卸载 DDI cryptex 失败：\(u["error"] as? String ?? "?")")
+                    return ["ok": false, "image": plan.tag, "method": Method.personalized.rawValue,
+                            "error": "iOS 27+ 要用 Personalized 镜像，但卸载旧版留下的 DDI cryptex 失败（\(u["error"] as? String ?? "?")）：重启这台 \(thisDevice) 后再挂载"]
+                }
+                removed = ["uninstalled_cryptex": true]
+                if let v = u["cryptex_version"] { removed["uninstalled_cryptex_version"] = v }
+                DDIProgress.note("iOS 27+：已卸载旧版留下的 DDI cryptex（\(u["cryptex_version"] as? String ?? "?")），改挂 Personalized（和 12-25 验证过的一样）")
+            }
+            var r = personalized(plan.tag)
+            for (k, v) in removed { r[k] = v }
+            return r
+        }
         if plan.method == .personalized { return personalized(plan.tag) }
         var r = cryptex(plan.tag)
         if (r["ok"] as? Bool) == true { return r }
@@ -240,7 +286,12 @@ enum DDI {
     static func ensureMounted() -> String? {
         let s = Bridge.status()
         guard (s["ok"] as? Bool) == true else { return "tunnel: \(s["error"] as? String ?? "developer services not connected")" }
-        if (s["ddi_mounted"] as? Bool) == true { return nil }
+        if (s["ddi_mounted"] as? Bool) == true {
+            // 27+: services up on a DDI cryptex an earlier build installed still
+            // counts as not mounted the way 27 needs: mount() swaps it (logged).
+            guard modernSystem, (Bridge.ddiMounted()["method"] as? String) == Method.cryptex.rawValue else { return nil }
+            DDIProgress.note("iOS 27+：发现挂着 DDI cryptex，改回 Personalized")
+        }
         let r = mount()
         if (r["ok"] as? Bool) != true { return "DDI: \(r["error"] as? String ?? "mount failed")" }
         let again = Bridge.status()
@@ -263,8 +314,10 @@ final class UIAccess: @unchecked Sendable {
     private static var at = Date.distantPast
 
     static let settingPath = "设置 › 开发者 › 启用 UI 自动化"
-    /// What to do, setting first.
-    static let hint = "打开「设置 › 开发者 › 启用 UI 自动化」，再到首页第 5 步点「开启」；开关已经开着还被拒，就把 Muse Gadget 划掉重开后再点「开启」，并把「记录」页（XCTest 授权那几行）截图发给开发者"
+    /// What to do, setting first; with a signature that has no get-task-allow
+    /// (XCTDaemonErrorDomain 41's known cause), the re-signing advice comes first.
+    static var hint: String { Signing.noGetTaskAllow ? "\(Signing.hint41)。\(baseHint)" : baseHint }
+    static let baseHint = "打开「设置 › 开发者 › 启用 UI 自动化」，再到首页第 5 步点「开启」；开关已经开着还被拒，就把 Muse Gadget 划掉重开后再点「开启」，并把「记录」页（XCTest 授权那几行）截图发给开发者"
 
     /// Lets one input.touch / input.keyboard go out anyway (allow_unauthorized=true), for testing.
     @TaskLocal static var sendAnyway = false
@@ -310,6 +363,7 @@ final class UIAccess: @unchecked Sendable {
         var r: [String: Any] = ["ui_access": c.state.rawValue, "xctest_authorized": authorized]
         if !c.why.isEmpty { r["ui_access_detail"] = c.why }
         if c.state != .unknown { r["ui_access_via"] = c.via; r["ui_access_age_s"] = Int(c.age) }
+        if c.state == .denied, Signing.noGetTaskAllow { r["signing_hint"] = Signing.hint41 }
         return r
     }
 
@@ -377,6 +431,7 @@ actor XCTSession {
     /// At app launch: only the legacy path has anything to do (a process DVT
     /// relaunched, how the last test host ended).
     static func boot() {
+        MGXCT.setModernPath(path == .modern)
         if path == .legacy { bootIfRelaunched() }
     }
 
@@ -477,9 +532,11 @@ actor XCTSession {
     // MARK: reopening after the idle stop (27+)
 
     /// 27+: automation was on and the idle stop ended it (banner gone, the XCTest
-    /// session released). The next command that needs XCTest reopens it first
-    /// (reopenAfterIdle), whatever route it would otherwise take. Below 27 the
-    /// commands start XCTest by themselves (no HID there), so nothing changes there.
+    /// session released). A command that needs XCTest (Chinese typing, ui.tree /
+    /// find / act / windows, lock, a background link) reopens it first
+    /// (reopenAfterIdle); touches and ASCII typing go HID instead (no reopen just for
+    /// them, as on the iOS 27 iPhone). Below 27 the commands start XCTest by
+    /// themselves (no HID there), so nothing changes there.
     var reopenDue: Bool { Self.path == .modern && idleStopped && !automation }
 
     /// Reopen automation the way 开启 does (authorize, rebuild the session, automation
@@ -592,8 +649,9 @@ actor XCTSession {
             return .failed(e.hasPrefix("automation_needs_user") ? e : "xctest_unavailable: 自动化空闲停止后重新开启失败，没有打字（\(e)）")
         }
         if let e = await ready(.write) { return .failed(e) }
-        // Nothing typed "successfully" into nowhere: a refused runner is told so.
-        if let e = await checkUIAccess(), UIAccess.current.state == .denied, !UIAccess.sendAnyway {
+        // Nothing typed "successfully" into nowhere: a refused runner is told so (below
+        // 27; on 27+ the probe is diagnostics only and typing goes ahead as on 12-26).
+        if Self.path == .legacy, let e = await checkUIAccess(), UIAccess.current.state == .denied, !UIAccess.sendAnyway {
             lastTypeInfo = UIAccess.report
             return .failed(UIAccess.text("打字", e))
         }
@@ -794,12 +852,14 @@ actor XCTSession {
         r["event_path_setting"] = MGXCT.eventPathSetting()
         r["runner"] = MGXCT.sessionDiagnostics()
         r["xct_path"] = Self.path.rawValue
+        r["signing"] = Signing.report
+        r["build"] = Build.info
         if Self.path == .legacy { await legacyReport(into: &r) }
         if lastUse != Date.distantPast { r["idle_s"] = Int(idleFor()) }
         if automation, Self.idleClose > 0 { r["stops_in_s"] = max(0, Self.idleClose - Int(idleFor())) }
         if !automation, idleStopped, idleStoppedAt != Date.distantPast {
             r["idle_stopped_s_ago"] = Int(Date().timeIntervalSince(idleStoppedAt))
-            if Self.path == .modern { r["note"] = "reopens automatically on the next UI command" }
+            if Self.path == .modern { r["note"] = "touches and ASCII typing go HID now; Chinese typing and ui.tree / ui.find / ui.act / ui.windows reopen automation first" }
         }
         return r
     }

@@ -2131,6 +2131,35 @@ impl XCUITestService {
         Ok((ctrl, main, handle, info))
     }
 
+    /// Muse Gadget addition: the self session exactly as the iOS 27 iPhone
+    /// device-tested it (7bf36ac, 2026-12-25): control session, test session,
+    /// then `authorize_test` (a `false` reply fails, any other reply passes
+    /// unread). iOS/iPadOS 27 and later use only this one
+    /// (mg_xct_authorize_modern); below 27 [`Self::self_session_on_rsd`].
+    pub async fn self_session_on_rsd_v1(
+        mut handle: crate::tcp::handle::AdapterHandle,
+        handshake: RsdHandshake,
+        ios_major_version: u8,
+        pid: u64,
+        session_id: uuid::Uuid,
+    ) -> Result<
+        (
+            RemoteServerClient<Box<dyn ReadWrite>>,
+            RemoteServerClient<Box<dyn ReadWrite>>,
+            crate::tcp::handle::AdapterHandle,
+        ),
+        IdeviceError,
+    > {
+        let mut ctrl = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "testmanagerd-ctrl", false).await?;
+        let mut main = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "testmanagerd-main", false).await?;
+        let mut ctrl_proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
+        let mut main_proxy = TestManagerProxy::open(&mut main, ios_major_version).await?;
+        ctrl_proxy.init_ctrl_session(ios_major_version).await?;
+        init_session_with_id(&mut main_proxy.channel, ios_major_version, &session_id).await?;
+        ctrl_proxy.authorize_test(ios_major_version, pid).await?;
+        Ok((ctrl, main, handle))
+    }
+
     /// Muse Gadget addition: the IDE side for runner_mode test_host (see
     /// [`HostSession`]): the same sessions as a run of a runner app (Xcode's
     /// order: bootstrap handlers, control session, test session, authorize), but

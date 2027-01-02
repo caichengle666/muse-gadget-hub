@@ -708,12 +708,14 @@ extension Commands {
         let refused = UIAccess.isDenial(e) || UIAccess.current.state == .denied
         // Below 27: no system application element / no accessibility client is how
         // XCTDaemonErrorDomain 41 (no UI-testing authorization) shows in a tree read.
-        let legacy41 = XCTSession.path == .legacy
-            && (refused || e.contains("no system application element") || e.contains("accessibility client not loaded") || e.contains("Code=41") || e.contains("XCTDaemonErrorDomain"))
+        let explicit41 = e.contains("Code=41") || e.contains("XCTDaemonErrorDomain 41")
+        let legacy41 = explicit41 || (XCTSession.path == .legacy
+            && (refused || e.contains("no system application element") || e.contains("accessibility client not loaded") || e.contains("XCTDaemonErrorDomain")))
         var r: [String: Any]
         if legacy41 {
             r = fail("\(e) — 多半是 XCTDaemonErrorDomain 41：testmanagerd 没把本 App 当成已授权的 UI 测试进程，读界面、点按、打字都会被拒。\(UIAccess.hint)")
             r["xctest_error"] = "XCTDaemonErrorDomain 41"
+            r["signing"] = Signing.report
         } else {
             r = fail(refused ? "\(e) — testmanagerd 不让本 App 读界面。\(UIAccess.hint)" : e)
         }

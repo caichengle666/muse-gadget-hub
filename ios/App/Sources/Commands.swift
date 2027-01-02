@@ -108,7 +108,7 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never; the banner goes away); the next command that needs XCTest (input.touch, typing, ui.tree / ui.find / ui.act / ui.windows, hit test) reopens it first and answers automation_reopened=true with reopen_ms. If the reopen fails that command answers ok=false, nothing sent, reason xctest_unavailable (or automation_needs_user when iOS waits for the owner's passcode) with hint. Answers automation_state (on / off / idle_stopped), idle_s, and after an idle stop idle_stopped_s_ago and note. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). xct_path: modern (iOS/iPadOS 27+, the in-process runner only) or legacy (below 27). Legacy only: runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error), stage1, and settings (runner_mode / host_config / host_ctrl_caps: pending = saved, in_use = this process; relaunch_needed). On 27+ runner_mode, auto_relaunch, host_config, host_ctrl_caps and action=relaunch answer ok=false reason not_applicable_ios27 and change nothing.",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never; the banner goes away); on 27+ touches and ASCII typing then go HID, and the next command that needs XCTest (Chinese typing, ui.tree / ui.find / ui.act / ui.windows) reopens it first and answers automation_reopened=true with reopen_ms. If the reopen fails that command answers ok=false, nothing sent, reason xctest_unavailable (or automation_needs_user when iOS waits for the owner's passcode) with hint. Answers automation_state (on / off / idle_stopped), idle_s, and after an idle stop idle_stopped_s_ago and note. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). xct_path: modern (iOS/iPadOS 27+, the in-process runner as device-tested on iOS 27) or legacy (below 27). signing (get_task_allow, profile_type, team_name) and build (commit) on every system. Legacy only: runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error), stage1, and settings (runner_mode / host_config / host_ctrl_caps: pending = saved, in_use = this process; relaunch_needed). On 27+ runner_mode, auto_relaunch, host_config, host_ctrl_caps and action=relaunch answer ok=false reason not_applicable_ios27 and change nothing.",
             "required": [String: Any](),
             "optional": [
                 "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent) / relaunch (below 27 only: launch this app again through the developer services, as its own UI test host, or as a plain app when runner_mode is inprocess; it is closed and comes back by itself in about 30 s)."],
@@ -116,10 +116,10 @@ enum Commands {
                 "auto_relaunch": ["type": "boolean", "description": "Below iOS 27 only: in auto mode, let the app relaunch itself as a test host when testmanagerd refuses (default true; at most once per 10 minutes). Kept."],
                 "host_config": ["type": "string", "description": "Below iOS 27, test_host only: ide (default: the test configuration comes from the developer-services side) or local (built in the app). Saved; takes effect after action=relaunch."],
                 "host_ctrl_caps": ["type": "boolean", "description": "Below iOS 27, test_host only: send Xcode's IDE capabilities on testmanagerd's control session too (default false). Saved; takes effect after action=relaunch."],
-                "event_path": ["type": "string", "description": "How XCTest events go out: auto (default: in-process synthesizeWithError:, the daemon when that refuses), direct or daemon. Kept."],
+                "event_path": ["type": "string", "description": "How XCTest events go out: auto (default: in-process synthesizeWithError:, the daemon when that refuses), direct or daemon. Kept. Below iOS 27 only: 27+ always uses auto (as device-tested)."],
                 "idle_close_s": ["type": "integer", "description": "Stop after this many idle seconds (default 90); 0 = never."],
                 "orientation": ["type": "string", "description": "Which way up the screen is: auto (default: testmanagerd, SpringBoard services, the screenshot's shape, gravity, in that order) or pin portrait / landscape_right (home button or bottom edge on the right) / landscape_left / portrait_upside_down, only when auto reads it wrong. Kept until set back to auto."],
-                "touch_rotation": ["type": "string", "description": "How a landscape touch reaches XCTest: record (default: points as the picture shows them plus the orientation, as WebDriverAgent does) or portrait (turned into portrait points here). Try portrait only if landscape taps land in the wrong place. Kept."],
+                "touch_rotation": ["type": "string", "description": "How a landscape touch reaches XCTest: record (points as the picture shows them plus the orientation, as WebDriverAgent does; default below iOS 27) or portrait (turned into portrait points here, record orientation 1; default on 27+, as device-tested). Kept."],
             ],
             "timeout_ms": 150000,
         ],
@@ -136,7 +136,7 @@ enum Commands {
             "timeout_ms": 10000,
         ],
         "device.health": [
-            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this \(thisDevice) and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this \(thisDevice) can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text), control_ready (touch and ui.* usable now: developer services connected and DDI mounted) with control_reason when false, ddi_source (where 挂载 downloads the image: auto/github/jsdelivr/fastly/gcore/custom), ddi_method (cryptex/personalized), ddi_files_missing, service_names + service_count (the developer services offered, only when some are missing), version_info {current, prerelease, latest_release, channel, auto_update_enabled, auto_update_off_by}.",
+            "description": "Status: developer services connected, Developer Disk Image, screen size, last error, accounts on this \(thisDevice) and who controls touch and keys (with several), human_input {active, last_input_age_ms, source: the signals this \(thisDevice) can see (no global touch on iOS)}, recent_messages (sends between accounts: who, when, ok; no text), control_ready (touch and ui.* usable now: developer services connected and DDI mounted) with control_reason when false, ddi_source (where 挂载 downloads the image: auto/github/jsdelivr/fastly/gcore/custom), ddi_method (the planned method: personalized on 27+ and below 26.4, cryptex on 26.4–26.x), ddi_mounted_method (what is really mounted now: personalized / cryptex / none / unknown), ddi_files_missing, build {commit, date, run_id, variant (standard / ios27), plugin_present}, signing {summary, get_task_allow, profile_type (development / ad-hoc / enterprise / app-store / none), team_name, certificate, certificate_kind (development / distribution), profile_name, free_apple_id_profile, bundle_id; without get-task-allow testmanagerd refuses UI testing: XCTDaemonErrorDomain 41}, service_names + service_count (the developer services offered, only when some are missing), version_info {current, prerelease, latest_release, channel, auto_update_enabled, auto_update_off_by}.",
             "required": [String: Any](),
             "optional": [String: Any](),
             "timeout_ms": 15000,
@@ -445,6 +445,17 @@ enum Commands {
             p["ddi_source"] = DDISource.chosen.rawValue
             p["ddi_method"] = ddiFiles.method.rawValue
             p["ddi_files_missing"] = ddiFiles.missing
+            // What is really mounted now (the phone's answer), not the plan above.
+            if (r["ok"] as? Bool) == true {
+                let m = await off { DDI.mountedNow() }
+                p["ddi_mounted_method"] = (m["ok"] as? Bool) == true ? (m["method"] as? String ?? "unknown") : "unknown"
+                if let v = m["cryptex_version"] { p["ddi_cryptex_version"] = v }
+                if (m["ok"] as? Bool) != true, let e = m["error"] { p["ddi_mounted_error"] = e }
+            } else {
+                p["ddi_mounted_method"] = "unknown"
+            }
+            p["build"] = Build.info
+            p["signing"] = Signing.report
             // Services missing: the full RSD list (names only) tells why (late, or never offered).
             if let m = r["missing"] as? [String], !m.isEmpty, let names = r["names"] as? [String] {
                 p["service_names"] = names
@@ -454,8 +465,9 @@ enum Commands {
             // Same keys as every platform (musegadget/controlready.py): can touch and ui.* work now?
             let servicesUp = (r["ok"] as? Bool) == true, ddiUp = (r["ddi_mounted"] as? Bool) == true
             let refused = UIAccess.current.state == .denied
-            p["control_ready"] = servicesUp && ddiUp && !refused
-            if refused && servicesUp && ddiUp {
+            // 27+: a refusal seen by the probe is a diagnostic (touches still go HID).
+            p["control_ready"] = servicesUp && ddiUp && !(refused && XCTSession.path == .legacy)
+            if refused && servicesUp && ddiUp && XCTSession.path == .legacy {
                 p["control_reason"] = "XCTest is refused by testmanagerd (\(UIAccess.current.why)): \(UIAccess.hint)"
             } else if !servicesUp {
                 p["control_reason"] = "developer services not connected: " + ((r["error"] as? String) ?? "step 2 「连接」 in the app")
@@ -486,7 +498,7 @@ enum Commands {
             p["keep_awake"] = awakeReport()
             p["auto_unlock"] = AutoUnlock.shared.health()
             p["ui_access"] = UIAccess.report
-            p["touch_route"] = await XCTSession.shared.writing ? (UIAccess.current.state == .denied ? "none (xctest refused by testmanagerd: \(UIAccess.hint))" : "xctest")
+            p["touch_route"] = await XCTSession.shared.writing ? (UIAccess.current.state == .denied && XCTSession.path == .legacy ? "none (xctest refused by testmanagerd: \(UIAccess.hint))" : (XCTSession.path == .modern ? "xctest (hid when xctest refuses)" : "xctest"))
                 : (await wdaAlive() ? "wda" : (XCTSession.iosMajor < 27 ? "xctest (starts on the first touch; no HID touch below 27)" : "hid"))
             await ScreenGeo.refresh(open: false)
             p["geometry"] = ScreenGeo.report
@@ -1013,10 +1025,9 @@ enum Commands {
                 var useXCT = false
                 if params["via"] as? String != "hid" {
                     if ascii {
-                        // 27+: after the idle stop automation is reopened for this too.
-                        let writing = await XCTSession.shared.writing
-                        let reopen = await XCTSession.shared.reopenDue
-                        useXCT = writing || reopen
+                        // Only while automation is on (as 7d12a01); after the idle stop
+                        // ASCII goes out as HID keys (no reopen just for it).
+                        useXCT = await XCTSession.shared.writing
                     } else {
                         useXCT = true
                     }

@@ -101,6 +101,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// (home button right) / 4 landscape left, "source": "interface" | "device"};
 /// nil when the daemon session is not open or nothing answered within `timeout` s.
 + (nullable NSDictionary *)interfaceOrientation:(NSTimeInterval)timeout NS_SWIFT_NAME(interfaceOrientation(_:));
+/// iOS/iPadOS 27+: startAutomation and event synthesis as device-tested on iOS 27
+/// (7d12a01 / 7bf36ac). Set once at launch from XCTSession.path.
++ (void)setModernPath:(BOOL)on;
++ (BOOL)modernPath;
 /// How the last event went out: "direct" (the record synthesized itself in
 /// this process) or "daemon" (through testmanagerd).
 + (NSString *)lastPath;

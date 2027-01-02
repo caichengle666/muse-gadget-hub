@@ -3,16 +3,22 @@ import UIKit
 
 // The modern XCTest path: iOS/iPadOS 27 and later (XCTSession.path == .modern).
 //
-// This is the in-process runner exactly as device-tested on an iPhone with iOS 27
-// (433cf68): the bridge authorizes this pid with testmanagerd, XCTest loads inside
-// the app, opens its daemon session, automation mode on for writing, and the UI
-// access probe is a SpringBoard read then testmanagerd's orientation. Nothing of
-// the legacy path runs here: no runner_mode, no test host, no _XCTestMain, no
-// runner bundle loading, no stage 1, no stage 2 relaunch.
+// Baseline (蔡总, 2027-01-02): the behaviour last verified on an iPhone with iOS 27.
+// Startup and typing as 7d12a01 (iOS 0.1.8, 2026-12-26: Chinese typing confirmed on
+// iOS 27.2.1); authorize and tree reads as 7bf36ac (2026-12-25, iOS run 51717915125:
+// taps, trees and typing passed). 433cf68 and everything after it were NOT tested on
+// an iPhone with iOS 27. So here: the Personalized DDI (DDI.table), the bridge's
+// authorize_test exactly as 7bf36ac (mg_xct_authorize_modern), enable on its own
+// thread with no late-answer shortcut and events direct first, daemon on refusal
+// (MGXCT modernPath), records built portrait (touch_rotation default portrait), and
+// the UI access probe only as a diagnostic (it never blocks and testmanagerd's
+// orientation answer is not evidence). Touch routing: AgentOps.xctGestureModern.
+// Nothing of the legacy path runs here: no runner_mode, no test host, no
+// _XCTestMain, no runner bundle loading, no stage 1, no stage 2 relaunch.
 // Keep this file as it is unless a change was device-tested on iOS 27.
 
 extension XCTSession {
-    /// 433cf68's ready(), unchanged.
+    /// ready() on 27+: the device-tested order (DDI, authorize, load, prepare, open, enable).
     func readyModern(_ level: Level, force: Bool) async -> String? {
         if authorized, (await Commands.off { Bridge.xctState() })["current"] as? Bool != true {
             // The tunnel was reopened (lock, network change): testmanagerd ended them.
@@ -52,7 +58,8 @@ extension XCTSession {
         // shared session only once, so destroy it and build a new one below.
         let rebuild = !authorized && MGXCT.sessionOpened()
         if !authorized {
-            let r = await Commands.off { Bridge.xctAuthorize(UInt64(getpid())) }
+            MGXCT.setModernPath(true)
+            let r = await Commands.off { Bridge.xctAuthorizeModern(UInt64(getpid())) }
             guard (r["ok"] as? Bool) == true, let session = r["session"] as? String else {
                 authorizeInfo = r.filter { $0.key == "testmanagerd_services" }
                 return await fail(level, "authorize: \(r["error"] as? String ?? "?")")
@@ -60,9 +67,13 @@ extension XCTSession {
             // Named before XCTest starts its daemon session, which reads it.
             MGXCT.useSession(session)
             authorized = true
-            authorizeInfo = r.filter { ["service", "proxied", "authorize_reply", "testmanagerd_services", "ios", "pid"].contains($0.key) }
+            authorizeInfo = r.filter { ["service", "authorize", "authorize_reply", "testmanagerd_services", "ios", "pid"].contains($0.key) }
             let services = (r["testmanagerd_services"] as? [String] ?? []).joined(separator: ", ")
-            note("已授权，会话 \(session.prefix(8))（testmanagerd 服务 \(r["service"] as? String ?? "?")，授权回复 \(r["authorize_reply"] as? String ?? "?")；RSD 里有：\(services.isEmpty ? "无" : services)）")
+            note("已授权，会话 \(session.prefix(8))（\(r["authorize"] as? String ?? "authorize_test")，testmanagerd 服务 \(r["service"] as? String ?? "?")；RSD 里有：\(services.isEmpty ? "无" : services)）")
+            note("签名：\(Signing.report["summary"] ?? "?")")
+            if Signing.noGetTaskAllow {
+                note("签名没有 get-task-allow（\(Signing.report["profile_type"] ?? "?")）：testmanagerd 多半会以 XCTDaemonErrorDomain 41 拒绝 UI 操作")
+            }
         }
         if !loaded {
             if let e = await Commands.offText({ MGXCT.loadFrameworks() }) { return await fail(level, "load: \(e)") }
@@ -98,15 +109,11 @@ extension XCTSession {
             automation = true
             idleStopped = false
             note("自动化已开启（enableAutomationMode 返回成功）")
-            // Automation "on" proves nothing by itself (iPadOS 26.7.3): ask for an answer
-            // only an authorized runner gets, and log what the runner side looks like.
+            // Log what the runner side looks like (diagnostics only).
             let d = MGXCT.sessionDiagnostics()
             note("会话自检：\(Self.oneLine(d))")
-            if let e = await probeUIAccessModern() {
-                note("自动化开着，但 testmanagerd 不让操作界面：\(e)")
-            } else {
-                note("UI 授权已确认（\(UIAccess.current.via)）")
-            }
+            // No UI access probe here (7bf36ac had none): it runs only when asked
+            // (input.xctest action=check, device.selftest) and never blocks anything.
         }
         failure = nil
         lastUse = Date()
@@ -114,22 +121,19 @@ extension XCTSession {
         if automation, typedOnce {
             await show(.ready, "已开启并实际打过字：可以在任何 App 里打中文。屏幕上的「自动化正在运行」是系统提示，属正常", "")
         } else if automation {
-            let denied = UIAccess.current.state == .denied
-            await show(denied ? .failed : .ready,
-                       denied ? "自动化开着，但 testmanagerd 不让本 App 操作界面：点按、读界面、打中文都会落空"
-                              : "已开启，还没实际打过字（第一次打中文时才能确认）",
-                       denied ? UIAccess.hint
-                              : (Self.iosMajor >= 18 ? "点按、读界面或打中文报错时，先确认「设置 › 开发者 › 启用 UI 自动化」开着" : ""))
+            await show(.ready, "已开启，还没实际打过字（第一次打中文时才能确认）",
+                       Signing.noGetTaskAllow ? Signing.hint41
+                           : "点按、读界面或打中文报错时，先确认「设置 › 开发者 › 启用 UI 自动化」开着")
         } else {
             await show(.reading, "能读控件；打中文时会自动开启自动化", "")
         }
         return nil
     }
 
-    // MARK: UI testing authorization (433cf68, unchanged)
+    // MARK: UI testing authorization (27+: diagnostics only)
 
-    /// nil = testmanagerd answers this app's UI requests (checked within 2 minutes),
-    /// else why not. A refusal is asked again after 5 s at most.
+    /// 27+: the last answer (within 2 minutes), else one probe. Never used to refuse or
+    /// reroute anything: 7bf36ac had no probe.
     func checkUIAccessModern(force: Bool) async -> String? {
         let c = UIAccess.current
         if !force, c.state == .ok, c.age < 120 { return nil }
@@ -137,8 +141,8 @@ extension XCTSession {
         return await probeUIAccessModern()
     }
 
-    /// One read only an authorized runner gets: SpringBoard's top element (depth 1),
-    /// then the interface orientation from testmanagerd.
+    /// One read only an authorized runner gets: SpringBoard's top element (depth 1).
+    /// testmanagerd's orientation is not evidence (it answers without authorization).
     func probeUIAccessModern() async -> String? {
         let r = await Commands.off {
             var err: NSString?
@@ -147,10 +151,8 @@ extension XCTSession {
         }
         if (r["ok"] as? Bool) == true { UIAccess.ok("springboard_read"); return nil }
         let e = r["error"] as? String ?? "?"
-        if UIAccess.isDenial(e) { UIAccess.denied(e); return e }
-        let o = await Commands.off { (MGXCT.interfaceOrientation(1.0) as? [String: Any]) ?? [:] }
-        if o["orientation"] != nil { UIAccess.ok("testmanagerd_orientation"); return nil }
-        let why = "testmanagerd answered neither a SpringBoard read (\(e)) nor the orientation"
+        if UIAccess.isDenial(e) || e.contains("Code=41") || e.contains("XCTDaemonErrorDomain 41") { UIAccess.denied(e); return e }
+        let why = "testmanagerd did not answer a SpringBoard read (\(e))"
         UIAccess.silent(why)
         return why
     }
