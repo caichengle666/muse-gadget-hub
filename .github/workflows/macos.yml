@@ -3,7 +3,8 @@ name: macOS
 on:
   push:
     branches: ["macos-port", "main"]
-    paths: ["macos/**", "musegadget/**", "*.py", "requirements.txt", "tests/test_macos.py", "tests/test_mac_dashboard.py", "tests/test_mac_pair_fix.py", ".github/workflows/macos.yml"]
+    paths: ["macos/**", "musegadget/**", "*.py", "requirements.txt", "tests/test_macos.py", "tests/test_mac_dashboard.py", "tests/test_mac_pair_fix.py",
+            "tests/test_ipair.py", "tests/fake_ipair.py", "tools/ipair/**", "ios/bridge/vendor/idevice/**", ".github/workflows/macos.yml"]
   workflow_dispatch:
 
 permissions:
@@ -54,7 +55,7 @@ jobs:
           python -m pip install --force-reinstall --no-deps /tmp/w13/*.whl
           python -c "import numpy; print(numpy.__version__, numpy.__file__)"
       - name: macOS tests (fake and real pyobjc)
-        run: python -m pytest tests/test_macos.py tests/test_mac_dashboard.py tests/test_mac_pair_fix.py -q
+        run: python -m pytest tests/test_macos.py tests/test_mac_dashboard.py tests/test_mac_pair_fix.py tests/test_ipair.py -q
       - name: Real pyobjc smoke test
         run: |
           python - <<'PY'
@@ -114,6 +115,31 @@ jobs:
           assert Quartz.CGImageGetWidth(image) == 1440, image
           print("edge frame:", frame)
           PY
+      - name: Cargo cache (mg-ipair)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/ipair/target
+          key: ipair-${{ matrix.arch }}-${{ hashFiles('tools/ipair/Cargo.lock', 'tools/ipair/src/**', 'ios/bridge/vendor/idevice/src/**') }}
+          restore-keys: ipair-${{ matrix.arch }}-
+      - name: Build the iPad/iPhone pairing helper (mg-ipair)
+        # 给 iPad/iPhone 配对: tools/ipair (the vendored idevice crate of the iOS bridge). Built for
+        # macOS 13 like everything else in the app; the spec puts it in Contents/Frameworks.
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -e
+          command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
+          cargo --version
+          cargo build --release --locked --manifest-path tools/ipair/Cargo.toml
+          mkdir -p build/helpers
+          cp tools/ipair/target/release/mg-ipair build/helpers/mg-ipair
+          build/helpers/mg-ipair version
+          # the runner's own usbmuxd answers (no device attached: an empty list)
+          build/helpers/mg-ipair list
+          MUSEGADGET_IPAIR=build/helpers/mg-ipair python -c "from musegadget import ipair; r = ipair.list_devices(ipair.find_helper()); print(r); assert r['ok'], r"
       - name: Build app and dmg
         run: bash macos/app/build-dmg.sh
         env:
@@ -123,6 +149,12 @@ jobs:
       - name: The app's own Python loads what screen.capture needs
         run: |
           "build/dist/Muse Gadget.app/Contents/MacOS/Muse Gadget" -c "import PIL._imaging, PIL.Image, mss, numpy; print('frozen imports ok', PIL.__version__, mss.__version__, numpy.__version__)"
+      - name: The app finds and runs its pairing helper
+        run: |
+          set -e
+          APP="build/dist/Muse Gadget.app"
+          test -x "$APP/Contents/Frameworks/mg-ipair"
+          "$APP/Contents/MacOS/Muse Gadget" -c "from musegadget import ipair; h = ipair.find_helper(); print('helper', h); assert h is not None; r = ipair.list_devices(h); print(r); assert r['ok'], r"
       - name: Every binary in the app runs on macOS 13
         run: |
           python - <<'PY'

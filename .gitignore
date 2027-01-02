@@ -16,3 +16,12 @@ musegadget/build.json
 build/
 macos/app/MuseGadget.iconset/
 macos/app/MuseGadget.icns
+
+# iPad/iPhone pairing helper build and pairing files (credentials: never commit)
+tools/ipair/target/
+ios-pairing/
+*.mobiledevicepairing
+*-remote-pairing.plist
+*-lockdown.plist
+rp_pairing*.plist
+pairingFile.plist

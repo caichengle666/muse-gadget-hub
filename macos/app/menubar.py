@@ -42,6 +42,7 @@ SETTINGS = {
 ICON_RUNNING = Path(__file__).resolve().parent / "menubar-running.png"
 ICON_STOPPED = Path(__file__).resolve().parent / "menubar-stopped.png"
 DASHBOARD_ITEM = "打开控制面板"          # the control window (dashboard.py), first in the menu
+IPAIR_ITEM = "给 iPad/iPhone 配对…"     # the control window's page for the iOS app's pairing file (USB)
 
 
 def _state() -> Path:
@@ -342,6 +343,7 @@ def run(program: Path, show_window: bool = True) -> None:
                 rumps.MenuItem("再配对一个 Muse 账号…", callback=self.pair_account),
                 rumps.MenuItem("设置 SDK token…", callback=self.set_token),
                 rumps.MenuItem("添加账号（导入配对）…", callback=self.import_pairing),
+                rumps.MenuItem(IPAIR_ITEM, callback=lambda _: self.open_ipair()),
                 None,
                 self.daemon_item, self.login_item,
                 rumps.MenuItem("查看日志", callback=self.show_log),
@@ -392,6 +394,12 @@ def run(program: Path, show_window: bool = True) -> None:
                 self.dashboard.show()
             except Exception as exc:            # never take the menu bar app down with it
                 rumps.alert("控制面板打不开", f"{type(exc).__name__}: {exc}")
+
+        def open_ipair(self) -> None:
+            """给 iPad/iPhone 配对: the control window on its page for the iOS app's pairing file."""
+            self.open_dashboard()
+            if self.dashboard is not None and self.dashboard.window is not None:
+                self.dashboard.nav("ios")
 
         def state_dir(self) -> Path:
             return _state()

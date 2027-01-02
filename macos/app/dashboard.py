@@ -9,6 +9,10 @@
                a per-account filter, unread counts, clear, back
     账号管理   pair the main account / add one (Mac's own Bluetooth), import / paste /
                export a pairing, delete, note, primary account, device name
+    iPad/iPhone 配对  the pairing file the iOS app needs on iOS/iPadOS 17–26, made over USB
+               (usbmuxd + the mg-ipair helper, musegadget/ipair.py): device list with trust and
+               Developer Mode, 信任 prompt / unlock / timeout, Remote pairing (recommended) or
+               lockdown file, then 拷贝到剪贴板 / 隔空投送 / 在访达中显示 / 另存为 and the next steps
     设置       appearance (dark / light / system, 8 accent colours), startup (launchd
                user agent), network proxy and relay, logs, state and commands folders,
                options (indicator, smooth mouse, feedback chat), advanced
@@ -30,11 +34,14 @@ import time
 from pathlib import Path
 
 from macos.app import dashboard_state as ds
+from musegadget import ipair as ip
 
 HEADER_H, SIDEBAR_W, STATUS_H, OUTPUT_H = 60, 208, 32, 210
 WINDOW_MIN = (940, 680)
 PAD = 28
-NAV = (("home", "设备总览"), ("chat", "对话"), ("accounts", "账号管理"), ("settings", "设置"))
+NAV = (("home", "设备总览"), ("chat", "对话"), ("accounts", "账号管理"), ("ios", "iPad/iPhone 配对"),
+       ("settings", "设置"))
+IPAIR_REFRESH_S = 4.0       # device list on the iPad/iPhone page (each list opens lockdown on the device)
 TICK_S = 0.5
 REFRESH_S = 2.0
 FAST_REFRESH_S = 0.7
@@ -278,6 +285,11 @@ class Dashboard:
         self.page_targets: list = []
         self.bt_probe = None
         self.p = ds.palette(True, ds.DEFAULT_ACCENT)
+        self.ipair = ip.PairSession(self.state)
+        self.ipair_last = 0.0
+        self.ipair_copied = ""         # the file last put on the clipboard (changes the next steps)
+        self.ipair_clip = ""           # what was put there (memory only), cleared when the file is deleted
+        self.ipair_udid, self.ipair_kind = "", "rp"
 
     # -- life cycle -----------------------------------------------------------------------------
     def show(self) -> None:
@@ -429,7 +441,7 @@ class Dashboard:
         if self.notice[0] and time.monotonic() > self.notice[2]:
             self.notice = ("", "info", 0.0)
             self.root.setNeedsDisplay_(True)
-        every = FAST_REFRESH_S if (self.pending or self.pair_active) else REFRESH_S
+        every = FAST_REFRESH_S if (self.pending or self.pair_active or self.ipair.busy) else REFRESH_S
         if time.monotonic() - self.last_read >= every:
             self.refresh_now()
 
@@ -447,6 +459,9 @@ class Dashboard:
             snap = ds.read_snapshot(self.state, self.program, daemon_pids=menubar.daemon_pids,
                                     launch_agent=self.host.login_installed())
             facts, bluetooth, media = self._probe_permissions()
+            if self.page == "ios" and self.visible and time.monotonic() - self.ipair_last >= IPAIR_REFRESH_S:
+                self.ipair_last = time.monotonic()
+                self.ipair.refresh()
         except Exception as exc:
             sys.stderr.write(f"dashboard read: {exc!r}\n")
             snap, facts, bluetooth, media = None, self.facts, self.bluetooth, self.media
@@ -490,7 +505,8 @@ class Dashboard:
             self.restart_daemon(start_if_stopped=True)
         digest = (snap.digest(clock=False), tuple(sorted(facts.items())) if facts else (), bluetooth,
                   tuple(sorted(self.media.items())),
-                  tuple((p.action, p.start_target) for p in self.pending), self.settings.seen_map().get(ds.CHAT_ALL))
+                  tuple((p.action, p.start_target) for p in self.pending), self.settings.seen_map().get(ds.CHAT_ALL),
+                  self.ipair.digest() if self.page == "ios" else "")
         # A page is rebuilt only when what it shows changed; the overview's uptime and
         # heartbeat tick in place (rebuilding every 2 s lost clicks, keyboard focus and
         # text selections). Never while the user is pressing a button or selecting text:
@@ -609,6 +625,8 @@ class Dashboard:
             self.chat_open, self.chat_filter = "", ""
         if page != self.page:
             self.page = page
+            if page == "ios":
+                self.ipair_last = 0.0          # list the devices on the next read
             self.chat_open, self.chat_filter = ("", "") if page != "chat" else (self.chat_open, self.chat_filter)
         self._layout_nav()
         self.rebuild(keep_scroll=False)
@@ -819,7 +837,7 @@ class Dashboard:
                 height = 100
             else:
                 height = {"home": self.build_home, "chat": self.build_chat, "accounts": self.build_accounts,
-                          "settings": self.build_settings}[self.page](width)
+                          "ios": self.build_ios, "settings": self.build_settings}[self.page](width)
         except Exception as exc:
             sys.stderr.write(f"dashboard page {self.page}: {exc!r}\n")
             self._label(f"这一页没能画出来：{type(exc).__name__}: {exc}", PAD, 30, width - 2 * PAD, 60,
@@ -1234,6 +1252,258 @@ class Dashboard:
                 "导出的配对可以在另一台电脑、安卓或 iPhone 上「添加账号 › 导入」，换设备不用重新配对。")
         self._label(hint, x, y + 2, w, 40, p["hint"], 12, wrap=True)
         return y + 48
+
+    # iPad/iPhone 配对
+    def build_ios(self, width) -> float:
+        """The computer-made pairing file for the iOS app (iOS/iPadOS 17–26), over USB."""
+        p = self.p
+        y = self._heading(width, "给 iPad / iPhone 配对",
+                          "iOS/iPadOS 17–26 上的 Muse Gadget 需要一份电脑生成的配对文件：用数据线连好设备，在这里生成后导入")
+        w, x = width - PAD * 2, PAD
+        snap = self.ipair.snapshot()
+        busy = bool(snap["busy"])
+        folder = self.state / ip.FOLDER
+        y += self._flow([("刷新设备列表", "normal", self.ipair_refresh, not busy),
+                         ("打开配对文件夹", "normal", lambda: self.open_folder(ip.pairing_folder(self.state)), True)],
+                        x, y, w) + 18
+        if ip.find_helper() is None:
+            text = ("这个版本的 Muse Gadget 没有带配对助手 mg-ipair。请安装最新的 dmg；"
+                    "或者先用 idevice_pair 生成「Remote pairing」文件，再在设备上「导入 › 选择文件」。")
+            th = self._wrapped_height(text, w - 48, 13)
+            self._card(x, y, w, th + 66)
+            self._label("找不到配对助手", x + 24, y + 18, w - 48, 24, p["red"], 16, True)
+            self._label(text, x + 24, y + 48, w - 48, th, p["sub"], 13, wrap=True)
+            return y + th + 66 + 24
+        if snap["result"]:
+            y = self._ipair_result(snap["result"], x, y, w) + 16
+        if busy:
+            y = self._ipair_progress(snap, x, y, w) + 16
+        y = self._ipair_devices(snap, x, y, w, busy)
+        hint = ("说明：iOS/iPadOS 27 或更新可以直接在设备上配对，不需要文件。这里生成的 Remote pairing 文件和 idevice_pair 的"
+                "「Remote pairing」相同（iPadOS 26.7.3 上验证过这一种能连接）；lockdown 文件是备用。"
+                f"文件保存在 {folder}（只有你能读），它等于这台设备的钥匙，导入后可以删掉，不要发给别人。")
+        hh = self._wrapped_height(hint, w, 12)
+        self._label(hint, x, y + 4, w, hh, p["hint"], 12, wrap=True, selectable=True)
+        return y + hh + 24
+
+    def _ipair_devices(self, snap, x, y, w, busy) -> float:
+        p = self.p
+        if snap["list_error"]:
+            text = snap["list_error"]
+            th = self._wrapped_height(text, w - 48, 13)
+            self._card(x, y, w, th + 66)
+            self._label("读不到 USB 设备", x + 24, y + 18, w - 48, 24, p["amber"], 16, True)
+            self._label(text, x + 24, y + 48, w - 48, th, p["sub"], 13, wrap=True, selectable=True)
+            return y + th + 66 + 16
+        if not snap["devices"]:
+            title = "正在查找设备…" if not snap["listed"] else "没有发现 USB 连接的 iPad/iPhone"
+            text = ("用数据线把 iPad/iPhone 连到这台 Mac 并解锁。第一次连接时设备会问「要信任此电脑吗？」，"
+                    "点「信任」并输入设备密码。列表每几秒自动刷新。")
+            th = self._wrapped_height(text, w - 48, 13)
+            self._card(x, y, w, th + 66)
+            self._label(title, x + 24, y + 18, w - 48, 24, p["text"], 16, True)
+            self._label(text, x + 24, y + 48, w - 48, th, p["sub"], 13, wrap=True)
+            return y + th + 66 + 16
+        for d in snap["devices"]:
+            trust, tkey = ip.trust_text(d)
+            dev_text, dkey = ip.developer_mode_text(d)
+            note = ip.version_note(d)
+            tone = {"good": p["green"], "warn": p["amber"], "unknown": p["sub"]}
+            dev_h = self._wrapped_height(dev_text, w - 48, 13)
+            note_h = self._wrapped_height(note, w - 48, 12) if note else 0
+            h = 18 + 28 + 22 + 24 + dev_h + 8 + (note_h + 8 if note else 0) + 12 + 36 + 20
+            self._card(x, y, w, h)
+            cy = y + 18
+            self._label(ip.describe(d), x + 24, cy, w - 48, 26, p["text"], 17, True, selectable=True)
+            cy += 28
+            self._label(f"UDID {d.get('udid', '')}", x + 24, cy, w - 48, 20, p["sub"], 12, selectable=True)
+            cy += 22
+            self._dot(x + 30, cy + 10, 9, tone[tkey])
+            self._label(trust, x + 44, cy, w - 68, 20, tone[tkey], 13, True)
+            cy += 24
+            self._label(dev_text, x + 24, cy, w - 48, dev_h, tone[dkey], 13, wrap=True)
+            cy += dev_h + 8
+            if note:
+                self._label(note, x + 24, cy, w - 48, note_h, p["hint"], 12, wrap=True)
+                cy += note_h + 8
+            cy += 12
+            udid = str(d.get("udid") or "")
+            cx = x + 24
+            for label, style, kind in (("生成配对文件（Remote pairing，推荐）", "primary", "rp"),
+                                       ("生成 lockdown 文件（备用）", "normal", "lockdown")):
+                bw = _text_width(label, 13, True) + 40
+                self._make_button(self.doc, label, cx, cy, bw, 36, style,
+                                  lambda udid=udid, kind=kind: self.ipair_make(udid, kind), enabled=not busy)
+                cx += bw + 10
+            y += h + 16
+        return y
+
+    def _ipair_progress(self, snap, x, y, w) -> float:
+        p = self.p
+        lines = snap["progress"] or ["正在启动配对助手…"]
+        kind = ip.KIND_LABEL.get(snap["busy_kind"], "")
+        heights = [self._wrapped_height(line, w - 60, 13) for line in lines]
+        h = 18 + 28 + sum(hh + 6 for hh in heights) + 16
+        self._card(x, y, w, h)
+        self._label(f"正在生成 {kind} 配对文件…", x + 24, y + 18, w - 48, 24, p["accent"], 16, True)
+        cy = y + 46
+        for i, (line, hh) in enumerate(zip(lines, heights)):
+            last = i == len(lines) - 1
+            self._label(("▶ " if last else "✓ ") + line, x + 30, cy, w - 60, hh,
+                        p["text"] if last else p["sub"], 13, bold=last, wrap=True)
+            cy += hh + 6
+        return y + h
+
+    def _ipair_result(self, r, x, y, w) -> float:
+        p = self.p
+        kind = str(r.get("kind") or self.ipair.busy_kind or "rp")
+        if not r.get("ok"):
+            text = str(r.get("message") or "配对没有完成")
+            th = self._wrapped_height(text, w - 48, 13)
+            h = 18 + 30 + th + 14 + 36 + 20
+            self._card(x, y, w, h)
+            self._label("没有生成配对文件", x + 24, y + 18, w - 48, 26, p["red"], 17, True)
+            self._label(text, x + 24, y + 50, w - 48, th, p["sub"], 13, wrap=True, selectable=True)
+            udid = str(((r.get("device") or {}) if isinstance(r.get("device"), dict) else {}).get("udid")
+                        or getattr(self, "ipair_udid", ""))
+            items = [("关闭", "normal", self.ipair_clear, True)]
+            if udid:
+                items.insert(0, ("再试一次", "primary", lambda: self.ipair_make(udid, getattr(self, "ipair_kind", "rp")), True))
+                if getattr(self, "ipair_kind", "rp") == "rp":
+                    items.insert(1, ("改生成 lockdown 文件（备用）", "normal", lambda: self.ipair_make(udid, "lockdown"), True))
+            self._flow(items, x + 24, y + 50 + th + 14, w - 48)
+            return y + h
+        device = r.get("device") if isinstance(r.get("device"), dict) else {}
+        path = str(r.get("path") or "")
+        copied = bool(path) and self.ipair_copied == path
+        steps = ip.next_steps(kind, device, copied=copied)
+        dev_text, dkey = ip.developer_mode_text(device)
+        warn = dkey == "warn"
+        step_h = [self._wrapped_height(f"{i}. {s}", w - 60, 13) for i, s in enumerate(steps, 1)]
+        dev_h = self._wrapped_height(dev_text, w - 48, 13) if warn else 0
+        h = 18 + 30 + 22 + 22 + (dev_h + 10 if warn else 0) + 12 + 36 + 18 + 22 + sum(s + 6 for s in step_h) + 16
+        self._card(x, y, w, h)
+        self._label("配对文件已生成：" + ip.describe(device), x + 24, y + 18, w - 48, 26, p["green"], 17, True)
+        cy = y + 48
+        self._label(str(r.get("message") or ""), x + 24, cy, w - 48, 20, p["sub"], 13)
+        cy += 22
+        self._label(path, x + 24, cy, w - 48, 20, p["hint"], 12, selectable=True)
+        cy += 22
+        if warn:
+            self._label(dev_text, x + 24, cy, w - 48, dev_h, p["amber"], 13, bold=True, wrap=True)
+            cy += dev_h + 10
+        cy += 12
+        self._flow([("已拷贝，可再拷贝一次" if copied else "拷贝到剪贴板", "primary", lambda: self.ipair_copy(path), True),
+                    ("隔空投送…", "normal", lambda: self.ipair_airdrop(path), True),
+                    ("在访达中显示", "normal", lambda: self.ipair_reveal(path), True),
+                    ("另存为…", "normal", lambda: self.ipair_save_as(path), True),
+                    ("删除这个文件", "danger", lambda: self.ipair_delete(path), True)], x + 24, cy, w - 48)
+        cy += 36 + 18
+        self._label("接下来在 " + ip.device_word(device) + " 上：", x + 24, cy, w - 48, 20, p["text"], 14, True)
+        cy += 22
+        for i, (s, sh) in enumerate(zip(steps, step_h), 1):
+            self._label(f"{i}. {s}", x + 30, cy, w - 60, sh, p["text"], 13, wrap=True)
+            cy += sh + 6
+        return max(y + h, cy + 10)
+
+    # iPad/iPhone 配对: actions
+    def ipair_refresh(self) -> None:
+        self.ipair_last = 0.0
+        self.refresh_now()
+
+    def ipair_clear(self) -> None:
+        self.ipair.clear_result()
+        self.rebuild(keep_scroll=False)
+
+    def ipair_make(self, udid: str, kind: str) -> None:
+        if self.ipair.busy:
+            self.set_notice("上一份配对文件还在生成，请稍候。")
+            return
+        self.ipair_udid, self.ipair_kind, self.ipair_copied = udid, kind, ""
+        title = f"给 iPad/iPhone 配对：{ip.KIND_LABEL.get(kind, kind)}"
+
+        def steps():
+            r = self.ipair.pair(udid, kind, log=self.append_output)
+            if r.get("ok"):
+                ds.log_action(self.state, f"给 iPad/iPhone 配对：已生成 {kind} 文件（UDID {udid}）")
+            else:
+                ds.log_action(self.state, f"给 iPad/iPhone 配对失败（{r.get('error_code')}）")
+                raise RuntimeError(r.get("message") or "配对没有完成")
+        self.run_task(title, steps, after=lambda: self.rebuild(keep_scroll=False))
+        self.rebuild(keep_scroll=False)
+
+    def ipair_copy(self, path: str) -> None:
+        try:
+            text = ip.clipboard_text(Path(path))
+            ak = _K["AppKit"]
+            board = ak.NSPasteboard.generalPasteboard()
+            board.clearContents()
+            board.setString_forType_(text, ak.NSPasteboardTypeString)
+        except Exception as exc:
+            self.set_notice(f"没能拷贝到剪贴板：{exc}", "error")
+            return
+        self.ipair_copied, self.ipair_clip = path, text
+        self.set_notice("配对已拷贝：在 iPad/iPhone 的 Muse Gadget 里「导入 › 从剪贴板粘贴」（通用剪贴板约 2 分钟内有效）", "success", 20)
+        self.rebuild(keep_scroll=True)
+
+    def ipair_reveal(self, path: str) -> None:
+        if not Path(path).exists():
+            self.set_notice("文件已经不在了，请重新生成。", "warning")
+            return
+        subprocess.Popen(["open", "-R", path])
+
+    def ipair_airdrop(self, path: str) -> None:
+        if not Path(path).exists():
+            self.set_notice("文件已经不在了，请重新生成。", "warning")
+            return
+        try:
+            ak = _K["AppKit"]
+            name = getattr(ak, "NSSharingServiceNameSendViaAirDrop", "com.apple.share.AirDrop.send")
+            service = ak.NSSharingService.sharingServiceNamed_(name)
+            items = [_K["Foundation"].NSURL.fileURLWithPath_(path)]
+            if service is None or not service.canPerformWithItems_(items):
+                raise RuntimeError("这台 Mac 现在不能隔空投送（蓝牙 / Wi-Fi 关着，或硬件不支持）")
+            service.performWithItems_(items)
+        except Exception as exc:
+            self.set_notice(f"隔空投送不可用：{exc}。可以用「拷贝到剪贴板」或「在访达中显示」。", "warning", 15)
+
+    def ipair_save_as(self, path: str) -> None:
+        src = Path(path)
+        if not src.exists():
+            self.set_notice("文件已经不在了，请重新生成。", "warning")
+            return
+        ak = _K["AppKit"]
+        panel = ak.NSSavePanel.savePanel()
+        panel.setNameFieldStringValue_(src.name)
+        panel.setMessage_("配对文件等于这台设备的钥匙：请存到私密位置")
+        if panel.runModal() != getattr(ak, "NSModalResponseOK", 1):
+            return
+        target = Path(str(panel.URL().path()))
+        try:
+            import shutil
+            shutil.copyfile(src, target)
+            os.chmod(target, 0o600)
+        except OSError as exc:
+            self.set_notice(f"没能另存：{exc}", "error")
+            return
+        self.set_notice(f"已另存到 {target}", "success", 12)
+
+    def ipair_delete(self, path: str) -> None:
+        if not self.confirm("删除配对文件", f"删除这个文件吗？\n{path}\n\n已经导入到设备的配对不受影响。", "删除"):
+            return
+        try:
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self.set_notice(f"没能删除：{exc}", "error")
+            return
+        if self.ipair_copied == path and getattr(self, "ipair_clip", ""):
+            self._clear_clipboard_if(self.ipair_clip)     # the deleted key does not stay on the clipboard
+            self.ipair_clip = ""
+        self.ipair.clear_result()
+        self.set_notice("配对文件已删除。", "success")
+        self.rebuild(keep_scroll=False)
 
     # 设置
     def build_settings(self, width) -> float:

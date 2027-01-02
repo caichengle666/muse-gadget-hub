@@ -102,7 +102,7 @@ def main() -> int:
         print("saved", name)
 
     board._apply(snap, facts, 3, {"camera": 0, "microphone": 3})
-    for page in ("home", "accounts", "chat", "settings"):
+    for page in ("home", "accounts", "chat", "ios", "settings"):
         board.nav(page)
         board._apply(snap, facts, 3, {"camera": 0, "microphone": 3})
         shot(page)

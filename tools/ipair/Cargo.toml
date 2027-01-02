@@ -1,0 +1,28 @@
+[package]
+name = "mg-ipair"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Muse Gadget: make the computer-made pairing file the iOS Muse Gadget app needs on iOS/iPadOS 17-26 (USB, usbmuxd), like idevice_pair."
+
+[[bin]]
+name = "mg-ipair"
+path = "src/main.rs"
+
+[dependencies]
+# The same vendored idevice as the iOS bridge (MIT, https://github.com/jkcoxson/idevice,
+# see ios/bridge/Cargo.toml); only the USB / lockdown / RemotePairing parts are used here.
+idevice = { path = "../../ios/bridge/vendor/idevice", default-features = false, features = [
+    "ring", "usbmuxd", "pair", "remote_pairing", "xpc",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+serde_json = "1"
+plist = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

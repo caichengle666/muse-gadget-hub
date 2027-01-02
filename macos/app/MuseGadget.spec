@@ -23,6 +23,14 @@ for package in ("cryptography", "websockets", "mss", "PIL", "numpy", "psutil", "
     datas += d
     binaries += b
     hidden += h
+# 给 iPad/iPhone 配对: the mg-ipair helper (tools/ipair, built by macos.yml into build/helpers).
+# A binary: it lands next to the frozen runtime (Contents/Frameworks, sys._MEIPASS), where
+# musegadget.ipair.find_helper looks, and is signed with the app.
+_IPAIR = os.path.join(ROOT, "build", "helpers", "mg-ipair")
+if os.path.exists(_IPAIR):
+    binaries.append((_IPAIR, "."))
+else:
+    print("spec: build/helpers/mg-ipair not built: the app will have no iPad/iPhone pairing helper")
 hidden += collect_submodules("musegadget") + collect_submodules("macos")
 hidden += collect_submodules("encodings")       # every codec (diagnose's LookupError: one was missing)
 hidden += ["windaemon", "winpair", "token_wizard", "gatt", "hci_transport", "hci_linux", "hcibridge"]

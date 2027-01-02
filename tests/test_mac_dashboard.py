@@ -898,3 +898,91 @@ def test_window_media_switch_in_the_permissions_card(window, monkeypatch):
     assert window.notice[0] == "允许 Muse 使用摄像头：已关闭，立即生效。"
     _buttons(window)["请求摄像头权限"].click()
     assert asked == ["camera", "camera"]
+
+
+def test_ipad_pairing_page(window, monkeypatch):
+    """给 iPad/iPhone 配对: device list, make a Remote pairing file, copy it, next steps."""
+    fake = Path(__file__).resolve().parent / "fake_ipair.py"
+    monkeypatch.setenv("MUSEGADGET_IPAIR", str(fake))
+    monkeypatch.delenv("FAKE_IPAIR_MODE", raising=False)
+    from macos.app import dashboard, menubar
+    assert ("ios", "iPad/iPhone 配对") in dashboard.NAV and menubar.IPAIR_ITEM == "给 iPad/iPhone 配对…"
+    window.ipair.refresh()
+    window.nav("ios")
+    texts = _texts(window)
+    assert "给 iPad / iPhone 配对" in texts and "蔡总的 iPad · iPad13,4 · iPadOS 26.7.3（23H31）" in texts
+    assert "UDID 00008103-000641111AD0801E" in texts and "已信任这台电脑" in texts
+    assert any(t.startswith("开发者模式：未打开") for t in texts)
+    buttons = _buttons(window)
+    assert {"刷新设备列表", "打开配对文件夹", "生成配对文件（Remote pairing，推荐）", "生成 lockdown 文件（备用）"} <= set(buttons)
+    assert _paint_all(window) > 10
+    buttons["生成配对文件（Remote pairing，推荐）"].click()
+    assert window.calls[-1] == "给 iPad/iPhone 配对：Remote pairing（推荐）"
+    texts = _texts(window)
+    assert "配对文件已生成：蔡总的 iPad · iPad13,4 · iPadOS 26.7.3（23H31）" in texts
+    assert any(t.startswith("1. 在 iPad 上打开 Muse Gadget") for t in texts)
+    assert any("「选择文件」" in t for t in texts)
+    buttons = _buttons(window)
+    assert {"拷贝到剪贴板", "隔空投送…", "在访达中显示", "另存为…", "删除这个文件"} <= set(buttons)
+    board = {}
+
+    class Pasteboard:
+        @staticmethod
+        def generalPasteboard():
+            return Pasteboard
+
+        @staticmethod
+        def clearContents():
+            board.clear()
+
+        @staticmethod
+        def setString_forType_(text, kind):
+            board["text"] = text
+
+        @staticmethod
+        def stringForType_(kind):
+            return board.get("text")
+
+    monkeypatch.setattr(sys.modules["AppKit"], "NSPasteboard", Pasteboard, raising=False)
+    buttons["拷贝到剪贴板"].click()
+    assert board["text"].startswith("<?xml") and "private_key" in board["text"]
+    texts = _texts(window)
+    assert any("已把配对拷到剪贴板" in t for t in texts) and "已拷贝，可再拷贝一次" in _buttons(window)
+    # nothing secret in the action log
+    log = (window.state / "actions.log")
+    if log.exists():
+        assert "FAKE-PRIVATE-KEY" not in log.read_text(encoding="utf-8")
+    monkeypatch.setattr(window, "confirm", lambda *a, **k: True)
+    path = window.ipair.snapshot()["result"]["path"]
+    _buttons(window)["删除这个文件"].click()
+    assert not Path(path).exists() and board == {} and window.ipair.snapshot()["result"] is None
+
+
+def test_ipad_pairing_page_failure_and_no_helper(window, monkeypatch, tmp_path):
+    fake = Path(__file__).resolve().parent / "fake_ipair.py"
+    monkeypatch.setenv("MUSEGADGET_IPAIR", str(fake))
+    from macos.app import dashboard
+
+    def run_task(self, title, steps, after=None, tail=False):     # as the real one: a failure is caught
+        try:
+            steps()
+        except RuntimeError as exc:
+            self.calls.append(f"{title} 失败：{exc}")
+        if after:
+            after()
+    monkeypatch.setattr(dashboard.Dashboard, "run_task", run_task)
+    window.ipair.refresh()
+    window.nav("ios")
+    monkeypatch.setenv("FAKE_IPAIR_MODE", "denied")
+    _buttons(window)["生成配对文件（Remote pairing，推荐）"].click()
+    texts = _texts(window)
+    assert "没有生成配对文件" in texts and any("不信任" in t for t in texts)
+    assert {"再试一次", "改生成 lockdown 文件（备用）", "关闭"} <= set(_buttons(window))
+    monkeypatch.setenv("FAKE_IPAIR_MODE", "no_usbmuxd")
+    window.ipair.clear_result()
+    window.ipair.refresh()
+    window.rebuild()
+    assert "读不到 USB 设备" in _texts(window)
+    monkeypatch.setenv("MUSEGADGET_IPAIR", str(tmp_path / "missing"))
+    window.rebuild()
+    assert "找不到配对助手" in _texts(window)
