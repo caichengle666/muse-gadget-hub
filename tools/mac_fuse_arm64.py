@@ -59,7 +59,7 @@ def download(name, version, arch, dest):
 
 
 def main():
-    todo = lacking()
+    todo = {} if "--drop" in sys.argv else lacking()
     print("without arm64:", {k: v[0] for k, v in todo.items()})
     for name, (version, files) in todo.items():
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,6 +72,26 @@ def main():
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", "--no-deps",
                             *fused], check=True)
     left = lacking()
+    # imageio-ffmpeg ships ffmpeg as one executable per architecture (ffmpeg-macos-x86_64-*,
+    # ffmpeg-macos-aarch64-*): the fused wheel holds both, picked at run time. The x86_64 one
+    # stays for the tests on this runner and is dropped with --drop before the app is built.
+    droppable = {}
+    for name, (version, files) in list(left.items()):
+        if name.lower() == "imageio-ffmpeg":
+            arm = [f for f in files if "aarch64" in os.path.basename(f) or "arm64" in os.path.basename(f)]
+            here = {os.path.dirname(f) for f in files}
+            siblings = [g for d in here for g in glob.glob(os.path.join(d, "*aarch64*")) + glob.glob(os.path.join(d, "*arm64*"))
+                        if "arm64" in archs(g)]
+            if siblings and not arm:
+                droppable[name] = files
+                del left[name]
+    if "--drop" in sys.argv:
+        for name, files in droppable.items():
+            for f in files:
+                print("dropping x86_64-only", f)
+                os.remove(f)
+    elif droppable:
+        print("x86_64-only files with an arm64 sibling (dropped with --drop before the build):", droppable)
     if left:
         print("still without arm64:", left)
         sys.exit(1)

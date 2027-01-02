@@ -260,6 +260,10 @@ jobs:
           cp tools/ipair/target/aarch64-apple-darwin/release/mg-ipair build/helpers/mg-ipair
           lipo -archs build/helpers/mg-ipair
           test "$(lipo -archs build/helpers/mg-ipair)" = arm64
+      - name: Drop x86_64-only executables that have an arm64 sibling (imageio-ffmpeg)
+        run: |
+          "$PY" tools/mac_fuse_arm64.py --drop
+          ls -l "$("$PY" -c 'import imageio_ffmpeg, os; print(os.path.dirname(imageio_ffmpeg.__file__))')/binaries"
       - name: Build app and dmg (arm64)
         run: bash macos/app/build-dmg.sh
         env:
