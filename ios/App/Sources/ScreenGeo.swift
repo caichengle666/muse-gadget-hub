@@ -478,7 +478,11 @@ enum ScreenGeo {
                 "touch_rotation_by": rotationBy,
                 "orientation_confidence": confidence,
                 "orientation_changed_s_ago": changedAt == .distantPast ? (NSNull() as Any) : (Int(Date().timeIntervalSince(changedAt)) as Any),
-                "legacy_event_transform": MGXCT.legacyEventTransform().map { $0 as Any } ?? NSNull(),
+                // Below 27 with the XCTest session already open only: XCTRunnerDaemonSession.sharedSession
+                // would start a session, and this report rides on every screen.capture, which must
+                // never touch XCTest (27+: DVT screenshot only; eed194b, cc91a79).
+                "legacy_event_transform": XCTSession.path == .legacy && MGXCT.sessionOpened()
+                    ? (MGXCT.legacyEventTransform().map { $0 as Any } ?? NSNull()) : NSNull(),
                 "event_record_orientation": XCTSession.path == .modern
                     ? ((MGXCT.eventSpace()["orientation"] as? NSNumber)?.intValue ?? orientation) : recordOrientation]
     }

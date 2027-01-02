@@ -461,7 +461,9 @@ class Dashboard:
             facts, bluetooth, media = self._probe_permissions()
             if self.page == "ios" and self.visible and time.monotonic() - self.ipair_last >= IPAIR_REFRESH_S:
                 self.ipair_last = time.monotonic()
-                self.ipair.refresh()
+                # Its own thread: the helper's list may take up to 40 s (a device that does not
+                # answer), and this read would hold every status update of the window that long.
+                threading.Thread(target=self._ipair_refresh_bg, daemon=True).start()
         except Exception as exc:
             sys.stderr.write(f"dashboard read: {exc!r}\n")
             snap, facts, bluetooth, media = None, self.facts, self.bluetooth, self.media
@@ -1415,6 +1417,16 @@ class Dashboard:
         self.ipair.clear_result()
         self.rebuild(keep_scroll=False)
 
+    def _ipair_refresh_bg(self) -> None:
+        """Background: list the USB devices, then redraw with the new list."""
+        try:
+            self.ipair.refresh()
+        except Exception as exc:
+            sys.stderr.write(f"ipair refresh: {exc!r}\n")
+        helper = _K.get("AppHelper")
+        if helper is not None:
+            helper.callAfter(self.refresh_now)
+
     def ipair_make(self, udid: str, kind: str) -> None:
         if self.ipair.busy:
             self.set_notice("上一份配对文件还在生成，请稍候。")
@@ -1480,9 +1492,12 @@ class Dashboard:
             return
         target = Path(str(panel.URL().path()))
         try:
-            import shutil
-            shutil.copyfile(src, target)
-            os.chmod(target, 0o600)
+            # Private from the first byte (a copy then chmod left it 0644 for a moment).
+            data = src.read_bytes()
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                os.fchmod(out.fileno(), 0o600)
+                out.write(data)
         except OSError as exc:
             self.set_notice(f"没能另存：{exc}", "error")
             return

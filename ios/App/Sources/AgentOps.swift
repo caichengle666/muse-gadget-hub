@@ -1253,27 +1253,15 @@ extension Commands {
     /// first when off (below 27 every touch needs it anyway); if that fails the pulse is
     /// failed (last_error), nothing else is tried.
     static func xctPulse(_ order: [String]) async -> AwakeGate.Pulse {
-        if !(await XCTSession.shared.writing) {
-            if let e = await XCTSession.shared.ready(.write) {
-                return .sent(["ok": false, "error": "XCTest automation for the keep-awake pulse: \(e)"])
-            }
-        }
         let keys: [(String, UInt32, Double)] = order.compactMap { n in pulseUsage[n].map { (n, $0.0, $0.1) } }
         guard keys.count == order.count else { return .sent(["ok": false, "error": "no usage for \(order)"]) }
-        let box = await Bridge.run {
-            AwakeGate.shared.pulse {
-                for (name, usage, hold) in keys {
-                    // XCUIDevice.performDeviceEvent:error: on the main thread (WebDriverAgent's
-                    // route). The raw daemon proxy (MGXCT.deviceEventPage's first way) never
-                    // answered on iPadOS 26.7.3, and its "unknown" kept this second way from
-                    // ever being tried (6a1a55a: sent 0, failed 13).
-                    if let e = MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: hold + 5) {
-                        return ["ok": false, "error": "XCTest device event \(name) (XCUIDevice): \(e)",
-                                "no_answer": e.hasPrefix("unknown:")]
-                    }
-                }
-                return ["ok": true]
-            }
+        // Automation that cannot be turned on counts as a refusal too (3 in a row stop the
+        // pulses): it was tried again every interval_s for as long as keep_awake ran.
+        let box: AwakeGate.Pulse
+        if !(await XCTSession.shared.writing), let e = await XCTSession.shared.ready(.write) {
+            box = .sent(["ok": false, "error": "XCTest automation for the keep-awake pulse: \(e)"])
+        } else {
+            box = await xctPulseEvents(keys)
         }
         // Stop for the app's lifetime after one pulse with no answer or 3 refusals in a row
         // (LegacyRules.stopPulses): keep_awake then leans on isIdleTimerDisabled alone.
@@ -1290,6 +1278,25 @@ extension Commands {
             }
         }
         return box
+    }
+
+    /// The device events of one legacy pulse (XCUIDevice on the main thread, see xctPulse).
+    static func xctPulseEvents(_ keys: [(String, UInt32, Double)]) async -> AwakeGate.Pulse {
+        await Bridge.run {
+            AwakeGate.shared.pulse {
+                for (name, usage, hold) in keys {
+                    // XCUIDevice.performDeviceEvent:error: on the main thread (WebDriverAgent's
+                    // route). The raw daemon proxy (MGXCT.deviceEventPage's first way) never
+                    // answered on iPadOS 26.7.3, and its "unknown" kept this second way from
+                    // ever being tried (6a1a55a: sent 0, failed 13).
+                    if let e = MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: hold + 5) {
+                        return ["ok": false, "error": "XCTest device event \(name) (XCUIDevice): \(e)",
+                                "no_answer": e.hasPrefix("unknown:")]
+                    }
+                }
+                return ["ok": true]
+            }
+        }
     }
 
     /// Below 27: why keep-awake pulses stopped for this run of the app (nil = they go out),
