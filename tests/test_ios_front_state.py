@@ -34,7 +34,7 @@ def test_keep_awake_volume_half_rule():
     assert "volumeObservation" not in text  # no per-loop observer dropped with the loop
     vw = (SRC / "VolumeWatch.swift").read_text(encoding="utf-8")
     # Apple: ambient sets mixWithOthers by itself; explicit only for playAndRecord/playback/multiRoute.
-    assert "try s.setCategory(.ambient, mode: .default, options: [])" in vw
+    assert "setCategory(.ambient, mode: .default, options: [])" in vw
     assert "outputVolume, options: [.new]" in vw
 
 
@@ -42,10 +42,14 @@ def test_keep_awake_volume_never_stale_in_background():
     vw = (SRC / "VolumeWatch.swift").read_text(encoding="utf-8")
     # one observer for the app's lifetime, started at launch
     assert "VolumeWatch.shared.start()" in (SRC / "MuseGadgetApp.swift").read_text(encoding="utf-8")
-    assert "didEnterBackgroundNotification" in vw and "backgroundSince" in vw
+    assert "didEnterBackgroundNotification" in vw
     # a value from before backgrounding is not used: unknown, not stale
-    assert "backgroundSince.map({ k.at >= $0 }) ?? true" in vw
-    assert 'source: "unknown"' in vw
+    assert "staleSince" in vw and "interruptionNotification" in vw
+    assert 'known == nil ? "unknown" : "stale"' in vw
+    # kept session: activated once, no deactivate per read (stale on iOS 18+, forums 799104)
+    assert "try? s.setActive(false" not in vw and ".setActive(false, options" not in vw and "private func hold()" in vw
+    ag = (SRC / "AgentOps.swift").read_text(encoding="utf-8")
+    assert '"brightness_instead"' in ag and 'pulseEvent = "brightness"' in ag
     assert "cannot_start_playing" in vw
     # target: nonmixable other audio (Apple: most apps should use the hint), not isOtherAudioPlaying
     assert "secondaryAudioShouldBeSilencedHint ? \"media\" : \"ringer_or_media\"" in vw
@@ -95,3 +99,22 @@ def test_self_in_front_is_named_not_unknown():
     assert i < more.index('await escalate("no active apps")')
     fs = (SRC / "FrontState.swift").read_text(encoding="utf-8")
     assert '["front_state": "app", "front_state_by": "self"]' in fs
+
+
+def test_ui_app_switcher_uses_existing_drag_and_front_read():
+    sw = (SRC / "AppSwitcher.swift").read_text(encoding="utf-8")
+    # the proven gesture through input.touch's own path, then one slower retry
+    assert 'await agentTouch(["action": "drag", "unit": "fraction"' in sw
+    assert "[(2000, 1000), (2800, 1500)]" in sw
+    assert "await settledFront(await frontmostBundle())" in sw
+    for banned in ("_XCT_", "daemonProxy", "MGXCT.synth", "Bridge.strokes"):
+        assert banned not in sw, banned
+    assert "MGXCT.lockState() == 1" in sw and '"not_opened"' in sw
+    for key in ('"attempts"', '"elapsed_ms"', '"opened"'):
+        assert key in sw
+    ag = (SRC / "AgentOps.swift").read_text(encoding="utf-8")
+    assert 'd["ui.app_switcher"] = appSwitcherSpec' in ag
+    assert 'case "ui.app_switcher": return await appSwitcher(params)' in ag
+    acc = (SRC / "Accounts.swift").read_text(encoding="utf-8")
+    assert '"ui.app_switcher"' in acc  # an action: control, force, human-input guard, outcome
+    assert "`ui.app_switcher`" in (SRC / "Commands.swift").read_text(encoding="utf-8")

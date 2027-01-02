@@ -1003,12 +1003,14 @@ extension Commands {
                         // down, in the upper half down then up. Down then up at the lowest
                         // step (volume 0, darkest) would leave it one step up for good, and
                         // up then down at the top one step down.
-                        // Volume: read with an active audio session (awakeVolume); still
-                        // unknown = down then up.
+                        // Volume: read through the kept ambient session / KVO (VolumeWatch);
+                        // unknown or stale = this pulse uses brightness instead (no volume
+                        // order is net-zero at both ends, and brightness is readable).
                         var level: Double? = Double(UIScreen.main.brightness)
+                        var pulseEvent = event
                         if event == "volume" {
                             let v = await awakeVolume()
-                            level = v.level
+                            if let l = v.level { level = l } else { pulseEvent = "brightness" }
                             if awakeGeneration == generation {
                                 awakeInfo["volume_source"] = v.source
                                 awakeInfo["volume_target"] = v.target
@@ -1017,9 +1019,11 @@ extension Commands {
                                 if let e = v.error { awakeInfo["volume_error"] = e } else { awakeInfo.removeValue(forKey: "volume_error") }
                             }
                         }
-                        let (up, down) = event == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
+                        let (up, down) = pulseEvent == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
                         let order = (level.map { $0 <= 0.5 } ?? false) ? [up, down] : [down, up]
-                        if event == "volume", awakeGeneration == generation { awakeInfo["volume_order"] = order.first == up ? "up_then_down" : "down_then_up" }
+                        if event == "volume", awakeGeneration == generation {
+                            awakeInfo["volume_order"] = pulseEvent != "volume" ? "brightness_instead" : order.first == up ? "up_then_down" : "down_then_up"
+                        }
                         let box = await offPulse(order)
                         switch box {
                         case .skipped(let why):
@@ -1112,6 +1116,7 @@ extension Commands {
 
     static var agentSpecs: [String: Any] {
         var d: [String: Any] = [:]
+        d["ui.app_switcher"] = appSwitcherSpec
         d["ui.scroll_to"] = [
             "description": "Scroll until an element (text/desc/id/class_name) or a text on screen (ocr_text) shows, then return it with its ref/center. Stops at the end of the list (end_of_list) instead of swiping on.",
             "required": [String: Any](),
@@ -1135,7 +1140,7 @@ extension Commands {
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
                 "interval_s": ["type": "number", "description": "Event after this many s with no input, 10-290. Default 50; keep it ~10 s under Auto-Lock."],
-                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed. Order by level: at or below half up then down, above half down then up. Volume (AVAudioSession.outputVolume = media volume) is read through a brief ambient audio session that mixes with others (other audio keeps playing), taking the KVO update; a KVO observer runs from app launch. In the background iOS refuses the session (no audio background mode: volume_error cannot_start_playing); then a change the observer saw since the app went to the background, else unknown (volume null) and down then up, never a value from before (keep_awake report: volume, volume_age_s, volume_source audio_session_kvo / audio_session / recording_session / kvo / last_known / unknown, volume_error, volume_order, volume_target media while another app's nonmixable audio plays or this app records, else ringer_or_media: with nothing playing the buttons change the ringer when Change with Buttons is on, which no API reads). The report also has sent, skipped, skip_reason (xctest_busy / button_in_flight / quiet_after_ai_key / pulse_in_flight), last_sent_s_ago, last_error."],
+                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed. Order by level: at or below half up then down, above half down then up. Volume (AVAudioSession.outputVolume = media volume) is read through a brief ambient audio session that mixes with others (other audio keeps playing), taking the KVO update; a KVO observer runs from app launch. The ambient session is activated once and kept (re-activating reads stale on iOS 18+). After the app was in the background, an interruption or a recording, reads are stale until iOS reports a volume change (KVO); in the background iOS may refuse the session (volume_error, e.g. cannot_start_playing). Stale or unknown: volume null and that pulse uses brightness instead (volume_order brightness_instead), never an old value (keep_awake report: volume, volume_age_s, volume_source audio_session / recording_session / kvo / last_known / stale / unknown, volume_error, volume_order up_then_down / down_then_up / brightness_instead, volume_target media while another app's nonmixable audio plays or this app records, else ringer_or_media: with nothing playing the buttons change the ringer when Change with Buttons is on, which no API reads). The report also has sent, skipped, skip_reason (xctest_busy / button_in_flight / quiet_after_ai_key / pulse_in_flight), last_sent_s_ago, last_error."],
                 "hold": ["type": "boolean", "description": "Keep going when you send no command for 2 min (a long wait). Default false."],
             ],
         ] as [String: Any]
@@ -1174,6 +1179,7 @@ extension Commands {
     static func runAgent(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any]? {
         switch command {
         case "ui.scroll_to": return await scrollTo(params)
+        case "ui.app_switcher": return await appSwitcher(params)
         case "device.selftest": return await selftest(params, link: link)
         case "device.keep_awake": return await keepAwake(params)
         case "device.feedback": return Notices.shared.command(params)

@@ -166,8 +166,7 @@ enum Commands {
     5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
-       App Switcher: slow drag up from the bottom edge (~2 s to mid), hold; `ui.windows`
-       says app_switcher: tap a card.
+       App Switcher: `ui.app_switcher` opens and reads it (`open=<bundle>` taps a card).
     7. Steps in one go: `input.sequence`; react later: `trigger.start`.
     8. Also: `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth).
     9. Several Muse accounts may pair. One controls touch/keys at a time, until 60 s after its last

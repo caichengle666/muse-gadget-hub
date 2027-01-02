@@ -64,7 +64,7 @@ final class Accounts: ObservableObject {
     static let holdSeconds: TimeInterval = 60
     /// Commands that touch, type or change what is on screen: they need control.
     static let actions: Set<String> = [
-        "input.touch", "input.keyboard", "input.sequence", "ui.act", "ui.scroll_to", "app.start", "app.stop",
+        "input.touch", "input.keyboard", "input.sequence", "ui.act", "ui.scroll_to", "ui.app_switcher", "app.start", "app.stop",
         "app.install", "app.uninstall", "clipboard.set", "location.set", "location.clear",
         "device.lock", "device.unlock",
     ]
