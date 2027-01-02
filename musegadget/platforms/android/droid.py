@@ -19,7 +19,8 @@ BRIDGE_CLASS = "com.musegadget.hub.Bridge"
 # Bridge operations that act on the phone (HumanInput.ACTION_OPS in the app): the
 # app's answer to one that failed says acted=false when it failed before acting.
 ACTION_OPS = frozenset({"launch", "clipboard_set", "act", "gesture", "fingers", "type", "key",
-                        "app_stop", "app_install", "app_uninstall", "location_set"})
+                        "app_stop", "app_install", "app_uninstall", "location_set",
+                        "switcher_open"})
 # Operations that read the screen (droidguard.READ_OPS): checked against the owner's rules first.
 READ_OPS = frozenset({"screenshot", "pixels", "ocr", "find_image", "tree", "find"})
 

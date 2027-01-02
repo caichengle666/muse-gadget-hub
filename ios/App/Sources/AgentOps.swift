@@ -975,11 +975,11 @@ extension Commands {
         let generation = awakeGeneration
         awakeMode = mode
         awakeUntil = until
-        awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold, "sent": 0, "skipped": 0]
+        awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold, "sent": 0, "skipped": 0, "failed": 0]
         lastPulseAt = nil
         // Detached: the loop must not carry the starting action's trace or account.
         awakeTask = Task.detached { @MainActor in
-            var sent = 0, skipped = 0, idle = 0
+            var sent = 0, skipped = 0, idle = 0, failed = 0
             var why = ""
             while !Task.isCancelled {
                 if let until, Date() >= until { break }
@@ -1030,12 +1030,19 @@ extension Commands {
                             skipped += 1
                             if awakeGeneration == generation { awakeInfo["skip_reason"] = why }
                         case .sent(let r):
-                            sent += 1
-                            if awakeGeneration == generation {
-                                awakeInfo["last_sent_s_ago"] = 0
-                                lastPulseAt = Date()
-                                if (r["ok"] as? Bool) != true { awakeInfo["last_error"] = r["error"] ?? "failed" }
-                                else { awakeInfo.removeValue(forKey: "last_error") }
+                            // Only a pulse the bridge answered ok counts as sent: one it refused
+                            // (e.g. no CoreDevice HID button service on this system) is failed,
+                            // with last_error (the mirror of the 2accd53 skipped-count bug).
+                            if (r["ok"] as? Bool) == true {
+                                sent += 1
+                                if awakeGeneration == generation {
+                                    awakeInfo["last_sent_s_ago"] = 0
+                                    lastPulseAt = Date()
+                                    awakeInfo.removeValue(forKey: "last_error")
+                                }
+                            } else {
+                                failed += 1
+                                if awakeGeneration == generation { awakeInfo["last_error"] = r["error"] ?? "failed" }
                             }
                         }
                     }
@@ -1044,6 +1051,7 @@ extension Commands {
                 if let at = lastPulseAt { awakeInfo["last_sent_s_ago"] = Int(Date().timeIntervalSince(at)) }
                 awakeInfo["sent"] = sent
                 awakeInfo["skipped"] = skipped
+                awakeInfo["failed"] = failed
                 if mode == "manual" { awakeInfo["skipped_idle"] = idle }
                 try? await Task.sleep(nanoseconds: awakeTick)
             }
@@ -1140,7 +1148,7 @@ extension Commands {
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
                 "minutes": ["type": "number", "description": "How long, 1-240. Default 30."],
                 "interval_s": ["type": "number", "description": "Event after this many s with no input, 10-290. Default 50; keep it ~10 s under Auto-Lock."],
-                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed. Order by level: at or below half up then down, above half down then up. Volume (AVAudioSession.outputVolume = media volume) is read through a brief ambient audio session that mixes with others (other audio keeps playing), taking the KVO update; a KVO observer runs from app launch. The ambient session is activated once and kept (re-activating reads stale on iOS 18+). After the app was in the background, an interruption or a recording, reads are stale until iOS reports a volume change (KVO); in the background iOS may refuse the session (volume_error, e.g. cannot_start_playing). Stale or unknown: volume null and that pulse uses brightness instead (volume_order brightness_instead), never an old value (keep_awake report: volume, volume_age_s, volume_source audio_session / recording_session / kvo / last_known / stale / unknown, volume_error, volume_order up_then_down / down_then_up / brightness_instead, volume_target media while another app's nonmixable audio plays or this app records, else ringer_or_media: with nothing playing the buttons change the ringer when Change with Buttons is on, which no API reads). The report also has sent, skipped, skip_reason (xctest_busy / button_in_flight / quiet_after_ai_key / pulse_in_flight), last_sent_s_ago, last_error."],
+                "event": ["type": "string", "description": "brightness (default) or volume, pressed both ways: net change none, typing undisturbed. Order by level: at or below half up then down, above half down then up. Volume (AVAudioSession.outputVolume = media volume) is read through a brief ambient audio session that mixes with others (other audio keeps playing), taking the KVO update; a KVO observer runs from app launch. The ambient session is activated once and kept (re-activating reads stale on iOS 18+). After the app was in the background, an interruption or a recording, reads are stale until iOS reports a volume change (KVO); in the background iOS may refuse the session (volume_error, e.g. cannot_start_playing). Stale or unknown: volume null and that pulse uses brightness instead (volume_order brightness_instead), never an old value (keep_awake report: volume, volume_age_s, volume_source audio_session / recording_session / kvo / last_known / stale / unknown, volume_error, volume_order up_then_down / down_then_up / brightness_instead, volume_target media while another app's nonmixable audio plays or this app records, else ringer_or_media: with nothing playing the buttons change the ringer when Change with Buttons is on, which no API reads). The report also has sent, failed (the bridge refused the pulse: last_error), skipped, skip_reason (xctest_busy / button_in_flight / quiet_after_ai_key / pulse_in_flight), last_sent_s_ago, last_error."],
                 "hold": ["type": "boolean", "description": "Keep going when you send no command for 2 min (a long wait). Default false."],
             ],
         ] as [String: Any]

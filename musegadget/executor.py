@@ -668,6 +668,10 @@ class Executor:
                         result = ok(self._handlers[command](dict(params)))
                 except _USER_ERRORS as exc:
                     result = error(str(exc))
+                    # A failure that read something says it too (ui.app_switcher: reason, front_state).
+                    fields = getattr(exc, "fields", None)
+                    if isinstance(fields, dict):
+                        result.update({k: v for k, v in fields.items() if k not in ("ok", "error")})
                     if tracker is not None:
                         result = outcome.apply(result, tracker.sent, exc)
             else:

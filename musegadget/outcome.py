@@ -266,6 +266,8 @@ ACTION_COMMANDS = frozenset({
     "browser.tabs",
     # Android (brought over from the iPhone app): ui.alert presses a button unless action=get.
     "ui.alert", "app.stop", "app.install", "app.uninstall", "location.set",
+    # Android and iPhone: opens Recents / the App Switcher (and taps a card with open=).
+    "ui.app_switcher",
 })
 # Actions a person using the device does not block: input.post sends window messages
 # to a back window without the real cursor or focus.

@@ -46,6 +46,8 @@ class MuseAccessibility : AccessibilityService() {
         // The indicator overlay is Muse's own drawing: never a person, never a window to report.
         if (event.className?.toString() == Indicator.ROOT_CLASS) return
         HumanInput.onEvent(event, packageName)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            FrontState.onWindowEvent(event.packageName?.toString() ?: "", event.className?.toString() ?: "")
         val kind = when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window"
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> "notification"

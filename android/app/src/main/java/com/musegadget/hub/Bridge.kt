@@ -50,6 +50,9 @@ object Bridge {
             "tree" -> service().nodes.tree(service(), if (a.has("window")) a.getInt("window") else null,
                 a.optInt("max_nodes", 300), a.optBoolean("all", false), a.optLong("budget_ms", 20_000L))
             "find" -> service().nodes.find(service(), a)
+            // ui.windows / ui.tree / ui.app_switcher: app, home_screen, lock_screen, app_switcher...
+            "front_state" -> FrontState.read(service(), a.optBoolean("cards", false))
+            "switcher_open" -> FrontState.open(service(), a.getString("package"))
             "act" -> service().act(a.getInt("ref"), a.getString("action"), a.optString("text", ""),
                 a.optBoolean("stale_ok", false))
             "center" -> service().nodes.center(a.getInt("ref"), a.optBoolean("stale_ok", false))

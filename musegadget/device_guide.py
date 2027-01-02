@@ -121,21 +121,22 @@ An Android phone, driven through its accessibility service. Prefer
 commands, then accessibility nodes, then the screen.
 
 - `app.list` / `app.start` find and open apps, links and intents.
-- `ui.windows`, `ui.tree`, `ui.find`, `ui.wait` read the screen as
-  nodes with refs; `ui.act` clicks, edits, scrolls them.
+- `ui.windows`, `ui.tree` (+`front_state`), `ui.find`, `ui.wait` read
+  nodes with refs; `ui.act` clicks, edits, scrolls them;
+  `ui.app_switcher` opens Recents (`open=<package>` taps a card).
 - `screen.capture` sees the screen; its dots are labelled with screen
   x,y: tap those numbers as is (grid_step=100, grid="lines" or "off").
 - `input.touch` taps, long-presses, swipes, drags, pinches;
   `input.keyboard` types text (any language) or presses back, home,
   recents, enter and other keys.
 - `screen.ocr` reads text (Chinese, English) with centers to tap;
-  `screen.find_image` finds a picture: for apps drawing their own UI.
+  `screen.find_image` finds a picture (apps drawing their own UI).
 - `input.sequence` runs steps in one call (tap, swipe, key, type, wait,
   launch, act), each may `expect` an element, window, text or image and
-  tap where it matched; `routine.*` keeps and replays steps.
+  tap where it matched; `routine.*` replays steps.
 - `trigger.*` watches the phone (node, window, pixel, area, OCR text,
   image, app in front, notification, file) and runs the same steps.
-- `clipboard.get` / `clipboard.set`.
+  `clipboard.get` / `clipboard.set`.
 - `system.run` is the app's shell (no root); `file.*` files the app can
   reach; `code.run` runs Python that can `call` any command.
 - `device.health` (battery, permissions, human_input);
@@ -144,14 +145,13 @@ commands, then accessibility nodes, then the screen.
   (fix, retry), unknown (check screen, don't repeat). Person touching
   the phone: not_sent `human_interference`; wait 3 s; `force=true` only
   if asked.
-- Other commands are the owner's own. Results carry `duration_ms`.
+- Other commands are the owner's own; results carry `duration_ms`.
 
-Limits: UI, touch and keyboard need the accessibility service on.
-Without it, screenshots, OCR and pixel reads work only after the owner
-authorizes screen recording in the app (no remote taps). Accessibility
-screenshots need Android 11+; secure screens capture black and may
-refuse input; the owner's rules may refuse a command (`policy`: don't
-retry).
+Limits: UI, touch and keyboard need the accessibility service on;
+without it, screenshots, OCR and pixels need the owner's screen
+recording grant (no taps). Accessibility screenshots need Android
+11+; secure screens capture black and may refuse input; the owner's
+rules may refuse a command (`policy`: don't retry).
 """
 
 

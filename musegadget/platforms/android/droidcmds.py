@@ -50,11 +50,37 @@ _STALE_OK = {"type": "boolean", "description": (
     "Text typed into an editable field never makes it stale.")}
 MAX_CANDIDATES = 5
 
+FRONT_STATE_DOC = (
+    "front_state: app, home_screen (the default launcher), lock_screen, app_switcher (Recents / "
+    "多任务界面 on screen, not an app: switcher_cards lists the cards' package names; tap a card "
+    "or ui.app_switcher open=<package> to get back to an app) or springboard (the notification "
+    "shade, quick settings or other system UI over an app; same value as the iPhone's); "
+    "front_state_by says from what (tree, active_window, launcher, lock_state, self = Muse "
+    "Gadget itself in front)."
+)
+
 SPECS = {
+    "ui.app_switcher": {
+        "description": (
+            "Open Recents (多任务界面, the App Switcher) and read it: the system's Recents action "
+            "(like the recents key; once more when nothing changed; none when it is already open), "
+            "then what is in front as ui.windows reads it. Returns front_state (app_switcher when "
+            "open), front_state_by, switcher_cards (package names of the cards), note, package, "
+            "attempts (presses sent), elapsed_ms, via. open=<package> then taps that app's card: "
+            "opened, front_state and package after the tap. Refused on the lock screen."
+        ),
+        "required": {},
+        "optional": {
+            "open": {"type": "string", "description": (
+                "Package of a card to tap once Recents is open (e.g. com.android.settings); "
+                "nothing is tapped when that card is not there.")},
+        },
+        "timeout_ms": 40000,
+    },
     "ui.windows": {
         "description": (
             "Windows on the phone screen now (apps, dialogs, keyboard, system bars): "
-            "id, type, package, title, bounds, focused/active."
+            "id, type, package, title, bounds, focused/active. " + FRONT_STATE_DOC
         ),
         "required": {},
         "optional": {},
@@ -64,7 +90,8 @@ SPECS = {
             "The accessibility nodes of the active app window (or one window): ref, "
             "class, text, desc, id, bounds, and what each can do (click, long, edit, "
             "scroll, check). Refs last until the next ui.tree or ui.find (result snapshot). "
-            "offscreen: true = not visible now; scroll: ref of the list around it (ui.act scroll_forward)."
+            "offscreen: true = not visible now; scroll: ref of the list around it (ui.act scroll_forward). "
+            "front_state as in ui.windows (app_switcher + switcher_cards when Recents is on screen)."
         ),
         "required": {},
         "optional": {
@@ -239,8 +266,36 @@ def _match(params: dict) -> dict:
     return out
 
 
+FRONT_KEYS = ("front_state", "front_state_by", "switcher_cards", "note")
+
+
+def front_state(cards: bool = False) -> dict:
+    """What is in front (the app's FrontState): front_state, front_state_by, switcher_cards,
+    note, package (+ cards with bounds and screen when cards=True). {} when it cannot be read."""
+    try:
+        out = droid.call("front_state", cards=True if cards else None)
+    except DroidError:
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
+def _with_front(out: dict) -> dict:
+    """ui.windows / ui.tree: the front_state keys added (nothing when unknown)."""
+    if not isinstance(out, dict):
+        return out
+    front = front_state()
+    if front.get("front_state"):
+        for k in FRONT_KEYS:
+            if k in front:
+                if k == "note" and out.get("note"):
+                    out["note"] = f"{out['note']}; {front['note']}"
+                else:
+                    out[k] = front[k]
+    return out
+
+
 def windows(_params: dict) -> dict:
-    return droid.call("windows")
+    return _with_front(droid.call("windows"))
 
 
 def tree(params: dict) -> dict:
@@ -251,6 +306,118 @@ def tree(params: dict) -> dict:
         extra = uibudget.fields(len(out.get("nodes") or []) or 1, int(out.get("scanned") or 0),
                                 bool(out.pop("timed_out", False)))
         uibudget.join_note(out, extra)
+    return _with_front(out)
+
+
+class SwitcherError(DroidError):
+    """ui.app_switcher did not open Recents: ok:false with reason and the keys read."""
+
+    def __init__(self, message: str, fields: dict):
+        super().__init__(message)
+        self.fields = fields
+
+
+SWITCHER_SETTLE_S = 2.5     # Recents' opening animation, then the read settles
+SWITCHER_POLL_S = 0.25
+
+
+def _settle(done, clock, sleep, seconds: float = SWITCHER_SETTLE_S) -> dict:
+    """Read what is in front until done(front) or the time is up; the last read."""
+    end = clock() + seconds
+    while True:
+        front = front_state()
+        if done(front) or clock() >= end:
+            return front
+        sleep(SWITCHER_POLL_S)
+
+
+def _public(front: dict) -> dict:
+    return {k: front[k] for k in FRONT_KEYS if k in front}
+
+
+@inputlock.guarded("ui.app_switcher")
+def app_switcher(params: dict, clock=time.monotonic, sleep=time.sleep) -> dict:
+    """Open Recents with the system's Recents action (GLOBAL_ACTION_RECENTS, the recents
+    key) and read it; open=<package> then clicks that app's card."""
+    start = clock()
+    want = str(params.get("open") or "").strip()
+    droidguard.check_input("input.keyboard", {"keys": "recents"})
+    if want:
+        droidguard.check_input("app.start", {"package": want})
+
+    def elapsed() -> int:
+        return int((clock() - start) * 1000)
+
+    front = front_state()
+    if front.get("front_state") == "lock_screen":
+        raise SwitcherError("the phone is locked: Recents needs it unlocked; nothing was sent",
+                            {"reason": "locked", "package": front.get("package", ""), "attempts": 0,
+                             **_public(front), "elapsed_ms": elapsed()})
+    attempts = 0
+
+    def opened_or_locked(f: dict) -> bool:
+        return f.get("front_state") in ("app_switcher", "lock_screen")
+
+    if front.get("front_state") != "app_switcher":
+        before = front.get("package")
+        for _ in range(2):
+            # A second press only when nothing changed at all: pressed in Recents, the
+            # action switches back to the last app.
+            if attempts and not (front.get("front_state") == "app" and front.get("package") == before):
+                break
+            droid.call("key", key="recents")
+            attempts += 1
+            TARGET.clear()          # the next touch or typing picks the new app
+            front = _settle(opened_or_locked, clock, sleep)
+            if opened_or_locked(front):
+                break
+    out = {"package": front.get("package", ""), "attempts": attempts, **_public(front)}
+    if attempts:
+        out["via"] = "global_action_recents"
+    state = front.get("front_state")
+    if state != "app_switcher":
+        out["note"] = ("锁屏了，没有打开多任务界面" if state == "lock_screen" else
+                       f"按多任务键 {attempts} 次后多任务界面仍没有打开（现在：{state or 'unknown'}）；"
+                       "可以先 screen.capture 看看")
+        out["elapsed_ms"] = elapsed()
+        raise SwitcherError(
+            f"Recents did not open after {attempts} press(es); in front: {state or 'unknown'} "
+            f"({out['package']})", {"reason": "locked" if state == "lock_screen" else "not_opened", **out})
+    if want:
+        out.update(_open_card(want, clock, sleep))
+    out["elapsed_ms"] = elapsed()
+    return out
+
+
+def _open_card(package: str, clock, sleep) -> dict:
+    """Click the card of ``package`` in the open Recents; the keys to add to the result."""
+    try:
+        clicked = droid.call("switcher_open", package=package)
+    except DroidError as exc:
+        return {"opened": False, "open_error": str(exc)}
+    if not clicked.get("clicked"):
+        # The card's view refused its click action: tap the middle of its visible part.
+        box = clicked.get("bounds") or []
+        if len(box) != 4:
+            return {"opened": False, "open_error": "the card gave no place to tap; nothing was tapped"}
+        x, y = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+        try:
+            droid.call("gesture", strokes=[{"points": [[x, y]], "start_ms": 0, "duration_ms": 50}])
+        except DroidError as exc:
+            return {"opened": False, "open_error": f"tap failed: {exc}"}
+    front = _settle(lambda f: f.get("front_state") != "app_switcher" and f.get("package") == package,
+                    clock, sleep)
+    now = front.get("package", "")
+    out = {"opened": now == package and front.get("front_state") != "app_switcher",
+           "package": now, "tapped": clicked.get("tapped"), **_public(front)}
+    if front.get("front_state") != "app_switcher":
+        # Recents is gone: its cards and note no longer describe the screen.
+        out["switcher_cards"] = None
+        out["note"] = None
+    if not out["opened"]:
+        out["open_error"] = f"tapped the card of {package} but {now or 'unknown'} is in front"
+    else:
+        TARGET.clear()
     return out
 
 
@@ -918,7 +1085,7 @@ def clipboard_set(params: dict) -> dict:
 
 
 OPERATIONS = {
-    "ui.windows": windows, "ui.tree": tree, "ui.find": find, "ui.act": act, "ui.wait": wait,
+    "ui.windows": windows, "ui.tree": tree, "ui.app_switcher": app_switcher, "ui.find": find, "ui.act": act, "ui.wait": wait,
     "screen.capture": capture, "input.touch": touch, "input.keyboard": keyboard,
     "app.list": app_list, "app.start": app_start,
     "clipboard.get": clipboard_get, "clipboard.set": clipboard_set,
