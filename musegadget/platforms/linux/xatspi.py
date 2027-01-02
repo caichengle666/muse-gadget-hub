@@ -19,6 +19,7 @@ import time
 from collections import OrderedDict
 
 from musegadget import outcome, raw_input, refs, treemeasure, uibudget
+from musegadget import treelines
 from musegadget.platforms.linux.xsession import XError
 
 MAX_DEPTH = 30
@@ -255,6 +256,7 @@ SPECS = {
                      "window": {"type": "string", "description": "Window title substring."}},
     },
 }
+treelines.add_specs(SPECS)
 
 
 def _api():
@@ -571,6 +573,8 @@ def _seen(ref: int) -> dict | None:
 
 def _hand_out(props: dict, snapshot: int) -> int:
     ref = refs.TABLE.add_element(props, 0, props["role"])
+    if refs.is_quiet():
+        return ref          # a settle read: what the ref was handed out as stays (refs.quiet)
     _remember(ref, props, snapshot)
     return ref
 

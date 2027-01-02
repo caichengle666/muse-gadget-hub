@@ -1,0 +1,12 @@
+screen 1179x2556 · app 备忘录 · landscape_left · keyboard shown · focus [3]
+[2] navbar "新建 \"备忘录\"" @589,225
+[3] field "第一行\n第二行 \\ 结尾 😀 / 正文" ="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…" @589,750 focused
+[4] field "密码" @589,1280 disabled password
+[5] button "完成" @1015,225 selected
+[7] cell @589,1600
+[8] text "无标签行的标题" @320,1550
+[9] text "说明文字" @320,1630
+[10] text "页脚" @320,1830
+[11] switch "夜间" @1000,1940 checked offscreen
+[15] slider "音量 / Volume" ="50%" @589,2025
+ocr "画布上的字" @300,400

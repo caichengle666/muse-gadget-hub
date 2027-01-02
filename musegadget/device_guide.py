@@ -35,17 +35,18 @@ WINDOWS_GUIDE = """# Windows PC gadget
 Runs as the signed-in user. Route priority: commands (`system.run`, `file.*`) >
 accessibility (`ui.*`, web: `browser.*`) > screen, OCR and coordinates.
 
-- `system.run` is PowerShell. `ui.*`, OCR and image matches return `ref`s for target commands.
-- `input.sequence` and `trigger.*` run locally; triggers wait for process/file/clipboard/window changes. `expect` checks the screen; `observe` reports settled changes.
-- `routine.*` replays saved steps; `code.run` runs Python calling commands; `input.post`/`background=true` act on a back window.
-- `app.start` opens a program or file and returns the front window: check its title first.
-- `screen.capture` dots are labelled with screen x,y: click them as is (grid_step=100, grid="lines"/"off").
+- `system.run` is PowerShell. `ui.*`, OCR and image matches return `ref`s.
+- Fewer tokens: `ui.tree format=lines interactive=true`; `ui.act diff=true` (only changes).
+- `input.sequence`, `trigger.*` run locally (process/file/clipboard/window triggers); `expect` checks the screen, `observe` reports settled changes.
+- `routine.*` replays steps; `code.run` runs Python calling commands; `input.post`/`background=true` act on a back window.
+- `app.start` opens a program/file, returns the front window: check its title.
+- `screen.capture` dots are labelled with screen x,y: click as is (grid_step=100, grid="off").
 - Start `browser.*` with `browser.start`; `attach=true` takes over your Chrome/Edge (click Allow).
 - Actions return `outcome`: done (`sent` = unconfirmed), not_sent (fix, retry), unknown (check screen, don't repeat). Person using the PC (`device.health` human_input): not_sent `human_interference`; wait 3 s; `force=true` only if asked.
 - `device.health`: capabilities; `device.diagnose`: what to fix; `device.update`: latest release; `device.indicator`: your on-screen overlay.
-- Owner commands exist too; results have `duration_ms`.
+- Owner commands exist; results have `duration_ms`.
 
-Limits: the owner's guard may refuse commands; interactive prompts need a person. Long work: run in background, output to a file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
+Limits: the owner's guard may refuse commands; prompts need a person. Long work: run in background, output to file. GUI needs an unlocked screen; admin windows need an elevated daemon. Empty UI trees: see `ui.tree`.
 """
 
 
@@ -93,9 +94,10 @@ Hyprland...), driven as root. How to do a task is up to you.
   numbers as is (ticks are 1/4 step). E.g. grid_step=100, grid="off".
 - With AT-SPI, `ui.tree` / `ui.find` / `ui.wait` / `ui.element_at`
   read controls and text, `ui.act` acts on them (refs work in steps).
-- `input.sequence` and `trigger.*` run steps locally, with no round
-  trip; triggers wait for screen, window, element, text (OCR),
-  clipboard, process and file changes.
+  Fewer tokens: `ui.tree format=lines`, `interactive=true`; `ui.act
+  diff=true` answers only what changed.
+- `input.sequence` and `trigger.*` run steps locally; triggers wait for
+  screen, window, element, text (OCR), clipboard, process, file changes.
 - `routine.*` replays saved steps; `app.start` opens a program or
   file and returns the window in front: check its title first.
 - `code.run` runs Python that can `call` any command.
@@ -108,10 +110,9 @@ Hyprland...), driven as root. How to do a task is up to you.
 - Other commands are the owner's own. Results carry `duration_ms`.
 
 Limits: desktop commands need a running desktop session (local, xrdp,
-VNC); `input.post` (back window) is X11 only; Wayland offers what its
-desktop allows; the owner's guard may refuse a command, with its reason;
-work longer than a call runs only if started in the background with its
-output in a file.
+VNC); `input.post` is X11 only; Wayland offers what its desktop allows;
+the guard may refuse a command; long work runs only in the background
+with its output in a file.
 """
 
 
@@ -124,21 +125,21 @@ commands, then accessibility nodes, then the screen.
 - `ui.windows`, `ui.tree` (+`front_state`), `ui.find`, `ui.wait` read
   nodes with refs; `ui.act` clicks, edits, scrolls them;
   `ui.app_switcher` opens Recents (`open=<package>` taps a card).
+  Fewer tokens: `ui.tree format=lines`, `interactive=true`; `ui.act
+  diff=true` answers only what changed.
 - `screen.capture` sees the screen; its dots are labelled with screen
   x,y: tap those numbers as is (grid_step=100, grid="lines" or "off").
 - `input.touch` taps, long-presses, swipes, drags, pinches;
-  `input.keyboard` types text (any language) or presses back, home,
-  recents, enter and other keys.
+  `input.keyboard` types text (any language) or presses keys.
 - `screen.ocr` reads text (Chinese, English) with centers to tap;
-  `screen.find_image` finds a picture (apps drawing their own UI).
+  `screen.find_image` finds a picture (self-drawn apps).
 - `input.sequence` runs steps in one call (tap, swipe, key, type, wait,
   launch, act), each may `expect` an element, window, text or image and
   tap where it matched; `routine.*` replays steps.
 - `trigger.*` watches the phone (node, window, pixel, area, OCR text,
-  image, app in front, notification, file) and runs the same steps.
-  `clipboard.get` / `clipboard.set`.
-- `system.run` is the app's shell (no root); `file.*` files the app can
-  reach; `code.run` runs Python that can `call` any command.
+  image, app in front, notification, file), runs steps. `clipboard.*`.
+- `system.run` is the app's shell (no root); `file.*`; `code.run`
+  runs Python that can `call` any command.
 - `device.health` (battery, permissions, human_input);
   `device.diagnose` says what to fix.
 - Actions return `outcome`: done (`sent` = unconfirmed), not_sent
@@ -165,6 +166,8 @@ The signed-in user's Mac (not root). Route priority: commands (`system.run`,
   accessibility tree; `screen.ocr` (Apple Vision) and `screen.find_image`
   find text and pictures. All return `ref`s; a `ref_stale` outcome means
   find it again.
+- Fewer tokens: `ui.tree format=lines` (a line per element), `interactive=true`
+  (actionable only); `ui.act diff=true` answers only what changed.
 - `ui.windows`/`ui.window` list and arrange windows. `app.start` opens a
   program, file or page and returns the front window: check its title.
 - `input.mouse`/`input.keyboard` act like a person (text in any language,

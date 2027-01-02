@@ -48,7 +48,7 @@ jobs:
         # The one coordinate model every touch path uses (pixel -> UI points -> event space),
         # checked bit for bit against the formulas 27+ was device-tested with.
         run: |
-          swiftc -O ios/App/Sources/Orient.swift ios/App/Sources/SeqSteps.swift ios/App/Sources/LegacyRules.swift ios/Tests/main.swift -o "$RUNNER_TEMP/orient-tests"
+          swiftc -O ios/App/Sources/Orient.swift ios/App/Sources/SeqSteps.swift ios/App/Sources/LegacyRules.swift ios/App/Sources/TreeLines.swift ios/Tests/main.swift -o "$RUNNER_TEMP/orient-tests"
           "$RUNNER_TEMP/orient-tests"
       - name: Tag matches MARKETING_VERSION
         # ios-vX.Y.Z must be the version in ios/project.yml, checked before the macOS build

@@ -1,0 +1,837 @@
+{
+ "nodes": [
+  {
+   "ref": 1,
+   "class": "Application",
+   "bounds": [
+    0,
+    0,
+    1179,
+    2556
+   ],
+   "center": [
+    589,
+    1278
+   ],
+   "text": "设置",
+   "desc": "设置"
+  },
+  {
+   "ref": 2,
+   "class": "Window",
+   "bounds": [
+    0,
+    0,
+    1179,
+    2556
+   ],
+   "center": [
+    589,
+    1278
+   ]
+  },
+  {
+   "ref": 3,
+   "class": "NavigationBar",
+   "bounds": [
+    0,
+    162,
+    1179,
+    450
+   ],
+   "center": [
+    589,
+    306
+   ],
+   "text": "设置",
+   "id": "Settings",
+   "desc": "设置"
+  },
+  {
+   "ref": 4,
+   "class": "StaticText",
+   "bounds": [
+    48,
+    300,
+    648,
+    423
+   ],
+   "center": [
+    348,
+    361
+   ],
+   "text": "设置",
+   "desc": "设置",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 5,
+   "class": "SearchField",
+   "bounds": [
+    48,
+    438,
+    1131,
+    546
+   ],
+   "center": [
+    589,
+    492
+   ],
+   "text": "搜索",
+   "desc": "搜索",
+   "actions": [
+    "click",
+    "edit"
+   ]
+  },
+  {
+   "ref": 6,
+   "class": "CollectionView",
+   "bounds": [
+    0,
+    0,
+    1179,
+    2556
+   ],
+   "center": [
+    589,
+    1278
+   ],
+   "id": "Settings",
+   "actions": [
+    "scroll"
+   ]
+  },
+  {
+   "ref": 7,
+   "class": "Cell",
+   "bounds": [
+    48,
+    588,
+    1131,
+    816
+   ],
+   "center": [
+    589,
+    702
+   ],
+   "text": "Cai Chengle, Apple 账户、iCloud+ 等",
+   "desc": "Cai Chengle, Apple 账户、iCloud+ 等",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 8,
+   "class": "Button",
+   "bounds": [
+    48,
+    588,
+    1131,
+    816
+   ],
+   "center": [
+    589,
+    702
+   ],
+   "text": "Cai Chengle, Apple 账户、iCloud+ 等",
+   "id": "APPLE_ACCOUNT",
+   "desc": "Cai Chengle, Apple 账户、iCloud+ 等",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 9,
+   "class": "Cell",
+   "bounds": [
+    48,
+    870,
+    1131,
+    1002
+   ],
+   "center": [
+    589,
+    936
+   ],
+   "text": "飞行模式",
+   "desc": "飞行模式",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 10,
+   "class": "Image",
+   "bounds": [
+    96,
+    891,
+    186,
+    981
+   ],
+   "center": [
+    141,
+    936
+   ],
+   "id": "飞行模式",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 11,
+   "class": "Switch",
+   "bounds": [
+    48,
+    870,
+    1131,
+    1002
+   ],
+   "center": [
+    589,
+    936
+   ],
+   "text": "飞行模式",
+   "value": "0",
+   "desc": "飞行模式",
+   "actions": [
+    "click",
+    "check"
+   ]
+  },
+  {
+   "ref": 12,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1002,
+    1131,
+    1134
+   ],
+   "center": [
+    589,
+    1068
+   ],
+   "text": "无线局域网",
+   "desc": "无线局域网",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 13,
+   "class": "Image",
+   "bounds": [
+    96,
+    1023,
+    186,
+    1113
+   ],
+   "center": [
+    141,
+    1068
+   ],
+   "id": "无线局域网",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 14,
+   "class": "Button",
+   "bounds": [
+    48,
+    1002,
+    1131,
+    1134
+   ],
+   "center": [
+    589,
+    1068
+   ],
+   "text": "无线局域网",
+   "value": "HomeWiFi",
+   "desc": "无线局域网",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 15,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1134,
+    1131,
+    1266
+   ],
+   "center": [
+    589,
+    1200
+   ],
+   "text": "蓝牙",
+   "desc": "蓝牙",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 16,
+   "class": "Image",
+   "bounds": [
+    96,
+    1155,
+    186,
+    1245
+   ],
+   "center": [
+    141,
+    1200
+   ],
+   "id": "蓝牙",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 17,
+   "class": "Button",
+   "bounds": [
+    48,
+    1134,
+    1131,
+    1266
+   ],
+   "center": [
+    589,
+    1200
+   ],
+   "text": "蓝牙",
+   "value": "打开",
+   "desc": "蓝牙",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 18,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1266,
+    1131,
+    1398
+   ],
+   "center": [
+    589,
+    1332
+   ],
+   "text": "蜂窝网络",
+   "desc": "蜂窝网络",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 19,
+   "class": "Image",
+   "bounds": [
+    96,
+    1287,
+    186,
+    1377
+   ],
+   "center": [
+    141,
+    1332
+   ],
+   "id": "蜂窝网络",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 20,
+   "class": "Button",
+   "bounds": [
+    48,
+    1266,
+    1131,
+    1398
+   ],
+   "center": [
+    589,
+    1332
+   ],
+   "text": "蜂窝网络",
+   "desc": "蜂窝网络",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 21,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1398,
+    1131,
+    1530
+   ],
+   "center": [
+    589,
+    1464
+   ],
+   "text": "个人热点",
+   "desc": "个人热点",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 22,
+   "class": "Image",
+   "bounds": [
+    96,
+    1419,
+    186,
+    1509
+   ],
+   "center": [
+    141,
+    1464
+   ],
+   "id": "个人热点",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 23,
+   "class": "Button",
+   "bounds": [
+    48,
+    1398,
+    1131,
+    1530
+   ],
+   "center": [
+    589,
+    1464
+   ],
+   "text": "个人热点",
+   "value": "关闭",
+   "desc": "个人热点",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 24,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1530,
+    1131,
+    1662
+   ],
+   "center": [
+    589,
+    1596
+   ],
+   "text": "电池",
+   "desc": "电池",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 25,
+   "class": "Image",
+   "bounds": [
+    96,
+    1551,
+    186,
+    1641
+   ],
+   "center": [
+    141,
+    1596
+   ],
+   "id": "电池",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 26,
+   "class": "Button",
+   "bounds": [
+    48,
+    1530,
+    1131,
+    1662
+   ],
+   "center": [
+    589,
+    1596
+   ],
+   "text": "电池",
+   "desc": "电池",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 27,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1662,
+    1131,
+    1794
+   ],
+   "center": [
+    589,
+    1728
+   ],
+   "text": "通用",
+   "desc": "通用",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 28,
+   "class": "Image",
+   "bounds": [
+    96,
+    1683,
+    186,
+    1773
+   ],
+   "center": [
+    141,
+    1728
+   ],
+   "id": "通用",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 29,
+   "class": "Button",
+   "bounds": [
+    48,
+    1662,
+    1131,
+    1794
+   ],
+   "center": [
+    589,
+    1728
+   ],
+   "text": "通用",
+   "desc": "通用",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 30,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1794,
+    1131,
+    1926
+   ],
+   "center": [
+    589,
+    1860
+   ],
+   "text": "辅助功能",
+   "desc": "辅助功能",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 31,
+   "class": "Image",
+   "bounds": [
+    96,
+    1815,
+    186,
+    1905
+   ],
+   "center": [
+    141,
+    1860
+   ],
+   "id": "辅助功能",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 32,
+   "class": "Button",
+   "bounds": [
+    48,
+    1794,
+    1131,
+    1926
+   ],
+   "center": [
+    589,
+    1860
+   ],
+   "text": "辅助功能",
+   "desc": "辅助功能",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 33,
+   "class": "Cell",
+   "bounds": [
+    48,
+    1926,
+    1131,
+    2058
+   ],
+   "center": [
+    589,
+    1992
+   ],
+   "text": "相机",
+   "desc": "相机",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 34,
+   "class": "Image",
+   "bounds": [
+    96,
+    1947,
+    186,
+    2037
+   ],
+   "center": [
+    141,
+    1992
+   ],
+   "id": "相机",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 35,
+   "class": "Button",
+   "bounds": [
+    48,
+    1926,
+    1131,
+    2058
+   ],
+   "center": [
+    589,
+    1992
+   ],
+   "text": "相机",
+   "desc": "相机",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 36,
+   "class": "Cell",
+   "bounds": [
+    48,
+    2058,
+    1131,
+    2190
+   ],
+   "center": [
+    589,
+    2124
+   ],
+   "text": "控制中心",
+   "desc": "控制中心",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 37,
+   "class": "Image",
+   "bounds": [
+    96,
+    2079,
+    186,
+    2169
+   ],
+   "center": [
+    141,
+    2124
+   ],
+   "id": "控制中心",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 38,
+   "class": "Button",
+   "bounds": [
+    48,
+    2058,
+    1131,
+    2190
+   ],
+   "center": [
+    589,
+    2124
+   ],
+   "text": "控制中心",
+   "desc": "控制中心",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 39,
+   "class": "Cell",
+   "bounds": [
+    48,
+    2190,
+    1131,
+    2322
+   ],
+   "center": [
+    589,
+    2256
+   ],
+   "text": "显示与亮度",
+   "desc": "显示与亮度",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 40,
+   "class": "Image",
+   "bounds": [
+    96,
+    2211,
+    186,
+    2301
+   ],
+   "center": [
+    141,
+    2256
+   ],
+   "id": "显示与亮度",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 41,
+   "class": "Button",
+   "bounds": [
+    48,
+    2190,
+    1131,
+    2322
+   ],
+   "center": [
+    589,
+    2256
+   ],
+   "text": "显示与亮度",
+   "desc": "显示与亮度",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 42,
+   "class": "Cell",
+   "bounds": [
+    48,
+    2322,
+    1131,
+    2454
+   ],
+   "center": [
+    589,
+    2388
+   ],
+   "text": "主屏幕与App资源库",
+   "desc": "主屏幕与App资源库",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 43,
+   "class": "Image",
+   "bounds": [
+    96,
+    2343,
+    186,
+    2433
+   ],
+   "center": [
+    141,
+    2388
+   ],
+   "id": "主屏幕与App资源库",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 44,
+   "class": "Button",
+   "bounds": [
+    48,
+    2322,
+    1131,
+    2454
+   ],
+   "center": [
+    589,
+    2388
+   ],
+   "text": "主屏幕与App资源库",
+   "desc": "主屏幕与App资源库",
+   "actions": [
+    "click"
+   ]
+  }
+ ],
+ "count": 44,
+ "skipped": 41,
+ "image_width": 1179,
+ "image_height": 2556,
+ "orientation": "portrait",
+ "frame_space": "ui",
+ "app": "设置",
+ "depth": 30,
+ "read_ms": 900,
+ "scanned": 80,
+ "max_children": 60,
+ "front_state": "app",
+ "front_state_by": "tree"
+}

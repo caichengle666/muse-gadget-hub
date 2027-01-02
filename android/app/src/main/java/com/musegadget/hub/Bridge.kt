@@ -48,7 +48,8 @@ object Bridge {
             "exit_info" -> DeviceExtras.exitInfo(app)
             "windows" -> service().windowsInfo()
             "tree" -> service().nodes.tree(service(), if (a.has("window")) a.getInt("window") else null,
-                a.optInt("max_nodes", 300), a.optBoolean("all", false), a.optLong("budget_ms", 20_000L))
+                a.optInt("max_nodes", 300), a.optBoolean("all", false), a.optLong("budget_ms", 20_000L),
+                a.optBoolean("keep", true), a.optBoolean("extras", false))
             "find" -> service().nodes.find(service(), a)
             // ui.windows / ui.tree / ui.app_switcher: app, home_screen, lock_screen, app_switcher...
             "front_state" -> FrontState.read(service(), a.optBoolean("cards", false))

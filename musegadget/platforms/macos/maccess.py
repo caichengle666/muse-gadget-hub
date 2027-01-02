@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 
 from musegadget import outcome, refs, treemeasure, uibudget
+from musegadget import treelines
 from musegadget.platforms.macos import macsession, mwindows
 from musegadget.platforms.macos.macsession import MacError
 
@@ -113,6 +114,7 @@ SPECS = {
                      "origin_y": {"type": "integer", "description": "screen.capture origin Y."}},
     },
 }
+treelines.add_specs(SPECS)
 
 
 def _ax():

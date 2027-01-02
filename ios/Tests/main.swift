@@ -1,6 +1,6 @@
 // Orientation math tests for ios/App/Sources/Orient.swift (the one coordinate model).
 // Run on the macOS CI runner (ios.yml):
-//   swiftc ios/App/Sources/Orient.swift ios/App/Sources/SeqSteps.swift ios/App/Sources/LegacyRules.swift ios/Tests/main.swift -o /tmp/orient-tests && /tmp/orient-tests
+//   swiftc ios/App/Sources/Orient.swift ios/App/Sources/SeqSteps.swift ios/App/Sources/LegacyRules.swift ios/App/Sources/TreeLines.swift ios/Tests/main.swift -o /tmp/orient-tests && /tmp/orient-tests
 // Exits non-zero on the first failed group, printing every failure.
 import CoreGraphics
 import Foundation
@@ -323,6 +323,52 @@ expect(seqWhy([["do": "tap", "expect": ["text": "登录"]]]) == nil, "iPhone exp
 expect(seqWhy([["do": "tap", "expect": ["gone": true]]]) != nil, "expect with nothing")
 expect(seqWhy([]) == "steps must be a non-empty array of step objects", "empty")
 expect(SeqSteps.legacyDeletes("") == 0 && SeqSteps.legacyDeletes("蓝牙") == 2 && SeqSteps.legacyDeletes(String(repeating: "a", count: 500)) == 200, "delete count")
+
+// MARK: 9. ui.tree format=lines / interactive / ui.act diff (TreeLines.swift): the same golden
+// files as musegadget/treelines.py (tests/fixtures/lines/), so every platform writes the same lines.
+// BEGIN tree lines
+func fixture(_ name: String) -> Data? {
+    let dirs = ["tests/fixtures/lines", "../tests/fixtures/lines", "../../tests/fixtures/lines"]
+    for d in dirs { if let data = FileManager.default.contents(atPath: "\(d)/\(name)") { return data } }
+    return nil
+}
+func fixtureJSON(_ name: String) -> [String: Any] {
+    guard let d = fixture(name), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+        expect(false, "fixture \(name) missing"); return [:]
+    }
+    return o
+}
+func fixtureText(_ name: String) -> String {
+    guard let d = fixture(name), let s = String(data: d, encoding: .utf8) else { expect(false, "fixture \(name) missing"); return "" }
+    return s.hasSuffix("\n") ? String(s.dropLast()) : s
+}
+for name in ["ios_settings", "ios_edge"] {
+    let payload = fixtureJSON("\(name).json")
+    let lines = TreeLines.golden(payload)
+    expect(lines == fixtureText("\(name).txt"), "golden \(name):\n\(lines)")
+    let inter = TreeLines.golden(payload, interactive: true)
+    expect(inter == fixtureText("\(name).interactive.txt"), "golden \(name) interactive:\n\(inter)")
+}
+do {
+    let d = fixtureJSON("diff_ios.json")
+    let (h0, e0) = TreeLines.normalize(d["before"] as? [String: Any] ?? [:])
+    let (h1, e1) = TreeLines.normalize(d["after"] as? [String: Any] ?? [:])
+    let r = TreeLines.diff(TreeLines.select(e0, interactive: false), TreeLines.select(e1, interactive: false), oldScope: h0.scope, newScope: h1.scope)
+    expect(r.changes == (d["changes"] as? [String] ?? ["?"]), "diff changes \(r.changes)")
+    let want = (d["new_refs"] as? [String: Any] ?? [:]).mapValues { TreeLines.int($0) }
+    expect(r.newRefs == want, "diff new_refs \(r.newRefs)")
+    expect(r.fallback == nil && abs(r.share - ((d["share"] as? NSNumber)?.doubleValue ?? -1)) < 1e-9, "diff share \(r.share)")
+    // another app in front: the whole tree instead
+    expect(TreeLines.diff(e0, e1, oldScope: "设置", newScope: "备忘录").fallback == "app_changed", "app change")
+    // more than 60% changed: the whole tree instead
+    let moved = e0.map { e -> TreeLines.Elem in var m = e; m.y += 400; return m }
+    expect(TreeLines.diff(TreeLines.select(e0, interactive: false), TreeLines.select(moved, interactive: false)).fallback == "large_change", "large change")
+    expect(TreeLines.diff(TreeLines.select(e0, interactive: false), TreeLines.select(e0, interactive: false)).changes.isEmpty, "no change")
+    expect(TreeLines.signature(TreeLines.select(e0, interactive: false)).first == "navbar \"设置\" @589,306", "signature has no refs")
+}
+expect(TreeLines.settleMs(nil) == 1500 && TreeLines.settleMs(9000) == 5000 && TreeLines.settleMs(-3) == 0 && TreeLines.settleMs(800) == 800, "settle_ms bounds")
+expect(TreeLines.wants(["diff": true]) == (true, false) && TreeLines.wants(["settle_ms": 500]) == (false, true) && TreeLines.wants([:]) == (false, false), "wants")
+// END tree lines
 
 print("orientation tests: \(checks) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

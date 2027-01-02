@@ -36,7 +36,7 @@ import subprocess
 import threading
 import time
 
-from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun, media,
+from musegadget import (__version__, activity, actsettle, apps, autoupdate, clipboard, host, browser, coderun, media,
                         control, deadline, device_guide, download, fileops, grid, humaninput, imagefind,
                         indicator, inputlock, network, notices, ocr, outcome, pixels, raw_input, routines,
                         screen, sequence, treemeasure, triggers, updater, waitauth)
@@ -679,6 +679,15 @@ class Executor:
                         result = outcome.apply(result, tracker.sent, exc)
             else:
                 return error(f"unsupported command: {command}")
+            if result.get("ok") and isinstance(result.get("payload"), dict):
+                # format=lines / interactive / the diff baseline; ui.act diff / settle.
+                try:
+                    if command == "ui.tree":
+                        actsettle.after_tree(self, params, result)
+                    elif command == "ui.act":
+                        actsettle.after_act(self, params, result)
+                except Exception as exc:        # the command's own answer still goes back
+                    log.warning("%s lines/settle: %s", command, exc)
             elapsed = int((time.monotonic() - started) * 1000)
             if result.get("ok") and isinstance(result.get("payload"), dict):
                 result["payload"]["duration_ms"] = elapsed

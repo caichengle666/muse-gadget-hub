@@ -23,13 +23,15 @@ extension Commands {
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.tree"] = [
-            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check); orientation and frame_space (ui, or portrait when XCTest gave landscape frames in portrait points and they were turned). front_state as in ui.windows (app_switcher + switcher_cards when the App Switcher is on screen). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback. measure: bytes (result size), elapsed_ms, nodes (same keys on every platform).",
+            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check); orientation and frame_space (ui, or portrait when XCTest gave landscape frames in portrait points and they were turned). front_state as in ui.windows (app_switcher + switcher_cards when the App Switcher is on screen). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback. measure: bytes (result size), elapsed_ms, nodes (same keys on every platform). " + TreeLines.treeDoc,
             "required": [String: Any](),
             "optional": [
                 "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],
                 "all": ["type": "boolean", "description": "Also invisible and empty layout elements. Default false."],
                 "depth": ["type": "integer", "description": "How many levels the \(thisDevice) walks (built-in reader). Default 30; raise it when a deep element is missing, lower it for speed. The result gives depth and read_ms."],
                 "timeout_ms": ["type": "integer", "description": "How long the read may take (default 10000, SpringBoard/home screen 15000)."],
+                "format": ["type": "string", "description": TreeLines.specFormat],
+                "interactive": ["type": "boolean", "description": TreeLines.specInteractive],
             ],
             "timeout_ms": 60000,
         ] as [String: Any]
@@ -52,7 +54,7 @@ extension Commands {
             "timeout_ms": 60000,
         ] as [String: Any]
         d["ui.act"] = [
-            "description": "Act on an element: click, long_click, set_text (replace its text with text), clear, focus, scroll_forward, scroll_backward, check, select, show_on_screen. Give ref, or find_text for the one visible element with that text. A ref whose element changed is refused as stale.",
+            "description": "Act on an element: click, long_click, set_text (replace its text with text), clear, focus, scroll_forward, scroll_backward, check, select, show_on_screen. Give ref, or find_text for the one visible element with that text. A ref whose element changed is refused as stale." + TreeLines.actDoc,
             "required": [String: Any](),
             "optional": [
                 "ref": ["type": "integer", "description": "Element ref from ui.tree or ui.find."],
@@ -61,6 +63,9 @@ extension Commands {
                 "action": ["type": "string", "description": "Default click."],
                 "text": ["type": "string", "description": "set_text: the new text."],
                 "stale_ok": staleSpec,
+                "diff": ["type": "boolean", "description": TreeLines.specDiff],
+                "settle": ["type": "boolean", "description": TreeLines.specSettle],
+                "settle_ms": ["type": "integer", "description": TreeLines.specSettleMs],
             ],
             "timeout_ms": 60000,
         ] as [String: Any]
@@ -224,7 +229,7 @@ extension Commands {
         case "ui.windows": return await uiWindows()
         case "ui.tree": return await uiTree(params)
         case "ui.find": return await uiFind(params)
-        case "ui.act": return await uiAct(params)
+        case "ui.act": return await uiActSettled(params)
         case "ui.wait": return await uiWait(params)
         case "ui.alert": return await uiAlert(params)
         case "screen.ocr": return await screenOCR(params)
@@ -394,6 +399,10 @@ extension Commands {
         var enabled: Bool
         var visible: Bool
         var actions: [String]
+        /// XCTest's selected / keyboard focus (built-in reader): only ui.tree format=lines and
+        /// interactive use them; the JSON nodes are unchanged.
+        var selected = false
+        var focused = false
         var text: String { !label.isEmpty ? label : value }
     }
 
@@ -660,7 +669,8 @@ extension Commands {
             let r = rect(d["frame"])
             nodes.append(Node(ref: nodes.count + 1, cls: cls, label: label.isEmpty ? title : label, name: d["identifier"] as? String ?? "",
                               value: value, rect: r, enabled: (d["enabled"] as? Bool) ?? true,
-                              visible: r.width > 0 && r.height > 0, actions: actions))
+                              visible: r.width > 0 && r.height > 0, actions: actions,
+                              selected: (d["selected"] as? Bool) ?? false, focused: (d["focused"] as? Bool) ?? false))
             for c in d["children"] as? [[String: Any]] ?? [] { walk(c) }
         }
         walk(root)
@@ -984,6 +994,7 @@ extension Commands {
         let maxNodes = clampInt(number(params["max_nodes"]), min: 1, max: 2000, default: 300)
         lastNodes = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ref, $0) })
         var out: [[String: Any]] = []
+        var lineSource: [[String: Any]] = []
         var skipped = 0
         for n in nodes {
             if !all {
@@ -992,6 +1003,7 @@ extension Commands {
             }
             if out.count >= maxNodes { skipped += 1; continue }
             out.append(describe(n))
+            lineSource.append(describeForLines(n))
         }
         var payload: [String: Any] = ["nodes": out, "count": out.count, "skipped": skipped,
                    "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
@@ -1007,10 +1019,134 @@ extension Commands {
             payload["ocr_items"] = items
             if !forceOcr { payload["hint"] = "the accessibility tree has almost no text here (web view or drawn UI): ocr_items are read from the screen; tap their center with input.touch" }
         }
+        // format=lines / interactive (TreeLines.swift, the same lines as every platform), and
+        // this reading as the baseline ui.act diff=true compares with.
+        var source = payload
+        source["nodes"] = lineSource
+        let (header, elems) = TreeLines.normalize(source)
+        let interactive = jsonBool(params["interactive"]) ?? false
+        actBaseline = (shown: TreeLines.select(elems, interactive: false), scope: header.scope, interactive: interactive)
+        var shownCount = out.count
+        if (params["format"] as? String) == "lines" {
+            let (text, shown) = TreeLines.render(header, elems, interactive: interactive, payload: source)
+            var lp: [String: Any] = ["format": "lines", "lines": text, "count": shown.count, "interactive": interactive]
+            for k in ["truncated", "note", "hint", "reason"] where payload[k] != nil { lp[k] = payload[k] }
+            payload = lp
+            shownCount = shown.count
+        } else if interactive {
+            let kept = Set(TreeLines.select(elems, interactive: true).map { $0.src })
+            let nodesKept = out.enumerated().filter { kept.contains($0.offset) }.map { $0.element }
+            payload["nodes"] = nodesKept
+            payload["count"] = nodesKept.count
+            payload["interactive"] = true
+            shownCount = nodesKept.count
+        }
         // Same keys as every platform (musegadget/treemeasure.py): result size as compact
         // JSON, time the command took here, elements returned.
-        payload["measure"] = treeMeasure(payload, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), nodes: out.count)
+        payload["measure"] = treeMeasure(payload, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), nodes: shownCount)
         return ok(payload)
+    }
+
+    /// describe(n) plus XCTest's selected / focused, what TreeLines reads (JSON nodes unchanged).
+    static func describeForLines(_ n: Node) -> [String: Any] {
+        var d = describe(n)
+        if n.selected { d["selected"] = true }
+        if n.focused { d["focused"] = true }
+        return d
+    }
+
+    /// The last ui.tree (or ui.act diff) reading: what ui.act diff=true compares with.
+    static var actBaseline: (shown: [TreeLines.Elem], scope: String, interactive: Bool)? = nil
+
+    /// One reading for ui.act settle / diff through the same accessibility path ui.tree
+    /// uses (readTree: the in-process snapshot, nothing else sent to testmanagerd), kept
+    /// to ui.tree's default filter. Refs are not handed out here (lastNodes untouched).
+    static func settleRead(timeout: Double) async -> (nodes: [Node], header: TreeLines.Header, elems: [TreeLines.Elem], source: [String: Any])? {
+        var limits = TreeLimits()
+        limits.timeout = max(2, min(timeout, 10))
+        let (nodes, error) = await readTree(limits)
+        if error != nil { return nil }
+        var list: [[String: Any]] = []
+        for n in nodes {
+            if !n.visible || !onScreen(n.rect) { continue }
+            if n.cls == "Other" && n.label.isEmpty && n.value.isEmpty && n.name.isEmpty { continue }
+            if list.count >= 300 { break }
+            list.append(describeForLines(n))
+        }
+        let source: [String: Any] = ["nodes": list, "image_width": Int(imageSize.width), "image_height": Int(imageSize.height),
+                                     "orientation": ScreenGeo.name(ScreenGeo.orientation), "app": activeApp["name"] ?? ""]
+        let (h, e) = TreeLines.normalize(source)
+        return (nodes, h, e, source)
+    }
+
+    /// ui.act, then (diff / settle) wait until two readings in a row are the same or
+    /// settle_ms (default 1500, max 5000) passes, as musegadget/actsettle.py does on the
+    /// other platforms. diff: changes (+ - ~ lines) and new_refs against the last ui.tree,
+    /// or tree_lines with diff_fallback; the last reading's refs become the ones to use
+    /// (lastNodes, as a ui.tree would). settle alone hands out no refs. The action itself,
+    /// its stale-ref refusal and the <27 hit_mismatch / hit_note rules are uiAct's, unchanged.
+    static func uiActSettled(_ params: [String: Any]) async -> [String: Any] {
+        var r = await uiAct(params)
+        let (diff, settle) = TreeLines.wants(params)
+        guard diff || settle, (r["ok"] as? Bool) == true, var payload = r["payload"] as? [String: Any] else { return r }
+        let limit = Double(TreeLines.settleMs(params["settle_ms"])) / 1000
+        let started = Date()
+        let deadline = started.addingTimeInterval(limit)
+        let hardStop = started.addingTimeInterval(searchBudgetS)
+        var last: (nodes: [Node], header: TreeLines.Header, elems: [TreeLines.Elem], source: [String: Any])? = nil
+        var prev: [String]? = nil
+        var settled = false
+        var reads = 0
+        if limit > 0 { try? await Task.sleep(nanoseconds: UInt64(min(0.1, limit) * 1e9)) }
+        while true {
+            let remaining = max(0, deadline.timeIntervalSinceNow)
+            let got = await settleRead(timeout: remaining + 1)
+            reads += 1
+            if let got {
+                let sig = TreeLines.signature(TreeLines.select(got.elems, interactive: false))
+                last = got
+                if let prev, prev == sig { settled = true; break }
+                prev = sig
+            }
+            if limit <= 0 || Date() >= deadline || Date() >= hardStop { break }
+            let wait = min(0.2, max(0, deadline.timeIntervalSinceNow))
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1e9)) }
+        }
+        payload["settle_ms_used"] = Int(Date().timeIntervalSince(started) * 1000)
+        payload["settled"] = settled
+        payload["settle_reads"] = reads
+        if diff {
+            let base = actBaseline
+            let interactive = base?.interactive ?? false
+            if let last {
+                // This reading's refs are the ones Muse holds now (as after a ui.tree).
+                lastNodes = Dictionary(uniqueKeysWithValues: last.nodes.map { ($0.ref, $0) })
+                let shownAll = TreeLines.select(last.elems, interactive: false)
+                let text = TreeLines.render(last.header, last.elems, interactive: interactive, payload: last.source).0
+                payload["header"] = String(text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+                var reason: String? = nil
+                var d: TreeLines.Diff? = nil
+                if base == nil { reason = "no_baseline" }
+                else if !settled && limit > 0 { reason = "settle_timeout" }
+                else {
+                    d = TreeLines.diff(base!.shown, shownAll, oldScope: base!.scope, newScope: last.header.scope)
+                    reason = d?.fallback
+                }
+                actBaseline = (shown: shownAll, scope: last.header.scope, interactive: interactive)
+                if let reason {
+                    payload["diff_fallback"] = reason
+                    payload["tree_lines"] = text
+                } else if let d {
+                    payload["changes"] = d.changes.joined(separator: "\n")
+                    payload["new_refs"] = d.newRefs
+                }
+            } else {
+                payload["diff_fallback"] = "read_failed"
+                payload["tree_error"] = "no reading"
+            }
+        }
+        r["payload"] = payload
+        return r
     }
 
     static func treeMeasure(_ payload: [String: Any], elapsedMs: Int, nodes: Int) -> [String: Any] {

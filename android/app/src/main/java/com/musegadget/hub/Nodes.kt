@@ -197,11 +197,17 @@ class Nodes {
         return !r.isEmpty && above.any { it.contains(r.centerX(), r.centerY()) }
     }
 
-    fun tree(service: AccessibilityService, windowId: Int?, maxNodes: Int, all: Boolean, budgetMs: Long = 20_000L): JSONObject {
+    /**
+     * keep=false (ui.act settle=true reads): no refs handed out and the ones Muse holds
+     * stay as they are (no new snapshot). extras=true (format=lines, ui.act diff): also
+     * screen_size [w, h] and keyboard (an input method window is on screen).
+     */
+    fun tree(service: AccessibilityService, windowId: Int?, maxNodes: Int, all: Boolean, budgetMs: Long = 20_000L,
+             keep: Boolean = true, extras: Boolean = false): JSONObject {
         val root = if (windowId == null) service.rootInActiveWindow
         else service.windows.firstOrNull { it.id == windowId }?.root
         root ?: throw BridgeError(if (windowId == null) "no active window (screen off or locked?)" else "no window $windowId")
-        reset()
+        if (keep) reset()
         val shown = screen(service)
         val cover = covers(service)
         val out = JSONArray()
@@ -218,8 +224,8 @@ class Nodes {
             if (!visible && !all) return
             // Hidden under a window above it: not read (all=true lists it, marked, without its text).
             val hidden = covered(node, cover)
-            if (hidden && all) out.put(describe(node, depth, true, scroller, shown, hidden = true))
-            else if (!hidden && (all || worth(node))) out.put(describe(node, depth, true, scroller, shown))
+            if (hidden && all) out.put(describe(node, depth, keep, scroller, shown, hidden = true))
+            else if (!hidden && (all || worth(node))) out.put(describe(node, depth, keep, scroller, shown))
             val next = if (node.isScrollable) node else scroller
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
@@ -227,10 +233,18 @@ class Nodes {
             }
         }
         walk(root, 0, null)
-        return JSONObject().put("package", root.packageName?.toString() ?: "")
+        val o = JSONObject().put("package", root.packageName?.toString() ?: "")
             .put("nodes", out).put("count", out.length()).put("truncated", truncated)
             .put("scanned", scanned).put("timed_out", timedOut)
             .put("snapshot", snapshot())
+        if (extras) {
+            o.put("screen_size", JSONArray(listOf(shown.width(), shown.height())))
+            val keyboard = try {
+                service.windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            } catch (e: Exception) { false }
+            o.put("keyboard", keyboard)
+        }
+        return o
     }
 
     fun find(service: AccessibilityService, a: JSONObject): JSONObject {

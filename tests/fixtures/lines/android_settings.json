@@ -1,0 +1,695 @@
+{
+ "package": "com.android.settings",
+ "nodes": [
+  {
+   "depth": 3,
+   "ref": 1,
+   "class": "FrameLayout",
+   "id": "content",
+   "bounds": [
+    0,
+    0,
+    1080,
+    2400
+   ]
+  },
+  {
+   "depth": 6,
+   "ref": 2,
+   "class": "LinearLayout",
+   "id": "settings_homepage_container",
+   "bounds": [
+    0,
+    135,
+    1080,
+    2400
+   ]
+  },
+  {
+   "depth": 8,
+   "ref": 3,
+   "class": "TextView",
+   "text": "设置",
+   "id": "homepage_title",
+   "bounds": [
+    63,
+    200,
+    1017,
+    330
+   ]
+  },
+  {
+   "depth": 8,
+   "ref": 4,
+   "class": "FrameLayout",
+   "id": "search_action_bar",
+   "bounds": [
+    42,
+    360,
+    1038,
+    520
+   ]
+  },
+  {
+   "depth": 9,
+   "ref": 5,
+   "class": "TextView",
+   "text": "搜索设置",
+   "id": "search_action_bar_title",
+   "bounds": [
+    90,
+    390,
+    990,
+    490
+   ],
+   "can": "click"
+  },
+  {
+   "depth": 8,
+   "ref": 6,
+   "class": "RecyclerView",
+   "id": "recycler_view",
+   "bounds": [
+    0,
+    540,
+    1080,
+    2400
+   ],
+   "can": "scroll"
+  },
+  {
+   "depth": 9,
+   "ref": 7,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    560,
+    1080,
+    760
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 8,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    560,
+    189,
+    760
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 9,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    630,
+    126,
+    693
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 10,
+   "class": "TextView",
+   "text": "网络和互联网",
+   "id": "title",
+   "bounds": [
+    189,
+    605,
+    1038,
+    664
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 11,
+   "class": "TextView",
+   "text": "移动网络、WLAN、热点",
+   "id": "summary",
+   "bounds": [
+    189,
+    664,
+    1038,
+    718
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 12,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    760,
+    1080,
+    960
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 13,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    760,
+    189,
+    960
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 14,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    830,
+    126,
+    893
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 15,
+   "class": "TextView",
+   "text": "已连接的设备",
+   "id": "title",
+   "bounds": [
+    189,
+    805,
+    1038,
+    864
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 16,
+   "class": "TextView",
+   "text": "蓝牙、配对",
+   "id": "summary",
+   "bounds": [
+    189,
+    864,
+    1038,
+    918
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 17,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    960,
+    1080,
+    1160
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 18,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    960,
+    189,
+    1160
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 19,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    1030,
+    126,
+    1093
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 20,
+   "class": "TextView",
+   "text": "应用",
+   "id": "title",
+   "bounds": [
+    189,
+    1005,
+    1038,
+    1064
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 21,
+   "class": "TextView",
+   "text": "助理、最近使用的应用、默认应用",
+   "id": "summary",
+   "bounds": [
+    189,
+    1064,
+    1038,
+    1118
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 22,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    1160,
+    1080,
+    1360
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 23,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    1160,
+    189,
+    1360
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 24,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    1230,
+    126,
+    1293
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 25,
+   "class": "TextView",
+   "text": "通知",
+   "id": "title",
+   "bounds": [
+    189,
+    1205,
+    1038,
+    1264
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 26,
+   "class": "TextView",
+   "text": "通知历史记录、对话",
+   "id": "summary",
+   "bounds": [
+    189,
+    1264,
+    1038,
+    1318
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 27,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    1360,
+    1080,
+    1560
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 28,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    1360,
+    189,
+    1560
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 29,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    1430,
+    126,
+    1493
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 30,
+   "class": "TextView",
+   "text": "电池",
+   "id": "title",
+   "bounds": [
+    189,
+    1405,
+    1038,
+    1464
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 31,
+   "class": "TextView",
+   "text": "100%",
+   "id": "summary",
+   "bounds": [
+    189,
+    1464,
+    1038,
+    1518
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 32,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    1560,
+    1080,
+    1760
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 33,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    1560,
+    189,
+    1760
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 34,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    1630,
+    126,
+    1693
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 35,
+   "class": "TextView",
+   "text": "存储",
+   "id": "title",
+   "bounds": [
+    189,
+    1605,
+    1038,
+    1664
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 36,
+   "class": "TextView",
+   "text": "已使用 34% - 剩余 84.21 GB",
+   "id": "summary",
+   "bounds": [
+    189,
+    1664,
+    1038,
+    1718
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 37,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    1760,
+    1080,
+    1960
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 38,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    1760,
+    189,
+    1960
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 39,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    1830,
+    126,
+    1893
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 40,
+   "class": "TextView",
+   "text": "声音和振动",
+   "id": "title",
+   "bounds": [
+    189,
+    1805,
+    1038,
+    1864
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 41,
+   "class": "TextView",
+   "text": "音量、触感反馈、勿扰",
+   "id": "summary",
+   "bounds": [
+    189,
+    1864,
+    1038,
+    1918
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 42,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    1960,
+    1080,
+    2160
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 43,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    1960,
+    189,
+    2160
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 44,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    2030,
+    126,
+    2093
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 45,
+   "class": "TextView",
+   "text": "显示",
+   "id": "title",
+   "bounds": [
+    189,
+    2005,
+    1038,
+    2064
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 46,
+   "class": "TextView",
+   "text": "深色主题、字体大小、亮度",
+   "id": "summary",
+   "bounds": [
+    189,
+    2064,
+    1038,
+    2118
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 9,
+   "ref": 47,
+   "class": "LinearLayout",
+   "bounds": [
+    0,
+    2160,
+    1080,
+    2360
+   ],
+   "scroll": 6,
+   "can": "click"
+  },
+  {
+   "depth": 10,
+   "ref": 48,
+   "class": "LinearLayout",
+   "id": "icon_frame",
+   "bounds": [
+    0,
+    2160,
+    189,
+    2360
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 49,
+   "class": "ImageView",
+   "id": "icon",
+   "bounds": [
+    63,
+    2230,
+    126,
+    2293
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 50,
+   "class": "TextView",
+   "text": "壁纸和样式",
+   "id": "title",
+   "bounds": [
+    189,
+    2205,
+    1038,
+    2264
+   ],
+   "scroll": 6
+  },
+  {
+   "depth": 11,
+   "ref": 51,
+   "class": "TextView",
+   "text": "颜色、主题图标、应用网格",
+   "id": "summary",
+   "bounds": [
+    189,
+    2264,
+    1038,
+    2318
+   ],
+   "scroll": 6
+  }
+ ],
+ "count": 51,
+ "truncated": false,
+ "scanned": 96,
+ "snapshot": 7,
+ "front_state": "app",
+ "front_state_by": "active_window",
+ "screen_size": [
+  1080,
+  2400
+ ],
+ "keyboard": false
+}

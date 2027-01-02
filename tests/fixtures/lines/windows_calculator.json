@@ -1,0 +1,1246 @@
+{
+ "snapshot": 3,
+ "tree": {
+  "ref": 47,
+  "name": "Calculator",
+  "control_type": "Window",
+  "automation_id": "",
+  "class_name": "ApplicationFrameWindow",
+  "rect": {
+   "left": 600,
+   "top": 200,
+   "right": 930,
+   "bottom": 900,
+   "width": 330,
+   "height": 700
+  },
+  "center": {
+   "x": 765,
+   "y": 550
+  },
+  "enabled": true,
+  "offscreen": false,
+  "hwnd": 1706796,
+  "children": [
+   {
+    "ref": 45,
+    "name": "",
+    "control_type": "TitleBar",
+    "automation_id": "TitleBar",
+    "class_name": "",
+    "rect": {
+     "left": 600,
+     "top": 200,
+     "right": 930,
+     "bottom": 232,
+     "width": 330,
+     "height": 32
+    },
+    "center": {
+     "x": 765,
+     "y": 216
+    },
+    "enabled": true,
+    "offscreen": false,
+    "children": [
+     {
+      "ref": 42,
+      "name": "Minimize Calculator",
+      "control_type": "Button",
+      "automation_id": "Minimize",
+      "class_name": "",
+      "rect": {
+       "left": 790,
+       "top": 200,
+       "right": 836,
+       "bottom": 232,
+       "width": 46,
+       "height": 32
+      },
+      "center": {
+       "x": 813,
+       "y": 216
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus",
+       "invoke"
+      ]
+     },
+     {
+      "ref": 43,
+      "name": "Maximize Calculator",
+      "control_type": "Button",
+      "automation_id": "Maximize",
+      "class_name": "",
+      "rect": {
+       "left": 836,
+       "top": 200,
+       "right": 882,
+       "bottom": 232,
+       "width": 46,
+       "height": 32
+      },
+      "center": {
+       "x": 859,
+       "y": 216
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus",
+       "invoke"
+      ]
+     },
+     {
+      "ref": 44,
+      "name": "Close Calculator",
+      "control_type": "Button",
+      "automation_id": "Close",
+      "class_name": "",
+      "rect": {
+       "left": 882,
+       "top": 200,
+       "right": 930,
+       "bottom": 232,
+       "width": 48,
+       "height": 32
+      },
+      "center": {
+       "x": 906,
+       "y": 216
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus",
+       "invoke"
+      ]
+     }
+    ],
+    "actions": [
+     "click",
+     "focus"
+    ]
+   },
+   {
+    "ref": 41,
+    "name": "",
+    "control_type": "Custom",
+    "automation_id": "NavView",
+    "class_name": "NamedContainerAutomationPeer",
+    "rect": {
+     "left": 600,
+     "top": 232,
+     "right": 930,
+     "bottom": 900,
+     "width": 330,
+     "height": 668
+    },
+    "center": {
+     "x": 765,
+     "y": 566
+    },
+    "enabled": true,
+    "offscreen": false,
+    "children": [
+     {
+      "ref": 1,
+      "name": "Open Navigation",
+      "control_type": "Button",
+      "automation_id": "TogglePaneButton",
+      "class_name": "Button",
+      "rect": {
+       "left": 600,
+       "top": 232,
+       "right": 648,
+       "bottom": 272,
+       "width": 48,
+       "height": 40
+      },
+      "center": {
+       "x": 624,
+       "y": 252
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus",
+       "invoke"
+      ]
+     },
+     {
+      "ref": 2,
+      "name": "Standard Calculator mode",
+      "control_type": "Text",
+      "automation_id": "Header",
+      "class_name": "TextBlock",
+      "rect": {
+       "left": 656,
+       "top": 236,
+       "right": 850,
+       "bottom": 270,
+       "width": 194,
+       "height": 34
+      },
+      "center": {
+       "x": 753,
+       "y": 253
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus"
+      ]
+     },
+     {
+      "ref": 3,
+      "name": "Keep on top",
+      "control_type": "Button",
+      "automation_id": "NormalAlwaysOnTopButton",
+      "class_name": "Button",
+      "rect": {
+       "left": 850,
+       "top": 236,
+       "right": 890,
+       "bottom": 270,
+       "width": 40,
+       "height": 34
+      },
+      "center": {
+       "x": 870,
+       "y": 253
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus",
+       "invoke"
+      ]
+     },
+     {
+      "ref": 4,
+      "name": "Open history flyout",
+      "control_type": "Button",
+      "automation_id": "HistoryButton",
+      "class_name": "Button",
+      "rect": {
+       "left": 890,
+       "top": 236,
+       "right": 930,
+       "bottom": 270,
+       "width": 40,
+       "height": 34
+      },
+      "center": {
+       "x": 910,
+       "y": 253
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus",
+       "invoke"
+      ]
+     },
+     {
+      "ref": 5,
+      "name": "Expression is ",
+      "control_type": "Text",
+      "automation_id": "CalculatorExpression",
+      "class_name": "TextBlock",
+      "rect": {
+       "left": 600,
+       "top": 280,
+       "right": 930,
+       "bottom": 310,
+       "width": 330,
+       "height": 30
+      },
+      "center": {
+       "x": 765,
+       "y": 295
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus"
+      ]
+     },
+     {
+      "ref": 6,
+      "name": "Display is 0",
+      "control_type": "Text",
+      "automation_id": "CalculatorResults",
+      "class_name": "TextBlock",
+      "rect": {
+       "left": 600,
+       "top": 310,
+       "right": 930,
+       "bottom": 380,
+       "width": 330,
+       "height": 70
+      },
+      "center": {
+       "x": 765,
+       "y": 345
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [],
+      "actions": [
+       "click",
+       "focus"
+      ]
+     },
+     {
+      "ref": 13,
+      "name": "Memory controls",
+      "control_type": "Group",
+      "automation_id": "Memorycontrols",
+      "class_name": "",
+      "rect": {
+       "left": 600,
+       "top": 530,
+       "right": 930,
+       "bottom": 900,
+       "width": 330,
+       "height": 370
+      },
+      "center": {
+       "x": 765,
+       "y": 715
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [
+       {
+        "ref": 7,
+        "name": "Clear all memory",
+        "control_type": "Button",
+        "automation_id": "ClearMemoryButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 604,
+         "top": 530,
+         "right": 682,
+         "bottom": 584,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 643,
+         "y": 557
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 8,
+        "name": "Memory recall",
+        "control_type": "Button",
+        "automation_id": "MemRecall",
+        "class_name": "Button",
+        "rect": {
+         "left": 684,
+         "top": 530,
+         "right": 762,
+         "bottom": 584,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 723,
+         "y": 557
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 9,
+        "name": "Memory add",
+        "control_type": "Button",
+        "automation_id": "MemPlus",
+        "class_name": "Button",
+        "rect": {
+         "left": 764,
+         "top": 530,
+         "right": 842,
+         "bottom": 584,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 803,
+         "y": 557
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 10,
+        "name": "Memory subtract",
+        "control_type": "Button",
+        "automation_id": "MemMinus",
+        "class_name": "Button",
+        "rect": {
+         "left": 844,
+         "top": 530,
+         "right": 922,
+         "bottom": 584,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 883,
+         "y": 557
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 11,
+        "name": "Memory store",
+        "control_type": "Button",
+        "automation_id": "memButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 604,
+         "top": 586,
+         "right": 682,
+         "bottom": 640,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 643,
+         "y": 613
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 12,
+        "name": "Open memory flyout",
+        "control_type": "Button",
+        "automation_id": "MemoryButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 684,
+         "top": 586,
+         "right": 762,
+         "bottom": 640,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 723,
+         "y": 613
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       }
+      ],
+      "actions": [
+       "click",
+       "focus"
+      ]
+     },
+     {
+      "ref": 21,
+      "name": "Display controls",
+      "control_type": "Group",
+      "automation_id": "Displaycontrols",
+      "class_name": "",
+      "rect": {
+       "left": 600,
+       "top": 530,
+       "right": 930,
+       "bottom": 900,
+       "width": 330,
+       "height": 370
+      },
+      "center": {
+       "x": 765,
+       "y": 715
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [
+       {
+        "ref": 14,
+        "name": "Percent",
+        "control_type": "Button",
+        "automation_id": "percentButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 604,
+         "top": 586,
+         "right": 682,
+         "bottom": 640,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 643,
+         "y": 613
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 15,
+        "name": "Clear entry",
+        "control_type": "Button",
+        "automation_id": "clearEntryButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 684,
+         "top": 586,
+         "right": 762,
+         "bottom": 640,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 723,
+         "y": 613
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 16,
+        "name": "Clear",
+        "control_type": "Button",
+        "automation_id": "clearButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 764,
+         "top": 586,
+         "right": 842,
+         "bottom": 640,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 803,
+         "y": 613
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 17,
+        "name": "Backspace",
+        "control_type": "Button",
+        "automation_id": "backSpaceButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 844,
+         "top": 586,
+         "right": 922,
+         "bottom": 640,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 883,
+         "y": 613
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 18,
+        "name": "Reciprocal",
+        "control_type": "Button",
+        "automation_id": "invertButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 604,
+         "top": 642,
+         "right": 682,
+         "bottom": 696,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 643,
+         "y": 669
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 19,
+        "name": "Square",
+        "control_type": "Button",
+        "automation_id": "xpower2Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 684,
+         "top": 642,
+         "right": 762,
+         "bottom": 696,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 723,
+         "y": 669
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 20,
+        "name": "Square root",
+        "control_type": "Button",
+        "automation_id": "squareRootButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 764,
+         "top": 642,
+         "right": 842,
+         "bottom": 696,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 803,
+         "y": 669
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       }
+      ],
+      "actions": [
+       "click",
+       "focus"
+      ]
+     },
+     {
+      "ref": 27,
+      "name": "Standard operators",
+      "control_type": "Group",
+      "automation_id": "Standardoperators",
+      "class_name": "",
+      "rect": {
+       "left": 600,
+       "top": 530,
+       "right": 930,
+       "bottom": 900,
+       "width": 330,
+       "height": 370
+      },
+      "center": {
+       "x": 765,
+       "y": 715
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [
+       {
+        "ref": 22,
+        "name": "Divide by",
+        "control_type": "Button",
+        "automation_id": "divideButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 844,
+         "top": 698,
+         "right": 922,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 883,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 23,
+        "name": "Multiply by",
+        "control_type": "Button",
+        "automation_id": "multiplyButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 924,
+         "top": 698,
+         "right": 1002,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 963,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 24,
+        "name": "Minus",
+        "control_type": "Button",
+        "automation_id": "minusButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 1004,
+         "top": 698,
+         "right": 1082,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 1043,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 25,
+        "name": "Plus",
+        "control_type": "Button",
+        "automation_id": "plusButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 1084,
+         "top": 698,
+         "right": 1162,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 1123,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 26,
+        "name": "Equals",
+        "control_type": "Button",
+        "automation_id": "equalButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 844,
+         "top": 754,
+         "right": 922,
+         "bottom": 808,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 883,
+         "y": 781
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       }
+      ],
+      "actions": [
+       "click",
+       "focus"
+      ]
+     },
+     {
+      "ref": 40,
+      "name": "Number pad",
+      "control_type": "Group",
+      "automation_id": "Numberpad",
+      "class_name": "",
+      "rect": {
+       "left": 600,
+       "top": 530,
+       "right": 930,
+       "bottom": 900,
+       "width": 330,
+       "height": 370
+      },
+      "center": {
+       "x": 765,
+       "y": 715
+      },
+      "enabled": true,
+      "offscreen": false,
+      "children": [
+       {
+        "ref": 28,
+        "name": "Zero",
+        "control_type": "Button",
+        "automation_id": "num0Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 604,
+         "top": 698,
+         "right": 682,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 643,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 29,
+        "name": "One",
+        "control_type": "Button",
+        "automation_id": "num1Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 684,
+         "top": 698,
+         "right": 762,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 723,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 30,
+        "name": "Two",
+        "control_type": "Button",
+        "automation_id": "num2Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 764,
+         "top": 698,
+         "right": 842,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 803,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 31,
+        "name": "Three",
+        "control_type": "Button",
+        "automation_id": "num3Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 844,
+         "top": 698,
+         "right": 922,
+         "bottom": 752,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 883,
+         "y": 725
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 32,
+        "name": "Four",
+        "control_type": "Button",
+        "automation_id": "num4Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 604,
+         "top": 754,
+         "right": 682,
+         "bottom": 808,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 643,
+         "y": 781
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 33,
+        "name": "Five",
+        "control_type": "Button",
+        "automation_id": "num5Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 684,
+         "top": 754,
+         "right": 762,
+         "bottom": 808,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 723,
+         "y": 781
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 34,
+        "name": "Six",
+        "control_type": "Button",
+        "automation_id": "num6Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 764,
+         "top": 754,
+         "right": 842,
+         "bottom": 808,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 803,
+         "y": 781
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 35,
+        "name": "Seven",
+        "control_type": "Button",
+        "automation_id": "num7Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 844,
+         "top": 754,
+         "right": 922,
+         "bottom": 808,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 883,
+         "y": 781
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 36,
+        "name": "Eight",
+        "control_type": "Button",
+        "automation_id": "num8Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 604,
+         "top": 810,
+         "right": 682,
+         "bottom": 864,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 643,
+         "y": 837
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 37,
+        "name": "Nine",
+        "control_type": "Button",
+        "automation_id": "num9Button",
+        "class_name": "Button",
+        "rect": {
+         "left": 684,
+         "top": 810,
+         "right": 762,
+         "bottom": 864,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 723,
+         "y": 837
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 38,
+        "name": "Decimal separator",
+        "control_type": "Button",
+        "automation_id": "decimalSeparatorButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 764,
+         "top": 810,
+         "right": 842,
+         "bottom": 864,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 803,
+         "y": 837
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       },
+       {
+        "ref": 39,
+        "name": "Positive negative",
+        "control_type": "Button",
+        "automation_id": "negateButton",
+        "class_name": "Button",
+        "rect": {
+         "left": 844,
+         "top": 810,
+         "right": 922,
+         "bottom": 864,
+         "width": 78,
+         "height": 54
+        },
+        "center": {
+         "x": 883,
+         "y": 837
+        },
+        "enabled": true,
+        "offscreen": false,
+        "children": [],
+        "actions": [
+         "click",
+         "focus",
+         "invoke"
+        ]
+       }
+      ],
+      "actions": [
+       "click",
+       "focus"
+      ]
+     }
+    ],
+    "actions": [
+     "click",
+     "focus"
+    ]
+   }
+  ],
+  "actions": [
+   "click",
+   "focus"
+  ]
+ },
+ "node_count": 46,
+ "truncated": false,
+ "pruned": 1
+}

@@ -25,7 +25,10 @@ _ROOTS = ("tree", "element")
 
 
 def count_nodes(payload: dict) -> int:
-    """Elements a ui.tree payload holds, whatever its platform's shape."""
+    """Elements a ui.tree payload holds, whatever its platform's shape (format=lines:
+    the element lines, ``count``)."""
+    if payload.get("format") == "lines":
+        return int(payload.get("count") or 0)
     def deep(node) -> int:
         if not isinstance(node, dict):
             return 0

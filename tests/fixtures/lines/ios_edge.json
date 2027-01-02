@@ -1,0 +1,299 @@
+{
+ "nodes": [
+  {
+   "ref": 1,
+   "class": "Application",
+   "bounds": [
+    0,
+    0,
+    1179,
+    2556
+   ],
+   "center": [
+    589,
+    1278
+   ],
+   "text": "备忘录",
+   "desc": "备忘录"
+  },
+  {
+   "ref": 2,
+   "class": "NavigationBar",
+   "bounds": [
+    0,
+    162,
+    1179,
+    288
+   ],
+   "center": [
+    589,
+    225
+   ],
+   "text": "新建 \"备忘录\"",
+   "desc": "新建 \"备忘录\""
+  },
+  {
+   "ref": 3,
+   "class": "TextView",
+   "bounds": [
+    48,
+    300,
+    1131,
+    1200
+   ],
+   "center": [
+    589,
+    750
+   ],
+   "text": "第一行\n第二行 \\ 结尾 😀",
+   "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "desc": "正文",
+   "actions": [
+    "click",
+    "edit"
+   ],
+   "focused": true
+  },
+  {
+   "ref": 4,
+   "class": "SecureTextField",
+   "bounds": [
+    48,
+    1220,
+    1131,
+    1340
+   ],
+   "center": [
+    589,
+    1280
+   ],
+   "text": "密码",
+   "desc": "密码",
+   "actions": [
+    "click",
+    "edit"
+   ],
+   "enabled": false
+  },
+  {
+   "ref": 5,
+   "class": "Button",
+   "bounds": [
+    900,
+    162,
+    1131,
+    288
+   ],
+   "center": [
+    1015,
+    225
+   ],
+   "text": "完成",
+   "desc": "完成",
+   "actions": [
+    "click"
+   ],
+   "selected": true
+  },
+  {
+   "ref": 6,
+   "class": "Other",
+   "bounds": [
+    0,
+    1400,
+    1179,
+    1500
+   ],
+   "center": [
+    589,
+    1450
+   ]
+  },
+  {
+   "ref": 7,
+   "class": "Cell",
+   "bounds": [
+    0,
+    1500,
+    1179,
+    1700
+   ],
+   "center": [
+    589,
+    1600
+   ],
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 8,
+   "class": "StaticText",
+   "bounds": [
+    40,
+    1520,
+    600,
+    1580
+   ],
+   "center": [
+    320,
+    1550
+   ],
+   "text": "无标签行的标题",
+   "desc": "无标签行的标题",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 9,
+   "class": "StaticText",
+   "bounds": [
+    40,
+    1600,
+    600,
+    1660
+   ],
+   "center": [
+    320,
+    1630
+   ],
+   "text": "说明文字",
+   "desc": "说明文字",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 10,
+   "class": "StaticText",
+   "bounds": [
+    40,
+    1800,
+    600,
+    1860
+   ],
+   "center": [
+    320,
+    1830
+   ],
+   "text": "页脚",
+   "desc": "页脚",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 11,
+   "class": "Toggle",
+   "bounds": [
+    900,
+    1900,
+    1100,
+    1980
+   ],
+   "center": [
+    1000,
+    1940
+   ],
+   "text": "夜间",
+   "desc": "夜间",
+   "value": "1",
+   "actions": [
+    "click",
+    "check"
+   ],
+   "offscreen": true
+  },
+  {
+   "ref": 12,
+   "class": "Keyboard",
+   "bounds": [
+    0,
+    1700,
+    1179,
+    2556
+   ],
+   "center": [
+    589,
+    2128
+   ]
+  },
+  {
+   "ref": 13,
+   "class": "Key",
+   "bounds": [
+    0,
+    1800,
+    100,
+    1900
+   ],
+   "center": [
+    50,
+    1850
+   ],
+   "text": "q",
+   "desc": "q",
+   "actions": [
+    "click"
+   ]
+  },
+  {
+   "ref": 14,
+   "class": "Image",
+   "bounds": [
+    10,
+    10,
+    20,
+    20
+   ],
+   "center": [
+    15,
+    15
+   ],
+   "id": "logo"
+  },
+  {
+   "ref": 15,
+   "class": "Slider",
+   "bounds": [
+    48,
+    2000,
+    1131,
+    2050
+   ],
+   "center": [
+    589,
+    2025
+   ],
+   "text": "音量",
+   "desc": "Volume",
+   "value": "50%",
+   "actions": [
+    "click"
+   ]
+  }
+ ],
+ "count": 15,
+ "image_width": 1179,
+ "image_height": 2556,
+ "orientation": "landscape_left",
+ "app": "备忘录",
+ "front_state": "app",
+ "ocr_items": [
+  {
+   "text": "画布上的字",
+   "center": [
+    300,
+    400
+   ]
+  },
+  {
+   "text": "  ",
+   "center": [
+    1,
+    1
+   ]
+  }
+ ]
+}

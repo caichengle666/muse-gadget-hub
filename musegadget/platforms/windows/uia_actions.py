@@ -14,6 +14,7 @@ import threading
 import time
 
 from musegadget import deadline, ocr, outcome, raw_input, winalias
+from musegadget import treelines
 from musegadget.platforms.windows import uia, winmgr
 from musegadget.platforms.windows.uia import UiaError
 
@@ -107,6 +108,7 @@ SPECS = {
         },
     },
 }
+treelines.add_specs(SPECS)
 
 
 def wait_seconds(value) -> float:

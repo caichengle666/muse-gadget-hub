@@ -14,6 +14,7 @@ Pure Python: the UI Automation side (resolving a ref) is in ``uia``.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import OrderedDict
@@ -21,6 +22,27 @@ from collections import OrderedDict
 MAX_ENTRIES = 5000
 TEXT_ON_CONTROL_S = 60      # OCR text joins a control reported this recently
 MIN_IOU = 0.5
+
+
+_QUIET = threading.local()
+
+
+@contextlib.contextmanager
+def quiet():
+    """Tree reads on this thread hand out nothing: a ref already known keeps its number
+    and what it looked like when it was handed out (its stale check is untouched), an
+    element seen for the first time gets no ref (0). ui.act settle=true reads the screen
+    this way, so the refs Muse holds and their stale checks stay as they were."""
+    before = getattr(_QUIET, "on", False)
+    _QUIET.on = True
+    try:
+        yield
+    finally:
+        _QUIET.on = before
+
+
+def is_quiet() -> bool:
+    return bool(getattr(_QUIET, "on", False))
 
 
 def ref_param(value) -> int | None:
@@ -88,6 +110,9 @@ class Table:
         self._lock = threading.Lock()
 
     def _store(self, key: tuple | None, entry: dict) -> int:
+        if is_quiet():
+            with self._lock:
+                return (self._keys.get(key) if key else None) or 0
         with self._lock:
             ref = self._keys.get(key) if key else None
             if ref is None:

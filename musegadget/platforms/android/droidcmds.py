@@ -12,6 +12,7 @@ import logging
 import time
 
 from musegadget import focusguard, grid, inputlock, raw_input, screen, textlen, treemeasure, uibudget
+from musegadget import treelines
 from musegadget.platforms.android import droid, droidguard
 from musegadget.platforms.android.droid import DroidError
 
@@ -246,6 +247,7 @@ SPECS = {
         "optional": {},
     },
 }
+treelines.add_specs(SPECS)
 
 
 def _int(params: dict, key: str, default: int, low: int, high: int) -> int:
@@ -299,15 +301,26 @@ def windows(_params: dict) -> dict:
     return _with_front(droid.call("windows"))
 
 
-def tree(params: dict) -> dict:
+def read_tree(params: dict, keep: bool = True, extras: bool = False, front: bool = True) -> dict:
+    """ui.tree's reading. keep=False (ui.act settle=true): no refs handed out, the ones
+    Muse holds stay; extras: screen_size and keyboard (format=lines / diff headers)."""
+    args = {}
+    if not keep:
+        args["keep"] = False
+    if extras:
+        args["extras"] = True
     out = droid.call("tree", window=params.get("window"),
                      max_nodes=_int(params, "max_nodes", DEFAULT_TREE_NODES, 1, MAX_NODES),
-                     all=bool(params.get("all")), budget_ms=uibudget.BUDGET_MS)
+                     all=bool(params.get("all")), budget_ms=uibudget.BUDGET_MS, **args)
     if isinstance(out, dict) and "scanned" in out:
         extra = uibudget.fields(len(out.get("nodes") or []) or 1, int(out.get("scanned") or 0),
                                 bool(out.pop("timed_out", False)))
         uibudget.join_note(out, extra)
-    return _with_front(out)
+    return _with_front(out) if front else out
+
+
+def tree(params: dict) -> dict:
+    return read_tree(params, extras=params.get("format") == "lines")
 
 
 class SwitcherError(DroidError):

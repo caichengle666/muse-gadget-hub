@@ -34,6 +34,7 @@ import time
 from collections import OrderedDict
 
 from musegadget import refs, treemeasure, ui_params, uibudget
+from musegadget import treelines
 from musegadget.platforms.windows import prune, surfaces
 
 log = logging.getLogger(__name__)
@@ -138,6 +139,7 @@ SPECS = {
         },
     },
 }
+treelines.add_specs(SPECS)
 
 MAX_TREE_DEPTH = 30
 MAX_ANCESTOR_LEVELS = 12    # how far up inside_class looks
@@ -942,6 +944,8 @@ def look(props: dict) -> dict:
 def remember(props: dict, window: int, snapshot: int | None = None) -> int:
     """The ref for an element, handed out in ``snapshot`` (default: the latest)."""
     ref = refs.TABLE.add_element(props, window, control_type_name(props.get("control_type")))
+    if refs.is_quiet():
+        return ref          # a settle read: what the ref was handed out as stays (refs.quiet)
     with _snap_lock:
         if snapshot is None:
             snapshot = getattr(_this_call, "snapshot", None)

@@ -279,7 +279,7 @@ def test_hit_note_warns_without_refusing():
 
 def test_ci_compiles_legacy_rules_into_the_math_tests():
     yml = (ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
-    assert "ios/App/Sources/LegacyRules.swift ios/Tests/main.swift" in yml
+    assert "ios/App/Sources/LegacyRules.swift ios/App/Sources/TreeLines.swift ios/Tests/main.swift" in yml
 
 
 def test_rc3_selftest_regression_fixes_2027_01_03():

@@ -156,28 +156,28 @@ enum Commands {
 
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
     2. Act: `input.touch` x/y in those pixels: tap, double, long, swipe, drag, pinch, drag_collect
-       (multi-select), multi (5 fingers); `direction` scrolls.
-       Home: `input.keyboard keys=home`. Taps return `hit` (`empty` = nothing);
-       direction swipes `moved`.
+       (multi-select), multi (5 fingers); `direction` scrolls. Home: `input.keyboard keys=home`.
+       Taps return `hit` (`empty` = nothing); direction swipes `moved`.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji use
        XCTest automation (self-starting; automation_needs_user: owner unlocks).
     4. Check: `screen.capture` after each step. Any orientation: touch the upright picture's
        pixels; recapture after a turn.
-    5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
-       Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
-    6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
-       App Switcher: `ui.app_switcher` (`open=<bundle>` taps a card). Control Center: slow swipe down
-       from the top-right corner, wait 1 s, then read.
+    5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `find_text=...`; `ui.wait`;
+       `ui.scroll_to`. Compact: `ui.tree format=lines interactive=true`; `ui.act diff=true` = only
+       changes. Drawn text: `screen.ocr text=...`; pictures: `screen.find_image`.
+    6. Apps: `app.list`, `app.start package=|name=`, `app.stop`, `app.install url=`.
+       `ui.app_switcher` (`open=<bundle>` taps a card). Control Center: slow swipe down from
+       top-right, wait 1 s, read.
     7. Steps in one go: `input.sequence` (incl. launch, act); react later: `trigger.start`.
-    8. Also: `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth).
+    8. `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth).
     9. Several Muse accounts may pair. One controls touch/keys at a time, until 60 s after its last
        action (primary takes it now); others are refused with the holder (`device.health`).
-       `message.send to_account=... text=...` chats to another account's Muse; `message.inbox`.
+       `message.send to_account=... text=...` / `message.inbox`: chat with another account's Muse.
     10. Actions answer `outcome`: done (confirmed/sent), not_sent (nothing happened: guard, busy,
        ref_stale, human_interference), unknown (may have happened: capture before retrying; never
-       repeated by itself). input.sequence stops at the first step not done.
-    11. Someone using the device (touch, unlock) refuses actions for 3 s with human_interference
-       (`notices`). Wait; `force=true` only if the user asks.
+       auto-repeated). input.sequence stops at the first step not done.
+    11. A person using the device blocks actions 3 s (human_interference, `notices`); wait;
+       `force=true` only if asked.
 
     Keep the app running, loopback VPN on. No unlock.
     """

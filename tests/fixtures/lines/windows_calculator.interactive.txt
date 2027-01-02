@@ -1,0 +1,37 @@
+window "Calculator"
+[42] button "Minimize Calculator" @813,216
+[43] button "Maximize Calculator" @859,216
+[44] button "Close Calculator" @906,216
+[1] button "Open Navigation" @624,252
+[3] button "Keep on top" @870,253
+[4] button "Open history flyout" @910,253
+[7] button "Clear all memory" @643,557
+[8] button "Memory recall" @723,557
+[9] button "Memory add" @803,557
+[10] button "Memory subtract" @883,557
+[11] button "Memory store" @643,613
+[12] button "Open memory flyout" @723,613
+[14] button "Percent" @643,613
+[15] button "Clear entry" @723,613
+[16] button "Clear" @803,613
+[17] button "Backspace" @883,613
+[18] button "Reciprocal" @643,669
+[19] button "Square" @723,669
+[20] button "Square root" @803,669
+[22] button "Divide by" @883,725
+[23] button "Multiply by" @963,725
+[24] button "Minus" @1043,725
+[25] button "Plus" @1123,725
+[26] button "Equals" @883,781
+[28] button "Zero" @643,725
+[29] button "One" @723,725
+[30] button "Two" @803,725
+[31] button "Three" @883,725
+[32] button "Four" @643,781
+[33] button "Five" @723,781
+[34] button "Six" @803,781
+[35] button "Seven" @883,781
+[36] button "Eight" @643,837
+[37] button "Nine" @723,837
+[38] button "Decimal separator" @803,837
+[39] button "Positive negative" @883,837
