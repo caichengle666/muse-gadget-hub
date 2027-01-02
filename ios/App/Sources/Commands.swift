@@ -108,7 +108,7 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). xct_path: modern (iOS/iPadOS 27+, the in-process runner only) or legacy (below 27). Legacy only: runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error), stage1, and settings (runner_mode / host_config / host_ctrl_caps: pending = saved, in_use = this process; relaunch_needed). On 27+ runner_mode, auto_relaunch, host_config, host_ctrl_caps and action=relaunch answer ok=false reason not_applicable_ios27 and change nothing.",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never; the banner goes away); the next command that needs XCTest (input.touch, typing, ui.tree / ui.find / ui.act / ui.windows, hit test) reopens it first and answers automation_reopened=true with reopen_ms. If the reopen fails that command answers ok=false, nothing sent, reason xctest_unavailable (or automation_needs_user when iOS waits for the owner's passcode) with hint. Answers automation_state (on / off / idle_stopped), idle_s, and after an idle stop idle_stopped_s_ago and note. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). xct_path: modern (iOS/iPadOS 27+, the in-process runner only) or legacy (below 27). Legacy only: runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error), stage1, and settings (runner_mode / host_config / host_ctrl_caps: pending = saved, in_use = this process; relaunch_needed). On 27+ runner_mode, auto_relaunch, host_config, host_ctrl_caps and action=relaunch answer ok=false reason not_applicable_ios27 and change nothing.",
             "required": [String: Any](),
             "optional": [
                 "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent) / relaunch (below 27 only: launch this app again through the developer services, as its own UI test host, or as a plain app when runner_mode is inprocess; it is closed and comes back by itself in about 30 s)."],
@@ -252,7 +252,15 @@ enum Commands {
     /// Run a command, answering before Muse's own timeout for it (timeout_ms in
     /// its spec, less a few seconds) even when the work inside is stuck: a late
     /// answer counts as a dead node and the link drops.
+    /// 27+: when the command reopened automation the idle stop had ended, its answer
+    /// says so (automation_reopened, reopen_ms), or why the reopen failed.
     static func runBounded(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        let reopen = XCTReopen()
+        let r = await XCTReopen.$current.withValue(reopen) { await runBoundedInner(command, params, link: link) }
+        return reopen.annotate(r)
+    }
+
+    private static func runBoundedInner(_ command: String, _ params: [String: Any], link: MuseLink) async -> [String: Any] {
         if let why = MuseGuard.refuseCommand(command) {
             var r = fail(why)
             r["reason"] = "guard"
@@ -846,6 +854,7 @@ enum Commands {
         var xct = ""
         // 1. XCTest: XCUIDevice.pressLockButton (WebDriverAgent), then a 0.5 s
         //    power-button device event.
+        _ = await XCTSession.shared.reopenAfterIdle()   // 27+: after the idle stop (automation_reopened)
         if let e = await XCTSession.shared.ready(.write) {
             xct = "not ready: \(e)"
         } else {
@@ -1004,8 +1013,10 @@ enum Commands {
                 var useXCT = false
                 if params["via"] as? String != "hid" {
                     if ascii {
+                        // 27+: after the idle stop automation is reopened for this too.
                         let writing = await XCTSession.shared.writing
-                        useXCT = writing
+                        let reopen = await XCTSession.shared.reopenDue
+                        useXCT = writing || reopen
                     } else {
                         useXCT = true
                     }
@@ -1054,7 +1065,7 @@ enum Commands {
                         // should type it (HID keys would double or misplace it).
                         var stops = ["no_focus", "partial:", "field_dropped_focus:", "busy:", "automation_needs_user:"]
                         // Below 27 nothing else can type: say it plainly (27+ ASCII goes on to HID keys).
-                        if XCTSession.iosMajor < 27 { stops.append("xctest_unavailable:") }
+                        if XCTSession.iosMajor < 27 || XCTReopen.current?.state.error != nil { stops.append("xctest_unavailable:") }
                         if let hit = stops.first(where: { e.hasPrefix($0) }) {
                             var r = fail(e)
                             r["reason"] = hit.trimmingCharacters(in: CharacterSet(charactersIn: ":"))

@@ -349,6 +349,10 @@ actor XCTSession {
     var closing = false
     /// The last stop was the idle one (health: idle_stopped).
     var idleStopped = false
+    /// When the idle stop happened (input.xctest idle_stopped_s_ago).
+    var idleStoppedAt = Date.distantPast
+    /// A command is reopening automation after the idle stop (others wait on ready()).
+    var reopening = false
     /// What the bridge's authorize said (service, testmanagerd's reply, RSD names).
     var authorizeInfo: [String: Any] = [:]
     /// What only the legacy path (iOS/iPadOS < 27) keeps: runner mode in use, the
@@ -401,7 +405,7 @@ actor XCTSession {
         if !evenIfBusy, inUse { return false }
         idleWatch?.cancel(); idleWatch = nil
         guard authorized else {
-            if idle { idleStopped = true }
+            if idle { idleStopped = true; idleStoppedAt = Date() }
             return true
         }
         if Self.path == .legacy, legacy.modeInUse == "test_host" {
@@ -419,7 +423,8 @@ actor XCTSession {
         _ = await Commands.off { Bridge.xctRelease() }
         closing = false
         idleStopped = idle
-        note("已停止自动化：\(why)")
+        if idle { idleStoppedAt = Date() }
+        note(idle ? "空闲 \(Self.idleClose) 秒已停止自动化" : "已停止自动化：\(why)")
         await show(.off, idle ? "空闲 \(Self.idleClose) 秒，已自动停止" : "已停止（\(why)）", "Muse 需要时会自动重新开启")
         return true
     }
@@ -468,6 +473,37 @@ actor XCTSession {
     }
 
     func idleFor() -> Double { Date().timeIntervalSince(lastUse) }
+
+    // MARK: reopening after the idle stop (27+)
+
+    /// 27+: automation was on and the idle stop ended it (banner gone, the XCTest
+    /// session released). The next command that needs XCTest reopens it first
+    /// (reopenAfterIdle), whatever route it would otherwise take. Below 27 the
+    /// commands start XCTest by themselves (no HID there), so nothing changes there.
+    var reopenDue: Bool { Self.path == .modern && idleStopped && !automation }
+
+    /// Reopen automation the way 开启 does (authorize, rebuild the session, automation
+    /// on) when the idle stop ended it. nil = nothing to do or reopened (noted on the
+    /// command's XCTReopen record: automation_reopened / reopen_ms); else why not.
+    func reopenAfterIdle() async -> String? {
+        guard reopenDue else { return nil }
+        if reopening {
+            // Another command is reopening: wait for it (ready() waits on `starting`).
+            return await ready(.write)
+        }
+        reopening = true
+        defer { reopening = false }
+        let t = Date()
+        if let e = await ready(.write) {
+            note("收到命令，自动重新开启自动化失败：\(e)")
+            XCTReopen.current?.failed(e)
+            return e
+        }
+        let ms = Int(Date().timeIntervalSince(t) * 1000)
+        note("收到命令，自动重新开启自动化（\(ms)ms）")
+        XCTReopen.current?.done(ms)
+        return nil
+    }
 
     // MARK: UI testing authorization
 
@@ -550,6 +586,11 @@ actor XCTSession {
         typingSince = Date()
         defer { typing = false }
         lastTypeInfo = [:]
+        // 27+: automation the idle stop ended is reopened first (automation_reopened).
+        if reopenDue, let e = await reopenAfterIdle() {
+            lastTypeInfo = ["automation_reopened": false, "automation_reopen_error": e]
+            return .failed(e.hasPrefix("automation_needs_user") ? e : "xctest_unavailable: 自动化空闲停止后重新开启失败，没有打字（\(e)）")
+        }
         if let e = await ready(.write) { return .failed(e) }
         // Nothing typed "successfully" into nowhere: a refused runner is told so.
         if let e = await checkUIAccess(), UIAccess.current.state == .denied, !UIAccess.sendAnyway {
@@ -738,7 +779,8 @@ actor XCTSession {
         let automationState = automation ? "on" : (idleStopped ? "idle_stopped" : "off")
         var r: [String: Any] = ["state": s.0, "automation": automation, "automation_state": automationState,
                                 "typing_confirmed": typedOnce, "enable_waiting_for_user": MGXCT.automationPending(),
-                                "session_opened": MGXCT.sessionOpened(), "session_rebuilds": Int(MGXCT.rebuilds()), "idle_close_s": Self.idleClose,
+                                // A session the idle stop released is not open, whatever XCTest still holds.
+                                "session_opened": MGXCT.sessionOpened() && (Self.path == .legacy || authorized), "session_rebuilds": Int(MGXCT.rebuilds()), "idle_close_s": Self.idleClose,
                                 "event_path": MGXCT.lastPath(), "idle_waits_skipped": Int(MGXCT.idleWaitsSkipped()),
                                 "main_thread_failure": MGXCT.lastSwallowedFailure(),
                                 "type_cps": Self.typingSpeed, "typing_now": typing, "xctest_event_stuck": MGXCT.synthesizing(),
@@ -755,6 +797,10 @@ actor XCTSession {
         if Self.path == .legacy { await legacyReport(into: &r) }
         if lastUse != Date.distantPast { r["idle_s"] = Int(idleFor()) }
         if automation, Self.idleClose > 0 { r["stops_in_s"] = max(0, Self.idleClose - Int(idleFor())) }
+        if !automation, idleStopped, idleStoppedAt != Date.distantPast {
+            r["idle_stopped_s_ago"] = Int(Date().timeIntervalSince(idleStoppedAt))
+            if Self.path == .modern { r["note"] = "reopens automatically on the next UI command" }
+        }
         return r
     }
 
@@ -873,5 +919,59 @@ final class MainWatch: @unchecked Sendable {
     static func report() -> [String] {
         lock.lock(); defer { lock.unlock() }
         return stalls
+    }
+}
+
+/// What one command's run did about automation the idle stop had ended: set by
+/// Commands.runBounded around the command (task-local, so every await inside sees
+/// it), filled by XCTSession.reopenAfterIdle, answered as automation_reopened /
+/// reopen_ms (or an honest failure when the reopen did not work).
+final class XCTReopen: @unchecked Sendable {
+    @TaskLocal static var current: XCTReopen?
+
+    private let lock = NSLock()
+    private var ms: Int?
+    private var error: String?
+
+    func done(_ ms: Int) { lock.lock(); self.ms = ms; error = nil; lock.unlock() }
+    func failed(_ e: String) { lock.lock(); if ms == nil { error = e }; lock.unlock() }
+
+    var state: (ms: Int?, error: String?) { lock.lock(); defer { lock.unlock() }; return (ms, error) }
+
+    /// The refusal of a command whose reopen failed: nothing was sent.
+    static func failure(_ what: String, _ e: String) -> [String: Any] {
+        let needsUser = e.hasPrefix("automation_needs_user")
+        var r: [String: Any] = ["ok": false, "route": "none", "automation_state": "idle_stopped",
+                                "reason": needsUser ? "automation_needs_user" : "xctest_unavailable",
+                                "error": "\(needsUser ? "automation_needs_user" : "xctest_unavailable"): 自动化空闲停止后，收到命令自动重新开启没有成功，\(what)没有发出（\(e)）",
+                                "hint": needsUser ? "解锁手机，弹出密码框就输入锁屏密码，然后再发一次" : UIAccess.hint,
+                                "setting": UIAccess.settingPath, "automation_reopen_error": e]
+        for (k, v) in UIAccess.report { r[k] = v }
+        return r
+    }
+
+    /// The command's answer with what the reopen did.
+    func annotate(_ r: [String: Any]) -> [String: Any] {
+        let st = state
+        var out = r
+        if let ms = st.ms {
+            if (out["ok"] as? Bool) == true {
+                var p = out["payload"] as? [String: Any] ?? [:]
+                p["automation_reopened"] = true
+                p["reopen_ms"] = ms
+                out["payload"] = p
+            } else {
+                out["automation_reopened"] = true
+                out["reopen_ms"] = ms
+            }
+        } else if let e = st.error, (out["ok"] as? Bool) != true {
+            out["automation_reopened"] = false
+            if out["automation_reopen_error"] == nil { out["automation_reopen_error"] = e }
+            if out["reason"] == nil {
+                out["reason"] = e.hasPrefix("automation_needs_user") ? "automation_needs_user" : "xctest_unavailable"
+                if out["hint"] == nil { out["hint"] = UIAccess.hint }
+            }
+        }
+        return out
     }
 }

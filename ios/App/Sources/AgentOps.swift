@@ -62,6 +62,11 @@ extension Commands {
     static func xctGesture(_ fingers: [Finger], name: String, via: String?) async -> [String: Any]? {
         let want = (via ?? touchVia).lowercased()
         if want == "hid" || want == "wda" { return nil }
+        // 27+: automation the idle stop ended is reopened before this touch, not skipped
+        // for HID (a touch that went nowhere while the AI thinks automation is on).
+        if let e = await XCTSession.shared.reopenAfterIdle() {
+            return XCTReopen.failure(name == "tap" ? "点按" : "手势（\(name)）", e)
+        }
         if want == "xctest" {
             if let e = await XCTSession.shared.ready(.write) { return readyFail("XCTest touch: \(e)", e) }
         } else if !(await XCTSession.shared.writing) {
@@ -228,7 +233,11 @@ extension Commands {
     /// ahead anyway, and hitWhy says why.
     static func hitInfo(_ fx: Double, _ fy: Double) async -> [String: Any]? {
         hitWhy = ""
+        // 27+: after the idle stop XCTest still holds the released session; reopen
+        // automation first (the tap that follows needs it too), never ask the dead one.
+        if let e = await XCTSession.shared.reopenAfterIdle() { hitWhy = "automation reopen failed: \(e)"; return nil }
         guard MGXCT.sessionOpened() else { hitWhy = "XCTest session not open"; return nil }
+        if XCTSession.path == .modern, !(await XCTSession.shared.isOpen) { hitWhy = "XCTest session not open"; return nil }
         await ScreenGeo.refresh(open: false)
         let size = ScreenGeo.ui
         let pt = ScreenGeo.point(fx, fy)

@@ -432,7 +432,9 @@ extension Commands {
     /// This app's own XCTest, ready to read the screen's controls (no automation
     /// mode, no banner). nil = ready, else why not and what to do.
     static func ensureInProcess(force: Bool = false) async -> String? {
-        await XCTSession.shared.ready(.read, force: force)
+        // 27+: automation the idle stop ended comes back first, as 开启 turns it on.
+        if let e = await XCTSession.shared.reopenAfterIdle() { return e }
+        return await XCTSession.shared.ready(.read, force: force)
     }
 
     /// Run blocking XCTest work off the caller; its error string or nil.
@@ -1705,6 +1707,7 @@ extension Commands {
             }
             // In the background iOS won't open links for us; XCTest can (as
             // WebDriverAgent does), with automation mode on.
+            _ = await XCTSession.shared.reopenAfterIdle()   // 27+: after the idle stop (automation_reopened)
             var xctWhy = ""
             if let e = await XCTSession.shared.ready(.write) {
                 xctWhy = "XCTest not ready: \(e)"
