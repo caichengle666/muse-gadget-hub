@@ -38,7 +38,8 @@ extension Commands {
     /// (automation_needs_user, relaunching: the app is restarting as a test host).
     static func readyFail(_ text: String, _ e: String) -> [String: Any] {
         var r = fail(text)
-        r["route"] = "none"
+        // 27+: as 433cf68 (no route key here); below 27 the route says nothing went out.
+        if XCTSession.path == .legacy { r["route"] = "none" }
         if e.hasPrefix("automation_needs_user") { r["reason"] = "automation_needs_user" }
         else if e.hasPrefix("relaunching") { r["reason"] = "relaunching"; r["retry_after_s"] = 30 }
         else if e.hasPrefix("runner_bundle_missing") { r["reason"] = "runner_bundle_missing" }
@@ -266,7 +267,8 @@ extension Commands {
         guard !r.isEmpty else {
             let e = MGXCT.lastHitError()
             if UIAccess.isDenial(e) {
-                UIAccess.denied(e)
+                // (27+ keeps 433cf68's behaviour: a refused hit test does not mark access denied.)
+                if XCTSession.path == .legacy { UIAccess.denied(e) }
                 hitWhy = "testmanagerd refused the hit test (\(e)): \(UIAccess.hint)"
             } else if e == "no_reply" {
                 hitWhy = "no answer from the accessibility hit test within \(String(format: "%.1f", budget)) s (budget adapts to the last answers, at most 2 s; typical \(hitTypical.map { String(format: "%.2f s", $0) } ?? "unknown"))"
@@ -277,7 +279,7 @@ extension Commands {
             }
             return nil
         }
-        UIAccess.ok("hit_test")
+        UIAccess.okAbout(pid: (r["pid"] as? NSNumber)?.intValue ?? 0, "hit_test")
         func label(_ d: [String: Any]) -> String {
             for k in ["label", "value", "title", "identifier"] { if let s = d[k] as? String, !s.isEmpty { return s } }
             for c in d["children"] as? [[String: Any]] ?? [] { let l = label(c); if !l.isEmpty { return l } }

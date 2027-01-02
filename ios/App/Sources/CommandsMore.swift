@@ -589,7 +589,7 @@ extension Commands {
             let front = (lastFrontHow["confidence"] as? String) == "none" ? "the app in front (unknown; read SpringBoard)" : bundle
             return ([], "tree of \(front): \(e)")
         }
-        UIAccess.ok("tree_read")
+        UIAccess.okAbout(pid: lastFrontPid, "tree_read")
         var nodes: [Node] = []
         func walk(_ d: [String: Any]) {
             let t = Int(number(d["type"]) ?? 0)
@@ -704,9 +704,19 @@ extension Commands {
 
     static func treeError(_ e: String) -> [String: Any] {
         let refused = UIAccess.isDenial(e) || UIAccess.current.state == .denied
-        var r = fail(refused ? "\(e) — testmanagerd 不让本 App 读界面。\(UIAccess.hint)" : e)
+        // Below 27: no system application element / no accessibility client is how
+        // XCTDaemonErrorDomain 41 (no UI-testing authorization) shows in a tree read.
+        let legacy41 = XCTSession.path == .legacy
+            && (refused || e.contains("no system application element") || e.contains("accessibility client not loaded") || e.contains("Code=41") || e.contains("XCTDaemonErrorDomain"))
+        var r: [String: Any]
+        if legacy41 {
+            r = fail("\(e) — 多半是 XCTDaemonErrorDomain 41：testmanagerd 没把本 App 当成已授权的 UI 测试进程，读界面、点按、打字都会被拒。\(UIAccess.hint)")
+            r["xctest_error"] = "XCTDaemonErrorDomain 41"
+        } else {
+            r = fail(refused ? "\(e) — testmanagerd 不让本 App 读界面。\(UIAccess.hint)" : e)
+        }
         r["reason"] = "no_tree"
-        if refused { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
+        if refused || legacy41 { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
         r.merge(UIAccess.report) { a, _ in a }
         return r
     }
@@ -722,6 +732,7 @@ extension Commands {
     }
 
     static func uiWindows() async -> [String: Any] {
+        if XCTSession.path == .modern { return await uiWindowsModern() }
         let (found, e) = await activeBundle()
         // Not known: say so (and why) instead of naming SpringBoard as if sure, always
         // as ok=false with reason front_unknown (also when XCTest could not even start).
@@ -739,6 +750,34 @@ extension Commands {
             return r
         }
         let bundle = found ?? ""
+        let names = await localizedNames()
+        var p: [String: Any] = ["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]]
+        for (k, v) in lastFrontHow {
+            switch k {
+            case "how": p["front_by"] = v
+            case "active": p["active_apps"] = v
+            default: p[k] = v
+            }
+        }
+        return ok(p)
+    }
+
+    /// ui.windows on iOS 27+: 433cf68's, unchanged (an XCTest that could not start
+    /// gives the tree error; front_unknown only when XCTest named no app).
+    static func uiWindowsModern() async -> [String: Any] {
+        let (bundle, e) = await activeBundle()
+        guard let bundle else { return treeError(e ?? "no tree") }
+        // Not known: say so (and why) instead of naming SpringBoard as if sure.
+        if (lastFrontHow["confidence"] as? String) == "none" {
+            var r = fail("the app in front is unknown: \(lastFrontHow["why"] ?? "XCTest named no active app")"
+                         + (UIAccess.current.state == .denied ? "。\(UIAccess.hint)" : ""))
+            r["reason"] = "front_unknown"
+            r["source"] = "none"
+            r["confidence"] = "none"
+            if UIAccess.current.state == .denied { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
+            r.merge(UIAccess.report) { a, _ in a }
+            return r
+        }
         let names = await localizedNames()
         var p: [String: Any] = ["windows": [["id": 0, "package": bundle, "title": names[bundle] ?? bundle, "active": true]]]
         for (k, v) in lastFrontHow {

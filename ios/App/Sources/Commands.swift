@@ -108,14 +108,14 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). Also runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error) and stage1 (what finishing XCTest's UI-automation init in-process answered).",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never) and starts again by itself when a command needs it; if iOS then waits for the owner (passcode), the command answers not_sent with reason automation_needs_user. Answers automation_state (on / off / idle_stopped) and idle_s. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). xct_path: modern (iOS/iPadOS 27+, the in-process runner only) or legacy (below 27). Legacy only: runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error), stage1, and settings (runner_mode / host_config / host_ctrl_caps: pending = saved, in_use = this process; relaunch_needed). On 27+ runner_mode, auto_relaunch, host_config, host_ctrl_caps and action=relaunch answer ok=false reason not_applicable_ios27 and change nothing.",
             "required": [String: Any](),
             "optional": [
-                "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent) / relaunch (launch this app again through the developer services as its own UI test host; it is closed and comes back by itself in about 30 s)."],
-                "runner_mode": ["type": "string", "description": "How the app becomes a UI test runner: auto (default: test_host below iOS 27, inprocess from 27, relaunch as test host when testmanagerd refuses), inprocess (XCTest inside the app; proven on iOS 27) or test_host (XCTest's own driver runs the app's MuseGadgetRunner test bundle; for iOS 18-26 where testmanagerd refuses the in-process runner). Takes effect in a freshly opened app (or after action=relaunch). Kept."],
-                "auto_relaunch": ["type": "boolean", "description": "In auto mode, let the app relaunch itself as a test host when testmanagerd refuses (default true; at most once per 10 minutes). Kept."],
-                "host_config": ["type": "string", "description": "test_host only: ide (default: the test configuration comes from the developer-services side) or local (built in the app). Kept."],
-                "host_ctrl_caps": ["type": "boolean", "description": "test_host only: send Xcode's IDE capabilities on testmanagerd's control session too (default false). Kept."],
+                "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent) / relaunch (below 27 only: launch this app again through the developer services, as its own UI test host, or as a plain app when runner_mode is inprocess; it is closed and comes back by itself in about 30 s)."],
+                "runner_mode": ["type": "string", "description": "Below iOS 27 only: how the app becomes a UI test runner: auto (default: test_host, relaunch as test host when testmanagerd refuses), inprocess (XCTest inside the app) or test_host (XCTest's own driver runs the app's MuseGadgetRunner test bundle). Saved; takes effect after action=relaunch (or reopening the app), also for inprocess. Kept."],
+                "auto_relaunch": ["type": "boolean", "description": "Below iOS 27 only: in auto mode, let the app relaunch itself as a test host when testmanagerd refuses (default true; at most once per 10 minutes). Kept."],
+                "host_config": ["type": "string", "description": "Below iOS 27, test_host only: ide (default: the test configuration comes from the developer-services side) or local (built in the app). Saved; takes effect after action=relaunch."],
+                "host_ctrl_caps": ["type": "boolean", "description": "Below iOS 27, test_host only: send Xcode's IDE capabilities on testmanagerd's control session too (default false). Saved; takes effect after action=relaunch."],
                 "event_path": ["type": "string", "description": "How XCTest events go out: auto (default: in-process synthesizeWithError:, the daemon when that refuses), direct or daemon. Kept."],
                 "idle_close_s": ["type": "integer", "description": "Stop after this many idle seconds (default 90); 0 = never."],
                 "orientation": ["type": "string", "description": "Which way up the screen is: auto (default: testmanagerd, SpringBoard services, the screenshot's shape, gravity, in that order) or pin portrait / landscape_right (home button or bottom edge on the right) / landscape_left / portrait_upside_down, only when auto reads it wrong. Kept until set back to auto."],
@@ -316,6 +316,19 @@ enum Commands {
         case "input.touch": return await agentTouch(params)
         case "input.keyboard": return await keyboard(params)
         case "input.xctest":
+            // iOS/iPadOS 27+: the modern path has no runner modes, test host or relaunch:
+            // refuse those before acting on anything else in the call.
+            if XCTSession.path == .modern {
+                let legacyOnly = XCTPath.legacyParams.filter { params[$0] != nil }
+                    + ((params["action"] as? String) == "relaunch" ? ["action=relaunch"] : [])
+                if !legacyOnly.isEmpty {
+                    var r = fail("not_applicable_ios27: \(legacyOnly.joined(separator: ", ")) only apply below iOS 27; on \(Lab.systemVersion) this app always uses the in-process XCTest runner (xct_path modern). Nothing was changed.")
+                    r["reason"] = "not_applicable_ios27"
+                    r["xct_path"] = XCTPath.modern.rawValue
+                    r["ignored"] = legacyOnly
+                    return r
+                }
+            }
             if let v = params["orientation"] {
                 guard let o = ScreenGeo.parse(v) else { return fail("orientation: auto, portrait, portrait_upside_down, landscape_right, landscape_left (or 0-4)") }
                 if let o { UserDefaults.standard.set(String(o), forKey: ScreenGeo.orientationKey) }
@@ -332,16 +345,23 @@ enum Commands {
             if params["orientation"] != nil || params["touch_rotation"] != nil {
                 await ScreenGeo.refresh(maxAge: 0, open: false)
             }
+            // Below 27 only (legacy path): kept, and used by the next launch or action=relaunch.
+            var pendingNote: String?
             if let v = params["runner_mode"] as? String {
                 guard ["auto", "inprocess", "test_host"].contains(v.lowercased()) else { return fail("runner_mode: auto, inprocess or test_host") }
                 UserDefaults.standard.set(v.lowercased(), forKey: XCTSession.runnerModeKey)
+                pendingNote = "runner_mode"
             }
             if let v = jsonBool(params["auto_relaunch"]) { UserDefaults.standard.set(v, forKey: XCTSession.autoRelaunchKey) }
             if let v = params["host_config"] as? String {
                 guard ["ide", "local"].contains(v.lowercased()) else { return fail("host_config: ide or local") }
                 UserDefaults.standard.set(v.lowercased(), forKey: XCTSession.hostConfigKey)
+                pendingNote = [pendingNote, "host_config"].compactMap { $0 }.joined(separator: ", ")
             }
-            if let v = jsonBool(params["host_ctrl_caps"]) { UserDefaults.standard.set(v, forKey: XCTSession.hostCtrlCapsKey) }
+            if let v = jsonBool(params["host_ctrl_caps"]) {
+                UserDefaults.standard.set(v, forKey: XCTSession.hostCtrlCapsKey)
+                pendingNote = [pendingNote, "host_ctrl_caps"].compactMap { $0 }.joined(separator: ", ")
+            }
             if let n = number(params["idle_close_s"]) {
                 UserDefaults.standard.set(clampInt(n, min: 0, max: 31_536_000, default: 0), forKey: XCTSession.idleKey)
                 await XCTSession.shared.rewatch()
@@ -359,7 +379,8 @@ enum Commands {
                 }
             case "relaunch":
                 let e = await XCTSession.shared.relaunchAsTestHost("Muse 要求（input.xctest action=relaunch）")
-                var r = e.hasPrefix("relaunching") ? ok(["relaunching": true, "note": e]) : fail(e)
+                let next = XCTSession.runnerModeSetting == "inprocess" ? "inprocess" : "test_host"
+                var r = e.hasPrefix("relaunching") ? ok(["relaunching": true, "note": e, "next_runner_mode": next]) : fail(e)
                 if !e.hasPrefix("relaunching") { r["payload"] = await XCTSession.shared.report() }
                 return r
             case "stop":
@@ -375,6 +396,9 @@ enum Commands {
             }
             var rep = await XCTSession.shared.report()
             rep["geometry"] = ScreenGeo.report
+            if let pendingNote {
+                rep["note"] = "\(pendingNote) saved; takes effect after action=relaunch (or reopening the app). This process still runs runner_mode \(rep["runner_mode_in_use"] ?? "?") (see settings.*.pending / in_use)."
+            }
             return ok(rep)
         case "clipboard.set":
             guard let text = params["text"] as? String else { return fail("text is required") }
