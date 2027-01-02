@@ -14,6 +14,8 @@ import sys
 import tempfile
 
 PY = f"{sys.version_info.major}.{sys.version_info.minor}"
+# Build tools that never go into the app (delocate ships x86_64 test objects).
+SKIP = {"delocate", "pip", "setuptools", "wheel"}
 MACHO = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xce\xfa\xed\xfe")
 
 
@@ -39,6 +41,8 @@ def thin_files(dist):
 def lacking():
     found = {}
     for dist in md.distributions():
+        if (dist.metadata["Name"] or "").lower() in SKIP:
+            continue
         bad = thin_files(dist)
         if bad:
             found[dist.metadata["Name"]] = (dist.version, bad)
