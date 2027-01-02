@@ -829,9 +829,21 @@ pub extern "C" fn mg_status() -> *mut c_char {
             // (device-proven), but each reopen bumps the epoch and drops the XCTest
             // sessions and the kept HID stream: reopen for that at most once per
             // MISSING_REOPEN_EVERY, and otherwise report the tunnel as it is.
+            // 2027-01-02: reopening the tunnel ends testmanagerd's sessions for this app
+            // (automation mode and its banner go; UI actions answer XCTDaemonErrorDomain 41
+            // until XCTest is authorized again). While they are held, a probe that only
+            // timed out (a busy phone) or services still missing do not reopen it.
+            let held = more::xct_held();
+            if held && probe.is_err() {
+                let mut v = service_summary(c);
+                v["reopened"] = Value::Bool(false);
+                v["probe"] = json!("lockdown probe timed out; tunnel kept (XCTest sessions held on it)");
+                v["hid_stream"] = Value::Bool(KEPT.lock().await.is_some() && stream_alive());
+                return Ok(v);
+            }
             if let Ok(Ok(mut lockdown)) = probe {
                 let complete = service_summary(c)["missing"].as_array().map(|m| m.is_empty()).unwrap_or(true);
-                let reopen_now = !complete && {
+                let reopen_now = !complete && !held && {
                     let mut last = LAST_MISSING_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
                     let due = last.map(|t| t.elapsed() >= MISSING_REOPEN_EVERY).unwrap_or(true);
                     if due {
@@ -1294,7 +1306,10 @@ pub extern "C" fn mg_screenshot(path: *const c_char) -> *mut c_char {
                 let server = &mut cached.as_mut().unwrap().1;
                 // A kept connection may have gone stale without the tunnel changing (a
                 // service restarted): its first try waits 3 s, then a fresh connection.
-                let limit = if reused && tries == 1 { SHOT_CACHED_FIRST_TIMEOUT } else { SHOT_STEP_TIMEOUT };
+                // (6cb3dec cut a reused connection's first try at 3 s; an iPhone's full-size
+                // PNG can take longer, and a cut shot dropped the connection mid-message: back
+                // to one limit for every try, as before.)
+                let limit = SHOT_STEP_TIMEOUT;
                 let shot: Result<Vec<u8>, String> = match tokio::time::timeout(limit, async {
                     let mut shot = idevice::dvt::screenshot::ScreenshotClient::new(server)
                         .await
@@ -1339,8 +1354,6 @@ static SHOT: Lazy<Mutex<Option<(u64, idevice::dvt::remote_server::RemoteServerCl
     Lazy::new(|| Mutex::new(None));
 /// Longest one DVT step of a screenshot (connect, first message, the shot) may take.
 const SHOT_STEP_TIMEOUT: Duration = Duration::from_secs(15);
-/// The first try on a kept (reused) DVT connection: past this it is taken as stale.
-const SHOT_CACHED_FIRST_TIMEOUT: Duration = Duration::from_secs(3);
 /// Hash of the last screenshot, to tell an unchanged screen.
 static LAST_SHOT: StdMutex<Option<u64>> = StdMutex::new(None);
 
@@ -1412,14 +1425,20 @@ async fn gate_open(c: &mut Conn) -> Result<Option<Stream>, String> {
         let mut kept = KEPT.lock().await;
         let max_age = cfg_u64("max_age_s");
         let too_old = |k: &Stream| max_age > 0 && k.started.elapsed() > Duration::from_secs(max_age);
-        if kept.as_ref().is_some_and(|k| !stream_alive() || too_old(k)) {
+        if kept.as_ref().is_some_and(|k| !stream_fresh(k) || too_old(k)) {
             if let Some(old) = kept.take() { close_stream(old).await; }
         }
-        if kept.is_none() { *kept = Some(start_stream(c).await?); }
+        let new = kept.is_none();
+        STREAM_NEW.store(new, std::sync::atomic::Ordering::Relaxed);
+        if new { *kept = Some(start_stream(c).await?); }
         return Ok(None);
     }
+    STREAM_NEW.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(Some(start_stream(c).await?))
 }
+
+/// Whether the last gate_open started a new screen stream (touch diagnostics).
+static STREAM_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Close what gate_open opened; a failure also drops the kept stream so the next call starts fresh.
 async fn gate_close(s: Option<Stream>, failed: bool) {
@@ -1442,6 +1461,8 @@ struct Stream {
     /// the app. They also stamp LAST_PACKET, which tells a live stream.
     drains: Vec<tokio::task::JoinHandle<()>>,
     started: std::time::Instant,
+    /// PACKETS when this stream started: whether the phone has sent anything on it.
+    packets_at_start: u64,
     /// One HID connection, touchscreen and keyboard for the whole stream (as
     /// Pinky does), instead of a new connection and keyboard for every gesture.
     hid: Option<UniversalHidServiceClient<Box<dyn ReadWrite>>>,
@@ -1496,6 +1517,8 @@ impl Drop for Stream {
 
 /// Milliseconds since RT start when the stream last sent anything.
 static LAST_PACKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Datagrams the phone has sent on any stream (a stream's own count is this minus packets_at_start).
+static PACKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RT_START: Lazy<std::time::Instant> = Lazy::new(std::time::Instant::now);
 fn now_ms() -> u64 { RT_START.elapsed().as_millis() as u64 }
 
@@ -1522,6 +1545,7 @@ fn drain(sock: idevice::tcp::handle::UdpSocketHandle) -> Vec<tokio::task::JoinHa
     let reader = RT.spawn(async move {
         while let Ok(dg) = rs.recv().await {
             LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+            PACKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut st = rseen.lock().unwrap_or_else(|e| e.into_inner());
             if is_rtcp(&dg.data) {
                 st.rtcp_port = dg.source_port;
@@ -1579,6 +1603,33 @@ fn stream_alive() -> bool {
     now_ms().saturating_sub(LAST_PACKET.load(std::sync::atomic::Ordering::Relaxed)) < 10_000
 }
 
+/// Whether a kept stream is still trusted for the next gesture (2027-01-02: on an
+/// iPhone with iOS 27.2.1 the first HID taps of a run landed and later ones, sent a
+/// few seconds apart on the kept stream, did not). A phone that sends (RTCP every
+/// second) and went quiet for 4 s, or one that never sent anything on this stream
+/// (so no receiver report ever went back) 3 s after it started, is replaced before
+/// the gesture: a fresh stream costs about a second, a silently dropped tap more.
+fn stream_fresh(s: &Stream) -> bool {
+    let got = PACKETS.load(std::sync::atomic::Ordering::Relaxed) > s.packets_at_start;
+    let quiet = now_ms().saturating_sub(LAST_PACKET.load(std::sync::atomic::Ordering::Relaxed));
+    if got { quiet < 4_000 } else { s.started.elapsed() < Duration::from_millis(3_000) }
+}
+
+/// What a touch went out on: a new or the kept stream, its age, what the phone sent on it.
+fn stream_info(s: &Stream) -> Value {
+    json!({
+        "new": STREAM_NEW.load(std::sync::atomic::Ordering::Relaxed),
+        "age_ms": s.started.elapsed().as_millis() as u64,
+        "packets": PACKETS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(s.packets_at_start),
+        "last_packet_ms_ago": now_ms().saturating_sub(LAST_PACKET.load(std::sync::atomic::Ordering::Relaxed)),
+    })
+}
+
+/// When the last touch gesture ended (ms since RT start): the next one waits until
+/// MIN_TOUCH_GAP_MS have passed, so two taps sent back to back never run together.
+static LAST_TOUCH_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MIN_TOUCH_GAP_MS: u64 = 150;
+
 /// HID events only land while a displayservice media stream is up (dtuhidd's
 /// auth gate). Start one (audio then video, one session); its RTP is ignored.
 async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
@@ -1614,9 +1665,10 @@ async fn start_stream(c: &mut Conn) -> Result<Stream, String> {
     // backboardd re-matches the HID surfaces against the authenticated stream.
     tokio::time::sleep(Duration::from_millis(cfg_u64("settle_ms"))).await;
     LAST_PACKET.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    let packets_at_start = PACKETS.load(std::sync::atomic::Ordering::Relaxed);
     let mut drains = drain(audio);
     drains.extend(drain(video));
-    Ok(Stream { client, drains, started: std::time::Instant::now(), hid: None, surface: None, kb: None })
+    Ok(Stream { client, drains, started: std::time::Instant::now(), packets_at_start, hid: None, surface: None, kb: None })
 }
 
 enum Gesture {
@@ -1733,6 +1785,10 @@ async fn touch(g: Gesture) -> Result<Value, String> {
             None => kept.as_mut().ok_or_else(|| "screen stream closed; try again".to_string())?,
         };
         let (id, surfaces) = s.touchscreen(c).await?;
+        let stream = stream_info(s);
+        let since = now_ms().saturating_sub(LAST_TOUCH_END.load(std::sync::atomic::Ordering::Relaxed));
+        let waited = MIN_TOUCH_GAP_MS.saturating_sub(since);
+        if waited > 0 { tokio::time::sleep(Duration::from_millis(waited)).await; }
         let h = s.hid(c).await?;
         use hid::{TOUCHSCREEN_STATE_CONTACT as DOWN, TOUCHSCREEN_STATE_RELEASE as UP};
         // Every report goes out on a clock (start + planned offset), so a gesture
@@ -1804,6 +1860,7 @@ async fn touch(g: Gesture) -> Result<Value, String> {
             Ok(())
         }
         .await;
+        LAST_TOUCH_END.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = played {
             // Lift whatever may still be down (best effort), then report.
             match &g {
@@ -1812,7 +1869,7 @@ async fn touch(g: Gesture) -> Result<Value, String> {
             }
             return Err(e);
         }
-        Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces, "kept_stream": gate_kept()}))
+        Ok::<Value, String>(json!({"surface": id, "surfaces": surfaces, "kept_stream": gate_kept(), "stream": stream, "gap_wait_ms": waited}))
     }
     .await;
     drop(kept);

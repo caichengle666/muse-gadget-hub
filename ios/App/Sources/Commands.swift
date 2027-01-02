@@ -456,6 +456,9 @@ enum Commands {
             }
             p["build"] = Build.info
             p["signing"] = Signing.report
+            // 27+: testmanagerd's refusals (41) this run, the same object input.xctest has.
+            p["testmanagerd_refusal"] = XCTRefusal.report
+            p["xctest_authorized"] = UIAccess.authorized
             // Services missing: the full RSD list (names only) tells why (late, or never offered).
             if let m = r["missing"] as? [String], !m.isEmpty, let names = r["names"] as? [String] {
                 p["service_names"] = names
@@ -547,7 +550,8 @@ enum Commands {
         // also tells the orientation when nothing else does. Turned upright for the app
         // in front, so pixels, tree frames and touches share one space.
         ScreenGeo.noteShot(width: cg.width, height: cg.height)
-        await ScreenGeo.refresh()
+        // SpringBoard services and the picture's shape only: no testmanagerd, no XCTest.
+        await ScreenGeo.refresh(open: false)
         let o = ScreenGeo.orientation
         let upright = ScreenGeo.shotsComeUpright
         let (up, degrees) = await Task.detached(priority: .userInitiated) { ScreenGeo.upright(cg, o, comesUpright: upright) }.value
@@ -564,8 +568,25 @@ enum Commands {
     static var lastCaptureDigest: String?
 
     static func capture(_ params: [String: Any], link: MuseLink) async -> [String: Any] {
+        // 2027-01-02 (蔡总, iPhone 27): the "自动化正在运行" banner went right after a
+        // capture. A capture now touches only the DVT screenshot and SpringBoard services
+        // (no testmanagerd, no XCTest), and says whether automation or testmanagerd's
+        // sessions were lost while it ran (automation_lost, 运行记录), so a repeat names itself.
+        await XCTSession.shared.noteUse()
+        let was = await XCTSession.shared.automationSnapshot()
+        let heldBefore = await Bridge.run { Bridge.xctHeld() }
         let (r, shot) = await takeShot()
-        if let e = bridgeError(r) { return e }
+        let heldAfter = await Bridge.run { Bridge.xctHeld() }
+        let now = await XCTSession.shared.automationSnapshot()
+        let lost = (was.automation && !now.automation) || (heldBefore && !heldAfter)
+        if lost {
+            EventLog.add("截图时自动化 / testmanagerd 会话丢了：automation \(was.automation)→\(now.automation)，会话 \(heldBefore)→\(heldAfter)，截图 reconnected=\(r["reconnected"] ?? false) tries=\(r["tries"] ?? "?") reused=\(r["reused_connection"] ?? "?")")
+        }
+        if let e = bridgeError(r) {
+            var f = e
+            if lost { f["automation_lost"] = true }
+            return f
+        }
         let digest = r["digest"] as? String
         if jsonBool(params["skip_same"]) == true, let digest, digest == lastCaptureDigest, imageSize.width > 0 {
             return ok(["unchanged": true, "width": Int(imageSize.width), "height": Int(imageSize.height),
@@ -608,6 +629,12 @@ enum Commands {
         }
         if jsonBool(params["inline"]) ?? true, jpeg.count <= 170_000 {
             payload["image_base64"] = jpeg.base64EncodedString()
+        }
+        payload["screenshot_connection"] = ["reused": r["reused_connection"] ?? NSNull(), "tries": r["tries"] ?? NSNull(),
+                                            "tunnel_reconnected": r["reconnected"] ?? false] as [String: Any]
+        if lost {
+            payload["automation_lost"] = true
+            payload["automation_note"] = "automation or testmanagerd's sessions ended while this capture ran (see 运行记录); the next Chinese typing or ui.tree turns it on again"
         }
         lastCaptureDigest = digest
         return ok(payload)
@@ -654,7 +681,7 @@ enum Commands {
             }
             let fling = jsonBool(params["fling"]) ?? sideways
             let r = await off { swipeHID(x1, y1, x2, y2, ms: ms, fling: fling) }
-            return (r["ok"] as? Bool) == true ? ok(["swiped": dir, "via": "hid"]) : hidFail(r)
+            return (r["ok"] as? Bool) == true ? ok(hidKeys(r, ["swiped": dir, "via": "hid"], x1, y1)) : hidFail(r)
         }
         if action == "multi" { return await multiTouch(params, fraction: fraction) }
         guard let x = number(params["x"]), let y = number(params["y"]) else { return fail("x and y are required") }
@@ -691,17 +718,17 @@ enum Commands {
         switch action {
         case "tap":
             let r = await off { Bridge.tap(ux, uy) }
-            return (r["ok"] as? Bool) == true ? ok(["tapped": [x, y], "surface": r["surface"] ?? NSNull(), "via": "hid"]) : hidFail(r)
+            return (r["ok"] as? Bool) == true ? ok(hidKeys(r, ["tapped": [x, y], "surface": r["surface"] ?? NSNull(), "via": "hid"], ux, uy)) : hidFail(r)
         case "double":
             // Both taps in one screen session, 80 ms apart: two separate taps were
             // about a second apart and read as two single taps.
             let gap = clampU32(number(params["gap_ms"]), min: 30, max: 400, default: 80)
             let r = await off { Bridge.doubleTap(ux, uy, gapMs: gap) }
-            return (r["ok"] as? Bool) == true ? ok(["double_tapped": [x, y], "via": "hid"]) : hidFail(r)
+            return (r["ok"] as? Bool) == true ? ok(hidKeys(r, ["double_tapped": [x, y], "via": "hid"], ux, uy)) : hidFail(r)
         case "long":
             let ms = clampU32(number(params["duration_ms"]), max: 30_000, default: 800)
             let r = await off { Bridge.drag(ux, uy, ux, uy, ms: ms) }
-            return (r["ok"] as? Bool) == true ? ok(["long_pressed": [x, y], "via": "hid"]) : hidFail(r)
+            return (r["ok"] as? Bool) == true ? ok(hidKeys(r, ["long_pressed": [x, y], "via": "hid"], ux, uy)) : hidFail(r)
         case "drag":
             guard let ex = number(params["end_x"]), let ey = number(params["end_y"]),
                   let (uex, uey) = unit(ex, ey, fraction: fraction) else { return fail("end_x and end_y are required") }
@@ -722,6 +749,21 @@ enum Commands {
         default:
             return fail("action must be tap, double, long, swipe, drag, pinch, drag_collect or multi")
         }
+    }
+
+    /// A HID touch's result with what it went out on: the screen stream (new or kept,
+    /// its age, what the phone sent on it), the orientation the panel point was turned
+    /// by and the panel fraction (diagnostics for taps that were sent but did not land).
+    static func hidKeys(_ r: [String: Any], _ base: [String: Any], _ ux: Double, _ uy: Double) -> [String: Any] {
+        var out = base
+        out["route"] = "hid"
+        if let st = r["stream"] { out["hid_stream"] = st }
+        if let w = r["gap_wait_ms"] as? NSNumber, w.intValue > 0 { out["hid_gap_wait_ms"] = w }
+        let o = Bridge.hidOrientation
+        let pnl = Bridge.panel(ux, uy)
+        out["hid_orientation"] = o
+        out["hid_panel"] = [(Double(pnl.0) / 65535 * 1000).rounded() / 1000, (Double(pnl.1) / 65535 * 1000).rounded() / 1000]
+        return out
     }
 
     /// A swipe that stops where it ends: the finger rests 120 ms before lifting,
@@ -988,6 +1030,7 @@ enum Commands {
     }
 
     static func keyboard(_ params: [String: Any]) async -> [String: Any] {
+        await XCTSession.shared.noteUse()
         var done: [String] = []
         var note = ""
         var extra: [String: Any] = [:]
@@ -1023,8 +1066,16 @@ enum Commands {
                 // ASCII uses it only when automation is already on; otherwise HID keys
                 // type it without turning automation (and its banner) on.
                 var useXCT = false
+                // 27+: testmanagerd refused UI actions in this automation session (41):
+                // XCTest typing would answer "typed" with nothing typed (iPhone 27.2.1,
+                // 2027-01-02). ASCII goes HID keys (checked by OCR), Chinese fails honestly.
+                let refused41 = XCTSession.path == .modern && XCTRefusal.actionsRefused && jsonBool(params["allow_unauthorized"]) != true
                 if params["via"] as? String != "hid" {
-                    if ascii {
+                    if refused41 {
+                        useXCT = false
+                        why = "xctest_unavailable: testmanagerd 在本次自动化会话里拒绝了 UI 操作（XCTDaemonErrorDomain 41），XCTest 打字不会落地"
+                        extra["xctest_fallback"] = "refused_41"
+                    } else if ascii {
                         // Only while automation is on (as 7d12a01); after the idle stop
                         // ASCII goes out as HID keys (no reopen just for it).
                         useXCT = await XCTSession.shared.writing
@@ -1054,6 +1105,24 @@ enum Commands {
                     }
                     switch outcome {
                     case .typed(let verified):
+                        let info0 = await XCTSession.shared.typeInfo()
+                        // 27+: "typed" is not proof. The field could not be read back because
+                        // testmanagerd refused (41), or the read-back did not show the text:
+                        // answered ok:false typing_not_verified (it may be in: not retyped).
+                        if XCTSession.path == .modern, verified != true {
+                            let unread = [info0["field_check"], info0["field_check_after"]].compactMap { $0 as? String }
+                                .first { $0.hasPrefix("unread") && (UIAccess.isDenial($0) || XCTRefusal.is41($0)) }
+                            if verified == false || unread != nil || XCTRefusal.actionsRefused {
+                                var r = fail("typing_not_verified: XCTest 说已发送，但\(unread != nil || XCTRefusal.actionsRefused ? "testmanagerd 拒绝读回输入框（XCTDaemonErrorDomain 41），无法确认文字进去了" : "读回输入框没看到这段文字")。没有重打：先截图确认，再决定要不要重打。\(unread != nil || XCTRefusal.actionsRefused ? XCTRefusal.hint : "")")
+                                r["reason"] = "typing_not_verified"
+                                r["route"] = "xctest_" + MGXCT.lastPath()
+                                r["verified"] = verified.map { $0 as Any } ?? NSNull()
+                                for (k, v) in info0 where r[k] == nil { r[k] = v }
+                                r.merge(UIAccess.report) { a, _ in a }
+                                if XCTRefusal.everRefused { r["testmanagerd_refusal"] = XCTRefusal.report; r["hint"] = XCTRefusal.hint }
+                                return r
+                            }
+                        }
                         done.append("typed_xctest")
                         handled = true
                         extra["route"] = "xctest_" + MGXCT.lastPath()
@@ -1077,6 +1146,9 @@ enum Commands {
                         var stops = ["no_focus", "partial:", "field_dropped_focus:", "busy:", "automation_needs_user:"]
                         // Below 27 nothing else can type: say it plainly (27+ ASCII goes on to HID keys).
                         if XCTSession.iosMajor < 27 || XCTReopen.current?.state.error != nil { stops.append("xctest_unavailable:") }
+                        // 27+ refused in this session (41), found by type() itself: note it
+                        // like the up-front refusal (ASCII goes on to HID keys below).
+                        if e.hasPrefix("xctest_unavailable:"), XCTRefusal.actionsRefused { extra["xctest_fallback"] = "refused_41" }
                         if let hit = stops.first(where: { e.hasPrefix($0) }) {
                             var r = fail(e)
                             r["reason"] = hit.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
@@ -1094,8 +1166,35 @@ enum Commands {
                         let r = await off { Bridge.type(text) }
                         if let e = bridgeError(r) { return e }
                         done.append("typed_keys")
+                        extra["route"] = "hid"
                         do {
                             note = "按键逐个输入\(why.isEmpty ? "" : "（XCTest 不可用：\(why)）")；中文输入法下字母会变成拼音候选，要先切到英文键盘"
+                        }
+                        if extra["xctest_fallback"] as? String == "refused_41" {
+                            // No tree read here (refused): check the text on screen by OCR.
+                            await Commands.steadySleep(500_000_000)
+                            let (lines, oe) = await ocr(area: nil, fast: false)
+                            if oe == nil {
+                                let seen = squash(lines.map { $0.text }.joined())
+                                let found = seen.contains(squash(text))
+                                extra["verified"] = found
+                                extra["verified_by"] = "ocr"
+                                if !found {
+                                    var f = fail("typing_not_verified: 英文按键已用 HID 逐个发出（testmanagerd 拒绝 XCTest，41），但截图文字识别没看到「\(text)」。没有重打：先截图确认（中文输入法下字母会变成拼音候选）。\(XCTRefusal.hint)")
+                                    f["reason"] = "typing_not_verified"
+                                    f["route"] = "hid"
+                                    f["xctest_fallback"] = "refused_41"
+                                    f["verified"] = false
+                                    f["verified_by"] = "ocr"
+                                    f["testmanagerd_refusal"] = XCTRefusal.report
+                                    f.merge(UIAccess.report) { a, _ in a }
+                                    return f
+                                }
+                            } else {
+                                extra["verified"] = NSNull()
+                                extra["verify_error"] = oe ?? "?"
+                            }
+                            extra["testmanagerd_refusal"] = XCTRefusal.report
                         }
                     } else if params["via"] as? String != "hid", await wdaRunner() != nil {
                         // Last resort for Chinese / emoji: an installed WebDriverAgent.
@@ -1104,7 +1203,18 @@ enum Commands {
                         if (r["ok"] as? Bool) != true { return r }
                         done.append("typed_wda")
                     } else {
-                        return fail(why.isEmpty ? "via=hid 只能逐键打 ASCII，中文和 emoji 要用 XCTest" : "中文打字没开成：\(why)")
+                        var f = fail(why.isEmpty ? "via=hid 只能逐键打 ASCII，中文和 emoji 要用 XCTest" : "中文打字没开成：\(why)")
+                        if why.hasPrefix("xctest_unavailable:") || XCTRefusal.actionsRefused {
+                            // 27+ refused (41): nothing typed; say so with what to do.
+                            f = fail("xctest_unavailable: 中文/emoji 没有打：testmanagerd 在本次自动化会话里拒绝了 UI 操作（XCTDaemonErrorDomain 41），XCTest 打字不会落地，HID 按键只能打英文。\(XCTRefusal.hint)")
+                            f["reason"] = "xctest_unavailable"
+                            f["hint"] = XCTRefusal.hint
+                            f["setting"] = UIAccess.settingPath
+                            f["route"] = "none"
+                            f["testmanagerd_refusal"] = XCTRefusal.report
+                            f.merge(UIAccess.report) { a, _ in a }
+                        }
+                        return f
                     }
                 }
             }

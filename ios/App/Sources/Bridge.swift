@@ -27,6 +27,17 @@ enum Bridge {
         let r = once(body)
         let kind = staleKind(r)
         guard kind.before || (repeatable && kind.during) else { return r }
+        // 2027-01-02: dropping the tunnel ends testmanagerd's sessions for this app
+        // (automation mode and its banner go; UI actions answer XCTDaemonErrorDomain 41
+        // until XCTest is authorized again). A read that failed part way (a timed-out or
+        // reset screenshot) is not a dead tunnel: while XCTest holds sessions on it, only
+        // an error from before anything was sent (the tunnel really is stale) drops it.
+        let e = (r["error"] as? String) ?? "?"
+        if !kind.before, xctHeld() {
+            _ = EventLog.add("开发者隧道：调用中途出错（\(e.prefix(120))），XCTest 会话在用这条隧道，没有重连")
+            return r
+        }
+        _ = EventLog.add("开发者隧道重连（\(e.prefix(120))）\(xctHeld() ? "：XCTest 会话会失效，下次要用时重新授权" : "")")
         _ = once { mg_disconnect() }
         if let e = r["error"] as? String, e.contains("cannot reach 10.7.0.1") { refreshPort() }
         Thread.sleep(forTimeInterval: 1.5)
@@ -202,6 +213,8 @@ enum Bridge {
     /// 27+: authorize_test exactly as 7bf36ac (device-tested on iOS 27).
     static func xctAuthorizeModern(_ pid: UInt64) -> [String: Any] { tunnel(repeatable: false) { mg_xct_authorize_modern(pid) } }
     static func xctState() -> [String: Any] { call { mg_xct_state() } }
+    /// testmanagerd's sessions for this app are held on the current tunnel (no phone I/O).
+    static func xctHeld() -> Bool { (xctState()["current"] as? Bool) == true }
     static func xctRelease() -> [String: Any] { call { mg_xct_release() } }
     /// runner_mode test_host: the IDE side for this app as its own UI test host.
     static func xctHostStart(_ pid: UInt64, bundleURL: String, module: String, ctrlCaps: Bool, session: String) -> [String: Any] {

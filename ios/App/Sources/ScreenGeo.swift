@@ -24,11 +24,10 @@ import UIKit
 //
 // The orientation, first answer wins, kept for 1 s (refresh):
 //  1. setting     input.xctest orientation=1...4 pinned it
-//  2. interface / device   testmanagerd (MGXCT.interfaceOrientation), when this
-//                 app's XCTest session is open and not refused
+//  2. (removed 2027-01-02: testmanagerd's orientation over XCTest's daemon proxy)
 //  3. interface   SpringBoard services' getInterfaceOrientation (no XCTest at all;
 //                 orientation_via springboardservices)
-//  4. (XCTest opened here when allowed, then 2 again)
+//  4. (removed 2027-01-02: opening XCTest from here)
 //  5. screenshot  the last raw screenshot's shape (<= 30 s old): wider than tall =
 //                 landscape; taller = portrait only once pictures are known to come
 //                 upright. Left or right: gravity (motion), else UIDevice, else the
@@ -144,7 +143,6 @@ enum ScreenGeo {
         }
     }
 
-    @MainActor private final class Opening { var done = false; var ok = false }
 
     private static func use(_ o: Int, _ how: String, via who: String = "") {
         orientation = o
@@ -205,8 +203,8 @@ enum ScreenGeo {
     }
 
     /// Ask which way up the screen is, at most once per `maxAge` s (order at the top).
-    /// Opens XCTest's read-only session when it is closed (no banner) unless `open` is
-    /// false, and only when SpringBoard services gave no answer.
+    /// Never asks testmanagerd and never opens XCTest (`open` is kept for the callers
+    /// and ignored since 2027-01-02).
     static func refresh(maxAge: TimeInterval = 1, open: Bool = true) async {
         if let p = pinned { use(p, "setting", via: "input.xctest"); return }
         if Date().timeIntervalSince(checkedAt) < maxAge {
@@ -231,22 +229,15 @@ enum ScreenGeo {
             use(o, how, via: who)
             return true
         }
-        func askTestmanagerd() async -> (Int, String)? {
-            let d = await Bridge.run { () -> [String: Any]? in MGXCT.interfaceOrientation(0.8) as? [String: Any] }
-            if let o = (d?["orientation"] as? NSNumber)?.intValue, (1...4).contains(o) {
-                // Below 27 only an answer counts toward UI access; on 27+ testmanagerd's
-                // orientation is no evidence (it answers without UI-testing authorization).
-                if XCTSession.path == .legacy { UIAccess.ok("testmanagerd_orientation") }
-                return (o, d?["source"] as? String ?? "interface")
-            }
-            return nil
-        }
-        let refused = UIAccess.current.state == .denied
-        var readable = await XCTSession.shared.isOpen
-        // 2. testmanagerd, when the session is open already.
-        if readable, !refused, case let (o, how)? = await askTestmanagerd() {
-            if await accept(o, how, "testmanagerd") { return }
-        }
+        // 2 and 4 are gone (2027-01-02, 蔡总's iPhone 27 lead: the "自动化正在运行"
+        // banner went right after a screen.capture). Every screen.capture, tap and hit
+        // test came through here, and with automation on this asked testmanagerd over
+        // XCTest's daemon proxy (_XCT_getInterfaceOrientationWithCompletion:, then
+        // _XCT_getDeviceOrientationWithCompletion:, abandoned after 0.4 s each), and with
+        // the session closed screen.capture opened XCTest itself (authorize, session
+        // rebuild, DDI status that can reopen the tunnel). 7bf36ac (iOS 27 verified)
+        // did none of that. Now the orientation never touches testmanagerd or XCTest,
+        // on every system: SpringBoard services, the screenshot's shape, gravity, UIDevice.
         // 3. SpringBoard services: no XCTest.
         let sb = await Bridge.run { Bridge.interfaceOrientation() }
         if let o = (sb["orientation"] as? NSNumber)?.intValue, (1...4).contains(o) {
@@ -254,21 +245,6 @@ enum ScreenGeo {
             if await accept(o, "interface", "springboardservices") { return }
         } else {
             springboardError = (sb["error"] as? String) ?? "orientation \(sb["orientation"] ?? "unknown")"
-        }
-        // 4. Open XCTest (at most 6 s here; a slow first open goes on for the next call).
-        if !readable, !refused, open, UserDefaults.standard.object(forKey: "xct_inprocess") as? Bool ?? true,
-           Date().timeIntervalSince(answeredAt) > 5 {
-            let opening = Opening()
-            Task { @MainActor in
-                let ok = await XCTSession.shared.ready(.read) == nil
-                opening.ok = ok
-                opening.done = true
-            }
-            for _ in 0..<60 where !opening.done { try? await Task.sleep(nanoseconds: 100_000_000) }
-            readable = opening.ok
-            if readable, case let (o, how)? = await askTestmanagerd() {
-                if await accept(o, how, "testmanagerd") { return }
-            }
         }
         // 5. The last raw screenshot's shape.
         if let wide = shotSaysLandscape(maxAge: 30) {
@@ -420,6 +396,9 @@ enum ScreenGeo {
 
     /// At least this much of the picture changed = it moved (a list scroll changes most of it).
     static let movedThreshold = 0.04
+    /// A tap counts as having changed the screen from this much (a key highlight or a
+    /// calculator digit is a few cells of the 48x64 thumbnail; the clock is left out).
+    static let tapChangedThreshold = 0.002
 
     /// How much of two screenshots differs (0...1), on a 48x64 grey thumbnail with the
     /// top 8 % (status bar: the clock) and bottom 4 % (home indicator) left out; a pixel

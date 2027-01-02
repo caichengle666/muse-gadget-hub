@@ -316,7 +316,12 @@ final class UIAccess: @unchecked Sendable {
     static let settingPath = "设置 › 开发者 › 启用 UI 自动化"
     /// What to do, setting first; with a signature that has no get-task-allow
     /// (XCTDaemonErrorDomain 41's known cause), the re-signing advice comes first.
-    static var hint: String { Signing.noGetTaskAllow ? "\(Signing.hint41)。\(baseHint)" : baseHint }
+    /// 27+ after testmanagerd answered 41: XCTRefusal's hint (signing and DDI are fine,
+    /// toggle the setting and restart).
+    static var hint: String {
+        if XCTSession.path == .modern, XCTRefusal.everRefused { return XCTRefusal.hint }
+        return Signing.noGetTaskAllow ? "\(Signing.hint41)。\(baseHint)" : baseHint
+    }
     static let baseHint = "打开「设置 › 开发者 › 启用 UI 自动化」，再到首页第 5 步点「开启」；开关已经开着还被拒，就把 Muse Gadget 划掉重开后再点「开启」，并把「记录」页（XCTest 授权那几行）截图发给开发者"
 
     /// Lets one input.touch / input.keyboard go out anyway (allow_unauthorized=true), for testing.
@@ -325,9 +330,10 @@ final class UIAccess: @unchecked Sendable {
     static func isDenial(_ e: String) -> Bool {
         let l = e.lowercased()
         return l.contains("not authorized") || l.contains("ui testing") || l.contains("uitesting")
+            || l.contains("code=41") || l.contains("xctdaemonerrordomain 41")
     }
 
-    static func ok(_ how: String) { set(.ok, "", how) }
+    static func ok(_ how: String) { set(.ok, "", how); XCTRefusal.answered(how) }
     /// An answer about `pid` as proof. On the legacy path (below 27) an answer about
     /// this app itself proves nothing (testmanagerd answers the caller's own app
     /// without authorization, iPadOS 26.7.3) and is ignored; on 27+ it is ok(how).
@@ -335,10 +341,13 @@ final class UIAccess: @unchecked Sendable {
         if XCTSession.path == .legacy, pid == Int(getpid()) { return }
         ok(how)
     }
-    static func denied(_ e: String) { set(.denied, e, "refused") }
+    /// A refusal; on 27+ it also marks the automation session actions_refused (XCTRefusal).
+    static func denied(_ e: String, source: String = "read") { set(.denied, e, "refused"); XCTRefusal.note(e, source: source) }
     static func silent(_ e: String) { set(.silent, e, "no_answer") }
     /// A read's error: a refusal marks it, anything else says nothing.
-    static func note(_ error: String) { if isDenial(error) { denied(error) } }
+    static func note(_ error: String, source: String = "read") { if isDenial(error) { denied(error, source: source) } }
+    /// Automation was turned on again (27+): earlier answers belong to the old session.
+    static func clear() { set(.unknown, "", "") }
 
     private static func set(_ s: State, _ w: String, _ v: String) {
         lock.lock(); state = s; why = w; via = v; at = Date(); lock.unlock()
@@ -349,8 +358,10 @@ final class UIAccess: @unchecked Sendable {
         return (state, why, via, Date().timeIntervalSince(at))
     }
 
-    /// true / false / NSNull (not checked yet or no answer).
+    /// true / false / NSNull (not checked yet or no answer). 27+: one answer per
+    /// automation session (XCTRefusal: a 41 this session = false until automation reopens).
     static var authorized: Any {
+        if XCTSession.path == .modern { return XCTRefusal.authorized }
         switch current.state {
         case .ok: return true
         case .denied: return false
@@ -362,6 +373,12 @@ final class UIAccess: @unchecked Sendable {
         let c = current
         var r: [String: Any] = ["ui_access": c.state.rawValue, "xctest_authorized": authorized]
         if !c.why.isEmpty { r["ui_access_detail"] = c.why }
+        if XCTSession.path == .modern, XCTRefusal.actionsRefused {
+            // Sticky for the session: a later answer to a read does not undo a refused action.
+            r["ui_access"] = State.denied.rawValue
+            r["ui_access_detail"] = XCTRefusal.lastRefusal
+            r["actions_refused"] = true
+        }
         if c.state != .unknown { r["ui_access_via"] = c.via; r["ui_access_age_s"] = Int(c.age) }
         if c.state == .denied, Signing.noGetTaskAllow { r["signing_hint"] = Signing.hint41 }
         return r
@@ -529,6 +546,15 @@ actor XCTSession {
 
     func idleFor() -> Double { Date().timeIntervalSince(lastUse) }
 
+    /// A UI command (screen.capture, input.touch, input.keyboard) while automation is on:
+    /// counts as use, so the idle stop does not end automation while Muse works with
+    /// taps and captures that never call ready() (2027-01-02: the banner went away
+    /// mid-run, right after a capture).
+    func noteUse() { if automation { lastUse = Date() } }
+
+    /// For screen.capture's check: automation on, and testmanagerd's sessions held on this tunnel.
+    func automationSnapshot() -> (automation: Bool, authorized: Bool) { (automation, authorized) }
+
     // MARK: reopening after the idle stop (27+)
 
     /// 27+: automation was on and the idle stop ended it (banner gone, the XCTest
@@ -649,6 +675,13 @@ actor XCTSession {
             return .failed(e.hasPrefix("automation_needs_user") ? e : "xctest_unavailable: 自动化空闲停止后重新开启失败，没有打字（\(e)）")
         }
         if let e = await ready(.write) { return .failed(e) }
+        // 27+: testmanagerd refused UI actions in this automation session (41): XCTest
+        // typing would "succeed" with nothing typed (iPhone 27.2.1, 2027-01-02).
+        if Self.path == .modern, XCTRefusal.actionsRefused, !UIAccess.sendAnyway {
+            lastTypeInfo = UIAccess.report
+            lastTypeInfo["testmanagerd_refusal"] = XCTRefusal.report
+            return .failed("xctest_unavailable: testmanagerd 在本次自动化会话里拒绝了 UI 操作（XCTDaemonErrorDomain 41：\(XCTRefusal.lastRefusal)），XCTest 打字不会落地，没有用 XCTest 打字。\(XCTRefusal.hint)")
+        }
         // Nothing typed "successfully" into nowhere: a refused runner is told so (below
         // 27; on 27+ the probe is diagnostics only and typing goes ahead as on 12-26).
         if Self.path == .legacy, let e = await checkUIAccess(), UIAccess.current.state == .denied, !UIAccess.sendAnyway {
@@ -661,6 +694,13 @@ actor XCTSession {
         if before == nil {
             // Could not see the screen's controls in time: type anyway, and say so.
             lastTypeInfo["field_check"] = "unread: \(lastFieldError)"
+            // 27+: unread because testmanagerd refused (41): typing would go nowhere.
+            if Self.path == .modern, XCTRefusal.actionsRefused, !UIAccess.sendAnyway {
+                lastTypeInfo.merge(UIAccess.report) { _, b in b }
+                lastTypeInfo["testmanagerd_refusal"] = XCTRefusal.report
+                note("打字前读输入框被 testmanagerd 拒绝（41），没有用 XCTest 打字")
+                return .failed("xctest_unavailable: 打字前读输入框被 testmanagerd 拒绝（XCTDaemonErrorDomain 41：\(lastFieldError)），XCTest 打字不会落地，没有用 XCTest 打字。\(XCTRefusal.hint)")
+            }
         }
         if let b = before {
             lastTypeInfo["keyboard_before"] = b.keyboard
@@ -757,7 +797,7 @@ actor XCTSession {
 
     /// The keyboard and the focused field of the app in front, nil when the
     /// tree could not be read in time (at most 3 s, SpringBoard 2 s more).
-    func fieldState() async -> FieldState? {
+    func fieldState(source: String = "field_check") async -> FieldState? {
         MainWatch.begin()
         defer { MainWatch.end() }
         let bundle = await Commands.frontmostBundle()
@@ -770,7 +810,7 @@ actor XCTSession {
         }
         guard let root = read["root"] as? [String: Any] else {
             lastFieldError = "\(bundle): \(read["error"] as? String ?? "?")"
-            UIAccess.note(read["error"] as? String ?? "")
+            UIAccess.note(read["error"] as? String ?? "", source: source)
             return nil
         }
         UIAccess.okAbout(pid: frontPid, "tree_read")
@@ -816,7 +856,7 @@ actor XCTSession {
     /// Also notes whether the keyboard went away while typing.
     func verifyAfter(_ text: String, before: FieldState?) async -> (Bool?, FieldState?) {
         try? await Task.sleep(nanoseconds: 400_000_000)
-        guard let after = await fieldState() else {
+        guard let after = await fieldState(source: "field_check_after") else {
             lastTypeInfo["field_check_after"] = "unread: \(lastFieldError)"
             return (nil, nil)
         }
@@ -849,6 +889,12 @@ actor XCTSession {
         r["authorized_by_bridge"] = authorized
         if !authorizeInfo.isEmpty { r["authorize"] = authorizeInfo }
         r.merge(UIAccess.report) { _, b in b }
+        r["actions_refused"] = XCTRefusal.actionsRefused
+        r["testmanagerd_refusal"] = XCTRefusal.report
+        if XCTRefusal.actionsRefused {
+            r["hint"] = XCTRefusal.hint
+            r["routing_note"] = "testmanagerd refused UI actions (41) in this automation session: taps, swipes and ASCII keys go HID (xctest_fallback refused_41), Chinese typing answers ok:false, until automation is turned on again"
+        }
         r["event_path_setting"] = MGXCT.eventPathSetting()
         r["runner"] = MGXCT.sessionDiagnostics()
         r["xct_path"] = Self.path.rawValue

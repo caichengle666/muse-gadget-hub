@@ -13,9 +13,12 @@ import Foundation
 // not_sent  certainly not sent: a check before sending refused it, nothing reached the phone.
 // unknown   it may have reached the phone but could not be confirmed (an error part way, no
 //           answer in time, a read-back that did not see it). Never repeated by itself.
+// sent_unverified  (iOS 27+ taps) sent, but a screen check before and after showed no
+//           change: it may not have landed. Never repeated by itself.
 //
 // Nothing here waits, captures the screen or reads the UI to confirm an action: the
-// outcome comes only from what the command already knew.
+// outcome comes only from what the command already knew (input.touch on 27+ checks a
+// tap against the screen itself and sets sent_unverified, AgentOps.agentTouch).
 
 /// What one action command did on the way: whether anything may have reached the
 /// phone. Set around each action (ActionOutcome.wrap, each input.sequence step); the send
@@ -78,6 +81,7 @@ enum ActionOutcome {
     static let done = "done"
     static let notSent = "not_sent"
     static let unknown = "unknown"
+    static let sentUnverified = "sent_unverified"
 
     /// Reasons the commands already give, as outcomes.
     static let byReason: [String: String] = [
@@ -96,13 +100,14 @@ enum ActionOutcome {
         "phone_timeout": unknown,
         "not_locked": unknown,
         "replay_refused": unknown,
+        "typing_not_verified": unknown,
     ]
 
     /// Reason codes renamed to the names every platform uses.
     static let renamed: [String: String] = ["stale": "ref_stale"]
 
     static func rank(_ o: String) -> Int {
-        o == unknown ? 2 : (o == notSent ? 1 : 0)
+        (o == unknown || o == sentUnverified) ? 2 : (o == notSent ? 1 : 0)
     }
 
     /// The result with outcome / outcome_reason / outcome_detail added (at the top level,

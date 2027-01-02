@@ -704,7 +704,9 @@ extension Commands {
         return r.width > 0 && r.height > 0 && r.intersects(CGRect(origin: .zero, size: rootSize))
     }
 
-    static func treeError(_ e: String) -> [String: Any] {
+    static func treeError(_ e: String, source: String = "tree") -> [String: Any] {
+        // A refusal (41) marks the automation session actions_refused on 27+ (XCTRefusal).
+        UIAccess.note(e, source: source)
         let refused = UIAccess.isDenial(e) || UIAccess.current.state == .denied
         // Below 27: no system application element / no accessibility client is how
         // XCTDaemonErrorDomain 41 (no UI-testing authorization) shows in a tree read.
@@ -770,7 +772,7 @@ extension Commands {
     /// gives the tree error; front_unknown only when XCTest named no app).
     static func uiWindowsModern() async -> [String: Any] {
         let (bundle, e) = await activeBundle()
-        guard let bundle else { return treeError(e ?? "no tree") }
+        guard let bundle else { return treeError(e ?? "no tree", source: "ui.windows") }
         // Not known: say so (and why) instead of naming SpringBoard as if sure.
         if (lastFrontHow["confidence"] as? String) == "none" {
             var r = fail("the app in front is unknown: \(lastFrontHow["why"] ?? "XCTest named no active app")"

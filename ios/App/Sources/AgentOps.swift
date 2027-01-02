@@ -113,7 +113,7 @@ extension Commands {
             r["reason"] = "send_error"
             return r
         }
-        UIAccess.note(e)
+        UIAccess.note(e, source: "gesture")
         if want == "xctest" || XCTSession.iosMajor < 27 {
             var r = fail("XCTest touch refused, nothing sent (\(MGXCT.lastPath())): \(e)")
             r["reason"] = UIAccess.isDenial(e) ? "xctest_unavailable" : "send_error"
@@ -136,9 +136,23 @@ extension Commands {
     /// act / windows reopen it). The UI access probe is diagnostics only and never
     /// decides the route. via=xctest still forces XCTest (starting it).
     static func xctGestureModern(_ fingers: [Finger], name: String, want: String) async -> [String: Any]? {
+        let what = name == "tap" ? "点按" : "手势（\(name)）"
         if want == "xctest" {
             if let e = await XCTSession.shared.ready(.write) { return readyFail("XCTest touch: \(e)", e) }
+            // Refused in this automation session (41): an XCTest touch would be "done"
+            // with nothing landing. via=xctest asked for XCTest only: nothing sent.
+            if XCTRefusal.actionsRefused, !UIAccess.sendAnyway {
+                var r = UIAccess.failure(what, XCTRefusal.lastRefusal)
+                r["testmanagerd_refusal"] = XCTRefusal.report
+                return r
+            }
         } else if !(await XCTSession.shared.writing) {
+            return nil
+        } else if XCTRefusal.actionsRefused, !UIAccess.sendAnyway {
+            // Automation on, but testmanagerd refused UI actions in this session (41,
+            // sticky until automation is turned on again): HID, never an XCTest "done".
+            xctFallback = "refused_41"
+            xctFallbackDetail = XCTRefusal.lastRefusal
             return nil
         }
         await ScreenGeo.refresh(open: false)
@@ -156,6 +170,8 @@ extension Commands {
             out.merge(UIAccess.report) { _, b in b }
             if UIAccess.current.state == .denied {
                 out["warning"] = "XCTest accepted the event, but testmanagerd refused an earlier UI read (\(UIAccess.current.why)): check with screen.capture"
+            } else if (XCTRefusal.authorized as? Bool) != true {
+                out["warning"] = "XCTest accepted the event, but testmanagerd has not yet answered this automation session as authorized: a tap is checked against the screen"
             }
             return ok(out)
         }
@@ -165,7 +181,7 @@ extension Commands {
             r["reason"] = "send_error"
             return r
         }
-        UIAccess.note(e)
+        UIAccess.note(e, source: "gesture")
         if want == "xctest" {
             var r = fail("XCTest touch refused, nothing sent (\(MGXCT.lastPath())): \(e)")
             r["reason"] = UIAccess.isDenial(e) ? "xctest_unavailable" : "send_error"
@@ -173,10 +189,14 @@ extension Commands {
             if UIAccess.isDenial(e) { r["hint"] = UIAccess.hint; r["setting"] = UIAccess.settingPath }
             return r
         }
-        xctFallback = e
+        xctFallback = XCTRefusal.is41(e) ? "refused_41" : e
+        xctFallbackDetail = e
         xctNote("XCTest touch refused (\(e)); HID instead")
         return nil
     }
+
+    /// The refusal text behind xctest_fallback when it is a code ("refused_41").
+    static var xctFallbackDetail = ""
 
     /// Strokes [(t_ms, x, y)] (fractions of the upright screen, one list per finger):
     /// through XCTest when it is the route, else the HID path.
@@ -294,6 +314,11 @@ extension Commands {
             hitWhy = await XCTSession.shared.idleStopped ? "XCTest session not open (automation idle-stopped; touches go HID until something needs XCTest)" : "XCTest session not open"
             return nil
         }
+        // 27+: refused in this automation session (41): asking again is refused again.
+        if XCTSession.path == .modern, XCTRefusal.actionsRefused {
+            hitWhy = "testmanagerd refused UI actions in this automation session (XCTDaemonErrorDomain 41); the tap goes HID and is checked against the screen. \(XCTRefusal.hint)"
+            return nil
+        }
         await ScreenGeo.refresh(open: false)
         let size = ScreenGeo.ui
         let pt = ScreenGeo.point(fx, fy)
@@ -332,8 +357,9 @@ extension Commands {
         guard !r.isEmpty else {
             let e = MGXCT.lastHitError()
             if UIAccess.isDenial(e) {
-                // (27+ keeps 433cf68's behaviour: a refused hit test does not mark access denied.)
-                if XCTSession.path == .legacy { UIAccess.denied(e) }
+                // 27+ since 2027-01-02: a refused hit test (41) marks the automation session
+                // actions_refused, so this tap goes HID instead of an XCTest "done".
+                UIAccess.denied(e, source: "hit_test")
                 hitWhy = "testmanagerd refused the hit test (\(e)): \(UIAccess.hint)"
             } else if e == "no_reply" {
                 hitWhy = "no answer from the accessibility hit test within \(String(format: "%.1f", budget)) s (budget adapts to the last answers, at most 2 s; typical \(hitTypical.map { String(format: "%.2f s", $0) } ?? "unknown"))"
@@ -376,6 +402,7 @@ extension Commands {
     /// input.touch with the agent-layer additions: what a tap hit (feedback=false skips
     /// it) and, for a direction swipe, whether the screen moved (check_moved=false skips).
     static func agentTouch(_ params: [String: Any]) async -> [String: Any] {
+        await XCTSession.shared.noteUse()
         let action = (params["action"] as? String ?? "tap").lowercased()
         let fraction = (params["unit"] as? String)?.lowercased() == "fraction"
         // Pixels of a capture taken the other way up would land somewhere else now.
@@ -416,19 +443,34 @@ extension Commands {
         let wantedHit = ["tap", "double", "long"].contains(action) && (jsonBool(params["feedback"]) ?? true)
         var before: CGImage?
         if checkMoved { before = (await takeShot()).image }
+        // 27+: a tap, double tap or long press is checked against the screen unless it
+        // goes through an XCTest session testmanagerd has answered as authorized: a HID
+        // tap can be "done" without landing (iPhone 27.2.1, 2027-01-02: ×, 6 and = of a
+        // calculator run), and so can an XCTest one in a refused session. verify=false skips.
+        let verifyTap = XCTSession.path == .modern && ["tap", "double", "long"].contains(action)
+            && (jsonBool(params["verify"]) ?? true) && !(await tapProvenByXCTest(params))
+        var tapBefore: CGImage?
+        if verifyTap { tapBefore = (await takeShot()).image }
         let allow = jsonBool(params["allow_unauthorized"]) == true
         xctFallback = ""
+        xctFallbackDetail = ""
         var r = await UIAccess.$sendAnyway.withValue(allow) { await touch(params) }
         let fellBack = xctFallback
+        let fellBackDetail = xctFallbackDetail
         xctFallback = ""
+        xctFallbackDetail = ""
         guard (r["ok"] as? Bool) == true else {
             if r["route"] == nil { r["route"] = "none" }
             if !fellBack.isEmpty { r["xctest_fallback"] = fellBack }
+            if !fellBackDetail.isEmpty, fellBackDetail != fellBack { r["xctest_fallback_detail"] = fellBackDetail }
             r.merge(UIAccess.report) { a, _ in a }
+            if XCTRefusal.everRefused { r["testmanagerd_refusal"] = XCTRefusal.report }
             return r
         }
         var p = r["payload"] as? [String: Any] ?? [:]
         if !fellBack.isEmpty { p["xctest_fallback"] = fellBack }
+        if !fellBackDetail.isEmpty, fellBackDetail != fellBack { p["xctest_fallback_detail"] = fellBackDetail }
+        if fellBack == "refused_41" { p["testmanagerd_refusal"] = XCTRefusal.report }
         // Which route delivered it, and whether XCTest is proven authorized, on every touch.
         if p["route"] == nil {
             // The XCTest path actually used (direct / daemon / daemon_proxy), never a bare "xctest".
@@ -448,6 +490,24 @@ extension Commands {
             else { why = "no answer from the accessibility hit test" }
             p["hit"] = ["answered": false, "why": why, "budget_s": (hitBudget * 100).rounded() / 100]
         }
+        if verifyTap, let b = tapBefore {
+            // Long presses open menus late: wait a little longer after them.
+            try? await Task.sleep(nanoseconds: action == "long" ? 700_000_000 : 450_000_000)
+            if let a = (await takeShot()).image {
+                let changed = ScreenGeo.changedFraction(b, a)
+                let landed = changed >= ScreenGeo.tapChangedThreshold
+                p["screen_changed"] = landed
+                p["changed_fraction"] = (changed * 1000).rounded() / 1000
+                if !landed {
+                    p["outcome"] = ActionOutcome.sentUnverified
+                    p["outcome_reason"] = "screen_unchanged"
+                    p["outcome_detail"] = "sent (\(p["route"] ?? "?")), but the screen did not change: it may not have landed, or the control has no visible effect. Not repeated: check with screen.capture before tapping again"
+                    p["hint"] = "the screen did not change after this tap: take screen.capture; if nothing happened, tap again (HID taps can drop), or look at input.xctest testmanagerd_refusal"
+                }
+            } else {
+                p["screen_changed"] = NSNull()
+            }
+        }
         if checkMoved {
             try? await Task.sleep(nanoseconds: 600_000_000)       // let the list settle
             let after = await takeShot()
@@ -464,6 +524,15 @@ extension Commands {
         }
         r["payload"] = p
         return r
+    }
+
+    /// 27+: this tap will go through XCTest in an automation session testmanagerd has
+    /// answered as authorized (no screen check needed).
+    static func tapProvenByXCTest(_ params: [String: Any]) async -> Bool {
+        let via = ((params["via"] as? String) ?? touchVia).lowercased()
+        if via == "hid" || via == "wda" { return false }
+        guard await XCTSession.shared.writing, !XCTRefusal.actionsRefused else { return false }
+        return (XCTRefusal.authorized as? Bool) == true
     }
 
     // MARK: 4. OCR when the tree is thin
@@ -1046,7 +1115,7 @@ extension Commands {
             "feedback": ["type": "boolean", "description": "tap/double/long: report what the point hit (hit {class, text, ref, empty}). Default true."],
             "check_moved": ["type": "boolean", "description": "swipe with direction: report moved (did most of the screen change; moved_fraction, status bar left out). Default true."],
             "allow_unauthorized": ["type": "boolean", "description": "Testing only: send through XCTest even when testmanagerd refuses this app's UI requests (normally refused with reason xctest_unavailable)."],
-        ], note: "Every result has route (xctest_direct / xctest_daemon / xctest_daemon_proxy / wda / hid / none), xctest_authorized and ui_access. Taps report hit (the control under the point; empty=true when nothing is there; {answered:false, why} when the hit test gave no answer); direction swipes report moved. When XCTest is the only route (iOS 18-26) and testmanagerd refuses this app, touches are not sent: ok=false, reason xctest_unavailable, hint (Settings › Developer › Enable UI Automation first).")
+        ], note: "Every result has route (xctest_direct / xctest_daemon / xctest_daemon_proxy / wda / hid / none), xctest_authorized and ui_access. Taps report hit (the control under the point; empty=true when nothing is there; {answered:false, why} when the hit test gave no answer); direction swipes report moved. When XCTest is the only route (iOS 18-26) and testmanagerd refuses this app, touches are not sent: ok=false, reason xctest_unavailable, hint (Settings › Developer › Enable UI Automation first). iOS 27+: after testmanagerd refuses UI actions (XCTDaemonErrorDomain 41) in an automation session, touches go HID (xctest_fallback refused_41, testmanagerd_refusal) until automation is turned on again; taps not sent through a proven XCTest session are checked against the screen (screen_changed, changed_fraction; outcome sent_unverified when nothing changed: check before tapping again; verify=false skips).")
         add("ui.tree", [
             "max_children": ["type": "integer", "description": "Most children kept per element (default 60, 0 = all): long lists read in well under a second."],
             "ocr_fallback": ["type": "boolean", "description": "When the tree has almost no text on screen, add ocr_items from OCR. Default true."],

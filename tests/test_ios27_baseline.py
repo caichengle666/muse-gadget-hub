@@ -57,7 +57,8 @@ def test_27_probe_is_diagnostics_only():
     auto = read(SRC / "Automation.swift")
     assert "if Self.path == .legacy, let e = await checkUIAccess()" in auto
     geo = read(SRC / "ScreenGeo.swift")
-    assert 'if XCTSession.path == .legacy { UIAccess.ok("testmanagerd_orientation") }' in geo
+    # Since 2027-01-02 the orientation never asks testmanagerd (no XCTest from capture / touch).
+    assert "MGXCT.interfaceOrientation" not in geo and "XCTSession.shared.ready" not in geo
 
 
 def test_27_touch_routing_xctest_only_while_automation_on_and_hid_on_refusal():
@@ -65,7 +66,7 @@ def test_27_touch_routing_xctest_only_while_automation_on_and_hid_on_refusal():
     modern = ops[ops.index("static func xctGestureModern"):ops.index("/// Strokes [(t_ms, x, y)]")]
     assert "reopenAfterIdle" not in modern and "checkUIAccess" not in modern
     assert "!(await XCTSession.shared.writing)" in modern
-    assert "xctFallback = e" in modern
+    assert "xctFallback = XCTRefusal.is41(e) ? \"refused_41\" : e" in modern
     hit = ops[ops.index("static func hitInfo"):ops.index("await ScreenGeo.refresh(open: false)", ops.index("static func hitInfo"))]
     assert "reopenAfterIdle" not in hit
     cmds = read(SRC / "Commands.swift")
@@ -110,3 +111,56 @@ def test_no_claim_that_433cf68_was_tested_on_ios27():
     for name in ("XCTPath.swift", "XCTPathModern.swift"):
         s = read(SRC / name)
         assert "433cf68 and later were not tested" in s or "NOT tested" in s
+
+
+def test_27_testmanagerd_refusal_is_sticky_per_automation_session():
+    ref = read(SRC / "XCTRefusal.swift")
+    assert "testmanagerd 拒绝 UI 操作（41）：签名和镜像都正常，请试：设置 › 开发者 › 启用 UI 自动化 关掉再开并重启" in ref
+    for k in ['"count"', '"first_at"', '"last_error"', '"actions_refused"']:
+        assert k in ref
+    modern = read(SRC / "XCTPathModern.swift")
+    start = modern.index("automation = true")
+    assert "XCTRefusal.automationOpened()" in modern[start:start + 400]
+    auto = read(SRC / "Automation.swift")
+    assert "XCTRefusal.note(e, source: source)" in auto
+    assert "if XCTSession.path == .modern { return XCTRefusal.authorized }" in auto
+    assert '"testmanagerd_refusal"] = XCTRefusal.report' in auto
+    ops = read(SRC / "AgentOps.swift")
+    modern_touch = ops[ops.index("static func xctGestureModern"):ops.index("/// Strokes [(t_ms, x, y)]")]
+    assert 'xctFallback = "refused_41"' in modern_touch
+    assert 'UIAccess.denied(e, source: "hit_test")' in ops
+    cmds = read(SRC / "Commands.swift")
+    assert 'p["testmanagerd_refusal"] = XCTRefusal.report' in cmds
+
+
+def test_27_typing_is_not_reported_done_without_proof():
+    cmds = read(SRC / "Commands.swift")
+    assert 'r["reason"] = "typing_not_verified"' in cmds
+    assert 'extra["verified_by"] = "ocr"' in cmds
+    auto = read(SRC / "Automation.swift")
+    assert "if Self.path == .modern, XCTRefusal.actionsRefused, !UIAccess.sendAnyway" in auto
+    out = read(SRC / "ActionOutcome.swift")
+    assert '"typing_not_verified": unknown' in out and 'sentUnverified = "sent_unverified"' in out
+
+
+def test_27_taps_checked_against_the_screen_and_hid_stream_diagnostics():
+    ops = read(SRC / "AgentOps.swift")
+    assert 'p["outcome"] = ActionOutcome.sentUnverified' in ops
+    rs = read(ROOT / "ios/bridge/src/lib.rs")
+    assert "fn stream_fresh(s: &Stream)" in rs and "!stream_fresh(k)" in rs
+    assert '"stream": stream' in rs and "MIN_TOUCH_GAP_MS" in rs
+
+
+def test_capture_touches_no_testmanagerd_and_never_drops_a_held_tunnel():
+    cmds = read(SRC / "Commands.swift")
+    shot = cmds[cmds.index("static func takeShot"):cmds.index("static func takeShot") + 1500]
+    assert "await ScreenGeo.refresh(open: false)" in shot and "MGXCT" not in shot
+    cap = cmds[cmds.index("static func capture("):cmds.index("// MARK: touch")]
+    assert "MGXCT" not in cap and "XCTSession.shared.ready" not in cap and "automation_lost" in cap
+    bridge = read(SRC / "Bridge.swift")
+    assert "if !kind.before, xctHeld() {" in bridge
+    rs = read(ROOT / "ios/bridge/src/lib.rs")
+    assert "let held = more::xct_held();" in rs and "!complete && !held" in rs
+    assert "SHOT_CACHED_FIRST_TIMEOUT" not in rs
+    auto = read(SRC / "Automation.swift")
+    assert "func noteUse() { if automation { lastUse = Date() } }" in auto

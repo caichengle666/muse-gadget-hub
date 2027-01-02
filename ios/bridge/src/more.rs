@@ -633,6 +633,13 @@ fn xct_authorize(pid: u64, modern: bool) -> *mut c_char {
     }
 }
 
+/// testmanagerd's sessions for this app are held on the current tunnel: dropping the
+/// tunnel now ends them (automation mode and its banner go, UI actions answer 41).
+pub(crate) fn xct_held() -> bool {
+    let held = XCT_HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| !t.is_finished()).unwrap_or(false);
+    held && XCT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == crate::TUNNEL_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Whether the sessions mg_xct_authorize opened are still held on the tunnel
 /// in use (a reopened tunnel means testmanagerd ended them).
 #[no_mangle]

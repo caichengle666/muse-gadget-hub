@@ -108,6 +108,10 @@ extension XCTSession {
             }
             automation = true
             idleStopped = false
+            // A new automation session: a 41 from the old one no longer decides routing
+            // (XCTRefusal, sticky per session); earlier answers belong to the old one.
+            XCTRefusal.automationOpened()
+            UIAccess.clear()
             note("自动化已开启（enableAutomationMode 返回成功）")
             // Log what the runner side looks like (diagnostics only).
             let d = MGXCT.sessionDiagnostics()
@@ -151,7 +155,7 @@ extension XCTSession {
         }
         if (r["ok"] as? Bool) == true { UIAccess.ok("springboard_read"); return nil }
         let e = r["error"] as? String ?? "?"
-        if UIAccess.isDenial(e) || e.contains("Code=41") || e.contains("XCTDaemonErrorDomain 41") { UIAccess.denied(e); return e }
+        if UIAccess.isDenial(e) || e.contains("Code=41") || e.contains("XCTDaemonErrorDomain 41") { UIAccess.denied(e, source: "probe"); return e }
         let why = "testmanagerd did not answer a SpringBoard read (\(e))"
         UIAccess.silent(why)
         return why
