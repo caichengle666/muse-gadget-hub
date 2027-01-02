@@ -295,17 +295,26 @@ static pid_t pidOnScreen(id proxy) {
             // often first): with more than one, the app drawn on screen decides,
             // else the first one that is not SpringBoard.
             NSArray *apps = call0(axClient(), @"activeApplications");
+            // Our own process is left out of pids (the caller asks about other apps),
+            // but whether XCTest listed it is reported (self_active): with Muse Gadget
+            // itself in front the list can hold nothing else.
             pid_t me = getpid();
+            BOOL selfListed = NO;
             NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
             for (id el in [apps isKindOfClass:[NSArray class]] ? apps : @[]) {
                 pid_t p = pidOf(el);
+                if (p == me) selfListed = YES;
                 if (p > 0 && p != me && ![pids containsObject:@(p)]) [pids addObject:@(p)];
             }
-            if (pids.count == 0) { dispatch_semaphore_signal(sem); return; }
+            if (pids.count == 0) {
+                @synchronized ([MGXCT class]) { found = @{@"pids": @[], @"self_active": @(selfListed)}; }
+                dispatch_semaphore_signal(sem);
+                return;
+            }
             // Without the daemon session (reading only) the caller names the pids.
             id proxy = [MGXCT sessionOpened] ? call0([MGXCT daemonSession], @"daemonProxy") : nil;
             if (!proxy) {
-                @synchronized ([MGXCT class]) { found = @{@"pids": pids.copy}; }
+                @synchronized ([MGXCT class]) { found = @{@"pids": pids.copy, @"self_active": @(selfListed)}; }
                 dispatch_semaphore_signal(sem);
                 return;
             }
@@ -330,8 +339,8 @@ static pid_t pidOnScreen(id proxy) {
             for (NSNumber *p in pids) [all addObject:bundles[p] ?: [NSString stringWithFormat:@"pid %@", p]];
             NSString *bundle = bundles[@(pick)];
             @synchronized ([MGXCT class]) {
-                found = bundle.length > 0 ? @{@"pid": @(pick), @"bundle_id": bundle, @"how": how, @"active": all, @"pids": pids.copy}
-                                          : @{@"pids": pids.copy};
+                found = bundle.length > 0 ? @{@"pid": @(pick), @"bundle_id": bundle, @"how": how, @"active": all, @"pids": pids.copy, @"self_active": @(selfListed)}
+                                          : @{@"pids": pids.copy, @"self_active": @(selfListed)};
             }
         } @catch (NSException *e) {}
         dispatch_semaphore_signal(sem);

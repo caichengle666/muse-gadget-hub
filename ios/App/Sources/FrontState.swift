@@ -45,7 +45,11 @@ extension Commands {
     /// Empty when the app in front is unknown.
     static func frontState(bundle: String, nodes: [Node]? = nil) -> [String: Any] {
         guard !bundle.isEmpty, (lastFrontHow["confidence"] as? String) != "none" else { return [:] }
-        guard bundle == "com.apple.springboard" else { return ["front_state": "app"] }
+        guard bundle == "com.apple.springboard" else {
+            // Muse Gadget itself in front (frontmostBundle's selfInFront).
+            if (lastFrontHow["how"] as? String) == "self" { return ["front_state": "app", "front_state_by": "self"] }
+            return ["front_state": "app"]
+        }
         func switcher(_ cards: [String], by: String) -> [String: Any] {
             ["front_state": "app_switcher", "switcher_cards": cards.isEmpty ? otherActiveApps() : cards,
              "front_state_by": by, "note": switcherNote]

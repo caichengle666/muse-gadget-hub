@@ -60,3 +60,22 @@ def test_keep_awake_sent_pulse_not_counted_as_skipped():
         assert f'"{why}"' in ops, why
     assert 'awakeInfo["skip_reason"]' in ops
     assert 'awakeInfo["volume_target"]' in ops
+
+
+def test_self_in_front_is_named_not_unknown():
+    """Muse Gadget itself in front: frontApp leaves our pid out, so an empty list plus
+    applicationState .active = this app (front_state app, front_state_by self), never SpringBoard."""
+    m = (SRC / "MGXCT.m").read_text(encoding="utf-8")
+    assert '@"self_active": @(selfListed)' in m
+    more = (SRC / "CommandsMore.swift").read_text(encoding="utf-8")
+    assert "static func selfInFront(listed: Bool) -> String?" in more
+    assert "UIApplication.shared.applicationState == .active" in more
+    assert '"how": "self"' in more
+    # checked before escalating (no automation turned on for it), after it, and when only
+    # SpringBoard is listed besides us (SpringBoard is always active).
+    assert more.count("let mine = selfInFront(listed:") == 4
+    assert '(r["bundle_id"] as? String) == "com.apple.springboard", let mine = selfInFront(listed: listedSelf)' in more
+    i = more.index("let mine = selfInFront(listed:")
+    assert i < more.index('await escalate("no active apps")')
+    fs = (SRC / "FrontState.swift").read_text(encoding="utf-8")
+    assert '["front_state": "app", "front_state_by": "self"]' in fs

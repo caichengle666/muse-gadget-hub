@@ -19,7 +19,7 @@ extension Commands {
     static var moreSpecs: [String: Any] {
         var d: [String: Any] = [:]
         d["ui.windows"] = [
-            "description": "The app in front (iOS shows one app at a time): bundle id, name, pid. front_state: app, home_screen, lock_screen, app_switcher (多任务界面 on screen, not an app: switcher_cards lists the card bundle ids; tap a card or swipe up to get back to an app) or springboard (Control Center etc. over an active app); front_state_by says from what (tree, recent_tree, active_apps, lock_state).",
+            "description": "The app in front (iOS shows one app at a time): bundle id, name, pid. front_state: app, home_screen, lock_screen, app_switcher (多任务界面 on screen, not an app: switcher_cards lists the card bundle ids; tap a card or swipe up to get back to an app) or springboard (Control Center etc. over an active app); front_state_by says from what (tree, recent_tree, active_apps, lock_state, self = Muse Gadget itself in front).",
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.tree"] = [
@@ -448,9 +448,28 @@ extension Commands {
         // One ask (as WebDriverAgent): XCTest's accessibility client names the
         // active apps' pids; testmanagerd, or the process list, their bundle ids.
         var r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
+        // Muse Gadget itself in front: frontApp leaves our own pid out of its list, so
+        // XCTest "names no active app" although nothing is wrong (device report
+        // 2027-01-02, iPhone 27.2.1, 2accd53: selftest "app in front" failed with this app
+        // in front; with Notes in front it passed). UIApplication.applicationState is
+        // .active only while this app is "running in the foreground and currently
+        // receiving events" (developer.apple.com/documentation/uikit/uiapplication/state/active),
+        // so that answers it without another XCTest or testmanagerd call, and without
+        // assuming SpringBoard. Control Center, the App Switcher or another app over us
+        // make it .inactive/.background, and then the list decides as before.
+        if (r["pids"] as? [NSNumber] ?? []).isEmpty, let mine = selfInFront(listed: (r["self_active"] as? Bool) == true) {
+            return mine
+        }
         if (r["pids"] as? [NSNumber] ?? []).isEmpty, await escalate("no active apps") {
             r = await off { MGXCT.frontApp(4) as? [String: Any] ?? [:] }
+            if (r["pids"] as? [NSNumber] ?? []).isEmpty, let mine = selfInFront(listed: (r["self_active"] as? Bool) == true) {
+                return mine
+            }
         }
+        // SpringBoard is always active: only SpringBoard besides us while we are .active
+        // is us in front too (never "SpringBoard in front").
+        let listedSelf = (r["self_active"] as? Bool) == true
+        if (r["bundle_id"] as? String) == "com.apple.springboard", let mine = selfInFront(listed: listedSelf) { return mine }
         if let b = r["bundle_id"] as? String, !b.isEmpty {
             lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
             let how = r["how"] as? String ?? ""
@@ -469,6 +488,7 @@ extension Commands {
                 return hit.1
             }
             if named.contains(where: { $0.1 == "com.apple.springboard" }) {
+                if let mine = selfInFront(listed: listedSelf) { return mine }
                 lastFrontPid = 0
                 lastFrontHow = ["how": "only", "active": named.map { $0.1 }, "source": "xctest_pids+process_list", "confidence": "medium"]
                 return "com.apple.springboard"
@@ -489,6 +509,19 @@ extension Commands {
         lastFrontPid = 0
         lastFrontHow = ["how": "no_active_app", "source": "none", "confidence": "none", "why": why]
         return "com.apple.springboard"
+    }
+
+    /// This app's bundle id when it is the app in front (applicationState .active, read
+    /// on the main actor), setting lastFrontPid / lastFrontHow (how "self"); else nil.
+    /// lastFrontPid is our own pid only when XCTest listed it among the active apps (tree
+    /// reads find the element there), else 0 as before (SpringBoard's element).
+    static func selfInFront(listed: Bool) -> String? {
+        guard UIApplication.shared.applicationState == .active,
+              let mine = Bundle.main.bundleIdentifier, !mine.isEmpty else { return nil }
+        lastFrontPid = listed ? Int(getpid()) : 0
+        lastFrontHow = ["how": "self", "active": [mine], "source": listed ? "xctest_self+application_state" : "application_state",
+                        "confidence": "high"]
+        return mine
     }
 
     /// pid -> bundle id of the running apps (this one left out), from the process
