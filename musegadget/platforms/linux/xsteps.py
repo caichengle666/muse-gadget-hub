@@ -24,8 +24,9 @@ SPECS = {
             "Run many mouse/keyboard steps back to back on the desktop, with exact "
             "gaps, in one call. steps is an array of objects with do = "
             "click/double/right/middle/move/move_by/down/up/drag/scroll (x, y, "
-            "button, end_x, end_y, dx, dy), key/key_down/key_up (keys), type (text) or "
-            "wait (ms); any step may add repeat, gap_ms, window (runs only while "
+            "button, end_x, end_y, dx, dy), key/key_down/key_up (keys), type (text), "
+            "wait (ms), launch (name or uri as app.start, args, wait_ms), act (find_text or ref, "
+            "action, text, role as ui.act, AT-SPI); any step may add repeat, gap_ms, window (runs only while "
             "that window is in front) and expect (a trigger.start condition object: "
             "pixel+color/element (AT-SPI name/role)/window/text (OCR)/image, gone, timeout_ms; checked before the step, a "
             "pointer step without x/y acts where it matched). A run that stops "
@@ -98,7 +99,9 @@ class XRunner(sequence.Runner):
 
     def _one(self, step: dict, match, wait) -> None:
         kind = step["do"]
-        if kind == "wait":
+        if kind in sequence.APP_KINDS:
+            self._app_step(step)
+        elif kind == "wait":
             seconds = step["ms"] / 1000
             cut = seconds > self._left()        # would run past the limit: wait up to it
             wait(self._capped(seconds))

@@ -14,6 +14,8 @@ Steps are an array of objects, each ``{"do": ..., ...}``:
 - key: keys combo ("space", "ctrl+s"); key_down / key_up hold or release
 - type: text
 - wait: ms
+- launch: name or uri (as app.start; args, wait_ms), the program / file / page it opens
+- act: find_text or ref, action (as ui.act; default click), text, role
 
 Any step may add ``expect``: a condition as for ``trigger.start``
 (pixel with a color, element, window, text, image; ``gone`` too) checked
@@ -49,7 +51,8 @@ RUN_LIMIT_S = MAX_TOTAL_WAIT_MS / 1000 + 20     # a run past this is stopped (sp
 
 MOUSE = ("click", "double", "right", "middle", "move", "move_by", "down", "up", "drag", "scroll")
 KEYS = ("key", "key_down", "key_up")
-KINDS = MOUSE + KEYS + ("type", "wait")
+APP_KINDS = ("launch", "act")      # as app.start / ui.act (Android: droidsteps, iPhone: SeqSteps)
+KINDS = MOUSE + KEYS + ("type", "wait") + APP_KINDS
 _COMMON = {"do", "repeat", "gap_ms", "window", "expect"}
 EXPECT_KINDS = ("pixel", "element", "window", "text", "image")
 MAX_EXPECT_MS = 60_000
@@ -61,7 +64,13 @@ _FIELDS = {
     **{kind: {"keys"} for kind in KEYS},
     "type": {"text"},
     "wait": {"ms"},
+    "launch": {"name", "uri", "args", "wait_ms"},
+    "act": {"ref", "find_text", "role", "action", "text"},
 }
+ACT_MS = 300        # counted in the waits budget, as on Android (a launch counts its wait_ms)
+# The owner's guard for the app.start / ui.act a launch / act step runs (Executor sets it
+# to its check_guard: a guard covering app.start sees a launch step as that command).
+STEP_GUARD = None
 _NEEDS_POINT = {"click", "double", "right", "middle", "move", "down", "up", "drag"}
 
 SPECS = {
@@ -70,8 +79,9 @@ SPECS = {
             "Run many mouse/keyboard steps back to back on the PC, with exact "
             "gaps, in one call. steps is an array of objects with do = "
             "click/double/right/middle/move/move_by/down/up/drag/scroll (x, y or ref, "
-            "button, end_x, end_y or to_ref, dx, dy), key/key_down/key_up (keys), type (text) or "
-            "wait (ms); any step may add repeat, gap_ms, window (runs only while "
+            "button, end_x, end_y or to_ref, dx, dy), key/key_down/key_up (keys), type (text), "
+            "wait (ms), launch (name or uri as app.start, args, wait_ms), act (find_text or ref, "
+            "action, text, role as ui.act); any step may add repeat, gap_ms, window (runs only while "
             "that window is in front) and expect (a trigger.start condition object: "
             "pixel+color/element/window/text/image, gone, timeout_ms; checked before the "
             "step, a pointer step without x/y acts where it matched). A run that stops "
@@ -184,6 +194,12 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
             out["text"] = text
             typed += len(text) * repeat
             waited += typing_ms(text) * repeat
+        elif kind == "launch":
+            out["app"], launch_ms = _launch(step, where)
+            waited += launch_ms * repeat
+        elif kind == "act":
+            out["act"] = _act(step, where)
+            waited += ACT_MS * repeat
         else:
             out["ms"] = _int(step, "ms", 0, MAX_TOTAL_WAIT_MS, 0, where)
             waited += out["ms"] * repeat
@@ -196,6 +212,115 @@ def parse_steps(raw, scale=None, origin_x=0, origin_y=0, allow_match: bool = Fal
         raise InputError(f"too many actions in total ({actions}, max {MAX_ACTIONS})")
     check_budget(typed, waited)
     return steps
+
+
+def _launch(step: dict, where: str) -> tuple[dict, int]:
+    """A launch step's app.start params (a uri is opened like a name: the default
+    program) and how long it may wait for the window."""
+    from musegadget import apps
+    given = {k: step[k] for k in ("name", "uri") if step.get(k) not in (None, "")}
+    if not given or not all(isinstance(v, str) for v in given.values()):
+        raise InputError(f"{where}: launch needs name or uri (text)")
+    if len(given) > 1:
+        raise InputError(f"{where}: give name or uri, not both")
+    app = {"name": next(iter(given.values()))}
+    if step.get("args") not in (None, ""):
+        if not isinstance(step["args"], str):
+            raise InputError(f"{where}: args must be text")
+        app["args"] = step["args"]
+    wait = apps.DEFAULT_WAIT_MS
+    if step.get("wait_ms") is not None:
+        wait = app["wait_ms"] = _int(step, "wait_ms", 0, apps.MAX_WAIT_MS, 0, where)
+    return app, wait
+
+
+def act_actions() -> tuple:
+    """ui.act's actions on this computer (set_text is Windows' set_value)."""
+    if host.WINDOWS:
+        from musegadget.platforms.windows import uia_actions
+        return tuple(uia_actions.ACTIONS) + ("set_text",)
+    if host.MACOS:
+        from musegadget.platforms.macos import maccess
+        return tuple(maccess.ACTIONS)
+    from musegadget.platforms.linux import xatspi
+    return tuple(xatspi.ACTIONS)
+
+
+def _act(step: dict, where: str) -> dict:
+    """An act step's ui.act params, with Android's checks and wording."""
+    if (step.get("ref") is None) == (step.get("find_text") in (None, "")):
+        raise InputError(f"{where}: act needs ref or find_text (one of them)")
+    action = str(step.get("action") or "click")
+    actions = act_actions()
+    if action not in actions:
+        raise InputError(f"{where}: action must be one of {', '.join(actions)}")
+    if action in ("set_text", "set_value", "type") and not isinstance(step.get("text"), str):
+        raise InputError(f"{where}: {action} needs text")
+    act = {"action": action}
+    if step.get("ref") is not None:
+        try:
+            act["ref"] = refs.ref_param(step["ref"])
+        except ValueError as exc:
+            raise InputError(f"{where}: ref: {exc}") from None
+    else:
+        if not isinstance(step["find_text"], str):
+            raise InputError(f"{where}: find_text must be text")
+        act["find_text"] = step["find_text"]
+    for key in ("role", "text"):
+        if step.get(key) is not None:
+            if not isinstance(step[key], str):
+                raise InputError(f"{where}: {key} must be text")
+            act[key] = step[key]
+    return act
+
+
+def ui_act_params(act: dict) -> dict:
+    """An act step as this computer's ui.act takes it: Windows sets text with set_value
+    (value); the Mac finds by name (its ui.act has no find_text)."""
+    params = dict(act)
+    if host.WINDOWS and params["action"] == "set_text":
+        params["action"] = "set_value"
+    if host.WINDOWS and params["action"] == "set_value" and "text" in params:
+        params["value"] = params.pop("text")
+    if host.MACOS and "find_text" in params:
+        params["name"] = params.pop("find_text")
+    return params
+
+
+def _default_launch(params: dict) -> dict:
+    if host.WINDOWS:
+        from musegadget import apps
+        return apps.app_start(params)
+    if host.MACOS:
+        from musegadget.platforms.macos import mapps
+        return mapps.app_start(params)
+    from musegadget.platforms.linux import xapps
+    return xapps.app_start(params)
+
+
+def _default_act(params: dict) -> dict:
+    if host.WINDOWS:
+        from musegadget.platforms.windows import uia_actions
+        return uia_actions.ui_act(params)
+    if host.MACOS:
+        from musegadget.platforms.macos import maccess
+        return maccess.act(params)
+    from musegadget.platforms.linux import xatspi
+    return xatspi.act(params)
+
+
+def _step_errors() -> tuple:
+    """What app.start / ui.act raise to say why they could not (becomes the step's error)."""
+    from musegadget import apps
+    errors = [apps.AppError, uia.UiaError, winmgr.WindowError]
+    for module, name in (("musegadget.platforms.linux.xsession", "XError"),
+                         ("musegadget.platforms.macos.macsession", "MacError"),
+                         ("musegadget.inputlock", "InputBusy")):
+        try:
+            errors.append(getattr(__import__(module, fromlist=[name]), name))
+        except Exception:
+            pass
+    return tuple(errors)
 
 
 def _expect(raw, scale, origin_x, origin_y, where: str) -> dict:
@@ -344,7 +469,9 @@ class Runner:
     """Sends parsed steps; remembers held keys/buttons so they can be released."""
 
     def __init__(self, send=None, send_mouse=None, sleep=None,
-                 locate=None, check_window=None) -> None:
+                 locate=None, check_window=None, launch=None, act=None) -> None:
+        self.launch = launch or _default_launch
+        self.act = act or _default_act
         self.send = send or raw_input._send
         self.send_mouse = send_mouse or raw_input.send_mouse
         self.locate = locate or _locate
@@ -489,9 +616,26 @@ class Runner:
                                  + (f" within {expect['timeout_ms']} ms" if expect["timeout_ms"] else ""))
             stop.wait(expect["interval_s"])
 
+    def _app_step(self, step: dict) -> None:
+        """launch / act: app.start / ui.act of this computer, checked by the owner's guard
+        as those commands; their error stops the run at this step."""
+        command, params = (("app.start", dict(step["app"])) if step["do"] == "launch"
+                           else ("ui.act", ui_act_params(step["act"])))
+        refused = STEP_GUARD(command, params) if STEP_GUARD else ""
+        if refused:
+            raise InputError(refused)
+        try:
+            (self.launch if step["do"] == "launch" else self.act)(params)
+        except InputError:
+            raise
+        except _step_errors() as exc:
+            raise InputError(str(exc)) from None
+
     def _one(self, step: dict, match, wait) -> None:
         kind = step["do"]
-        if kind == "wait":
+        if kind in APP_KINDS:
+            self._app_step(step)
+        elif kind == "wait":
             seconds = step["ms"] / 1000
             cut = seconds > self._left()        # would run past the limit: wait up to it
             wait(self._capped(seconds))

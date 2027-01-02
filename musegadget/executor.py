@@ -514,6 +514,9 @@ class Executor:
                  macos: bool | None = None) -> None:
         self.home = home or os.path.expanduser("~")
         self.guard = guard
+        # A launch / act step of input.sequence (routines, triggers) is app.start / ui.act:
+        # the owner's guard sees it as that command too.
+        sequence.STEP_GUARD = self.check_guard
         self.windows = host.WINDOWS if windows is None else windows
         self.android = (host.ANDROID and not self.windows) if android is None else android
         self.macos = (host.MACOS and not self.windows and not self.android) if macos is None else macos

@@ -1,6 +1,6 @@
 // Orientation math tests for ios/App/Sources/Orient.swift (the one coordinate model).
 // Run on the macOS CI runner (ios.yml):
-//   swiftc ios/App/Sources/Orient.swift ios/App/Sources/LegacyRules.swift ios/Tests/main.swift -o /tmp/orient-tests && /tmp/orient-tests
+//   swiftc ios/App/Sources/Orient.swift ios/App/Sources/SeqSteps.swift ios/App/Sources/LegacyRules.swift ios/Tests/main.swift -o /tmp/orient-tests && /tmp/orient-tests
 // Exits non-zero on the first failed group, printing every failure.
 import CoreGraphics
 import Foundation
@@ -298,6 +298,31 @@ expect(LegacyRules.pulseSkip(selfActive: false, commandRunningFor: nil) == nil, 
 expect(LegacyRules.isPadKey("2", digit: "2") && LegacyRules.isPadKey("2 ABC", digit: "2") && LegacyRules.isPadKey("0 +", digit: "0") && LegacyRules.isPadKey("7\nPQRS", digit: "7"), "pad key labels")
 expect(!LegacyRules.isPadKey("20", digit: "2") && !LegacyRules.isPadKey("2:41", digit: "2") && !LegacyRules.isPadKey("1月3日", digit: "1"), "not pad keys (clock, date)")
 expect(LegacyRules.isPadDelete("删除") && LegacyRules.isPadDelete("Delete") && !LegacyRules.isPadDelete("取消"), "delete key")
+
+// MARK: 7. input.sequence steps (SeqSteps.swift): Android's wording, launch / act
+
+func seqWhy(_ steps: [[String: Any]], match: Bool = false) -> String? { SeqSteps.problem(steps, allowMatch: match) }
+expect(seqWhy([["do": "launch", "name": "设置"], ["do": "act", "find_text": "搜索", "action": "set_text", "text": "蓝牙"],
+               ["do": "tap", "expect": ["when": "element", "text": "蓝牙", "timeout_ms": 5000] as [String: Any]]]) == nil, "launch / act / tap at expect: ok")
+expect(seqWhy([["do": "launch"]]) == "step 0: launch needs package, name or uri (text)", "launch needs: \(seqWhy([["do": "launch"]]) ?? "nil")")
+expect(seqWhy([["do": "launch", "package": 5]]) == "step 0: launch needs package, name or uri (text)", "launch package not text")
+expect(seqWhy([["do": "wait", "ms": 1], ["do": "launch", "bundle": "x"]]) == "step 1: launch does not take bundle (it takes name, package, uri)", "launch unknown field")
+expect(seqWhy([["do": "act"]]) == "step 0: act needs ref or find_text (one of them)", "act needs one")
+expect(seqWhy([["do": "act", "ref": 3, "find_text": "a"]]) == "step 0: act needs ref or find_text (one of them)", "act not both")
+expect(seqWhy([["do": "act", "ref": true]]) == "step 0: ref: must be a whole number", "act ref bool")
+expect(seqWhy([["do": "act", "ref": 7]]) == nil, "act ref 7 ok")
+expect(seqWhy([["do": "act", "find_text": "a", "action": "set_text"]]) == "step 0: set_text needs text", "set_text needs text")
+expect(seqWhy([["do": "act", "find_text": "a", "action": "invoke"]])?.hasPrefix("step 0: action must be one of click, long_click") == true, "act action list")
+expect(seqWhy([["do": "tap"]]) == "step 0: tap needs x and y (or an expect to act where it matched)", "tap needs a point")
+expect(seqWhy([["do": "tap"]], match: true) == nil, "trigger tap at the match")
+expect(seqWhy([["do": "swipe", "direction": "up"]]) == nil, "direction swipe ok")
+expect(seqWhy([["do": "click", "x": 1, "y": 2]]) == nil, "click = tap")
+expect(seqWhy([["do": "jump"]])?.hasPrefix("step 0: do must be one of tap, double, long, swipe, drag, key, type, wait, launch, act") == true, "do list")
+expect(seqWhy([["do": "tap", "expect": ["when": "pixel"]]]) == "step 0: expect.when must be one of text, element, image, window", "expect when")
+expect(seqWhy([["do": "tap", "expect": ["text": "登录"]]]) == nil, "iPhone expect shape ok")
+expect(seqWhy([["do": "tap", "expect": ["gone": true]]]) != nil, "expect with nothing")
+expect(seqWhy([]) == "steps must be a non-empty array of step objects", "empty")
+expect(SeqSteps.legacyDeletes("") == 0 && SeqSteps.legacyDeletes("蓝牙") == 2 && SeqSteps.legacyDeletes(String(repeating: "a", count: 500)) == 200, "delete count")
 
 print("orientation tests: \(checks) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

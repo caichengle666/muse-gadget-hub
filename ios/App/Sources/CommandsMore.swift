@@ -103,7 +103,7 @@ extension Commands {
             "timeout_ms": 45000,
         ] as [String: Any]
         d["input.sequence"] = [
-            "description": "Run many steps back to back in one call. steps is an array of objects with do = tap/double/long/swipe/drag (x, y, end_x, end_y, duration_ms, unit), key (keys as for input.keyboard), type (text) or wait (ms); any step may add repeat, gap_ms and expect ({text} by OCR, {element: {text/desc/id/class_name}}, {image: template name}, gone, timeout_ms; checked before the step; a pointer step without x/y acts where it matched). A run that stops returns completed=false, stopped_at and error. steps lists each step's outcome; the whole outcome is unknown when a step is unknown, not_sent when one stopped it (later steps not run), else done.",
+            "description": "Run many steps back to back in one call. steps is an array of objects with do = tap/double/long/swipe/drag (x, y, end_x, end_y, duration_ms, unit), key (keys as for input.keyboard), type (text), wait (ms), launch (package/name/uri as app.start), act (find_text or ref, action, text, role as ui.act); any step may add repeat, gap_ms and expect ({text} by OCR, {element: {text/desc/id/class_name}}, {image: template name}, {package}, or as on Android {when: text/element/image/window, ...}; gone, timeout_ms; checked before the step; a pointer step without x/y acts where it matched, e.g. tap the text OCR found). The whole list is checked before anything runs. A run that stops returns completed=false, stopped_at and error. steps lists each step's outcome; the whole outcome is unknown when a step is unknown, not_sent when one stopped it (later steps not run), else done.",
             "required": ["steps": ["type": "array", "description": "Step objects, run in order."]],
             "optional": [String: Any](),
             "timeout_ms": 300000,
@@ -1159,6 +1159,7 @@ extension Commands {
             return refusal
         }
         func tap() async -> [String: Any]? { await tapFraction(cx, cy, via: params["via"] as? String) }
+        var clearedVia: String? = nil
         switch action {
         case "click", "check", "select", "focus":
             if let e = await tap() { return e }
@@ -1169,8 +1170,26 @@ extension Commands {
         case "set_text", "clear":
             if let e = await tap() { return e }
             try? await Task.sleep(nanoseconds: 300_000_000)
-            for k in ["select_all", "backspace"] {
-                if let e = bridgeError(await off { Bridge.key(k) }) { return e }
+            if XCTSession.path == .legacy {
+                // Below 27 CoreDevice HID keys are refused (9021 "Remote control requires
+                // iOS 27.0 or later"): empty the field with XCTest delete keys (\u{8}, as
+                // WebDriverAgent clears a field), one per character of its value.
+                let deletes = SeqSteps.legacyDeletes(n.value)
+                if deletes > 0 {
+                    if let e = await XCTSession.shared.ready(.write) { return fail("\(action): XCTest not ready to clear the field: \(e)") }
+                    let text = String(repeating: "\u{8}", count: deletes)
+                    if let e = await offText({ MGXCT.typeText(text, speed: 30, timeout: 4 + Double(deletes) / 10) }) {
+                        var r = fail("\(action): clearing the field through XCTest failed: \(e)")
+                        r["reason"] = e.hasPrefix("unknown") ? "confirm_timeout" : "send_error"
+                        return r
+                    }
+                }
+                clearedVia = deletes > 0 ? "xctest_delete" : "empty"
+            } else {
+                for k in ["select_all", "backspace"] {
+                    if let e = bridgeError(await off { Bridge.key(k) }) { return e }
+                }
+                clearedVia = "hid_select_all"
             }
             if action == "set_text", let text = params["text"] as? String, !text.isEmpty {
                 let r = await keyboard(["text": text])
@@ -1197,7 +1216,9 @@ extension Commands {
         default:
             return fail("action must be click, long_click, set_text, clear, focus, scroll_forward, scroll_backward, check, select or show_on_screen")
         }
-        return ok(["ref": n.ref, "action": action, "class": n.cls, "text": n.text, "center": [(bounds(n.rect)[0] + bounds(n.rect)[2]) / 2, (bounds(n.rect)[1] + bounds(n.rect)[3]) / 2]])
+        var done: [String: Any] = ["ref": n.ref, "action": action, "class": n.cls, "text": n.text, "center": [(bounds(n.rect)[0] + bounds(n.rect)[2]) / 2, (bounds(n.rect)[1] + bounds(n.rect)[3]) / 2]]
+        if let clearedVia { done["cleared_via"] = clearedVia }
+        return ok(done)
     }
 
     static func uiWait(_ params: [String: Any]) async -> [String: Any] {
@@ -1511,6 +1532,7 @@ extension Commands {
             let (nodes, error) = await readTree()
             if let error { return (false, nil, error) }
             if let n = nodes.first(where: { matches($0, el) && $0.visible && onScreen($0.rect) }) {
+                treeImageSize()
                 let b = bounds(n.rect)
                 return (true, CGPoint(x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2), nil)
             }
@@ -1532,8 +1554,39 @@ extension Commands {
         return (false, nil, "expect needs text, element, image or package")
     }
 
+    /// An expect in Android's shape ({"when": "text"|"element"|"image"|"window", ...}, the
+    /// trigger.start fields) as the iPhone's own condition; the iPhone's shape passes as is.
+    /// nil = a `when` it cannot use (the reason is in SeqSteps.expectProblem).
+    static func expectCondition(_ raw: [String: Any]) -> [String: Any]? {
+        guard let when = (raw["when"] as? String)?.lowercased(), !when.isEmpty else { return raw }
+        var p = raw
+        if when == "window" {
+            guard let w = (raw["window"] ?? raw["package"]) as? String, !w.isEmpty else { return nil }
+            p["when"] = "foreground"; p["package"] = w
+        }
+        if when == "image", p["template"] == nil, let t = raw["image"] as? String { p["template"] = t }
+        guard var c = Triggers.condition(p) else { return nil }
+        for k in ["gone", "timeout_ms"] { if let v = raw[k] { c[k] = v } }
+        return c
+    }
+
+    /// An element's point is in image pixels like the OCR's: when no capture set the
+    /// picture's size yet (or the screen turned since), it is the size screen.capture
+    /// would give now (freshScreen's rule: 720 px wide at most), so a step without x/y
+    /// taps where the element is instead of failing for want of a capture.
+    static func treeImageSize() {
+        guard imageSize.width <= 0 || (imageOrientation != 0 && imageOrientation != ScreenGeo.orientation) else { return }
+        guard rootSize.width > 0, rootSize.height > 0 else { return }
+        let s = UIScreen.main.scale
+        let pw = rootSize.width * s, ph = rootSize.height * s
+        let k = min(1, 720 / pw)
+        imageSize = CGSize(width: (pw * k).rounded(), height: (ph * k).rounded())
+        imageOrientation = ScreenGeo.orientation
+    }
+
     /// Wait for an expect condition. (point, error)
-    static func expect(_ cond: [String: Any]) async -> (CGPoint?, String?) {
+    static func expect(_ rawCond: [String: Any]) async -> (CGPoint?, String?) {
+        guard let cond = expectCondition(rawCond) else { return (nil, "expect: when must be text (text), element (text/desc/id/class_name), image (template) or window (package)") }
         let gone = jsonBool(cond["gone"]) ?? false
         let timeout = Double(clampInt(number(cond["timeout_ms"]), min: 0, max: 120000, default: 5000)) / 1000
         let deadline = Date().addingTimeInterval(timeout)
@@ -1553,10 +1606,19 @@ extension Commands {
         case "tap", "click", "double", "long", "swipe", "drag":
             var p = step
             p["action"] = ["click": "tap"][what] ?? what
-            if p["x"] == nil, p["direction"] == nil, let at {
+            if p["x"] == nil, p["direction"] == nil {
+                // No x/y: where the step's expect (or the trigger) matched, as on Android.
+                guard let at else { return fail("no x/y and nothing matched to act on") }
                 p["x"] = Double(at.x); p["y"] = Double(at.y); p["unit"] = "pixels"
+                p.removeValue(forKey: "expect")
             }
             return await touch(p)
+        case "launch":
+            return await launchStep(step)
+        case "act":
+            var p: [String: Any] = ["action": step["action"] ?? "click"]
+            for k in ["ref", "find_text", "role", "text"] { if let v = step[k] { p[k] = v } }
+            return await uiAct(p)
         case "key":
             return await keyboard(["keys": step["keys"] ?? step["key"] ?? ""])
         case "type":
@@ -1566,8 +1628,30 @@ extension Commands {
             do { try await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000) } catch { return cancelledFail() }
             return ok()
         default:
-            return fail("step do must be tap, double, long, swipe, drag, key, type or wait")
+            return fail("do must be one of \(SeqSteps.kinds.joined(separator: ", "))")
         }
+    }
+
+    /// A launch step: app.start with package, name or uri, then (an app by package or
+    /// name) up to 2 s for it to come to the front, as Android's app.start waits; the
+    /// next step's tree or OCR then sees the app, not the screen it left.
+    static func launchStep(_ step: [String: Any]) async -> [String: Any] {
+        var p: [String: Any] = [:]
+        for k in ["package", "name", "uri"] { if let v = step[k] as? String, !v.isEmpty { p[k] = v } }
+        var r = await appStart(p)
+        guard (r["ok"] as? Bool) == true else { return r }
+        var payload = r["payload"] as? [String: Any] ?? [:]
+        if let bundle = payload["package"] as? String, !bundle.isEmpty {
+            for _ in 0..<SeqSteps.startChecks {
+                try? await Task.sleep(nanoseconds: SeqSteps.startPollNs)
+                if Task.isCancelled { break }
+                let (front, _) = await activeBundle()
+                if front == bundle { payload["target"] = ["package": bundle]; break }
+            }
+            if payload["target"] == nil { payload["note"] = "started; not seen in front within 2 s" }
+        }
+        r["payload"] = payload
+        return r
     }
 
     /// Run the steps in order, each with its own outcome (one trace per run of a step);
@@ -1592,7 +1676,11 @@ extension Commands {
             }
             let whole = outcome == ActionOutcome.unknown ? ActionOutcome.unknown : ActionOutcome.notSent
             let detail = "stopped at step \(i) (\(reason)); \(steps.count - i - 1) later step(s) not run"
-            var payload: [String: Any] = ["completed": false, "stopped_at": i, "steps_done": done, "error": error]
+            // As on the other platforms: the error names the step that stopped the run.
+            let stepKind = ((steps[i]["do"] as? String) ?? "").lowercased()
+            let named: Any
+            if let text = error as? String { named = "step \(i) (\(stepKind)): \(text)" } else { named = error }
+            var payload: [String: Any] = ["completed": false, "stopped_at": i, "steps_done": done, "error": named]
             payload["steps"] = results
             payload["outcome"] = whole
             payload["outcome_reason"] = reason
@@ -1677,6 +1765,8 @@ extension Commands {
     static func sequence(_ params: [String: Any]) async -> [String: Any] {
         guard let steps = params["steps"] as? [[String: Any]], !steps.isEmpty else { return fail("steps (an array of step objects) is required") }
         guard steps.count <= 200 else { return fail("at most 200 steps") }
+        // The whole list is checked before anything is sent (Android's wording).
+        if let why = SeqSteps.problem(steps, allowMatch: false) { return fail(why) }
         return await runSteps(steps, force: HumanInput.forced(params), counted: 1)
     }
 
@@ -1975,6 +2065,7 @@ enum Triggers {
         guard let cond = condition(p) else {
             return Commands.fail("when must be text (with text), element (text/desc/id/class_name), image (template) or foreground (package)")
         }
+        if let steps = p["steps"] as? [[String: Any]], !steps.isEmpty, let why = SeqSteps.problem(steps, allowMatch: true) { return Commands.fail(why) }
         if items.values.filter({ $0.state == "running" }).count >= 10 { return Commands.fail("at most 10 triggers run at once; trigger.stop one") }
         counter += 1
         let id = (p["trigger_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "t\(counter)"

@@ -161,14 +161,14 @@ enum Commands {
        direction swipes `moved`.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji use
        XCTest automation (self-starting; automation_needs_user: owner unlocks).
-    4. Check: `screen.capture` again after each step. Any orientation: touch the upright picture's
-       pixels; capture again after a turn.
+    4. Check: `screen.capture` after each step. Any orientation: touch the upright picture's
+       pixels; recapture after a turn.
     5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
        App Switcher: `ui.app_switcher` (`open=<bundle>` taps a card). Control Center: slow swipe down
        from the top-right corner, wait 1 s, then read.
-    7. Steps in one go: `input.sequence`; react later: `trigger.start`.
+    7. Steps in one go: `input.sequence` (incl. launch, act); react later: `trigger.start`.
     8. Also: `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth).
     9. Several Muse accounts may pair. One controls touch/keys at a time, until 60 s after its last
        action (primary takes it now); others are refused with the holder (`device.health`).
