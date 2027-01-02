@@ -164,3 +164,13 @@ def test_capture_touches_no_testmanagerd_and_never_drops_a_held_tunnel():
     assert "SHOT_CACHED_FIRST_TIMEOUT" not in rs
     auto = read(SRC / "Automation.swift")
     assert "func noteUse() { if automation { lastUse = Date() } }" in auto
+
+
+def test_27_capture_is_rc2s_dvt_screenshot_only_and_no_session_diagnostics():
+    cmds = read(SRC / "Commands.swift")
+    shot = cmds[cmds.index("static func takeShot"):cmds.index("static func takeShot") + 1800]
+    assert "if XCTSession.path == .legacy { await ScreenGeo.refresh(open: false) }" in shot
+    modern = read(SRC / "XCTPathModern.swift")
+    assert "MGXCT.sessionDiagnostics()" not in modern
+    auto = read(SRC / "Automation.swift")
+    assert "if Self.path == .legacy || UIAccess.wantDiagnostics { r[\"runner\"] = MGXCT.sessionDiagnostics() }" in auto

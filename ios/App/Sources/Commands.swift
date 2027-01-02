@@ -108,7 +108,7 @@ enum Commands {
             "timeout_ms": 90000,
         ],
         "input.xctest": [
-            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never; the banner goes away); on 27+ touches and ASCII typing then go HID, and the next command that needs XCTest (Chinese typing, ui.tree / ui.find / ui.act / ui.windows) reopens it first and answers automation_reopened=true with reopen_ms. If the reopen fails that command answers ok=false, nothing sent, reason xctest_unavailable (or automation_needs_user when iOS waits for the owner's passcode) with hint. Answers automation_state (on / off / idle_stopped), idle_s, and after an idle stop idle_stopped_s_ago and note. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). xct_path: modern (iOS/iPadOS 27+, the in-process runner as device-tested on iOS 27) or legacy (below 27). signing (get_task_allow, profile_type, team_name) and build (commit) on every system. Legacy only: runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error), stage1, and settings (runner_mode / host_config / host_ctrl_caps: pending = saved, in_use = this process; relaunch_needed). On 27+ runner_mode, auto_relaunch, host_config, host_ctrl_caps and action=relaunch answer ok=false reason not_applicable_ios27 and change nothing.",
+            "description": "This app's own XCTest automation, which types Chinese and emoji while another app is in front (no WebDriverAgent). action: status (default), start (turn automation on now; iOS shows Automation Running and may ask the owner for the passcode once after a restart) or stop (end it and its banner). It stops by itself after idle_close_s idle seconds (default 90; 0 = never; the banner goes away); on 27+ touches and ASCII typing then go HID, and the next command that needs XCTest (Chinese typing, ui.tree / ui.find / ui.act / ui.windows) reopens it first and answers automation_reopened=true with reopen_ms. If the reopen fails that command answers ok=false, nothing sent, reason xctest_unavailable (or automation_needs_user when iOS waits for the owner's passcode) with hint. Answers automation_state (on / off / idle_stopped), idle_s, and after an idle stop idle_stopped_s_ago and note. Answers state, detail and hint (what the owner should do), ui_access / xctest_authorized (whether testmanagerd answers this app's UI requests), authorize (testmanagerd service, its authorize reply, the RSD testmanagerd names), runner (the XCTest daemon session as the app sees it), event_path, and geometry (orientation, orientation_source, orientation_via, raw_shot, shot_delivered, screen_points, portrait_points, screen_scale, touch_rotation). xct_path: modern (iOS/iPadOS 27+, the in-process runner as device-tested on iOS 27) or legacy (below 27). signing (get_task_allow, profile_type, team_name) and build (commit) on every system. Legacy only: runner_mode / runner_mode_in_use (inprocess or test_host), relaunched, test_host (the app as its own UI test host: scheduled, running, IDE-side stage and error), stage1, and settings (runner_mode / host_config / host_ctrl_caps: pending = saved, in_use = this process; relaunch_needed). On 27+ runner_mode, auto_relaunch, host_config, host_ctrl_caps and action=relaunch answer ok=false reason not_applicable_ios27 and change nothing. diagnostics=true also reads the runner session object (runner; 27+ does not read it otherwise).",
             "required": [String: Any](),
             "optional": [
                 "action": ["type": "string", "description": "status / start / stop / check (ask testmanagerd now whether it lets this app drive the screen: ui_access ok / denied / silent) / relaunch (below 27 only: launch this app again through the developer services, as its own UI test host, or as a plain app when runner_mode is inprocess; it is closed and comes back by itself in about 30 s)."],
@@ -402,7 +402,7 @@ enum Commands {
             default:
                 break
             }
-            var rep = await XCTSession.shared.report()
+            var rep = await UIAccess.$wantDiagnostics.withValue(jsonBool(params["diagnostics"]) == true) { await XCTSession.shared.report() }
             rep["geometry"] = ScreenGeo.report
             if let pendingNote {
                 rep["note"] = "\(pendingNote) saved; takes effect after action=relaunch (or reopening the app). This process still runs runner_mode \(rep["runner_mode_in_use"] ?? "?") (see settings.*.pending / in_use)."
@@ -550,8 +550,11 @@ enum Commands {
         // also tells the orientation when nothing else does. Turned upright for the app
         // in front, so pixels, tree frames and touches share one space.
         ScreenGeo.noteShot(width: cg.width, height: cg.height)
-        // SpringBoard services and the picture's shape only: no testmanagerd, no XCTest.
-        await ScreenGeo.refresh(open: false)
+        // 27+: exactly v0.2.21rc2's capture: the DVT screenshot and nothing else (no
+        // orientation lookup at all; the picture is turned by the orientation the touch
+        // and ui.* paths last read from SpringBoard services, portrait by default).
+        // Below 27: SpringBoard services and the picture's shape (no testmanagerd, no XCTest).
+        if XCTSession.path == .legacy { await ScreenGeo.refresh(open: false) }
         let o = ScreenGeo.orientation
         let upright = ScreenGeo.shotsComeUpright
         let (up, degrees) = await Task.detached(priority: .userInitiated) { ScreenGeo.upright(cg, o, comesUpright: upright) }.value

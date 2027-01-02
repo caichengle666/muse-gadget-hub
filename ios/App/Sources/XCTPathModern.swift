@@ -113,9 +113,10 @@ extension XCTSession {
             XCTRefusal.automationOpened()
             UIAccess.clear()
             note("自动化已开启（enableAutomationMode 返回成功）")
-            // Log what the runner side looks like (diagnostics only).
-            let d = MGXCT.sessionDiagnostics()
-            note("会话自检：\(Self.oneLine(d))")
+            // No 会话自检 here on 27+ (2027-01-02): MGXCT.sessionDiagnostics reads
+            // XCTRunnerDaemonSession's properties by KVC (daemonCapabilities,
+            // isAutomationModeEnabled, ...), which v0.2.21rc2 / 7bf36ac never did while
+            // automation was on. Read only on request (input.xctest diagnostics=true).
             // No UI access probe here (7bf36ac had none): it runs only when asked
             // (input.xctest action=check, device.selftest) and never blocks anything.
         }

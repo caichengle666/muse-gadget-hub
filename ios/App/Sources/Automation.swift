@@ -326,6 +326,9 @@ final class UIAccess: @unchecked Sendable {
 
     /// Lets one input.touch / input.keyboard go out anyway (allow_unauthorized=true), for testing.
     @TaskLocal static var sendAnyway = false
+    /// input.xctest diagnostics=true for this call: XCTSession.report() also reads the
+    /// runner's session object (MGXCT.sessionDiagnostics), which 27+ does not do by itself.
+    @TaskLocal static var wantDiagnostics = false
 
     static func isDenial(_ e: String) -> Bool {
         let l = e.lowercased()
@@ -896,7 +899,10 @@ actor XCTSession {
             r["routing_note"] = "testmanagerd refused UI actions (41) in this automation session: taps, swipes and ASCII keys go HID (xctest_fallback refused_41), Chinese typing answers ok:false, until automation is turned on again"
         }
         r["event_path_setting"] = MGXCT.eventPathSetting()
-        r["runner"] = MGXCT.sessionDiagnostics()
+        // 27+: not read by itself (it touches XCTest's daemon session object; rc2 never
+        // did): input.xctest diagnostics=true reads it (UIAccess.wantDiagnostics).
+        if Self.path == .legacy || UIAccess.wantDiagnostics { r["runner"] = MGXCT.sessionDiagnostics() }
+        else { r["runner"] = "not read on 27+ unless input.xctest diagnostics=true" }
         r["xct_path"] = Self.path.rawValue
         r["signing"] = Signing.report
         r["build"] = Build.info
