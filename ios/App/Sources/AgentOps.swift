@@ -447,8 +447,9 @@ extension Commands {
         // goes through an XCTest session testmanagerd has answered as authorized: a HID
         // tap can be "done" without landing (iPhone 27.2.1, 2027-01-02: ×, 6 and = of a
         // calculator run), and so can an XCTest one in a refused session. verify=false skips.
+        let proven = await tapProvenByXCTest(params)
         let verifyTap = XCTSession.path == .modern && ["tap", "double", "long"].contains(action)
-            && (jsonBool(params["verify"]) ?? true) && !(await tapProvenByXCTest(params))
+            && (jsonBool(params["verify"]) ?? true) && !proven
         var tapBefore: CGImage?
         if verifyTap { tapBefore = (await takeShot()).image }
         let allow = jsonBool(params["allow_unauthorized"]) == true
