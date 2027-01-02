@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from musegadget import outcome, raw_input, refs, uibudget
+from musegadget import outcome, raw_input, refs, treemeasure, uibudget
 from musegadget.platforms.linux.xsession import XError
 
 MAX_DEPTH = 30
@@ -142,7 +142,8 @@ SPECS = {
             "roles, screen rectangles, state and exposed text. Defaults to the "
             "foreground window; AT-SPI support varies by application. Each element has the ui.act "
             "actions it supports and toggle state where it has one. " + _WHERE +
-            "No AT-SPI window at all: reason no_tree, apps (the programs that registered) and a hint."
+            "No AT-SPI window at all: reason no_tree, apps (the programs that registered) and a hint. "
+            + treemeasure.SPEC
         ),
         "required": {},
         "optional": {

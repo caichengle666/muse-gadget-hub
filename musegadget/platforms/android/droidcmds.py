@@ -11,7 +11,7 @@ import base64
 import logging
 import time
 
-from musegadget import focusguard, grid, inputlock, raw_input, screen, textlen, uibudget
+from musegadget import focusguard, grid, inputlock, raw_input, screen, textlen, treemeasure, uibudget
 from musegadget.platforms.android import droid, droidguard
 from musegadget.platforms.android.droid import DroidError
 
@@ -91,7 +91,8 @@ SPECS = {
             "class, text, desc, id, bounds, and what each can do (click, long, edit, "
             "scroll, check). Refs last until the next ui.tree or ui.find (result snapshot). "
             "offscreen: true = not visible now; scroll: ref of the list around it (ui.act scroll_forward). "
-            "front_state as in ui.windows (app_switcher + switcher_cards when Recents is on screen)."
+            "front_state as in ui.windows (app_switcher + switcher_cards when Recents is on screen). "
+            + treemeasure.SPEC
         ),
         "required": {},
         "optional": {

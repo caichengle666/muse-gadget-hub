@@ -23,7 +23,7 @@ extension Commands {
             "required": [String: Any](), "optional": [String: Any](), "timeout_ms": 30000,
         ] as [String: Any]
         d["ui.tree"] = [
-            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check); orientation and frame_space (ui, or portrait when XCTest gave landscape frames in portrait points and they were turned). front_state as in ui.windows (app_switcher + switcher_cards when the App Switcher is on screen). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback.",
+            "description": "Accessibility elements of the app in front: ref, class, text, desc, id, value, bounds [left, top, right, bottom] and center in the pixels input.touch uses, enabled, offscreen, and what each can do (click, edit, scroll, check); orientation and frame_space (ui, or portrait when XCTest gave landscape frames in portrait points and they were turned). front_state as in ui.windows (app_switcher + switcher_cards when the App Switcher is on screen). Refs last until the next ui.tree or ui.find. Read inside this app through XCTest; an installed WebDriverAgent runner is only a fallback. measure: bytes (result size), elapsed_ms, nodes (same keys on every platform).",
             "required": [String: Any](),
             "optional": [
                 "max_nodes": ["type": "integer", "description": "Default 300, max 2000."],
@@ -1007,7 +1007,17 @@ extension Commands {
             payload["ocr_items"] = items
             if !forceOcr { payload["hint"] = "the accessibility tree has almost no text here (web view or drawn UI): ocr_items are read from the screen; tap their center with input.touch" }
         }
+        // Same keys as every platform (musegadget/treemeasure.py): result size as compact
+        // JSON, time the command took here, elements returned.
+        payload["measure"] = treeMeasure(payload, elapsedMs: Int(Date().timeIntervalSince(started) * 1000), nodes: out.count)
         return ok(payload)
+    }
+
+    static func treeMeasure(_ payload: [String: Any], elapsedMs: Int, nodes: Int) -> [String: Any] {
+        var body = payload
+        body.removeValue(forKey: "measure")
+        let bytes = JSONSerialization.isValidJSONObject(body) ? ((try? JSONSerialization.data(withJSONObject: body))?.count ?? -1) : -1
+        return ["bytes": bytes, "elapsed_ms": elapsedMs, "nodes": nodes]
     }
 
     static func contains(_ hay: String, _ needle: String) -> Bool {

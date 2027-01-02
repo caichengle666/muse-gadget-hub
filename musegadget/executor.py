@@ -39,7 +39,7 @@ import time
 from musegadget import (__version__, activity, apps, autoupdate, clipboard, host, browser, coderun, media,
                         control, deadline, device_guide, download, fileops, grid, humaninput, imagefind,
                         indicator, inputlock, network, notices, ocr, outcome, pixels, raw_input, routines,
-                        screen, sequence, triggers, updater, waitauth)
+                        screen, sequence, treemeasure, triggers, updater, waitauth)
 from musegadget.platforms.android import droid, droidcmds, droidextra, droidsteps, droidtrig, droidvision
 from musegadget.platforms.linux import xinput, xscreen, xsession, xsteps, xwindows
 from musegadget.platforms.macos import maccess, macsession, mapps, minput, mpost, mscreen, msteps, mwindows
@@ -682,6 +682,7 @@ class Executor:
             elapsed = int((time.monotonic() - started) * 1000)
             if result.get("ok") and isinstance(result.get("payload"), dict):
                 result["payload"]["duration_ms"] = elapsed
+                treemeasure.attach(command, result, elapsed)
             if tracker is not None:
                 result = outcome.apply(result, tracker.sent)
             fitted = fit_result(result)

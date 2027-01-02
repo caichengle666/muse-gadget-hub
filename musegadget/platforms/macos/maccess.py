@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 
-from musegadget import outcome, refs, uibudget
+from musegadget import outcome, refs, treemeasure, uibudget
 from musegadget.platforms.macos import macsession, mwindows
 from musegadget.platforms.macos.macsession import MacError
 
@@ -36,7 +36,8 @@ _WEB = ("Chrome, Edge, Brave and Electron apps are asked to expose their web con
 SPECS = {
     "ui.tree": {
         "description": ("Read a Mac window's accessibility tree (AXUIElement): refs, roles, names, "
-                        "values and screen rectangles. Defaults to the window in front. " + _WHERE + _WEB),
+                        "values and screen rectangles. Defaults to the window in front. " + _WHERE + _WEB
+                        + " " + treemeasure.SPEC),
         "required": {},
         "optional": {
             "window": {"type": "string", "description": "Window title substring or program name; default the front window."},

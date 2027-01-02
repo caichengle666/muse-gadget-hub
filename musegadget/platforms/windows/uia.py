@@ -33,7 +33,7 @@ import threading
 import time
 from collections import OrderedDict
 
-from musegadget import refs, ui_params, uibudget
+from musegadget import refs, treemeasure, ui_params, uibudget
 from musegadget.platforms.windows import prune, surfaces
 
 log = logging.getLogger(__name__)
@@ -98,7 +98,7 @@ SPECS = {
             "tree that looks empty needs the app started with --force-renderer-accessibility; "
             "Java apps need `jabswitch -enable`; games and canvases have no tree. "
             "snapshot numbers this reading: acting on a ref later refuses if its element's "
-            "text, role or box (8 px) changed since (stale)."
+            "text, role or box (8 px) changed since (stale). " + treemeasure.SPEC
         ),
         "required": {},
         "optional": {
