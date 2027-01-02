@@ -119,7 +119,7 @@ extension Commands {
                                       "orientation_confidence": ScreenGeo.confidence,
                                       "touch_rotation": ScreenGeo.rotationMode,
                                       "record_orientation": record]
-            if settled.waitedMs >= 100 { out["orientation_settle_ms"] = settled.waitedMs }
+            out["orientation_settle_ms"] = settled.waitedMs      // always, 0 = no wait
             out.merge(UIAccess.report) { _, b in b }
             if UIAccess.current.state != .ok {
                 out["warning"] = "XCTest accepted the event, but testmanagerd has not proven it lets this app drive the screen (ui_access \(UIAccess.current.state.rawValue)): check with screen.capture"
@@ -463,6 +463,25 @@ extension Commands {
         return holding.min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
     }
 
+    /// Below 27, a warning only (hit_note; the tap still goes out): the hit test finds an
+    /// empty container at the point while the last ui.tree (any age under 10 min, same
+    /// orientation) had a control or a text there. When input reached the screen after that
+    /// tree it is "screen changed since ui.tree" (aimedNode skips such a tree for the
+    /// refusal on purpose: a tree older than the last input says nothing sure about the
+    /// screen now, and a screenshot is never grounds to refuse). LegacyRules.hitNote.
+    static func hitNote(_ hit: [String: Any], at pt: CGPoint) -> String? {
+        guard XCTSession.path == .legacy, (hit["empty"] as? Bool) == true,
+              Date().timeIntervalSince(lastNodesAt) < 600, lastNodesOrientation == ScreenGeo.orientation else { return nil }
+        let holding = lastNodes.values.filter {
+            $0.visible && !LegacyRules.containerTypes.contains($0.cls) && (clickTypes.contains($0.cls) || !$0.text.isEmpty)
+                && Orient.holds($0.rect, pt, slack: 0)
+        }
+        guard let n = holding.min(by: { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }) else { return nil }
+        return LegacyRules.hitNote(hitClass: hit["class"] as? String ?? "", hitText: hit["text"] as? String ?? "",
+                                   treeClass: n.cls, treeText: n.text,
+                                   treeStale: lastNodesAt <= AwakeGate.shared.lastRealInput, clickable: clickTypes)
+    }
+
     /// Below 27, before a tap: the hit test at the tap's point (in the tap's own space)
     /// against the element the AI aimed at (`target`, else the last tree's element under
     /// the point). A mismatch (different text and no overlap) = the tap would land on
@@ -527,6 +546,7 @@ extension Commands {
             }
         }
         var hit: [String: Any]?
+        var hitNoteNow: String?
         if ["tap", "double", "long"].contains(action), jsonBool(params["feedback"]) ?? true,
            let x = number(params["x"]), let y = number(params["y"]), let (ux, uy) = unit(x, y, fraction: fraction) {
             hit = await hitInfo(ux, uy)
@@ -535,6 +555,7 @@ extension Commands {
             if let refusal = hitMismatch(hit, target: nil, at: ScreenGeo.point(ux, uy)) {
                 return refusal
             }
+            if let h = hit { hitNoteNow = hitNote(h, at: ScreenGeo.point(ux, uy)) }
         }
         let checkMoved = action == "swipe" && params["x"] == nil && params["direction"] != nil && (jsonBool(params["check_moved"]) ?? true)
         let wantedHit = ["tap", "double", "long"].contains(action) && (jsonBool(params["feedback"]) ?? true)
@@ -579,6 +600,7 @@ extension Commands {
         if let hit {
             p["hit"] = hit
             if let h = hit["hint"] { p["hint"] = h }
+            if let n = hitNoteNow { p["hit_note"] = n }
         } else if wantedHit {
             // Never silently missing: say why there is no hit test.
             let why: String
@@ -1050,9 +1072,16 @@ extension Commands {
         autoAwakeOffUntil = .distantPast
         lastCommandAt = Date()
         startAwake(mode: "manual", until: Date().addingTimeInterval(minutes * 60), interval: interval, event: event, hold: hold)
-        return ok(["keep_awake": true, "mode": "manual", "until_minutes": Int(minutes), "event": event,
-                   "interval_s": Int(interval), "hold": hold,
-                   "note": "an event only after interval_s with no input; keep it ~10 s under Auto-Lock. Without this call it runs by itself while you act (auto)."])
+        var started: [String: Any] = ["keep_awake": true, "mode": "manual", "until_minutes": Int(minutes), "event": event,
+                   "interval_s": Int(interval), "hold": hold, "pulse_via": awakeInfo["pulse_via"] ?? "hid"]
+        if XCTSession.path == .legacy, legacyPulsesOff != nil {
+            started["pulses_off_reason"] = legacyPulsesOff ?? "failed"
+            started["awake_only_in_front"] = true
+            started["note"] = pulsesOffNote
+            return ok(started)
+        }
+        started["note"] = "an event only after interval_s with no input; keep it ~10 s under Auto-Lock. Without this call it runs by itself while you act (auto)."
+        return ok(started)
     }
 
     /// One keep-awake loop (manual or auto). Every 5 s it looks; it sends a user-activity
@@ -1076,6 +1105,7 @@ extension Commands {
         awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold, "sent": 0, "skipped": 0, "failed": 0,
                      "pulse_via": XCTSession.path == .legacy ? "xctest_device_event" : "hid",
                      "idle_timer_disabled": true]
+        if XCTSession.path == .legacy, legacyPulsesOff != nil { markPulsesOff() }
         // Apple: isIdleTimerDisabled keeps the system from dimming and locking while this
         // app is in front (no effect while another app is): on for the loop's lifetime.
         UIApplication.shared.isIdleTimerDisabled = true
@@ -1139,6 +1169,14 @@ extension Commands {
                         // 9021, iPadOS 26.7.3): the same consumer usages go through this app's
                         // XCTest as a device event (XCDeviceEvent, what XCUIDevice.press sends).
                         let legacyPulse = XCTSession.path == .legacy
+                        if legacyPulse, legacyPulsesOff != nil {
+                            // Stopped for this run (no answer / refused): nothing sent, nothing
+                            // counted; the loop goes on for idle_timer_disabled and the stop rules.
+                            if awakeGeneration == generation { markPulsesOff() }
+                            guard awakeGeneration == generation else { return }
+                            try? await Task.sleep(nanoseconds: awakeTick)
+                            continue
+                        }
                         if awakeGeneration == generation { awakeInfo["pulse_via"] = legacyPulse ? "xctest_device_event" : "hid" }
                         let box = legacyPulse ? await xctPulse(order) : await offPulse(order)
                         switch box {
@@ -1158,7 +1196,10 @@ extension Commands {
                                 }
                             } else {
                                 failed += 1
-                                if awakeGeneration == generation { awakeInfo["last_error"] = r["error"] ?? "failed" }
+                                if awakeGeneration == generation {
+                                    awakeInfo["last_error"] = r["error"] ?? "failed"
+                                    if legacyPulse, legacyPulsesOff != nil { markPulsesOff() }
+                                }
                             }
                         }
                     }
@@ -1180,6 +1221,16 @@ extension Commands {
                 if !why.isEmpty { EventLog.add(why) }
             }
         }
+    }
+
+    /// Below 27 with pulses stopped: say so in the keep_awake report (pulse_via none).
+    static func markPulsesOff() {
+        awakeInfo["pulse_via"] = "none"
+        awakeInfo["pulses_off_reason"] = legacyPulsesOff ?? "failed"
+        if let at = legacyPulsesOffAt { awakeInfo["pulses_off_s_ago"] = Int(Date().timeIntervalSince(at)) }
+        awakeInfo["awake_only_in_front"] = true
+        awakeInfo["note"] = pulsesOffNote
+        awakeInfo.removeValue(forKey: "skip_reason")
     }
 
     /// When keep-awake last sent a pulse (the loop reports last_sent_s_ago).
@@ -1209,17 +1260,44 @@ extension Commands {
         }
         let keys: [(String, UInt32, Double)] = order.compactMap { n in pulseUsage[n].map { (n, $0.0, $0.1) } }
         guard keys.count == order.count else { return .sent(["ok": false, "error": "no usage for \(order)"]) }
-        return await Bridge.run {
+        let box = await Bridge.run {
             AwakeGate.shared.pulse {
                 for (name, usage, hold) in keys {
-                    if let e = MGXCT.deviceEventPage(0x0C, usage: usage, duration: hold) {
-                        return ["ok": false, "error": "XCTest device event \(name): \(e)"]
+                    // XCUIDevice.performDeviceEvent:error: on the main thread (WebDriverAgent's
+                    // route). The raw daemon proxy (MGXCT.deviceEventPage's first way) never
+                    // answered on iPadOS 26.7.3, and its "unknown" kept this second way from
+                    // ever being tried (6a1a55a: sent 0, failed 13).
+                    if let e = MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: hold + 5) {
+                        return ["ok": false, "error": "XCTest device event \(name) (XCUIDevice): \(e)",
+                                "no_answer": e.hasPrefix("unknown:")]
                     }
                 }
                 return ["ok": true]
             }
         }
+        // Stop for the app's lifetime after one pulse with no answer or 3 refusals in a row
+        // (LegacyRules.stopPulses): keep_awake then leans on isIdleTimerDisabled alone.
+        if case .sent(let r) = box {
+            if (r["ok"] as? Bool) == true {
+                legacyPulseRefused = 0
+            } else {
+                legacyPulseRefused += 1
+                if LegacyRules.stopPulses(consecutiveRefused: legacyPulseRefused, noAnswer: (r["no_answer"] as? Bool) == true) {
+                    legacyPulsesOff = (r["error"] as? String) ?? "failed"
+                    legacyPulsesOffAt = Date()
+                    EventLog.add("保持亮屏：XCTest 设备事件没有回应（\(legacyPulsesOff ?? "")），本次运行不再发送；只在 Muse Gadget 在前台时靠 idle_timer_disabled 保持亮屏")
+                }
+            }
+        }
+        return box
     }
+
+    /// Below 27: why keep-awake pulses stopped for this run of the app (nil = they go out),
+    /// when, and the refusals in a row so far.
+    static var legacyPulsesOff: String?
+    static var legacyPulsesOffAt: Date?
+    static var legacyPulseRefused = 0
+    static let pulsesOffNote = "keep-awake pulses are off on this iOS: XCTest device events got no answer (pulses_off_reason). The screen stays on only while Muse Gadget itself is in front (idle_timer_disabled); with another app in front Auto-Lock applies: set Auto-Lock to Never, or bring Muse Gadget to the front while waiting"
 
     /// One volume read for keep_awake's pulse order: level (nil = unknown), where it came
     /// from, which volume the buttons change now, how old the value is, and why a read
@@ -1290,7 +1368,7 @@ extension Commands {
         d["device.feedback"] = Notices.spec
         d["device.wait_auth"] = waitAuthSpec
         d["device.keep_awake"] = [
-            "description": "Keeps the \(thisDevice) from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no action (reads do not count), 30 min after the last action, or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks. Pulses go as CoreDevice HID buttons on iOS 27+ (pulse_via hid) and as XCTest device events below 27, where there is no HID button service (pulse_via xctest_device_event; automation is turned on first when off). While it runs idle_timer_disabled keeps the screen on whenever Muse Gadget itself is in front.",
+            "description": "Keeps the \(thisDevice) from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no action (reads do not count), 30 min after the last action, or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks. Pulses go as CoreDevice HID buttons on iOS 27+ (pulse_via hid) and as XCTest device events below 27, where there is no HID button service (pulse_via xctest_device_event, through XCUIDevice; automation is turned on first when off). One pulse with no answer or 3 refused in a row stop them for this run of the app: pulse_via none, pulses_off_reason, awake_only_in_front true (not counted as failed again). While it runs idle_timer_disabled keeps the screen on whenever Muse Gadget itself is in front.",
             "required": [String: Any](),
             "optional": [
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
@@ -1317,7 +1395,7 @@ extension Commands {
         add("input.touch", [
             "via": ["type": "string", "description": "auto (default: XCTest when automation is on, else WebDriverAgent, else HID), xctest, wda or hid."],
             "points": ["type": "array", "description": "drag / swipe: a path [[x, y], ...] (2-64 points, same unit) followed without lifting (XCTest)."],
-            "feedback": ["type": "boolean", "description": "tap/double/long: report what the point hit (hit {class, text, ref, empty, hit_space}). Below iOS 27 the hit test is asked at the tap's own point, and when it names a different element than the last ui.tree shows there (different text, no overlap) the tap is refused (reason hit_mismatch, nothing touched). feedback=false skips both. Default true."],
+            "feedback": ["type": "boolean", "description": "tap/double/long: report what the point hit (hit {class, text, ref, empty, hit_space}). Below iOS 27 the hit test is asked at the tap's own point, and when it names a different element than the last ui.tree shows there (different text, no overlap) the tap is refused (reason hit_mismatch, nothing touched); that ui.tree must be newer than the last input. When the point is empty now (a bare container) where the last ui.tree had a control or text, the tap still goes out with hit_note (\"screen changed since ui.tree\" when input came after that tree). feedback=false skips all of it. Default true."],
             "check_moved": ["type": "boolean", "description": "swipe with direction: report moved (did most of the screen change; moved_fraction, status bar left out). Default true."],
             "allow_unauthorized": ["type": "boolean", "description": "Testing only: send through XCTest even when testmanagerd refuses this app's UI requests (normally refused with reason xctest_unavailable)."],
         ], note: "Every result has route (xctest_direct / xctest_daemon / xctest_daemon_proxy / wda / hid / none), xctest_authorized and ui_access. Taps report hit (the control under the point; empty=true when nothing is there; {answered:false, why} when the hit test gave no answer); direction swipes report moved. When XCTest is the only route (iOS 18-26) and testmanagerd refuses this app, touches are not sent: ok=false, reason xctest_unavailable, hint (Settings › Developer › Enable UI Automation first). iOS 27+: after testmanagerd refuses UI actions (XCTDaemonErrorDomain 41) in an automation session, touches go HID (xctest_fallback refused_41, testmanagerd_refusal) until automation is turned on again; taps not sent through a proven XCTest session are checked against the screen (screen_changed, changed_fraction; outcome sent_unverified when nothing changed: check before tapping again; verify=false skips).")

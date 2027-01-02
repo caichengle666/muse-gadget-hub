@@ -438,6 +438,28 @@ static pid_t pidOnScreen(id proxy) {
     return second ? [NSString stringWithFormat:@"daemon: %@; XCUIDevice: %@", first, second] : nil;
 }
 
++ (NSString *)deviceEventViaXCUIDevicePage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration timeout:(double)timeout {
+    Class c = NSClassFromString(@"XCDeviceEvent");
+    SEL f = NSSelectorFromString(@"deviceEventWithPage:usage:duration:");
+    if (!c || ![c respondsToSelector:f]) return @"this iOS has no XCDeviceEvent";
+    id ev = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(c, f, page, usage, duration);
+    if (!ev) return @"XCDeviceEvent: none";
+    // iPadOS 26.7.3 (6a1a55a device run): testmanagerd's _XCT_performDeviceEvent: over
+    // the raw daemon proxy never answered (13 of 13 in 4 s), while XCUIDevice's
+    // pressLockButton on the main thread locked the same iPad. WebDriverAgent sends every
+    // IOHID event as [XCUIDevice.sharedDevice performDeviceEvent:error:]
+    // (XCUIDevice+FBHelpers.m fb_performIOHIDEventWithPage), which lets XCTest pick its
+    // own event interface for the session; XCTest allows it on the main thread only.
+    return onMainThread(timeout, ^NSString *{
+        id device = call0(NSClassFromString(@"XCUIDevice"), @"sharedDevice");
+        SEL p = NSSelectorFromString(@"performDeviceEvent:error:");
+        if (![device respondsToSelector:p]) return @"XCUIDevice cannot send device events";
+        NSError *e = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(device, p, ev, &e);
+        return ok && !e ? nil : (e.localizedDescription ?: @"refused");
+    });
+}
+
 + (NSString *)pressLockButton {
     // XCUIDevice registers a test observer for the press, which XCTest allows on
     // the main thread only (WebDriverAgent calls it from the main queue).

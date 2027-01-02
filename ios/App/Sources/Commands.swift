@@ -348,6 +348,7 @@ enum Commands {
                 guard ["record", "portrait", "auto"].contains(v.lowercased()) else { return fail("touch_rotation: auto, portrait or record") }
                 if v.lowercased() == "auto" { UserDefaults.standard.removeObject(forKey: ScreenGeo.rotationKey) }
                 else { UserDefaults.standard.set(v.lowercased(), forKey: ScreenGeo.rotationKey) }
+                UserDefaults.standard.set(true, forKey: ScreenGeo.rotationMigratedKey)   // a choice made on this build stays
             }
             if let v = params["event_path"] as? String {
                 guard ["auto", "direct", "daemon"].contains(v.lowercased()) else { return fail("event_path: auto, direct or daemon") }
@@ -543,28 +544,81 @@ enum Commands {
     /// so calls at the same time (screen.capture, a trigger's or wait_auth's OCR) never
     /// read another's frame or a half-written file. The bridge's reply and the image.
     static func takeShot() async -> (r: [String: Any], image: CGImage?) {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("muse-shot-\(UUID().uuidString).png")
-        defer { try? FileManager.default.removeItem(at: url) }
-        let r = await off { Bridge.screenshot(to: url) }
-        guard (r["ok"] as? Bool) == true, let data = try? Data(contentsOf: url),
-              let image = UIImage(data: data), let cg = image.cgImage else { return (r, nil) }
-        // The developer services' screenshot is the panel's portrait framebuffer or,
-        // on some systems, already upright (ScreenGeo.shotsComeUpright). Its raw shape
-        // also tells the orientation when nothing else does. Turned upright for the app
-        // in front, so pixels, tree frames and touches share one space.
-        ScreenGeo.noteShot(width: cg.width, height: cg.height)
+        func shoot() async -> (r: [String: Any], image: CGImage?) {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("muse-shot-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let r = await off { Bridge.screenshot(to: url) }
+            guard (r["ok"] as? Bool) == true, let data = try? Data(contentsOf: url),
+                  let image = UIImage(data: data), let cg = image.cgImage else { return (r, nil) }
+            // The developer services' screenshot is the panel's portrait framebuffer or,
+            // on some systems, already upright (ScreenGeo.shotsComeUpright). Its raw shape
+            // also tells the orientation when nothing else does.
+            ScreenGeo.noteShot(width: cg.width, height: cg.height)
+            return (r, cg)
+        }
+        let firstShot = await shoot()
+        var r = firstShot.r
+        guard var cg = firstShot.image else { return (r, nil) }
         // 27+: exactly v0.2.21rc2's capture: the DVT screenshot and nothing else (no
         // orientation lookup at all; the picture is turned by the orientation the touch
         // and ui.* paths last read from SpringBoard services, portrait by default).
-        // Below 27: SpringBoard services and the picture's shape (no testmanagerd, no XCTest).
-        if XCTSession.path == .legacy { await ScreenGeo.refresh(open: false) }
+        // Below 27: SpringBoard services and the picture's shape (no testmanagerd, no XCTest),
+        // read fresh (not the 1 s cache), and settled like input is: a turn under 0.6 s ago,
+        // SpringBoard services vs this shot's shape disagreeing, or gravity newly pointing
+        // the other shape -> wait, shoot again, read again (LegacyRules.captureSettle; at
+        // most 2 more shots / 1.6 s). iPadOS 26.7.3 (6a1a55a): the first capture after a
+        // turn to landscape_right said portrait, the next one 3 s later landscape_right.
+        var settleMs = 0
+        var settleReason: String?
+        var unsettled = false
+        var shots = 1
+        if XCTSession.path == .legacy {
+            let t0 = Date()
+            await ScreenGeo.refresh(maxAge: 0, open: false)
+            var previous = ScreenGeo.orientation
+            while true {
+                let since = ScreenGeo.changedAt == .distantPast ? nil : Date().timeIntervalSince(ScreenGeo.changedAt)
+                var why = LegacyRules.captureSettle(disagreed: ScreenGeo.disagreed, sinceTurn: since, gravityDisagrees: false)
+                if why == nil, shots == 1 {
+                    let gravity = await ScreenGeo.gravityDisagrees()
+                    why = LegacyRules.captureSettle(disagreed: false, sinceTurn: nil, gravityDisagrees: gravity)
+                }
+                guard let w = why else { break }
+                // A disagreement that outlives a second shot with the orientation unchanged is
+                // not a turn: the shot's answer stands (as ScreenGeo.settle does for input).
+                if w.reason == "shape_vs_springboard", shots > 1, ScreenGeo.orientation == previous { break }
+                settleReason = w.reason
+                if shots > LegacyRules.captureExtraShots || Date().timeIntervalSince(t0) + w.wait > LegacyRules.captureSettleBudget {
+                    unsettled = true
+                    break
+                }
+                previous = ScreenGeo.orientation
+                try? await Task.sleep(nanoseconds: UInt64(w.wait * 1_000_000_000))
+                settleMs += Int(w.wait * 1000)
+                let again = await shoot()
+                shots += 1
+                guard let img = again.image else { break }     // keep the first picture
+                (r, cg) = (again.r, img)
+                await ScreenGeo.refresh(maxAge: 0, open: false)
+            }
+            if settleMs > 0 || unsettled {
+                EventLog.add("截图：屏幕方向在变（\(settleReason ?? "?")），等了 \(settleMs) ms，拍了 \(shots) 张，现在 \(ScreenGeo.name(ScreenGeo.orientation))\(unsettled ? "，仍未稳定" : "")")
+            }
+        }
         let o = ScreenGeo.orientation
         let upright = ScreenGeo.shotsComeUpright
-        let (up, degrees) = await Task.detached(priority: .userInitiated) { ScreenGeo.upright(cg, o, comesUpright: upright) }.value
+        let picture = cg
+        let (up, degrees) = await Task.detached(priority: .userInitiated) { ScreenGeo.upright(picture, o, comesUpright: upright) }.value
         var out = r
         out["rotated"] = degrees
         out["raw_width"] = cg.width
         out["raw_height"] = cg.height
+        if XCTSession.path == .legacy {
+            out["orientation_settle_ms"] = settleMs
+            out["orientation_unsettled"] = unsettled
+            if let settleReason { out["orientation_settle_reason"] = settleReason }
+            if shots > 1 { out["orientation_shots"] = shots }
+        }
         return (out, up)
     }
 
@@ -628,6 +682,14 @@ enum Commands {
                                       "screen_width": Int(srcW), "screen_height": Int(srcH), "bytes": jpeg.count,
                                       "rotated": r["rotated"] ?? 0]
         payload.merge(ScreenGeo.report) { a, _ in a }
+        // Below 27: how long this capture waited for a turn to settle (0 = none), and
+        // whether it still had not (the picture may be mid-turn: capture again).
+        for k in ["orientation_settle_ms", "orientation_unsettled", "orientation_settle_reason", "orientation_shots"] {
+            if let v = r[k] { payload[k] = v }
+        }
+        if (r["orientation_unsettled"] as? Bool) == true {
+            payload["hint"] = "the screen was still turning when this was taken (\(r["orientation_settle_reason"] ?? "?")): take screen.capture again before tapping"
+        }
         if let plan { payload["grid"] = ShotGrid.describe(plan) }
         let path = "gadget-data/iphone-screen.jpg"
         if await link.uploadFile(path: path, data: jpeg, filename: "iphone-screen.jpg", mimeType: "image/jpeg") {

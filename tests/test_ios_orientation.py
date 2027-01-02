@@ -221,7 +221,7 @@ def test_pre_tap_hit_check_is_legacy_only_and_refuses_with_reason():
 def test_keep_awake_below_27_pulses_through_xctest_device_events():
     ag = read("AgentOps.swift")
     assert '"pulse_via"' in ag and '"xctest_device_event"' in ag
-    assert "MGXCT.deviceEventPage(0x0C, usage: usage, duration: hold)" in ag
+    assert "MGXCT.deviceEventViaXCUIDevicePage(0x0C, usage: usage, duration: hold, timeout: hold + 5)" in ag
     assert '"brightness-up": (0x6F, 0.03)' in ag and '"volume-down": (0xEA, 0.08)' in ag
     assert "let box = legacyPulse ? await xctPulse(order) : await offPulse(order)" in ag
     assert "UIApplication.shared.isIdleTimerDisabled = true" in ag and "UIApplication.shared.isIdleTimerDisabled = false" in ag
@@ -229,3 +229,52 @@ def test_keep_awake_below_27_pulses_through_xctest_device_events():
     # 27+ pulses stay the device-proven HID buttons.
     br = read("Bridge.swift")
     assert "r = tunnel(repeatable: false) { mg_button(name) }" in br
+
+
+# --- 2027-01-02 iPad 26.7.3 run of 6a1a55a --------------------------------------------
+
+def test_legacy_pulse_uses_xcuidevice_and_stops_honestly():
+    m = (SRC / "MGXCT.m").read_text(encoding="utf-8")
+    fn = m[m.index("+ (NSString *)deviceEventViaXCUIDevicePage:"):m.index("+ (NSString *)pressLockButton {")]
+    assert "performDeviceEvent:error:" in fn and "onMainThread(timeout" in fn
+    assert "_XCT_performDeviceEvent" not in fn.split("return onMainThread")[1]
+    ag = read("AgentOps.swift")
+    assert "LegacyRules.stopPulses(consecutiveRefused: legacyPulseRefused" in ag
+    assert 'awakeInfo["pulse_via"] = "none"' in ag and '"pulses_off_reason"' in ag and '"awake_only_in_front"' in ag
+    rules = read("LegacyRules.swift")
+    assert "static let pulseRefusalsToStop = 3" in rules
+
+
+def test_legacy_capture_settles_and_always_reports_settle_ms():
+    cm = read("Commands.swift")
+    fn = cm[cm.index("static func takeShot()"):cm.index("static var lastCaptureDigest")]
+    assert "LegacyRules.captureSettle(" in fn and "ScreenGeo.gravityDisagrees()" in fn
+    assert 'out["orientation_settle_ms"] = settleMs' in fn and 'out["orientation_unsettled"] = unsettled' in fn
+    assert "if XCTSession.path == .legacy {" in fn
+    assert '"orientation_settle_ms", "orientation_unsettled"' in cm
+    ag = read("AgentOps.swift")
+    assert 'out["orientation_settle_ms"] = settled.waitedMs      // always' in ag
+
+
+def test_stored_record_rotation_is_migrated_once_below_27():
+    geo = read("ScreenGeo.swift")
+    fn = geo[geo.index("static func migrateStoredRotation()"):]
+    assert "guard XCTSession.path == .legacy, !d.bool(forKey: rotationMigratedKey)" in fn
+    assert "d.removeObject(forKey: rotationKey)" in fn and "EventLog.add(" in fn
+    app = read("MuseGadgetApp.swift")
+    assert "ScreenGeo.migrateStoredRotation()" in app
+    cm = read("Commands.swift")
+    assert "UserDefaults.standard.set(true, forKey: ScreenGeo.rotationMigratedKey)" in cm
+
+
+def test_hit_note_warns_without_refusing():
+    ag = read("AgentOps.swift")
+    assert 'p["hit_note"] = n' in ag
+    fn = ag[ag.index("static func hitNote(_ hit:"):ag.index("static func hitMismatch(")]
+    assert "return nil" in fn and "fail(" not in fn
+    assert "treeStale: lastNodesAt <= AwakeGate.shared.lastRealInput" in fn
+
+
+def test_ci_compiles_legacy_rules_into_the_math_tests():
+    yml = (ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
+    assert "ios/App/Sources/LegacyRules.swift ios/Tests/main.swift" in yml

@@ -75,6 +75,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// usage, held `duration` s), as WebDriverAgent locks iOS 27 (page 0x0C usage
 /// 0x30, 0.5 s). Needs automation started. nil = sent.
 + (nullable NSString *)deviceEventPage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration;
+/// Below 27, keep_awake: the same device event through XCUIDevice.performDeviceEvent:error:
+/// only, on the main thread (WebDriverAgent's fb_performIOHIDEventWithPage, XCTest's own
+/// route), never the raw daemon proxy. nil = sent; "unknown: ..." = no answer in `timeout` s.
++ (nullable NSString *)deviceEventViaXCUIDevicePage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration timeout:(double)timeout;
 /// XCUIDevice's private pressLockButton (WebDriverAgent's lock). nil = sent.
 + (nullable NSString *)pressLockButton;
 /// SpringBoard's lock state: 1 locked, 0 unlocked, -1 unknown. Works with no

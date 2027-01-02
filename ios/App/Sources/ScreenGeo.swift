@@ -328,22 +328,65 @@ enum ScreenGeo {
     /// turned under Orient.settleAfterTurn ago, or SpringBoard services and the screenshot
     /// disagree, wait and read again until two reads agree (at most ~1.5 s). Returns the
     /// wait in ms and whether the orientation is still moving (true = input must not go out).
+    /// waitedMs counts only the waits (0 = read once and went ahead), so it is reported
+    /// on every legacy touch as orientation_settle_ms.
     static func settle() async -> (waitedMs: Int, unsettled: Bool) {
         let start = Date()
         await refresh(maxAge: 0, open: false)
         var reads = 0
+        var slept = 0.0
         while Date().timeIntervalSince(start) < 1.5 {
             let wait = Orient.settleWait(sinceTurn: changedAt == .distantPast ? nil : Date().timeIntervalSince(changedAt))
             if wait <= 0 && !disagreed { break }
             let before = orientation
-            try? await Task.sleep(nanoseconds: UInt64(max(wait, disagreed ? 0.5 : 0.1) * 1_000_000_000))
+            let nap = max(wait, disagreed ? 0.5 : 0.1)
+            slept += nap
+            try? await Task.sleep(nanoseconds: UInt64(nap * 1_000_000_000))
             await refresh(maxAge: 0, open: false)
             reads += 1
             // Disagreement that does not go away is not movement: the shot's answer stands.
             if disagreed, orientation == before, reads >= 2 { break }
         }
         let moving = Orient.settleWait(sinceTurn: changedAt == .distantPast ? nil : Date().timeIntervalSince(changedAt)) > 0
-        return (Int(Date().timeIntervalSince(start) * 1000), moving)
+        return (Int(slept * 1000), moving)
+    }
+
+    /// The gravity reading a capture already waited out once (LegacyRules.captureSettle).
+    private static var excusedGravity: Int?
+
+    /// Below 27, screen.capture: the accelerometer points the other shape than the
+    /// orientation just read (the device was turned and the interface may not have caught
+    /// up), and this gravity reading was not waited out before. A lasting difference (the
+    /// rotation lock, an app that does not turn) costs one wait, not one per capture.
+    static func gravityDisagrees() async -> Bool {
+        guard let g = await Bridge.run({ () -> Int? in gravityOrientation() }) else { return false }
+        if isLandscape(g) == landscape { excusedGravity = nil; return false }
+        if excusedGravity == g { return false }
+        excusedGravity = g
+        return true
+    }
+
+    // MARK: settings kept from older builds
+
+    /// Set whenever touch_rotation is stored by this build or later (input.xctest), and by
+    /// the one-time migration below.
+    static let rotationMigratedKey = "touch_rotation_migrated_6a1a55a"
+
+    /// Once per install, at launch: a touch_rotation=record stored before 6a1a55a made
+    /// portrait the default overrode it (iPadOS 26.7.3 health: touch_rotation record,
+    /// touch_rotation_by setting, until input.xctest touch_rotation=auto). It is dropped
+    /// (auto = portrait) and logged; a value stored after this build stays.
+    static func migrateStoredRotation() {
+        let d = UserDefaults.standard
+        // Below 27 only: 27+ has had portrait records since 7bf36ac, so a stored value
+        // there was someone's choice (and 27+ behaviour is left exactly as it is).
+        guard XCTSession.path == .legacy, !d.bool(forKey: rotationMigratedKey) else { return }
+        let stored = d.string(forKey: rotationKey)
+        if LegacyRules.dropStoredRotation(stored: stored, migrated: false) {
+            d.removeObject(forKey: rotationKey)
+            EventLog.add("设置迁移：旧版本存的 touch_rotation=record 已清除，改用默认 portrait（6a1a55a 起默认；需要时 input.xctest touch_rotation=record 再设）")
+        }
+        d.set(true, forKey: rotationMigratedKey)
     }
 
     /// Which space a tree's frames are in, from the frames themselves (landscape only;

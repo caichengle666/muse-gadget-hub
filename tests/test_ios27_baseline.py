@@ -155,8 +155,9 @@ def test_27_taps_checked_against_the_screen_and_hid_stream_diagnostics():
 
 def test_capture_touches_no_testmanagerd_and_never_drops_a_held_tunnel():
     cmds = read(SRC / "Commands.swift")
-    shot = cmds[cmds.index("static func takeShot"):cmds.index("static func takeShot") + 1500]
-    assert "await ScreenGeo.refresh(open: false)" in shot and "MGXCT" not in shot
+    shot = cmds[cmds.index("static func takeShot"):cmds.index("static var lastCaptureDigest")]
+    assert "await ScreenGeo.refresh(maxAge: 0, open: false)" in shot and "MGXCT" not in shot
+    assert "XCTSession.shared" not in shot
     cap = cmds[cmds.index("static func capture("):cmds.index("// MARK: touch")]
     assert "MGXCT" not in cap and "XCTSession.shared.ready" not in cap and "automation_lost" in cap
     bridge = read(SRC / "Bridge.swift")
@@ -170,8 +171,14 @@ def test_capture_touches_no_testmanagerd_and_never_drops_a_held_tunnel():
 
 def test_27_capture_is_rc2s_dvt_screenshot_only_and_no_session_diagnostics():
     cmds = read(SRC / "Commands.swift")
-    shot = cmds[cmds.index("static func takeShot"):cmds.index("static func takeShot") + 1800]
-    assert "if XCTSession.path == .legacy { await ScreenGeo.refresh(open: false) }" in shot
+    shot = cmds[cmds.index("static func takeShot"):cmds.index("static var lastCaptureDigest")]
+    # 27+: no orientation read at all in the capture; every refresh / settle sits in the
+    # legacy block (2027-01-02: settle after a turn, below 27 only).
+    legacy_at = shot.index("if XCTSession.path == .legacy {\n            let t0 = Date()")
+    before, legacy = shot[:legacy_at], shot[legacy_at:]
+    assert "ScreenGeo.refresh" not in before and "gravityDisagrees" not in before
+    end = legacy.index("\n        let o = ScreenGeo.orientation")
+    assert "ScreenGeo.refresh" not in legacy[end:]
     modern = read(SRC / "XCTPathModern.swift")
     assert "MGXCT.sessionDiagnostics()" not in modern
     auto = read(SRC / "Automation.swift")

@@ -97,6 +97,8 @@ final class Lab: ObservableObject {
         }
         watchVPN(true)
         HumanInput.shared.start()
+        // Below 27, once: a touch_rotation=record stored by a build before 6a1a55a is dropped.
+        ScreenGeo.migrateStoredRotation()
         // keep_awake volume: one outputVolume KVO observer for the app's lifetime (VolumeWatch.swift).
         VolumeWatch.shared.start()
     }

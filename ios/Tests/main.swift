@@ -1,6 +1,6 @@
 // Orientation math tests for ios/App/Sources/Orient.swift (the one coordinate model).
 // Run on the macOS CI runner (ios.yml):
-//   swiftc ios/App/Sources/Orient.swift ios/Tests/main.swift -o /tmp/orient-tests && /tmp/orient-tests
+//   swiftc ios/App/Sources/Orient.swift ios/App/Sources/LegacyRules.swift ios/Tests/main.swift -o /tmp/orient-tests && /tmp/orient-tests
 // Exits non-zero on the first failed group, printing every failure.
 import CoreGraphics
 import Foundation
@@ -200,6 +200,33 @@ expect(Orient.settleWait(sinceTurn: nil) == 0, "no turn: no wait")
 expect(abs(Orient.settleWait(sinceTurn: 0.1) - 0.5) < 1e-9, "0.1 s after a turn: wait 0.5 s")
 expect(Orient.settleWait(sinceTurn: 0.6) == 0, "settled at 0.6 s")
 expect(Orient.settleWait(sinceTurn: 5) == 0, "long after: no wait")
+
+// MARK: 6. below-27 rules (LegacyRules.swift)
+
+// keep_awake: one unanswered pulse or 3 refusals in a row stop pulses.
+expect(LegacyRules.stopPulses(consecutiveRefused: 0, noAnswer: true), "no answer stops at once")
+expect(!LegacyRules.stopPulses(consecutiveRefused: 2, noAnswer: false), "2 refusals go on")
+expect(LegacyRules.stopPulses(consecutiveRefused: 3, noAnswer: false), "3 refusals stop")
+// capture settle
+expect(LegacyRules.captureSettle(disagreed: false, sinceTurn: nil, gravityDisagrees: false) == nil, "steady: no settle")
+expect(LegacyRules.captureSettle(disagreed: false, sinceTurn: 0.2, gravityDisagrees: false).map { $0.reason == "turned" && abs($0.wait - 0.4) < 1e-9 } == true, "turned 0.2 s ago: wait 0.4")
+expect(LegacyRules.captureSettle(disagreed: true, sinceTurn: 5, gravityDisagrees: false)?.reason == "shape_vs_springboard", "shape vs springboard")
+expect(LegacyRules.captureSettle(disagreed: false, sinceTurn: nil, gravityDisagrees: true)?.reason == "gravity", "gravity")
+expect(LegacyRules.captureSettle(disagreed: true, sinceTurn: 0.1, gravityDisagrees: true)?.reason == "turned", "a turn wins")
+// the stored touch_rotation of older builds
+expect(LegacyRules.dropStoredRotation(stored: "record", migrated: false), "old record dropped")
+expect(!LegacyRules.dropStoredRotation(stored: "record", migrated: true), "record set on this build stays")
+expect(!LegacyRules.dropStoredRotation(stored: "portrait", migrated: false), "portrait stays")
+expect(!LegacyRules.dropStoredRotation(stored: nil, migrated: false), "nothing stored")
+// hit note: warning only, for an empty container where the tree had a control / text
+let clickable: Set<String> = ["Button", "Cell", "StaticText", "SearchField"]
+let staleNote = LegacyRules.hitNote(hitClass: "Other", hitText: "", treeClass: "Button", treeText: "7", treeStale: true, clickable: clickable)
+expect(staleNote?.hasPrefix("screen changed since ui.tree") == true, "stale tree + empty Other = screen changed note")
+expect(LegacyRules.hitNote(hitClass: "Other", hitText: "", treeClass: "Button", treeText: "7", treeStale: false, clickable: clickable) != nil, "fresh tree + empty Other = note")
+expect(LegacyRules.hitNote(hitClass: "Button", hitText: "", treeClass: "Button", treeText: "7", treeStale: true, clickable: clickable) == nil, "a control hit: no note")
+expect(LegacyRules.hitNote(hitClass: "Other", hitText: "General", treeClass: "Button", treeText: "7", treeStale: true, clickable: clickable) == nil, "container with text: no note")
+expect(LegacyRules.hitNote(hitClass: "Other", hitText: "", treeClass: nil, treeText: "", treeStale: true, clickable: clickable) == nil, "tree had nothing there: no note")
+expect(LegacyRules.hitNote(hitClass: "Other", hitText: "", treeClass: "Other", treeText: "", treeStale: true, clickable: clickable) == nil, "tree had only a container: no note")
 
 print("orientation tests: \(checks) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)
