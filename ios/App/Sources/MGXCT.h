@@ -78,7 +78,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Below 27, keep_awake: the same device event through XCUIDevice.performDeviceEvent:error:
 /// only, on the main thread (WebDriverAgent's fb_performIOHIDEventWithPage, XCTest's own
 /// route), never the raw daemon proxy. nil = sent; "unknown: ..." = no answer in `timeout` s.
-+ (nullable NSString *)deviceEventViaXCUIDevicePage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration timeout:(double)timeout;
++ (nullable NSString *)deviceEventViaXCUIDevicePage:(unsigned int)page usage:(unsigned int)usage duration:(double)duration timeout:(double)timeout
+    NS_SWIFT_NAME(deviceEventViaXCUIDevicePage(_:usage:duration:timeout:));
 /// XCUIDevice's private pressLockButton (WebDriverAgent's lock). nil = sent.
 + (nullable NSString *)pressLockButton;
 /// SpringBoard's lock state: 1 locked, 0 unlocked, -1 unknown. Works with no
