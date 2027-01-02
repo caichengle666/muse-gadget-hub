@@ -70,8 +70,11 @@ a.binaries = [e for e in a.binaries if not _gone(e)]
 a.datas = [e for e in a.datas if not _gone(e)]
 
 pyz = PYZ(a.pure)
+# MUSEGADGET_TARGET_ARCH=arm64: the Apple silicon app built on an Intel runner (macos.yml
+# dmg-arm64-cross; a universal2 Python with fused wheels, PyInstaller thins everything to arm64).
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Muse Gadget", console=False,
-          argv_emulation=False, codesign_identity=None, entitlements_file=None)
+          argv_emulation=False, codesign_identity=None, entitlements_file=None,
+          target_arch=os.environ.get("MUSEGADGET_TARGET_ARCH") or None)
 coll = COLLECT(exe, a.binaries, a.datas, name="Muse Gadget")
 app = BUNDLE(
     coll,

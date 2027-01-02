@@ -5,7 +5,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 PY="${PYTHON:-python3}"
-"$PY" -m pip install -q --disable-pip-version-check -r requirements.txt -r macos/app/requirements-app.txt
+# MUSEGADGET_TARGET_ARCH=arm64 on an Intel Mac: cross build (macos.yml dmg-arm64-cross). The
+# wheels were already fused to universal2 (tools/mac_fuse_arm64.py), so pip must not touch them,
+# and the arm64 app cannot be started here (no Rosetta the other way round): no smoke test.
+ARCH="${MUSEGADGET_TARGET_ARCH:-$(uname -m)}"
+CROSS=0
+[ "$ARCH" = "$(uname -m)" ] || CROSS=1
+export MUSEGADGET_TARGET_ARCH="${MUSEGADGET_TARGET_ARCH:-}"
+if [ "$CROSS" = 0 ]; then
+  "$PY" -m pip install -q --disable-pip-version-check -r requirements.txt -r macos/app/requirements-app.txt
+fi
 "$PY" macos/app/make-icon.py
 rm -rf build/dist build/work build/dmg
 "$PY" -m PyInstaller --noconfirm --clean macos/app/MuseGadget.spec --distpath build/dist --workpath build/work
@@ -56,10 +65,13 @@ if ! codesign --verify --deep --strict "$APP"; then
   codesign --verify --deep --strict "$APP"
 fi
 codesign -d -r- "$APP" 2>&1 | tail -1     # the designated requirement macOS keeps permissions under
-# Smoke test: the frozen runtime imports the whole program.
+# Smoke test: the frozen runtime imports the whole program (native builds only).
+if [ "$CROSS" = 1 ]; then
+  echo "cross build for $ARCH: the app is not started on this $(uname -m) runner"
+else
 "$APP/Contents/MacOS/Muse Gadget" -c "import musegadget.executor, musegadget.platforms.macos.mble, musegadget.platforms.macos.mpair, windaemon; import macos.app.menubar, macos.app.dashboard_state, macos.app.dashboard, rumps; import musegadget; assert 'MuseGadget Program' in musegadget.__file__, musegadget.__file__; print('import ok')"
+fi
 VERSION="$("$PY" -c 'import re;print(re.search(r"__version__ = \"(.+?)\"", open("musegadget/__init__.py").read()).group(1))')"
-ARCH="$(uname -m)"
 mkdir -p build/dmg
 cp -R "$APP" build/dmg/
 ln -s /Applications build/dmg/Applications
