@@ -41,7 +41,7 @@ import UIKit
 @MainActor
 enum ScreenGeo {
     static let orientationKey = "screen_orientation"    // "auto" (default) or "1"..."4"
-    static let rotationKey = "touch_rotation"           // "record" (default) or "portrait"
+    static let rotationKey = "touch_rotation"           // "portrait" (default) or "record"
 
     private(set) static var orientation = 1
     /// interface | device | screenshot | motion | setting | cached | assumed.
@@ -102,12 +102,15 @@ enum ScreenGeo {
         return landscape ? CGSize(width: p.height, height: p.width) : p
     }
 
-    /// 27+: portrait by default (records built with orientation 1, as the iOS 27
-    /// iPhone was device-tested, 7bf36ac); below 27 record. input.xctest touch_rotation= pins it.
+    /// portrait by default on every system: records built with orientation 1 and
+    /// portrait points (27+: as the iOS 27 iPhone was device-tested, 7bf36ac; below 27
+    /// since 2027-01-02: "record" put landscape taps where the same numbers lie as
+    /// portrait points on iPadOS 26.7.3, see Orient.swift). input.xctest touch_rotation= pins it.
     static var rotationMode: String {
-        let fallback = XCTSession.path == .modern ? "portrait" : "record"
-        return (UserDefaults.standard.string(forKey: rotationKey) ?? fallback) == "portrait" ? "portrait" : "record"
+        (UserDefaults.standard.string(forKey: rotationKey) ?? "portrait") == "record" ? "record" : "portrait"
     }
+    /// Who chose rotationMode: setting (input.xctest touch_rotation=) or default.
+    static var rotationBy: String { UserDefaults.standard.string(forKey: rotationKey) == nil ? "default" : "setting" }
 
     static var pinned: Int? {
         guard let v = UserDefaults.standard.string(forKey: orientationKey), let n = Int(v), (1...4).contains(n) else { return nil }
@@ -144,7 +147,30 @@ enum ScreenGeo {
     }
 
 
+    /// When the orientation last changed between two known answers (the turn was first
+    /// seen then); input waits Orient.settleAfterTurn after it (settle()).
+    private(set) static var changedAt = Date.distantPast
+    /// SpringBoard services and a fresh screenshot disagreed on the last read (the shot won).
+    private(set) static var disagreed = false
+    private static var lastKnown = 0
+
+    /// high: the interface (SpringBoard services) or the pin; medium: the screenshot's
+    /// shape, gravity or UIDevice (or the interface overruled by a fresh shot); low:
+    /// cached / assumed.
+    static var confidence: String {
+        if disagreed { return "medium" }
+        switch source {
+        case "interface", "setting": return "high"
+        case "cached", "assumed": return "low"
+        default: return "medium"
+        }
+    }
+
     private static func use(_ o: Int, _ how: String, via who: String = "") {
+        if !["cached", "assumed"].contains(how) {
+            if lastKnown != 0, lastKnown != o { changedAt = Date() }
+            lastKnown = o
+        }
         orientation = o
         source = how
         via = who
@@ -213,8 +239,10 @@ enum ScreenGeo {
         }
         checkedAt = Date()
         /// An answer, unless a fresh raw screenshot's shape says otherwise.
+        disagreed = false
         func accept(_ o: Int, _ how: String, _ who: String) async -> Bool {
             if let wide = shotSaysLandscape(maxAge: 3), wide != isLandscape(o) {
+                disagreed = true
                 if wide {
                     let (side, from) = await landscapeSide()
                     use(side, "screenshot", via: "screenshot+\(from) (\(who) said \(name(o)))")
@@ -274,33 +302,48 @@ enum ScreenGeo {
 
     // MARK: turning points and frames
 
-    /// UI points -> the panel's portrait points.
+    /// UI points -> the panel's portrait points (Orient.uiToPortrait).
     static func toPortrait(_ p: CGPoint, _ o: Int? = nil) -> CGPoint {
-        let s = portrait
-        switch o ?? orientation {
-        case 2: return CGPoint(x: s.width - p.x, y: s.height - p.y)
-        case 3: return CGPoint(x: s.width - p.y, y: p.x)
-        case 4: return CGPoint(x: p.y, y: s.height - p.x)
-        default: return p
-        }
+        Orient.uiToPortrait(p, o ?? orientation, portrait)
     }
 
-    /// A frame in portrait points -> UI points (WebDriverAgent's FBRectFromPortraitCoordinates).
+    /// A frame in portrait points -> UI points (Orient.portraitRectToUI, WebDriverAgent's
+    /// FBRectFromPortraitCoordinates).
     static func fromPortrait(_ r: CGRect, _ o: Int? = nil) -> CGRect {
-        guard r.width > 0 || r.height > 0 else { return r }
-        let s = portrait
-        switch o ?? orientation {
-        case 2: return CGRect(x: s.width - r.maxX, y: s.height - r.maxY, width: r.width, height: r.height)
-        case 3: return CGRect(x: r.minY, y: s.width - r.maxX, width: r.height, height: r.width)
-        case 4: return CGRect(x: s.height - r.maxY, y: r.minX, width: r.height, height: r.width)
-        default: return r
-        }
+        Orient.portraitRectToUI(r, o ?? orientation, portrait)
     }
 
-    /// A fraction of the upright screen -> UI points.
+    /// A fraction of the upright screen -> UI points (Orient.fractionToUI).
     static func point(_ fx: Double, _ fy: Double) -> CGPoint {
-        let u = ui
-        return CGPoint(x: fx * Double(u.width), y: fy * Double(u.height))
+        Orient.fractionToUI(CGPoint(x: fx, y: fy), ui: ui)
+    }
+
+    /// UI points -> the point XCTest's event record takes now, and the record's orientation.
+    static func eventPoint(_ p: CGPoint) -> CGPoint { Orient.eventPoint(p, orientation, portrait, mode: rotationMode) }
+    static var recordOrientation: Int { Orient.recordOrientation(orientation, mode: rotationMode) }
+
+    // MARK: settle before input (below 27)
+
+    /// Before input is sent: the orientation read now (not the 1 s cache), and when it
+    /// turned under Orient.settleAfterTurn ago, or SpringBoard services and the screenshot
+    /// disagree, wait and read again until two reads agree (at most ~1.5 s). Returns the
+    /// wait in ms and whether the orientation is still moving (true = input must not go out).
+    static func settle() async -> (waitedMs: Int, unsettled: Bool) {
+        let start = Date()
+        await refresh(maxAge: 0, open: false)
+        var reads = 0
+        while Date().timeIntervalSince(start) < 1.5 {
+            let wait = Orient.settleWait(sinceTurn: changedAt == .distantPast ? nil : Date().timeIntervalSince(changedAt))
+            if wait <= 0 && !disagreed { break }
+            let before = orientation
+            try? await Task.sleep(nanoseconds: UInt64(max(wait, disagreed ? 0.5 : 0.1) * 1_000_000_000))
+            await refresh(maxAge: 0, open: false)
+            reads += 1
+            // Disagreement that does not go away is not movement: the shot's answer stands.
+            if disagreed, orientation == before, reads >= 2 { break }
+        }
+        let moving = Orient.settleWait(sinceTurn: changedAt == .distantPast ? nil : Date().timeIntervalSince(changedAt)) > 0
+        return (Int(Date().timeIntervalSince(start) * 1000), moving)
     }
 
     /// Which space a tree's frames are in, from the frames themselves (landscape only;
@@ -389,7 +432,12 @@ enum ScreenGeo {
                 "portrait_points": [Int(p.width.rounded()), Int(p.height.rounded())],
                 "screen_scale": Double(UIScreen.main.nativeScale),
                 "touch_rotation": rotationMode,
-                "event_record_orientation": (MGXCT.eventSpace()["orientation"] as? NSNumber)?.intValue ?? orientation]
+                "touch_rotation_by": rotationBy,
+                "orientation_confidence": confidence,
+                "orientation_changed_s_ago": changedAt == .distantPast ? (NSNull() as Any) : (Int(Date().timeIntervalSince(changedAt)) as Any),
+                "legacy_event_transform": MGXCT.legacyEventTransform().map { $0 as Any } ?? NSNull(),
+                "event_record_orientation": XCTSession.path == .modern
+                    ? ((MGXCT.eventSpace()["orientation"] as? NSNumber)?.intValue ?? orientation) : recordOrientation]
     }
 
     // MARK: did the screen move

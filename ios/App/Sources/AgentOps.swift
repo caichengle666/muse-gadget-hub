@@ -88,20 +88,38 @@ extension Commands {
             }
             return UIAccess.failure(name == "tap" ? "点按" : "手势（\(name)）", e)
         }
-        // Fractions of the upright screen -> UI points; MGXCT builds the record in the
-        // current orientation (ScreenGeo).
-        await ScreenGeo.refresh(open: false)
-        let size = ScreenGeo.ui
-        let points: [[[NSNumber]]] = fingers.map { f in
-            f.map { [NSNumber(value: $0.0 * Double(size.width)), NSNumber(value: $0.1 * Double(size.height)), NSNumber(value: $0.2)] }
+        // The orientation now, settled (never the 1 s cache, never mid-turn), then each
+        // point down the one chain (Orient.swift): fraction of the upright screen -> UI
+        // points -> the event's space (portrait points, record orientation 1 by default).
+        let settled = await ScreenGeo.settle()
+        if settled.unsettled {
+            var r = fail("the screen is still turning (\(ScreenGeo.name(ScreenGeo.orientation)), source \(ScreenGeo.source)); nothing was touched: take screen.capture again once it has settled")
+            r["reason"] = "orientation_unsettled"
+            r["route"] = "none"
+            r["orientation_settle_ms"] = settled.waitedMs
+            return r
         }
-        let box = ParamBox(["fingers": points, "name": name])
-        let e = await offText { MGXCT.gesture(box.params["fingers"] as? [[[NSNumber]]] ?? [], name: box.params["name"] as? String ?? "gesture") }
+        let size = ScreenGeo.ui
+        let record = ScreenGeo.recordOrientation
+        let points: [[[NSNumber]]] = fingers.map { f in
+            f.map { pt in
+                let e = ScreenGeo.eventPoint(Orient.fractionToUI(CGPoint(x: pt.0, y: pt.1), ui: size))
+                return [NSNumber(value: Double(e.x)), NSNumber(value: Double(e.y)), NSNumber(value: pt.2)]
+            }
+        }
+        let box = ParamBox(["fingers": points, "name": name, "record": record])
+        let e = await offText {
+            MGXCT.gesture(box.params["fingers"] as? [[[NSNumber]]] ?? [], name: box.params["name"] as? String ?? "gesture",
+                          recordOrientation: box.params["record"] as? Int ?? 1)
+        }
         if e == nil || e?.hasPrefix("unknown") == true { ActionTrace.mark() }
         guard let e else {
             var out: [String: Any] = ["via": "xctest", "route": "xctest_" + MGXCT.lastPath(),
                                       "orientation": ScreenGeo.name(ScreenGeo.orientation),
-                                      "record_orientation": (MGXCT.eventSpace()["orientation"] as? NSNumber)?.intValue ?? ScreenGeo.orientation]
+                                      "orientation_confidence": ScreenGeo.confidence,
+                                      "touch_rotation": ScreenGeo.rotationMode,
+                                      "record_orientation": record]
+            if settled.waitedMs >= 100 { out["orientation_settle_ms"] = settled.waitedMs }
             out.merge(UIAccess.report) { _, b in b }
             if UIAccess.current.state != .ok {
                 out["warning"] = "XCTest accepted the event, but testmanagerd has not proven it lets this app drive the screen (ui_access \(UIAccess.current.state.rawValue)): check with screen.capture"
@@ -319,7 +337,9 @@ extension Commands {
             hitWhy = "testmanagerd refused UI actions in this automation session (XCTDaemonErrorDomain 41); the tap goes HID and is checked against the screen. \(XCTRefusal.hint)"
             return nil
         }
-        await ScreenGeo.refresh(open: false)
+        // Below 27 the orientation is read now and settled (the tap that follows reads it
+        // again); 27+ as device-tested.
+        if XCTSession.path == .legacy { _ = await ScreenGeo.settle() } else { await ScreenGeo.refresh(open: false) }
         let size = ScreenGeo.ui
         let pt = ScreenGeo.point(fx, fy)
         // The point the tap goes to, in UI points. Which space the accessibility hit
@@ -337,10 +357,37 @@ extension Commands {
             let f = rect(d["frame"])
             return f.width > 0 && f.height > 0 && f.insetBy(dx: -2, dy: -2).contains(p)
         }
-        var r = await ask(pt)
-        var frame = rect(r["frame"])
-        var space = "ui"
-        if ScreenGeo.orientation != 1, !r.isEmpty, !holds(r, pt) {
+        var r: [String: Any]
+        var frame: CGRect
+        var space: String
+        if XCTSession.path == .legacy {
+            // Below 27: ask first in the space the tap itself goes out in (portrait points by
+            // default, ScreenGeo.eventPoint), then in UI points; an answer counts when its
+            // frame, read as UI points or turned from portrait points, holds the UI point.
+            let o = ScreenGeo.orientation, portrait = ScreenGeo.portrait
+            let first = ScreenGeo.eventPoint(pt)
+            let asks: [(CGPoint, String)] = first == pt ? [(pt, "ui")]
+                : [(first, ScreenGeo.rotationMode == "record" ? "ui" : "portrait"), (pt, "ui")]
+            r = [:]; frame = .zero; space = "unverified"
+            var firstAnswer: [String: Any] = [:]
+            for (p, name) in asks {
+                let d = await ask(p)
+                if d.isEmpty { continue }
+                if firstAnswer.isEmpty { firstAnswer = d }
+                if let got = Orient.hitFrameInUI(rect(d["frame"]), holding: pt, o, portrait) {
+                    r = d; frame = got.0
+                    space = got.1 == "ui" ? name : (name == "ui" ? "ui_point_portrait_frame" : name + "_portrait_frame")
+                    break
+                }
+            }
+            if r.isEmpty, !firstAnswer.isEmpty { r = firstAnswer; frame = rect(firstAnswer["frame"]) }
+            lastHitSpace = space
+        } else {
+            r = await ask(pt)
+            frame = rect(r["frame"])
+            space = "ui"
+        }
+        if XCTSession.path == .modern, ScreenGeo.orientation != 1, !r.isEmpty, !holds(r, pt) {
             let pp = ScreenGeo.toPortrait(pt)
             let again = await ask(pp)
             if !again.isEmpty, holds(again, pp) {
@@ -396,7 +443,52 @@ extension Commands {
             hit["hint"] = "the point is on empty space (\(cls)), not on a control: if nothing happened, look again with screen.capture or ui.find"
         }
         if (r["enabled"] as? Bool) == false { hit["enabled"] = false }
+        if XCTSession.path == .legacy {
+            hit["frame_ui"] = [Double(frame.minX), Double(frame.minY), Double(frame.width), Double(frame.height)]
+        }
         return hit
+    }
+
+    /// The hit test's point space on the last legacy hit (portrait / ui / ...).
+    static var lastHitSpace = ""
+
+    /// The element the AI aims at under UI point `pt`: the smallest clickable element of
+    /// the last ui.tree / ui.find read holding it, only when that read is newer than the
+    /// last input, under 60 s old and in the orientation now (else the screen may have
+    /// changed since, and nothing is compared).
+    static func aimedNode(_ pt: CGPoint) -> Node? {
+        guard lastNodesAt > AwakeGate.shared.lastRealInput, Date().timeIntervalSince(lastNodesAt) < 60,
+              lastNodesOrientation == ScreenGeo.orientation else { return nil }
+        let holding = lastNodes.values.filter { clickTypes.contains($0.cls) && $0.visible && Orient.holds($0.rect, pt, slack: 0) }
+        return holding.min { $0.rect.width * $0.rect.height < $1.rect.width * $1.rect.height }
+    }
+
+    /// Below 27, before a tap: the hit test at the tap's point (in the tap's own space)
+    /// against the element the AI aimed at (`target`, else the last tree's element under
+    /// the point). A mismatch (different text and no overlap) = the tap would land on
+    /// something else: refused, nothing touched. nil = go ahead.
+    static func hitMismatch(_ hit: [String: Any]?, target: Node?, at pt: CGPoint) -> [String: Any]? {
+        guard XCTSession.path == .legacy, let hit, let aim = target ?? aimedNode(pt) else { return nil }
+        let f = hit["frame_ui"] as? [Double] ?? []
+        let hf = f.count == 4 ? CGRect(x: f[0], y: f[1], width: f[2], height: f[3]) : .zero
+        let text = hit["text"] as? String ?? ""
+        var verdict = Orient.sameTarget(hitFrame: hf, hitText: text, target: aim.rect, targetText: aim.text)
+        // No answer held the point (hit_space unverified): its frame may be in either
+        // space, so it is a mismatch only read both ways.
+        if verdict == "mismatch", (hit["hit_space"] as? String) == "unverified" {
+            let turned = Orient.portraitRectToUI(hf, ScreenGeo.orientation, ScreenGeo.portrait)
+            verdict = Orient.sameTarget(hitFrame: turned, hitText: text, target: aim.rect, targetText: aim.text)
+        }
+        guard verdict == "mismatch" else { return nil }
+        var r = fail("the element at this point is \(hit["class"] ?? "?") \"\(hit["text"] ?? "")\", not \(aim.cls) \"\(aim.text)\" (ref \(aim.ref)) that the last ui.tree shows there; nothing was touched. The screen changed or turned since, or the point is off: take ui.tree / screen.capture again (feedback=false skips this check)")
+        r["reason"] = "hit_mismatch"
+        r["route"] = "none"
+        r["hit"] = hit
+        r["target"] = ["ref": aim.ref, "class": aim.cls, "text": aim.text, "bounds": bounds(aim.rect)]
+        r["orientation"] = ScreenGeo.name(ScreenGeo.orientation)
+        r["orientation_confidence"] = ScreenGeo.confidence
+        r["touch_rotation"] = ScreenGeo.rotationMode
+        return r
     }
 
     /// input.touch with the agent-layer additions: what a tap hit (feedback=false skips
@@ -438,6 +530,11 @@ extension Commands {
         if ["tap", "double", "long"].contains(action), jsonBool(params["feedback"]) ?? true,
            let x = number(params["x"]), let y = number(params["y"]), let (ux, uy) = unit(x, y, fraction: fraction) {
             hit = await hitInfo(ux, uy)
+            // Below 27: the hit test at the tap's own point disagrees with the element the
+            // last ui.tree shows there -> refused, nothing touched (feedback=false skips).
+            if let refusal = hitMismatch(hit, target: nil, at: ScreenGeo.point(ux, uy)) {
+                return refusal
+            }
         }
         let checkMoved = action == "swipe" && params["x"] == nil && params["direction"] != nil && (jsonBool(params["check_moved"]) ?? true)
         let wantedHit = ["tap", "double", "long"].contains(action) && (jsonBool(params["feedback"]) ?? true)
@@ -912,6 +1009,7 @@ extension Commands {
     }
 
     static func stopAwake() {
+        UIApplication.shared.isIdleTimerDisabled = false
         awakeTask?.cancel()
         awakeTask = nil
         awakeGeneration += 1
@@ -975,7 +1073,12 @@ extension Commands {
         let generation = awakeGeneration
         awakeMode = mode
         awakeUntil = until
-        awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold, "sent": 0, "skipped": 0, "failed": 0]
+        awakeInfo = ["event": event, "interval_s": Int(interval), "hold": hold, "sent": 0, "skipped": 0, "failed": 0,
+                     "pulse_via": XCTSession.path == .legacy ? "xctest_device_event" : "hid",
+                     "idle_timer_disabled": true]
+        // Apple: isIdleTimerDisabled keeps the system from dimming and locking while this
+        // app is in front (no effect while another app is): on for the loop's lifetime.
+        UIApplication.shared.isIdleTimerDisabled = true
         lastPulseAt = nil
         // Detached: the loop must not carry the starting action's trace or account.
         awakeTask = Task.detached { @MainActor in
@@ -1017,6 +1120,13 @@ extension Commands {
                                 if let l = v.level { awakeInfo["volume"] = (l * 100).rounded() / 100 } else { awakeInfo["volume"] = NSNull() }
                                 awakeInfo["volume_age_s"] = v.ageS.map { $0 as Any } ?? NSNull()
                                 if let e = v.error { awakeInfo["volume_error"] = e } else { awakeInfo.removeValue(forKey: "volume_error") }
+                                // Whether this app was in front at the read (cannot_start_playing is
+                                // iOS refusing audio to an app in the background).
+                                switch UIApplication.shared.applicationState {
+                                case .active: awakeInfo["volume_app_state"] = "active"
+                                case .inactive: awakeInfo["volume_app_state"] = "inactive"
+                                default: awakeInfo["volume_app_state"] = "background"
+                                }
                             }
                         }
                         let (up, down) = pulseEvent == "volume" ? ("volume-up", "volume-down") : ("brightness-up", "brightness-down")
@@ -1024,7 +1134,13 @@ extension Commands {
                         if event == "volume", awakeGeneration == generation {
                             awakeInfo["volume_order"] = pulseEvent != "volume" ? "brightness_instead" : order.first == up ? "up_then_down" : "down_then_up"
                         }
-                        let box = await offPulse(order)
+                        // 27+: CoreDevice HID buttons (device-proven). Below 27 there is no HID
+                        // button service ("Remote control requires iOS 27.0 or later", CoreDevice
+                        // 9021, iPadOS 26.7.3): the same consumer usages go through this app's
+                        // XCTest as a device event (XCDeviceEvent, what XCUIDevice.press sends).
+                        let legacyPulse = XCTSession.path == .legacy
+                        if awakeGeneration == generation { awakeInfo["pulse_via"] = legacyPulse ? "xctest_device_event" : "hid" }
+                        let box = legacyPulse ? await xctPulse(order) : await offPulse(order)
                         switch box {
                         case .skipped(let why):
                             skipped += 1
@@ -1057,6 +1173,7 @@ extension Commands {
             }
             // Only the current loop clears it (a newer one owns the state now).
             if awakeGeneration == generation {
+                UIApplication.shared.isIdleTimerDisabled = false
                 awakeUntil = nil
                 awakeMode = nil
                 awakeTask = nil
@@ -1071,6 +1188,37 @@ extension Commands {
     /// A keep-awake pulse on the bridge's work queue (Bridge.pulse blocks).
     static func offPulse(_ order: [String]) async -> AwakeGate.Pulse {
         await Bridge.run { Bridge.pulse(order) }
+    }
+
+    /// HID consumer usages of the keep-awake keys (the bridge's BUTTONS table: page 0x0C).
+    static let pulseUsage: [String: (UInt32, Double)] = [
+        "brightness-up": (0x6F, 0.03), "brightness-down": (0x70, 0.03),
+        "volume-up": (0xE9, 0.08), "volume-down": (0xEA, 0.08),
+    ]
+
+    /// Below 27: a keep-awake pulse as XCTest device events (MGXCT.deviceEventPage:
+    /// testmanagerd's _XCT_performDeviceEvent:, else XCUIDevice.performDeviceEvent:, as
+    /// WebDriverAgent's fb_performIOHIDEventWithPage). Needs automation on: it is turned on
+    /// first when off (below 27 every touch needs it anyway); if that fails the pulse is
+    /// failed (last_error), nothing else is tried.
+    static func xctPulse(_ order: [String]) async -> AwakeGate.Pulse {
+        if !(await XCTSession.shared.writing) {
+            if let e = await XCTSession.shared.ready(.write) {
+                return .sent(["ok": false, "error": "XCTest automation for the keep-awake pulse: \(e)"])
+            }
+        }
+        let keys: [(String, UInt32, Double)] = order.compactMap { n in pulseUsage[n].map { (n, $0.0, $0.1) } }
+        guard keys.count == order.count else { return .sent(["ok": false, "error": "no usage for \(order)"]) }
+        return await Bridge.run {
+            AwakeGate.shared.pulse {
+                for (name, usage, hold) in keys {
+                    if let e = MGXCT.deviceEventPage(0x0C, usage: usage, duration: hold) {
+                        return ["ok": false, "error": "XCTest device event \(name): \(e)"]
+                    }
+                }
+                return ["ok": true]
+            }
+        }
     }
 
     /// One volume read for keep_awake's pulse order: level (nil = unknown), where it came
@@ -1142,7 +1290,7 @@ extension Commands {
         d["device.feedback"] = Notices.spec
         d["device.wait_auth"] = waitAuthSpec
         d["device.keep_awake"] = [
-            "description": "Keeps the \(thisDevice) from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no action (reads do not count), 30 min after the last action, or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks.",
+            "description": "Keeps the \(thisDevice) from auto-locking. Runs by itself while you act (auto: a no-net-change brightness tap only after 20 s with no input; stops after 2 min with no action (reads do not count), 30 min after the last action, or when the phone is locked). Call it to set minutes/event/hold yourself; on=false stops it and keeps auto off for 10 min. Never unlocks. Pulses go as CoreDevice HID buttons on iOS 27+ (pulse_via hid) and as XCTest device events below 27, where there is no HID button service (pulse_via xctest_device_event; automation is turned on first when off). While it runs idle_timer_disabled keeps the screen on whenever Muse Gadget itself is in front.",
             "required": [String: Any](),
             "optional": [
                 "on": ["type": "boolean", "description": "Default true; false stops it (auto off 10 min)."],
@@ -1169,7 +1317,7 @@ extension Commands {
         add("input.touch", [
             "via": ["type": "string", "description": "auto (default: XCTest when automation is on, else WebDriverAgent, else HID), xctest, wda or hid."],
             "points": ["type": "array", "description": "drag / swipe: a path [[x, y], ...] (2-64 points, same unit) followed without lifting (XCTest)."],
-            "feedback": ["type": "boolean", "description": "tap/double/long: report what the point hit (hit {class, text, ref, empty}). Default true."],
+            "feedback": ["type": "boolean", "description": "tap/double/long: report what the point hit (hit {class, text, ref, empty, hit_space}). Below iOS 27 the hit test is asked at the tap's own point, and when it names a different element than the last ui.tree shows there (different text, no overlap) the tap is refused (reason hit_mismatch, nothing touched). feedback=false skips both. Default true."],
             "check_moved": ["type": "boolean", "description": "swipe with direction: report moved (did most of the screen change; moved_fraction, status bar left out). Default true."],
             "allow_unauthorized": ["type": "boolean", "description": "Testing only: send through XCTest even when testmanagerd refuses this app's UI requests (normally refused with reason xctest_unavailable)."],
         ], note: "Every result has route (xctest_direct / xctest_daemon / xctest_daemon_proxy / wda / hid / none), xctest_authorized and ui_access. Taps report hit (the control under the point; empty=true when nothing is there; {answered:false, why} when the hit test gave no answer); direction swipes report moved. When XCTest is the only route (iOS 18-26) and testmanagerd refuses this app, touches are not sent: ok=false, reason xctest_unavailable, hint (Settings › Developer › Enable UI Automation first). iOS 27+: after testmanagerd refuses UI actions (XCTDaemonErrorDomain 41) in an automation session, touches go HID (xctest_fallback refused_41, testmanagerd_refusal) until automation is turned on again; taps not sent through a proven XCTest session are checked against the screen (screen_changed, changed_fraction; outcome sent_unverified when nothing changed: check before tapping again; verify=false skips).")

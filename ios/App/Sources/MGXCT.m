@@ -829,6 +829,21 @@ static BOOL eventConvert = NO;
     }
 }
 
+/// XCTRunnerDaemonSession.useLegacyEventCoordinateTransformationPath, read locally
+/// (a property of the session object; nothing is sent to testmanagerd). WebDriverAgent
+/// v2-v4 built records with the app's orientation only when it is YES. nil = no session
+/// or no such property.
++ (NSNumber *)legacyEventTransform {
+    @try {
+        id session = [self daemonSession];
+        SEL s = NSSelectorFromString(@"useLegacyEventCoordinateTransformationPath");
+        if (!session || ![session respondsToSelector:s]) return nil;
+        return @(((BOOL (*)(id, SEL))objc_msgSend)(session, s));
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
 + (NSDictionary *)eventSpace {
     @synchronized ([MGXCT class]) {
         return @{@"orientation": @(eventConvert ? 1 : eventUIOrientation), @"ui": @(eventUIOrientation), @"convert": @(eventConvert)};
@@ -1063,17 +1078,28 @@ static NSString *eventPathSetting(void) {
 }
 
 + (NSString *)tapAt:(CGPoint)point {
+    return [self tapAt:point orientation:recordOrientation() convert:YES];
+}
+
++ (NSString *)tapAt:(CGPoint)point recordOrientation:(NSInteger)orientation {
+    return [self tapAt:point orientation:(long)orientation convert:NO];
+}
+
+/// convert = YES: `point` is in UI points and eventPoint() turns it (the 27+ path, as
+/// device-tested); NO: `point` is already in the event's space (Orient.eventPoint,
+/// below 27) and the record gets `orientation` as given.
++ (NSString *)tapAt:(CGPoint)point orientation:(long)orientation convert:(BOOL)convert {
     guardAssertions();
     if ([self synthesizing]) return @"busy: an earlier XCTest event has not returned yet";
     @try {
         Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
         Class pathClass = NSClassFromString(@"XCPointerEventPath");
         if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
-        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"tap", recordOrientation());
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), @"tap", orientation);
         SEL initTouch = NSSelectorFromString(@"initForTouchAtPoint:offset:");
         id path = [pathClass alloc];
         if (!record || ![path respondsToSelector:initTouch]) return @"no XCPointerEventPath initForTouchAtPoint:offset:";
-        path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, eventPoint(point), 0.0);
+        path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, convert ? eventPoint(point) : point, 0.0);
         SEL lift = NSSelectorFromString(@"liftUpAtOffset:");
         if (![path respondsToSelector:lift]) return @"no XCPointerEventPath liftUpAtOffset:";
         ((void (*)(id, SEL, double))objc_msgSend)(path, lift, 0.05);
@@ -1087,6 +1113,15 @@ static NSString *eventPathSetting(void) {
 static NSArray *snapshotAttributes(void);
 
 + (NSString *)gesture:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)fingers name:(NSString *)name {
+    return [self gesture:fingers name:name orientation:recordOrientation() convert:YES];
+}
+
++ (NSString *)gesture:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)fingers name:(NSString *)name recordOrientation:(NSInteger)orientation {
+    return [self gesture:fingers name:name orientation:(long)orientation convert:NO];
+}
+
+/// convert as in tapAt:orientation:convert:.
++ (NSString *)gesture:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)fingers name:(NSString *)name orientation:(long)orientation convert:(BOOL)convert {
     guardAssertions();
     if ([self synthesizing]) return @"busy: an earlier XCTest event has not returned yet";
     if (fingers.count == 0) return @"no fingers";
@@ -1094,7 +1129,7 @@ static NSArray *snapshotAttributes(void);
         Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
         Class pathClass = NSClassFromString(@"XCPointerEventPath");
         if (!recordClass || !pathClass) return @"XCTest event classes not loaded";
-        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), name, recordOrientation());
+        id record = ((id (*)(id, SEL, id, long))objc_msgSend)([recordClass alloc], NSSelectorFromString(@"initWithName:interfaceOrientation:"), name, orientation);
         SEL initTouch = NSSelectorFromString(@"initForTouchAtPoint:offset:");
         SEL move = NSSelectorFromString(@"moveToPoint:atOffset:");
         SEL lift = NSSelectorFromString(@"liftUpAtOffset:");
@@ -1105,7 +1140,8 @@ static NSArray *snapshotAttributes(void);
             if (first.count < 3) return @"each point is [x, y, t]";
             id path = [pathClass alloc];
             if (![path respondsToSelector:initTouch] || ![path respondsToSelector:lift]) return @"no XCPointerEventPath touch selectors";
-            CGPoint p0 = eventPoint(CGPointMake(first[0].doubleValue, first[1].doubleValue));
+            CGPoint raw0 = CGPointMake(first[0].doubleValue, first[1].doubleValue);
+            CGPoint p0 = convert ? eventPoint(raw0) : raw0;
             path = ((id (*)(id, SEL, CGPoint, double))objc_msgSend)(path, initTouch, p0, first[2].doubleValue);
             double t = first[2].doubleValue;
             for (NSUInteger i = 1; i < finger.count; i++) {
@@ -1113,7 +1149,8 @@ static NSArray *snapshotAttributes(void);
                 if (pt.count < 3) return @"each point is [x, y, t]";
                 t = MAX(t, pt[2].doubleValue);
                 if (![path respondsToSelector:move]) return @"no XCPointerEventPath moveToPoint:atOffset:";
-                ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, move, eventPoint(CGPointMake(pt[0].doubleValue, pt[1].doubleValue)), t);
+                CGPoint raw = CGPointMake(pt[0].doubleValue, pt[1].doubleValue);
+                ((void (*)(id, SEL, CGPoint, double))objc_msgSend)(path, move, convert ? eventPoint(raw) : raw, t);
             }
             // A finger with one point is a tap: it lifts 50 ms later.
             double up = finger.count == 1 ? t + 0.05 : t;

@@ -36,6 +36,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// A tap at `point` (screen points) through XCTest, works while this app is in
 /// the background. Needs automation started. nil = sent.
 + (nullable NSString *)tapAt:(CGPoint)point NS_SWIFT_NAME(tap(at:));
+/// Below 27: `point` already in the event's space (Orient.eventPoint), the record built
+/// with `orientation` (Orient.recordOrientation). No conversion here.
++ (nullable NSString *)tapAt:(CGPoint)point recordOrientation:(NSInteger)orientation NS_SWIFT_NAME(tap(at:recordOrientation:));
 /// A whole gesture through XCTest in one event record (iCTRL's synthesized touches,
 /// no idle waits): `fingers` is one array per finger of [x, y, t] (screen points,
 /// t in seconds from the start); a finger presses at its first point, moves through
@@ -43,6 +46,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// follow each other (double tap). Needs automation started. nil = sent;
 /// "unknown: ..." = it may have gone out (never resend); else not sent.
 + (nullable NSString *)gesture:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)fingers name:(NSString *)name NS_SWIFT_NAME(gesture(_:name:));
+/// Below 27: points already in the event's space, record built with `orientation`.
++ (nullable NSString *)gesture:(NSArray<NSArray<NSArray<NSNumber *> *> *> *)fingers name:(NSString *)name recordOrientation:(NSInteger)orientation NS_SWIFT_NAME(gesture(_:name:recordOrientation:));
 /// The element at a screen point as the accessibility client sees it (what a tap
 /// there will hit): {type, label, identifier, value, frame, pid}; nil when nothing
 /// answered within `timeout` s. Needs the daemon session.
@@ -96,6 +101,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setOrientation:(NSInteger)orientation portraitSize:(CGSize)size convertToPortrait:(BOOL)convert NS_SWIFT_NAME(setOrientation(_:portraitSize:convertToPortrait:));
 /// What the next record is built with: {"orientation": n (the record's), "ui": n, "convert": bool}.
 + (NSDictionary *)eventSpace;
+/// XCTRunnerDaemonSession.useLegacyEventCoordinateTransformationPath (local property read), nil = unknown.
++ (nullable NSNumber *)legacyEventTransform;
 /// The interface orientation of the screen now (the app in front), asked from
 /// testmanagerd: {"orientation": 1 portrait / 2 upside down / 3 landscape right
 /// (home button right) / 4 landscape left, "source": "interface" | "device"};

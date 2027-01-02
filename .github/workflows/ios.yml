@@ -44,6 +44,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Orientation math tests (Orient.swift, all 4 orientations)
+        # The one coordinate model every touch path uses (pixel -> UI points -> event space),
+        # checked bit for bit against the formulas 27+ was device-tested with.
+        run: |
+          swiftc -O ios/App/Sources/Orient.swift ios/Tests/main.swift -o "$RUNNER_TEMP/orient-tests"
+          "$RUNNER_TEMP/orient-tests"
       - name: Tag matches MARKETING_VERSION
         # ios-vX.Y.Z must be the version in ios/project.yml, checked before the macOS build
         # (the publish job runs only after this job, so a mismatched tag never publishes).

@@ -44,7 +44,7 @@ extension Commands {
         }
         walk(root)
         let m = switcherMarkers(nodes)
-        lastSpringboardTree = (at: Date(), switcher: m.switcher, cards: m.cards)
+        lastSpringboardTree = (at: Date(), switcher: m.switcher, cards: m.cards, overlay: systemOverlay(nodes))
         return nodes
     }
 

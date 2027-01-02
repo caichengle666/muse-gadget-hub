@@ -397,7 +397,12 @@ extension Commands {
         var text: String { !label.isEmpty ? label : value }
     }
 
-    static var lastNodes: [Int: Node] = [:]
+    static var lastNodes: [Int: Node] = [:] {
+        didSet { lastNodesAt = Date(); lastNodesOrientation = ScreenGeo.orientation }
+    }
+    /// When lastNodes was last written, and the orientation then (AgentOps.aimedNode).
+    static var lastNodesAt = Date.distantPast
+    static var lastNodesOrientation = 0
     static var rootSize = CGSize(width: 0, height: 0)
     static var activeApp: [String: Any] = [:]
 
@@ -470,6 +475,20 @@ extension Commands {
         // is us in front too (never "SpringBoard in front").
         let listedSelf = (r["self_active"] as? Bool) == true
         if (r["bundle_id"] as? String) == "com.apple.springboard", let mine = selfInFront(listed: listedSelf) { return mine }
+        // A view service (DockFolderViewService, a share sheet) is never the app in front:
+        // the next listed app that is neither SpringBoard nor a view service, else SpringBoard.
+        if let b = r["bundle_id"] as? String, isViewService(b) {
+            let names = r["active"] as? [String] ?? []
+            let pids = (r["pids"] as? [NSNumber] ?? []).map { $0.intValue }
+            let pairs = Array(zip(pids, names))
+            if let app = pairs.first(where: { $0.1 != "com.apple.springboard" && !isViewService($0.1) && !$0.1.hasPrefix("pid ") }) {
+                r["bundle_id"] = app.1; r["pid"] = NSNumber(value: app.0); r["how"] = "not_view_service"
+            } else {
+                if let mine = selfInFront(listed: listedSelf) { return mine }
+                let sb = pairs.first { $0.1 == "com.apple.springboard" }
+                r["bundle_id"] = "com.apple.springboard"; r["pid"] = NSNumber(value: sb?.0 ?? 0); r["how"] = "view_service_only"
+            }
+        }
         if let b = r["bundle_id"] as? String, !b.isEmpty {
             lastFrontPid = (r["pid"] as? NSNumber)?.intValue ?? 0
             let how = r["how"] as? String ?? ""
@@ -482,7 +501,7 @@ extension Commands {
         if !pids.isEmpty {
             // SpringBoard is always active: the first other app is in front.
             let named = pids.map { ($0, byPid[$0] ?? "pid \($0)") }
-            if let hit = named.first(where: { byPid[$0.0] != nil && $0.1 != "com.apple.springboard" }) {
+            if let hit = named.first(where: { byPid[$0.0] != nil && $0.1 != "com.apple.springboard" && !isViewService($0.1) }) {
                 lastFrontPid = hit.0
                 lastFrontHow = ["how": "not_springboard", "active": named.map { $0.1 }, "source": "xctest_pids+process_list", "confidence": "medium"]
                 return hit.1
@@ -647,7 +666,7 @@ extension Commands {
         walk(root)
         if bundle == "com.apple.springboard" {
             let m = switcherMarkers(nodes)
-            lastSpringboardTree = (at: Date(), switcher: m.switcher, cards: m.cards)
+            lastSpringboardTree = (at: Date(), switcher: m.switcher, cards: m.cards, overlay: systemOverlay(nodes))
         }
         if let first = nodes.first, first.rect.width > 0 {
             activeApp = ["name": first.label, "bundle_id": bundle]
@@ -1132,6 +1151,13 @@ extension Commands {
         }
         let center = CGPoint(x: n.rect.midX, y: n.rect.midY)
         let (cx, cy) = frac(center)
+        // Below 27: before touching ref n, the hit test at its center (in the tap's own
+        // space) must not name a different element (AgentOps.hitMismatch).
+        if XCTSession.path == .legacy, ["click", "check", "select", "focus", "long_click", "set_text", "clear"].contains(action),
+           await XCTSession.shared.writing,
+           let refusal = hitMismatch(await hitInfo(cx, cy), target: n, at: ScreenGeo.point(cx, cy)) {
+            return refusal
+        }
         func tap() async -> [String: Any]? { await tapFraction(cx, cy, via: params["via"] as? String) }
         switch action {
         case "click", "check", "select", "focus":

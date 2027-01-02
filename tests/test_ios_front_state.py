@@ -93,7 +93,7 @@ def test_self_in_front_is_named_not_unknown():
     assert '"how": "self"' in more
     # checked before escalating (no automation turned on for it), after it, and when only
     # SpringBoard is listed besides us (SpringBoard is always active).
-    assert more.count("let mine = selfInFront(listed:") == 4
+    assert more.count("let mine = selfInFront(listed:") == 5   # + only view services besides SpringBoard
     assert '(r["bundle_id"] as? String) == "com.apple.springboard", let mine = selfInFront(listed: listedSelf)' in more
     i = more.index("let mine = selfInFront(listed:")
     assert i < more.index('await escalate("no active apps")')
@@ -118,3 +118,25 @@ def test_ui_app_switcher_uses_existing_drag_and_front_read():
     acc = (SRC / "Accounts.swift").read_text(encoding="utf-8")
     assert '"ui.app_switcher"' in acc  # an action: control, force, human-input guard, outcome
     assert "`ui.app_switcher`" in (SRC / "Commands.swift").read_text(encoding="utf-8")
+
+
+def test_lock_screen_first_and_view_services_are_never_the_app_in_front():
+    """iPadOS 26.7.3 (2027-01-02): locked, XCTest still listed DockFolderViewService and
+    ui.windows said front_state app. Lock state is checked before any app now, and a view
+    service is never picked as the app in front."""
+    fs = (SRC / "FrontState.swift").read_text(encoding="utf-8")
+    body = fs[fs.index("static func frontState(bundle:"):]
+    assert body.index("MGXCT.lockState() == 1") < body.index('guard bundle == "com.apple.springboard" else')
+    assert body.index("MGXCT.lockState() == 1") < body.index('(lastFrontHow["confidence"] as? String) != "none"')
+    assert "static func isViewService(" in fs and '"viewservice"' in fs
+    more = (SRC / "CommandsMore.swift").read_text(encoding="utf-8")
+    assert 'isViewService(b)' in more and '"view_service_only"' in more
+    assert "!isViewService($0.1)" in more
+
+
+def test_control_center_is_springboard_with_a_note():
+    fs = (SRC / "FrontState.swift").read_text(encoding="utf-8")
+    assert "static func systemOverlay(" in fs and '"control_center"' in fs
+    assert "controlCenterNote" in fs and '"front_state": "springboard"' in fs
+    fc = (SRC / "FrontCheck.swift").read_text(encoding="utf-8")
+    assert "overlay: systemOverlay(nodes)" in fc

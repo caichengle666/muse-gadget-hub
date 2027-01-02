@@ -82,7 +82,14 @@ enum SoftKeys {
     /// Tap a point (UI points, ScreenGeo): XCTest first (works in the background), else HID.
     static func tap(_ p: CGPoint) async -> String? {
         await ScreenGeo.refresh(open: false)
-        let xct = await Bridge.run { () -> String? in MGXCT.tap(at: p) }
+        let xct: String?
+        if XCTSession.path == .modern {
+            xct = await Bridge.run { () -> String? in MGXCT.tap(at: p) }
+        } else {
+            // Below 27: the one conversion (Orient.eventPoint), no second one in MGXCT.
+            let (e, o) = await MainActor.run { (ScreenGeo.eventPoint(p), ScreenGeo.recordOrientation) }
+            xct = await Bridge.run { () -> String? in MGXCT.tap(at: e, recordOrientation: o) }
+        }
         if xct == nil { return nil }
         if let x = xct, x.hasPrefix("unknown:") { return x }      // may have tapped: not again
         let size = await MainActor.run { ScreenGeo.ui }

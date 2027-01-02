@@ -149,13 +149,7 @@ enum Bridge {
     }
     /// A fraction of the upright screen -> the panel's portrait fraction.
     static func panel(_ x: Double, _ y: Double) -> (UInt16, UInt16) {
-        let (px, py): (Double, Double)
-        switch hidOrientation {
-        case 2: (px, py) = (1 - x, 1 - y)
-        case 3: (px, py) = (1 - y, x)       // landscape right: the UI's top is the panel's right edge
-        case 4: (px, py) = (y, 1 - x)
-        default: (px, py) = (x, y)
-        }
+        let (px, py) = Orient.panelFraction(x, y, hidOrientation)
         return (unit(px), unit(py))
     }
 

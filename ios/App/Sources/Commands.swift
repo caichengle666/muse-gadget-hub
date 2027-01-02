@@ -119,7 +119,7 @@ enum Commands {
                 "event_path": ["type": "string", "description": "How XCTest events go out: auto (default: in-process synthesizeWithError:, the daemon when that refuses), direct or daemon. Kept. Below iOS 27 only: 27+ always uses auto (as device-tested)."],
                 "idle_close_s": ["type": "integer", "description": "Stop after this many idle seconds (default 90); 0 = never."],
                 "orientation": ["type": "string", "description": "Which way up the screen is: auto (default: testmanagerd, SpringBoard services, the screenshot's shape, gravity, in that order) or pin portrait / landscape_right (home button or bottom edge on the right) / landscape_left / portrait_upside_down, only when auto reads it wrong. Kept until set back to auto."],
-                "touch_rotation": ["type": "string", "description": "How a landscape touch reaches XCTest: record (points as the picture shows them plus the orientation, as WebDriverAgent does; default below iOS 27) or portrait (turned into portrait points here, record orientation 1; default on 27+, as device-tested). Kept."],
+                "touch_rotation": ["type": "string", "description": "How a landscape / upside-down touch reaches XCTest: portrait (turned into portrait points here, record orientation 1; the default on every system: device-proven on iOS 27, and on iPadOS 26.7.3 record put landscape taps where the same numbers lie as portrait points) or record (UI points plus the orientation in the record). auto = back to the default. Kept."],
             ],
             "timeout_ms": 150000,
         ],
@@ -152,7 +152,7 @@ enum Commands {
     static let guide = """
     # Muse Gadget iPhone/iPad
 
-    The user's own iPhone or iPad, via its developer services (no computer).
+    The user's own iPhone/iPad via its developer services (no computer).
 
     1. Look: `screen.capture` (JPEG; width/height in image pixels).
     2. Act: `input.touch` x/y in those pixels: tap, double, long, swipe, drag, pinch, drag_collect
@@ -161,12 +161,13 @@ enum Commands {
        direction swipes `moved`.
     3. Type: `input.keyboard text=...` into the focused field (tap it first). Chinese and emoji use
        XCTest automation (self-starting; automation_needs_user: owner unlocks).
-    4. Check: `screen.capture` again after each step. Landscape: the picture is upright, touches use
-       its pixels; after a turn capture again.
+    4. Check: `screen.capture` again after each step. Any orientation: touch the upright picture's
+       pixels; capture again after a turn.
     5. Find: `ui.find text=...` / `ui.tree`, then `ui.act ref=N` or `ui.act find_text=...`; `ui.wait`; `ui.scroll_to`.
        Drawn text: `screen.ocr text=...`. Pictures: `screen.find_image`.
     6. Apps: `app.list`, `app.start package=... | name=...`, `app.stop`, `app.install url=...`.
-       App Switcher: `ui.app_switcher` opens and reads it (`open=<bundle>` taps a card).
+       App Switcher: `ui.app_switcher` (`open=<bundle>` taps a card). Control Center: slow swipe down
+       from the top-right corner, wait 1 s, then read.
     7. Steps in one go: `input.sequence`; react later: `trigger.start`.
     8. Also: `location.*`, `device.*` (log, info, keep_awake, selftest, wait_auth).
     9. Several Muse accounts may pair. One controls touch/keys at a time, until 60 s after its last
@@ -175,8 +176,8 @@ enum Commands {
     10. Actions answer `outcome`: done (confirmed/sent), not_sent (nothing happened: guard, busy,
        ref_stale, human_interference), unknown (may have happened: capture before retrying; never
        repeated by itself). input.sequence stops at the first step not done.
-    11. Someone using the device (touching or opening Muse Gadget, unlocking) refuses actions for 3 s
-       with human_interference (`notices`). Wait; `force=true` only if the user asks.
+    11. Someone using the device (touch, unlock) refuses actions for 3 s with human_interference
+       (`notices`). Wait; `force=true` only if the user asks.
 
     Keep the app running, loopback VPN on. No unlock.
     """
@@ -344,8 +345,9 @@ enum Commands {
                 else { UserDefaults.standard.removeObject(forKey: ScreenGeo.orientationKey) }
             }
             if let v = params["touch_rotation"] as? String {
-                guard ["record", "portrait"].contains(v.lowercased()) else { return fail("touch_rotation: record or portrait") }
-                UserDefaults.standard.set(v.lowercased(), forKey: ScreenGeo.rotationKey)
+                guard ["record", "portrait", "auto"].contains(v.lowercased()) else { return fail("touch_rotation: auto, portrait or record") }
+                if v.lowercased() == "auto" { UserDefaults.standard.removeObject(forKey: ScreenGeo.rotationKey) }
+                else { UserDefaults.standard.set(v.lowercased(), forKey: ScreenGeo.rotationKey) }
             }
             if let v = params["event_path"] as? String {
                 guard ["auto", "direct", "daemon"].contains(v.lowercased()) else { return fail("event_path: auto, direct or daemon") }

@@ -86,8 +86,10 @@ def test_27_mgxct_startup_and_synthesis_baseline():
 
 
 def test_27_records_default_portrait():
+    # Portrait records are the default on every system since 2027-01-02 (below 27 the
+    # record default put landscape taps in the wrong place on iPadOS 26.7.3); 27+ unchanged.
     geo = read(SRC / "ScreenGeo.swift")
-    assert 'XCTSession.path == .modern ? "portrait" : "record"' in geo
+    assert '(UserDefaults.standard.string(forKey: rotationKey) ?? "portrait") == "record" ? "record" : "portrait"' in geo
 
 
 def test_ios_yml_builds_two_ipas():
