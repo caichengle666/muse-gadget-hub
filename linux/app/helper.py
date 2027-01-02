@@ -172,6 +172,8 @@ WorkingDirectory={here}
 Environment="MUSEGADGET_STATE_DIR={state}"
 Restart=on-failure
 RestartSec=60
+# 2 = nothing paired (all accounts deleted): starting again would only fail again.
+RestartPreventExitStatus=2
 # device.update's helper must outlive the old daemon to start the new one.
 KillMode=process
 
@@ -406,10 +408,19 @@ def delete_account(name: str) -> dict:
     from musegadget import transfer
     if _check_name(name):
         return {"error": _check_name(name)}
+    # A running daemon stops first (nothing of it writes into the folder or keeps retrying
+    # the account), then starts again for the accounts left; none left: it stays stopped.
+    was_running = running()
+    if was_running:
+        stop_daemon()
     result = transfer.delete(name, _root())
+    left = bool(_cfg().accounts(_root()))
+    if was_running and left:
+        start_daemon()
     if "error" in result:
         return {"error": f"删除失败：{result['error']}"}
-    return {"ok": True, "primary": result.get("primary", ""), "restarted": restart_if_running()}
+    return {"ok": True, "primary": result.get("primary", ""), "restarted": was_running and left,
+            "stopped": was_running and not left}
 
 
 def set_primary(name: str) -> dict:

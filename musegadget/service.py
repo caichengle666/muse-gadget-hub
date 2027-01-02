@@ -112,6 +112,10 @@ def rotate_tokens(pairing: dict, node_id: str, api: str, sdk_token: str | None,
     service's view, which includes rotated tokens not yet saved)."""
     current = current or (lambda: config.load_pairing(directory))
     cut_before = False
+    if directory is not None and not Path(directory).is_dir():
+        # The account was deleted: owner_lock would create its folder again (an
+        # empty account that pickers then list as unfinished).
+        return Rotation.REPLACED, None, None, None
     with config.owner_lock(directory):
         if current() != pairing:
             return Rotation.REPLACED, None, None, None
@@ -301,9 +305,23 @@ class Service:
         token_rejected = False
         quick_switches = 0      # proxy switches retried at once since the link last worked
         acct = self.account
+        parked = False
         while not self._stop.is_set():
-            linkstatus.attempt(acct)
             pairing = self._pairing()
+            if not pairing and control.deleted(acct):
+                # Deleted on this device while the daemon runs: wait quietly until it is
+                # paired again, with no connection line, attempt count or log line every
+                # 30 s (the status, device.health and the Android screen kept showing a
+                # 未配对 line for it, and the log a not-paired line, for as long as the
+                # daemon ran).
+                linkstatus.forget(acct)
+                if not parked:
+                    parked = True
+                    log.info("account %s was deleted; its connection loop waits until it is paired again", acct)
+                await self._sleep(UNPAIRED_POLL_S)
+                continue
+            parked = False
+            linkstatus.attempt(acct)
             if not pairing:
                 linkstatus.step(acct, "not_paired")
                 log.info("not paired; run winpair.py to set up")

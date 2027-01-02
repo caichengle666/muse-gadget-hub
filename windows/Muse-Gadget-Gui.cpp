@@ -3973,9 +3973,11 @@ void DeleteAccount() {
     if (primaryId.empty() && !ids.empty()) primaryId = ids.front();
     combo.selected = static_cast<int>(combo.options.size()) - 1;
     Field note; note.kind = FIELD_NOTE; note.label = L"删除主账号时，主账号会自动交给列表里的下一个账号，不用重新设置。设备名称、日志、备注和其他账号都保留。想换设备用，可以先“导出配对”。";
-    Field restart; restart.kind = FIELD_CHECK; restart.checked = false; restart.label = L"删除后重启守护进程（一般不需要，删除几秒内自动生效）";
+    // A running daemon restarts right after the delete (the other accounts come back online
+    // with it); with no account left it stops: a start would only fail with "not paired" again
+    // and again. macOS, Linux and the menus do the same (musegadget.transfer.delete).
+    if (g_state.running) note.label += L"\n\n守护进程在运行：删除后会自动重启，其他账号随后重新上线；没有账号了就停止。";
     ds.fields = {combo, note};
-    if (g_state.running) ds.fields.push_back(restart);
     std::wstring account, shown, heir;
     ds.onOk = [&account, &shown, &ids, &primaryId, &heir](DialogState& d) -> std::wstring {
         const Field& f = d.fields[0];
@@ -3998,7 +4000,7 @@ void DeleteAccount() {
     if (!RunDialog(ds)) return;
     const bool wasLast = PairedNames().empty();  // no paired account left to run
     RequestRefresh(true);
-    const bool apply = ds.fields.size() > 2 && ds.fields[2].checked;
+    const bool apply = g_state.running;
     if (apply && wasLast) {  // nothing left to run: stop instead of restarting
         SetNotice(L"已删除账号 " + shown + L"，没有账号了，正在停止守护进程。", NOTICE_SUCCESS, 15000);
         if (!DaemonBusy() && RunScript(ACT_TOGGLE, {L"daemon-stop"}, false)) AddPending(ACT_TOGGLE, false);

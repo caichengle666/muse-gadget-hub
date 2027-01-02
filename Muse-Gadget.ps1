@@ -1136,7 +1136,10 @@ function Manage-Account {
             $null = python -m musegadget.transfer --account $account delete 2>&1
             if ($LASTEXITCODE -eq 0) {
                 Write-Host "已删除 $account。Muse App 里的设备记录要在 App 里另外移除。" -ForegroundColor Green
-                if (Test-Running) { Restart-Daemon }
+                # 守护进程在运行：其余账号随重启上线；没有账号了就停止（再启动只会一直报“未配对”）。
+                if (Test-Running) {
+                    if (@(Get-PairedAccountNames).Count -gt 0) { Restart-Daemon } else { Write-Host "没有账号了，停止守护进程。"; Stop-Daemon }
+                }
             } else { Write-Host "删除失败。" -ForegroundColor Red }
         }
         default { Write-Host "已取消。" }

@@ -971,6 +971,10 @@ class Dashboard:
             text = f"已删除 {name}。Muse App 里的设备记录要在 App 里另外移除。"
             if r.get("primary"):
                 text += f"主账号改为 {r['primary']}。"
+            if r.get("restarted"):
+                text += "守护进程已重启。"
+            elif r.get("stopped"):
+                text += "没有账号了，守护进程已停止。"
             self.set_notice(text, "success", 15)
         self.call_simple("delete", {"name": name}, "", done=done)
 

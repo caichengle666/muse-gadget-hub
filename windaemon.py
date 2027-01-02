@@ -380,7 +380,7 @@ def _main(args, argv, state: Path) -> int:
     found = config.accounts(state)
     if not found:
         log.error("not paired: no pairing.json in %s; run winpair.py first", state)
-        return 2
+        return _not_paired_exit()
     paired = []
     for name, directory in found:
         problem = config.pairing_problem(config.load_json(config.PAIRING_FILE, directory))
@@ -391,7 +391,7 @@ def _main(args, argv, state: Path) -> int:
             log.error("account %s: %s Run winpair.py%s --force to pair again.",
                       name, problem, again)
     if not paired:
-        return 2
+        return _not_paired_exit()
     names = [name for name, _ in paired]
     if args.primary and args.primary not in names:
         log.error("--primary %s: no such paired account (%s)", args.primary, ", ".join(names))
@@ -487,6 +487,20 @@ def _main(args, argv, state: Path) -> int:
             session.keep_awake(False)
         restore_sigterm()
     return 0
+
+
+# The macOS app's login item (launchd) labels, old and new: launchd names the job in
+# XPC_SERVICE_NAME.
+LAUNCHD_LABELS = ("com.musegadget.hub.daemon", "com.musegadget.daemon")
+
+
+def _not_paired_exit(environ=None) -> int:
+    """Exit code when no account is paired: 2, except 0 under the macOS login item, whose
+    KeepAlive (SuccessfulExit false) would start it again every minute, each time only to
+    fail with "not paired" (all accounts deleted with the login item on). systemd units
+    have RestartPreventExitStatus=2 for the same reason."""
+    environ = os.environ if environ is None else environ
+    return 0 if environ.get("XPC_SERVICE_NAME", "") in LAUNCHD_LABELS else 2
 
 
 def _sdk_token(name: str, directory: Path, args) -> str | None:

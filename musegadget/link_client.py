@@ -143,8 +143,11 @@ class InvokeCache:
             del self._saved[key]
         while len(self._saved) > ACTION_IDS_SIZE:
             self._saved.popitem(last=False)
+        if not self._ledger.parent.is_dir():
+            # The account's folder is gone (deleted while a command ran): never make it
+            # again, it would come back as an empty, unfinished account.
+            return
         try:
-            self._ledger.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._ledger.with_name(f".{self._ledger.name}.tmp")
             tmp.write_text(json.dumps({"actions": {k: [at, c] for k, (at, c) in self._saved.items()}}),
                            encoding="utf-8")

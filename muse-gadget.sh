@@ -146,6 +146,8 @@ WorkingDirectory=$HERE
 Environment="MUSEGADGET_STATE_DIR=$STATE"
 Restart=on-failure
 RestartSec=60
+# 2 = nothing paired (all accounts deleted): starting again would only fail again.
+RestartPreventExitStatus=2
 # device.update's helper must outlive the old daemon to start the new one.
 KillMode=process
 
@@ -439,11 +441,22 @@ manage_account() {
                && running && { stop_daemon; toggle_daemon >/dev/null; } ;;
         6) read -r -p "删除 $name 在这台电脑上的配对和令牌？无法撤销（除非导出过）。[y/N] " line
            [[ "$line" =~ ^[Yy] ]] || { echo "已取消。"; return; }
+           # A running daemon stops first (nothing of it writes into the folder or keeps
+           # retrying the account), then starts again for the accounts left; none left: stays stopped.
+           was_running=0
+           if running; then was_running=1; stop_daemon; fi
            result="$(transfer --account "$name" delete 2>&1)"
            err="$(printf '%s' "$result" | json_field error)"
-           if [ -n "$err" ]; then echo "删除失败：$err"; return; fi
+           if [ -n "$err" ]; then
+               echo "删除失败：$err"
+               [ "$was_running" = 1 ] && [ -n "$(account_lines)" ] && toggle_daemon >/dev/null
+               return
+           fi
            echo "已删除 $name。Muse App 里的设备记录要在 App 里另外移除。"
-           running && { stop_daemon; toggle_daemon >/dev/null; } ;;
+           if [ "$was_running" = 1 ]; then
+               if [ -n "$(account_lines)" ]; then toggle_daemon >/dev/null && echo "守护进程已重启。"
+               else echo "没有账号了，守护进程保持停止。"; fi
+           fi ;;
         *) echo "已取消。" ;;
     esac
 }

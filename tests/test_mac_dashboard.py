@@ -648,7 +648,8 @@ def window(home, monkeypatch):
     monkeypatch.setattr(menubar, "daemon_pids", lambda: [])
     monkeypatch.setattr(dashboard.Dashboard, "refresh_now", lambda self: None)
     monkeypatch.setattr(dashboard.Dashboard, "run_task",
-                        lambda self, title, steps, after=None, tail=False: (steps(), self.calls.append(title)))
+                        lambda self, title, steps, after=None, tail=False: (steps(), after and after(),
+                                                                            self.calls.append(title)))
     state, program = home
     board = dashboard.Dashboard(_Host(program, state))
     board.calls = []
@@ -753,9 +754,17 @@ def test_window_actions_write_the_same_files(window, monkeypatch):
     window.pending = []
     window.toggle_daemon()                                   # running: stop after the confirmation
     assert window.host.calls[-1] == "stop" and ds.find_pending(window.pending, "toggle")
-    answers = iter([[1, None, False]])
-    window.delete_account()
+    answers = iter([[1, None]])
+    window.host.calls.clear()
+    window.delete_account()          # snap says running: stop first, delete, start again for main
     assert not (state / "accounts" / "work").exists() and window.notice[0].startswith("已删除账号 小弟（work）")
+    assert window.host.calls == ["stop", "launch"] and "删除账号" in window.calls
+    assert window.notice[0].endswith("守护进程已重启。别忘了在 Muse App 里移除这台设备。")
+    answers = iter([[0, None]])
+    window.host.calls.clear()
+    window.delete_account()          # the last account: stopped, not started again
+    assert window.host.calls == ["stop"] and not (state / "pairing.json").exists()
+    assert window.notice[0].endswith("没有账号了，守护进程已停止。")
 
 
 def test_window_pairing_streams_into_the_output_panel(window, monkeypatch):

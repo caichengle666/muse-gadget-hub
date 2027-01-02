@@ -2553,9 +2553,8 @@ class Dashboard:
         running = bool(self.snap and self.snap.running)
         fields = [dict(kind="popup", label="要删除的账号", options=[a.choice() for a in accounts],
                        selected=len(accounts) - 1),
-                  dict(kind="note", label="删除主账号时，主账号会自动交给列表里的下一个账号，不用重新设置。设备名称、日志、备注和其他账号都保留。想换设备用，可以先“导出配对”。")]
-        if running:
-            fields.append(dict(kind="check", checked=False, label="删除后重启守护进程（一般不需要，删除几秒内自动生效）"))
+                  dict(kind="note", label="删除主账号时，主账号会自动交给列表里的下一个账号，不用重新设置。设备名称、日志、备注和其他账号都保留。想换设备用，可以先“导出配对”。"
+                       + ("\n\n守护进程在运行：会先停止它、再删除，其他账号随后自动重新上线；没有账号了就保持停止。" if running else ""))]
         done = {}
 
         def validate(values):
@@ -2563,32 +2562,70 @@ class Dashboard:
             question = f"确定从这台 Mac 删除账号 {a.choice()} 吗？\n\n它的配对和 SDK token 会被删除，无法撤销（除非之前导出过配对）。"
             if not self.confirm("删除账号", question, "删除"):
                 return "已取消。"
+            if running:     # deleted by the task below, with the daemon stopped
+                done.update(account=a)
+                return ""
             heir, error = ds.delete_account(self.state, a.name)
             if error:
-                return (f"删除失败（{error}）：文件可能正被守护进程占用，请先在设备总览停止守护进程再删除。"
-                        if running else f"删除失败：{error}")
+                return f"删除失败：{error}"
             done.update(account=a, heir=heir)
             ds.log_action(self.state, f"删除账号：{a.name}" + (f"，主账号交给 {heir}" if heir else ""))
             return ""
-        was_last = len(accounts) == 1
         values = self.form("删除账号", "从这台 Mac 移除一个 Muse 账号：删除它的配对和 SDK token，这台 Mac 不再为它上线。Muse App 里的设备记录不会自动消失，需要在该账号的 App 里手动移除设备。以后想恢复，可以重新配对或导入之前导出的配对。",
                            fields, "删除", validate)
-        if values is None:
+        if values is None or "account" not in done:
+            return
+        if running:
+            self._delete_with_daemon_stopped(done["account"], accounts)
             return
         self.refresh_now()
         a, heir = done["account"], done.get("heir", "")
-        apply = len(values) > 2 and values[2]
-        if apply and was_last:
-            self.set_notice(f"已删除账号 {a.choice()}，没有账号了，正在停止守护进程。", "success", 15)
-            self._add_pending("toggle", False)
-            self.run_task("停止守护进程", self._stop_steps)
-            return
+        self.set_notice(self._deleted_text(a, heir, accounts) + "。别忘了在 Muse App 里移除这台设备。", "success", 15)
+
+    @staticmethod
+    def _deleted_text(a, heir: str, accounts: list) -> str:
         heir_shown = next((b.label for b in accounts if b.name == heir), heir)
-        handover = f"，主账号已切换到 {heir_shown}" if heir else ""
-        self.set_notice(f"已删除账号 {a.choice()}{handover}" + ("，正在重启守护进程。" if apply else "。别忘了在 Muse App 里移除这台设备。"),
-                        "success", 15)
-        if apply:
-            self.restart_daemon(start_if_stopped=False)
+        return f"已删除账号 {a.choice()}" + (f"，主账号已切换到 {heir_shown}" if heir else "")
+
+    def _delete_with_daemon_stopped(self, a, accounts: list) -> None:
+        """Delete while the daemon runs: stop it first (so nothing of it still writes into the
+        account's folder or keeps retrying it), delete, then start it again for the accounts
+        left; with none left it stays stopped (a start would only fail with "not paired" again
+        and again). Windows, Linux and the Terminal menu do the same."""
+        remaining = [n for n in ds.paired_names(self.state) if n != a.name]
+        if remaining:
+            self._add_pending("restart", True)
+        else:
+            self._add_pending("toggle", False)
+        outcome = {}
+
+        def steps():
+            self._stop_steps()          # raises when it did not stop: nothing is deleted then
+            heir, error = ds.delete_account(self.state, a.name)
+            if error:
+                self.append_output(f"删除失败：{error}")
+                if ds.paired_names(self.state):
+                    self._start_steps()     # back as it was
+                raise RuntimeError(f"删除失败：{error}")
+            outcome.update(heir=heir)
+            ds.log_action(self.state, f"删除账号：{a.name}" + (f"，主账号交给 {heir}" if heir else ""))
+            self.append_output(f"已删除账号 {a.choice()}。")
+            if ds.paired_names(self.state):
+                self.append_output("重新启动守护进程，其余账号上线。")
+                self._start_steps()
+            else:
+                outcome.update(last=True)
+                self.append_output("没有账号了，守护进程保持停止。")
+
+        def after():
+            if "heir" not in outcome:
+                self.set_notice(f"没有删除账号 {a.choice()}，详情见输出面板。", "error", 15)
+                return
+            text = self._deleted_text(a, outcome["heir"], accounts)
+            self.set_notice(text + ("，没有账号了，守护进程已停止。" if outcome.get("last")
+                                    else "，守护进程已重启。别忘了在 Muse App 里移除这台设备。"), "success", 15)
+        self.run_task("删除账号", steps, after=after, tail=True)
+        self.rebuild()
 
     # -- network ------------------------------------------------------------------------------------
     def edit_network(self) -> None:
