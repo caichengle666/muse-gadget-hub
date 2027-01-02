@@ -97,6 +97,8 @@ final class Lab: ObservableObject {
         }
         watchVPN(true)
         HumanInput.shared.start()
+        // keep_awake volume: one outputVolume KVO observer for the app's lifetime (VolumeWatch.swift).
+        VolumeWatch.shared.start()
     }
 
     /// While the app is in front, look at the VPN every 2 s; when it comes up

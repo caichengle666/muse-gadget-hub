@@ -29,11 +29,27 @@ def test_capture_path_untouched():
 def test_keep_awake_volume_half_rule():
     text = (SRC / "AgentOps.swift").read_text(encoding="utf-8")
     assert "let order = (level.map { $0 <= 0.5 } ?? false) ? [up, down] : [down, up]" in text
-    # Apple: ambient sets mixWithOthers by itself; explicit only for playAndRecord/playback/multiRoute.
-    assert "try s.setCategory(.ambient, mode: .default, options: [])" in text
-    assert "outputVolume, options: [.new]" in text
-    assert 'return (nil, "unknown", target)' in text
     assert "Volume keeps down then up" not in text
+    assert 'awakeInfo["volume_age_s"]' in text and 'awakeInfo["volume_error"]' in text
+    assert "volumeObservation" not in text  # no per-loop observer dropped with the loop
+    vw = (SRC / "VolumeWatch.swift").read_text(encoding="utf-8")
+    # Apple: ambient sets mixWithOthers by itself; explicit only for playAndRecord/playback/multiRoute.
+    assert "try s.setCategory(.ambient, mode: .default, options: [])" in vw
+    assert "outputVolume, options: [.new]" in vw
+
+
+def test_keep_awake_volume_never_stale_in_background():
+    vw = (SRC / "VolumeWatch.swift").read_text(encoding="utf-8")
+    # one observer for the app's lifetime, started at launch
+    assert "VolumeWatch.shared.start()" in (SRC / "MuseGadgetApp.swift").read_text(encoding="utf-8")
+    assert "didEnterBackgroundNotification" in vw and "backgroundSince" in vw
+    # a value from before backgrounding is not used: unknown, not stale
+    assert "backgroundSince.map({ k.at >= $0 }) ?? true" in vw
+    assert 'source: "unknown"' in vw
+    assert "cannot_start_playing" in vw
+    # target: nonmixable other audio (Apple: most apps should use the hint), not isOtherAudioPlaying
+    assert "secondaryAudioShouldBeSilencedHint ? \"media\" : \"ringer_or_media\"" in vw
+    assert "isOtherAudioPlaying ?" not in vw and "isOtherAudioPlaying" not in (SRC / "AgentOps.swift").read_text(encoding="utf-8")
 
 
 def test_ui_windows_reads_springboard_now_and_settles():
