@@ -235,8 +235,12 @@ for o in all {
     let ui = Orient.uiSize(portrait, o)
     // The centre: the same physical point in every space.
     let c = Orient.hitAsks(CGPoint(x: 0.5, y: 0.5), o, portrait, mode: "portrait")
-    if o == 1 {
-        expect(c.count == 1 && c[0].space == "ui" && near(c[0].point, CGPoint(x: 417, y: 597)), "portrait centre: one ui ask at 417,597, got \(c)")
+    if o == 1 || o == 2 {
+        // Portrait, and upside down (its portrait point is the mirror through the centre:
+        // the centre itself), need one ask.
+        expect(c.count == 1 && c[0].space == "ui" && near(c[0].point, CGPoint(x: 417, y: 597)), "o=\(o) centre: one ui ask at 417,597, got \(c)")
+    } else if c.count != 2 {
+        expect(false, "o=\(o): portrait ask then ui ask, got \(c)")
     } else {
         expect(c.count == 2 && c[0].space == "portrait" && c[1].space == "ui", "o=\(o): portrait ask then ui ask")
         expect(near(c[0].point, CGPoint(x: 417, y: 597)), "o=\(o): centre in portrait points is 417,597, got \(c[0].point)")
